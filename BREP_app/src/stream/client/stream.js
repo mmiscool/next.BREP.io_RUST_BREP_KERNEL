@@ -302,7 +302,7 @@ export function connect({ url, token, canvas, role = "control", onEvent, touch =
     return e.pointerType === "pen" ? { pen: true } : {};
   }
   function sendTouch(e, phase) {
-    send({ t: "touch", id: e.pointerId, phase, ...pos(e), force: e.pressure || null });
+    send({ t: "touch", id: e.pointerId, phase, ...pos(e), force: e.pressure || null, ms: e.timeStamp });
   }
   canvas.addEventListener("wheel", (e) => {
     if (!control()) return;

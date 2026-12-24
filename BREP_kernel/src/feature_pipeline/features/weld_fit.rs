@@ -24,6 +24,9 @@
 use crate::feature_pipeline::SceneMap;
 use crate::{FaceRecord, NurbsCurve, PointClass, PolygonClass, Vec2, Vec3};
 
+#[path = "weld_face_batch.rs"]
+pub(super) mod face_batch;
+
 /// Seam fractions sampled to decide that a face carries the seam.
 const STATIONS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 /// Faces closer than this to parallel make no corner a fillet weld can fill.
@@ -192,7 +195,7 @@ impl Seam {
         matches!(self.run, Run::Line)
     }
 
-    fn tolerance(&self) -> f64 {
+    pub(super) fn tolerance(&self) -> f64 {
         1e-6_f64.max(self.length * 1e-12)
     }
 }
@@ -402,7 +405,7 @@ fn carries_seam(face: &FaceRecord, seam: &Seam) -> Result<Option<Vec3>, String> 
 /// An axis-aligned box around the body. A NURBS curve or surface lies in the
 /// convex hull of its poles, so the poles of every edge and every face carrier
 /// bound the body, curved face interiors included.
-fn bounds(solid: &crate::BrepSolid) -> (Vec3, Vec3) {
+pub(super) fn bounds(solid: &crate::BrepSolid) -> (Vec3, Vec3) {
     let mut low = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut high = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     let edge_poles = solid.edges.iter().flat_map(|edge| edge.curve.control_points.iter());
@@ -1035,7 +1038,7 @@ pub(super) struct FarRun {
 /// at the member's thickness) carries the seam carried across that
 /// thickness, and the through face holds that far seam (on it, or a root gap
 /// off it). Exactly one joint face may be the member.
-pub(super) fn far_run(scene: &SceneMap, seam: &Seam, near: &Fit, legs: [f64; 2]) -> Result<Result<FarRun, NoFit>, String> {
+fn far_run(scene: &SceneMap, seam: &Seam, near: &Fit, legs: [f64; 2], at: f64) -> Result<Result<FarRun, NoFit>, String> {
     let tolerance = seam.tolerance();
     let mut found: Vec<FarRun> = Vec::new();
     for member in 0..2 {
@@ -1046,11 +1049,11 @@ pub(super) fn far_run(scene: &SceneMap, seam: &Seam, near: &Fit, legs: [f64; 2])
         if face.gap.is_some() {
             continue;
         }
-        // A point on the member's face halfway along the seam, halfway up the
-        // part of its leg the face carries (past any root gap it crosses).
+        // Probe the member at a backed station, halfway up the part of its
+        // leg the face carries (past any root gap it crosses).
         let up = near.skip[member] + (legs[member] - near.skip[member]) * 0.5;
-        let point = seam.at(0.5).add(seam.carry(0.5, near.root.add(near.legs[member].scale(up))));
-        let inward = seam.carry(0.5, face.normal).scale(-1.0);
+        let point = seam.at(at).add(seam.carry(at, near.root.add(near.legs[member].scale(up))));
+        let inward = seam.carry(at, face.normal).scale(-1.0);
         let far = crate::with_registered_solid_str(face.handle, |solid| {
             let mut best: Option<(f64, u64)> = None;
             for record in solid.shells.iter().flat_map(|shell| &shell.faces) {
@@ -1089,12 +1092,11 @@ pub(super) fn far_run(scene: &SceneMap, seam: &Seam, near: &Fit, legs: [f64; 2])
                 Seam { start, tangent: seam.tangent, length: radius * angle, run: seam.run, owner: None }
             }
         };
-        // The through face holds the far seam's middle: on it, or (a gapped
-        // through face) the root gap off it.
+        // The through face holds the corresponding station on the far seam.
         let holds = if through.gap.is_some() {
             across_gap(scene, &far_seam, &through.name, legs[0].max(legs[1]))?.is_some()
         } else {
-            runs_onto(through, far_seam.at(0.5), tolerance)?
+            runs_onto(through, far_seam.at(at), tolerance)?
         };
         if holds {
             found.push(FarRun { seam: far_seam, member, far_id });
@@ -1231,6 +1233,24 @@ impl Chain {
         if self.runs.len() == 1 { String::new() } else { format!("segment {}: ", k + 1) }
     }
 
+    /// Fit the joint on a deposited portion of each run. The rest of the
+    /// deposited pieces are checked against that fit by verify_pieces. This
+    /// keeps a void inside an unwelded window out of the section-fit probes.
+    /// A run without a deposited portion still supplies its nominal section
+    /// for building a connected far-side seam.
+    pub(super) fn probe_ranges(&self, spans: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let mut start = 0.0;
+        self.runs.iter().map(|run| {
+            let end = start + run.length;
+            let widest = spans.iter().map(|&(a, b)| (a.max(start), b.min(end)))
+                .filter(|&(a, b)| b - a > run.tolerance())
+                .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+            let result = widest.map_or((0.0, 1.0), |(a, b)| ((a - start) / run.length, (b - start) / run.length));
+            start = end;
+            result
+        }).collect()
+    }
+
     /// The mitre cut at each end of each run, for a section reaching `reach`
     /// from the seam. A run too short for its two mitres has no bead.
     pub(super) fn trims(&self, reach: f64) -> Result<Vec<Trim>, NoFit> {
@@ -1260,20 +1280,28 @@ impl Chain {
     /// starts at the run carrying the first picked face and works outward
     /// both ways, each run ordered by its fitted neighbour), and where runs
     /// meet tangent their sections must agree.
-    pub(super) fn fit(&self, scene: &SceneMap, explicit: &[String], exclude: &str, legs: [f64; 2]) -> Result<Result<Vec<Fit>, NoFit>, String> {
+    pub(super) fn fit(&self, scene: &SceneMap, explicit: &[String], exclude: &str, legs: [f64; 2], probes: &[(f64, f64)]) -> Result<Result<Vec<Fit>, NoFit>, String> {
         let count = self.runs.len();
+        let slice = |k: usize| {
+            let run = &self.runs[k];
+            match probes.get(k) {
+                Some(&(from, to)) if (from, to) != (0.0, 1.0) => std::borrow::Cow::Owned(run.part(from, to)),
+                _ => std::borrow::Cow::Borrowed(run),
+            }
+        };
         // On a chain a picked face joins the runs it carries.
         let mut picked: Vec<Vec<String>> = Vec::with_capacity(count);
-        for run in &self.runs {
+        for k in 0..count {
             if count == 1 {
                 picked.push(explicit.to_vec());
                 continue;
             }
+            let run = slice(k);
             let mut names = Vec::new();
             for name in explicit {
                 // A picked face joins a run it carries, or one it stands a
                 // root gap off (a straight run, the gap narrower than the legs).
-                if carries(scene, run, name)? || bridges_here(scene, run, name, legs)? {
+                if carries(scene, &run, name)? || bridges_here(scene, &run, name, legs)? {
                     names.push(name.clone());
                 }
             }
@@ -1289,8 +1317,12 @@ impl Chain {
         let mut fitted: Vec<Option<Fit>> = vec![None; count];
         for (k, neighbour) in order {
             let next = neighbour.and_then(|n| fitted[n].as_ref());
-            match fit(scene, &self.runs[k], &picked[k], exclude, legs, next)? {
-                Ok(joint) => fitted[k] = Some(joint),
+            match fit(scene, &slice(k), &picked[k], exclude, legs, next)? {
+                Ok(joint) if probes.is_empty() => fitted[k] = Some(joint),
+                Ok(joint) if joint.span == (0.0, 1.0) => {
+                    fitted[k] = Some(joint.carried(&self.runs[k], -probes[k].0));
+                }
+                Ok(_) => return Ok(Err(format!("{}the fit trims the deposited root", self.label(k)))),
                 Err(reason) => return Ok(Err(format!("{}{reason}", self.label(k)))),
             }
         }
@@ -1350,10 +1382,13 @@ impl Chain {
     /// standing on the joint), joined into the far seam's chain: the far
     /// runs of a mitred corner trimmed or extended to where they meet, those
     /// of a tangent join meeting end to start. Returned with each far run's fit.
-    pub(super) fn far_side(&self, scene: &SceneMap, fits: &[Fit], exclude: &str, legs: [f64; 2]) -> Result<Result<(Chain, Vec<Fit>), NoFit>, String> {
+    pub(super) fn far_side(&self, scene: &SceneMap, fits: &[Fit], exclude: &str, legs: [f64; 2],
+        near_probes: &[(f64, f64)], far_probes: impl FnOnce(&Chain) -> Result<Vec<(f64, f64)>, String>,
+    ) -> Result<Result<(Chain, Vec<Fit>), NoFit>, String> {
         let mut fars: Vec<FarRun> = Vec::new();
         for (k, run) in self.runs.iter().enumerate() {
-            match far_run(scene, run, &fits[k], legs)? {
+            let station = near_probes.get(k).map_or(0.5, |&(from, to)| (from + to) * 0.5);
+            match far_run(scene, run, &fits[k], legs, station)? {
                 Ok(far) => fars.push(far),
                 Err(reason) => return Ok(Err(format!("{}{reason}", self.label(k)))),
             }
@@ -1363,15 +1398,23 @@ impl Chain {
             Some(runs) => runs,
             None => return Ok(Err("the far side's segments do not meet again at the member's corners".into())),
         };
+        let chain = match Chain::new(runs) {
+            Ok(chain) => chain,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let probes = far_probes(&chain)?;
         let mut far_fits = Vec::new();
-        for (k, (far, run)) in fars.iter_mut().zip(runs.iter()).enumerate() {
-            far.seam = run.clone();
+        for (k, (far, run)) in fars.iter_mut().zip(&chain.runs).enumerate() {
+            let (from, to) = probes.get(k).copied().unwrap_or((0.0, 1.0));
+            far.seam = if (from, to) == (0.0, 1.0) { run.clone() } else { run.part(from, to) };
             match fit_far(scene, far, &fits[k], exclude, legs)? {
-                Ok(joint) => far_fits.push(joint),
+                Ok(joint) if probes.is_empty() => far_fits.push(joint),
+                Ok(joint) if joint.span == (0.0, 1.0) => far_fits.push(joint.carried(run, -from)),
+                Ok(_) => return Ok(Err(format!("{}the far-side fit trims the deposited root", self.label(k)))),
                 Err(reason) => return Ok(Err(format!("{}no far-side corner: {reason}", self.label(k)))),
             }
         }
-        Ok(Chain::new(runs).map(|chain| (chain, far_fits)))
+        Ok(Ok((chain, far_fits)))
     }
 
     /// Runs moved off this chain's (one per run, each straight or circular

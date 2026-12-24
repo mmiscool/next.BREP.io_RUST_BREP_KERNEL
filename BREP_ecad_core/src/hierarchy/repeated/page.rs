@@ -76,6 +76,7 @@ impl Document {
                 drawing.labels.clone_from(&shared.labels);
                 drawing.no_connects.clone_from(&shared.no_connects);
                 drawing.power_flags.clone_from(&shared.power_flags);
+                drawing.notes.clone_from(&shared.notes);
                 drawing.zones.clear();
                 drawing.board_zone = None;
                 remap_terminals(&mut drawing, &instance.components, &instance.name).ok()?;
@@ -124,6 +125,8 @@ impl Document {
                 .all(|terminal| components.contains(&terminal.component))
         });
         updated.repeated_hierarchy = Some(hierarchy);
+        // A page edit can mirror the first part, or the last one back.
+        updated.refresh_version();
         updated.validate()?;
         *self = updated;
         Ok(())
@@ -201,6 +204,7 @@ impl RepeatedHierarchy {
         document.labels = drawing.labels;
         document.no_connects = drawing.no_connects;
         document.power_flags = drawing.power_flags;
+        document.notes = drawing.notes;
         Ok(())
     }
 }
@@ -268,7 +272,11 @@ fn apply_instance(
         let Some(slot) = members.get(&part.id) else {
             continue;
         };
-        let source = edited[&bindings[slot]];
+        let Some(&source) = bindings.get(slot).and_then(|id| edited.get(id)) else {
+            return Err(format!(
+                "Sheet '{name}' does not bind every shared symbol slot exactly once"
+            ));
+        };
         if part.id == source.id {
             if part.part != source.part
                 || part.pads != source.pads
@@ -283,15 +291,32 @@ fn apply_instance(
         }
         part.at = source.at;
         part.rotation = source.rotation;
+        part.mirror = source.mirror;
+        // The bill of materials and fitting are the shared symbol's; the
+        // position file stays each placement's own, set on its own page.
+        part.fitting = crate::Fitting {
+            exclude_from_position_files: if part.id == source.id {
+                source.fitting.exclude_from_position_files
+            } else {
+                part.fitting.exclude_from_position_files
+            },
+            ..source.fitting.shared()
+        };
         part.symbol.clone_from(&source.symbol);
         part.gates.clone_from(&source.gates);
         part.pin_functions.clone_from(&source.pin_functions);
         part.value.clone_from(&source.value);
     }
     for (&slot, pose) in &mut child.slots {
-        let source = edited[&bindings[&slot]];
+        let Some(&source) = bindings.get(&slot).and_then(|id| edited.get(id)) else {
+            return Err(format!(
+                "Sheet '{name}' does not bind every shared symbol slot exactly once"
+            ));
+        };
         pose.at = source.at;
         pose.rotation = source.rotation;
+        pose.mirror = source.mirror;
+        pose.fitting = source.fitting.shared();
     }
 
     apply_shared_ports(child, instances, &mut drawing)?;
@@ -304,6 +329,7 @@ fn apply_instance(
     child.labels = drawing.labels;
     child.no_connects = drawing.no_connects;
     child.power_flags = drawing.power_flags;
+    child.notes = drawing.notes;
     Ok(())
 }
 

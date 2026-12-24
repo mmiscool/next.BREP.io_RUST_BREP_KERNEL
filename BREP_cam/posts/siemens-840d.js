@@ -94,11 +94,11 @@ post.define({
     w.push(...rotaryWords(a), ...feedWords(a));
     post.writeBlock(w);
   },
-  // Manual NC entries (lane C15): program stop / optional stop, and user text
+  // Manual NC entries: program stop / optional stop, and user text
   // written as a line of its own, byte for byte.
   onStop(s) { post.writeBlock(s.optional ? 'M1' : 'M0'); },
   onPassThrough(t) { post.writeln(t.text); },
-  // Controller probing (lane C14's cycles): MEAS=1 G1 measuring move then STOPRE; $AC_MEA[1] = 0 (no trigger) raises SETAL; the trigger is read from $AA_MW[X/Y/Z] and the update adds the displacement to $P_UIFR[n,axis,TR], re-selected with the frame's G code. The arithmetic is
+  // Controller probing (the cycles): MEAS=1 G1 measuring move then STOPRE; $AC_MEA[1] = 0 (no trigger) raises SETAL; the trigger is read from $AA_MW[X/Y/Z] and the update adds the displacement to $P_UIFR[n,axis,TR], re-selected with the frame's G code. The arithmetic is
   // probe::results::evaluate's (post.probeMacro). The probe tool's length
   // offset must hold its calibrated sphere-bottom length. Angle and
   // inspection cycles refuse.

@@ -3,6 +3,80 @@ use super::EngineState;
 use serde_json::{json, Value};
 
 impl EngineState {
+    /// Whether an imported point belongs in a findings review.
+    pub fn spot_review_has_findings(spot: &Value) -> bool {
+        spot["status"].as_str().is_some_and(|status| status != "ATTACHED")
+            || spot["warnings"].as_array().is_some_and(|warnings| !warnings.is_empty())
+            || spot["limitFindings"].as_array().is_some_and(|findings| !findings.is_empty())
+    }
+
+    /// Serialize the full measured spot report shared by the BOM and SDK.
+    pub fn spot_review_csv(report: &Value) -> (String, usize) {
+        Self::spot_csv(report, false)
+    }
+
+    /// Serialize just the points with findings, keeping all rows for those points.
+    pub fn spot_findings_csv(report: &Value) -> (String, usize) {
+        Self::spot_csv(report, true)
+    }
+
+    fn spot_csv(report: &Value, findings_only: bool) -> (String, usize) {
+        use super::bom::csv_field;
+
+        let mut csv = concat!(
+            "Set,Stage,Point,Status,X (mm),Y (mm),Z (mm),Inward X,Inward Y,Inward Z,",
+            "Attachment body,Attachment face,Coincident with,Minimum edge (mm),Maximum gap (mm),",
+            "Layer,Body,Occurrence,Material,Entry face,Exit face,Entry (mm),Exit (mm),",
+            "Thickness (mm),Edge (mm),Gap (mm),Interface,In stack,",
+            "Below minimum edge,Above maximum gap,Geometry warnings\r\n",
+        ).to_owned();
+        let cell = |value: &Value| match value {
+            Value::String(text) => csv_field(text),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            _ => String::new(),
+        };
+        let mut count = 0;
+        let spots = report["spots"].as_array().into_iter().flatten()
+            .filter(|spot| !findings_only || Self::spot_review_has_findings(spot));
+        for spot in spots {
+            let layers = spot["layers"].as_array().map_or(&[][..], Vec::as_slice);
+            let limits = spot.get("effectiveReviewLimits").unwrap_or(&report["reviewLimits"]);
+            let warnings = csv_field(&spot["warnings"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).collect::<Vec<_>>().join("\n"));
+            for index in 0..layers.len().max(1) {
+                let layer = layers.get(index).unwrap_or(&Value::Null);
+                let next_body = layers.get(index + 1).map_or(&Value::Null, |next| &next["body"]);
+                let flag = |kind: &str, measured: &Value, next: &Value| {
+                    let found = spot["limitFindings"].as_array().into_iter().flatten().any(|finding| {
+                        finding["kind"] == kind && finding["body"] == layer["body"]
+                            && &finding["measuredMm"] == measured && &finding["nextBody"] == next
+                    });
+                    if found { "true".into() } else { String::new() }
+                };
+                let row = [
+                    cell(&report["set"]), cell(&report["stage"]), cell(&spot["station"]),
+                    cell(&spot["status"]), cell(&spot["point"][0]), cell(&spot["point"][1]),
+                    cell(&spot["point"][2]), cell(&spot["inward"][0]), cell(&spot["inward"][1]),
+                    cell(&spot["inward"][2]), cell(&spot["attachment"]["body"]),
+                    cell(&spot["attachment"]["face"]), cell(&spot["coincidentWith"]),
+                    cell(&limits["minEdgeMm"]), cell(&limits["maxGapMm"]),
+                    if layer.is_null() { String::new() } else { (index + 1).to_string() },
+                    cell(&layer["body"]), cell(&layer["occurrence"]), cell(&layer["material"]),
+                    cell(&layer["entryFace"]), cell(&layer["exitFace"]), cell(&layer["entryMm"]),
+                    cell(&layer["exitMm"]), cell(&layer["thicknessMm"]), cell(&layer["edgeMm"]),
+                    cell(&layer["gapMm"]), cell(&layer["interface"]), cell(&layer["inStack"]),
+                    flag("EDGE_DISTANCE", &layer["edgeMm"], &Value::Null),
+                    flag("LAYER_GAP", &layer["gapMm"], next_body), warnings.clone(),
+                ];
+                csv.push_str(&row.join(","));
+                csv.push_str("\r\n");
+                count += 1;
+            }
+        }
+        (csv, count)
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn spot_stack(&self, _: &str) -> Result<Value, String> {
         Err("Spot stack review requires the native application".into())
@@ -10,6 +84,53 @@ impl EngineState {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn spot_stack(&self, id: &str) -> Result<Value, String> {
+        let (_, mut spots) = self.solved_spot_stations(id, true)?;
+        self.describe_stack_stock(&mut spots);
+        Ok(json!({"weld":id,"spots":spots}))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn active_spot_stations(&self, _: &str) -> Result<Vec<Value>, String> {
+        Err("Spot station jobs require the native application".into())
+    }
+
+    /// Use the authored stations and lap face, then trace their contacts on active stock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn active_spot_stations(&self, id: &str) -> Result<Vec<Value>, String> {
+        use super::{SpotPointSet, SpotReviewPoint};
+        #[derive(serde::Deserialize)]
+        struct Source {
+            station: String,
+            point: [f64; 3],
+            inward: [f64; 3],
+        }
+        self.ensure_spot_review_ready()?;
+        let (attachment, stations) = self.solved_spot_stations(id, false)?;
+        let mut set = SpotPointSet::empty(id.to_owned());
+        for station in stations {
+            let source: Source = serde_json::from_value(station)
+                .map_err(|error| format!("{id}: invalid solved station: {error}"))?;
+            set.points.push(SpotReviewPoint {
+                id: source.station,
+                point: source.point,
+                inward: source.inward,
+                attachment: Some(attachment.clone()),
+                review_limits: Default::default(),
+            });
+        }
+        let prefix = format!("{id}:Spot");
+        set.points.sort_by_key(|point| {
+            point.id.strip_prefix(&prefix).and_then(|n| n.parse::<usize>().ok())
+        });
+        let mut rows = self.replay_spot_points(set)?;
+        self.describe_stack_stock(&mut rows);
+        Ok(rows)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn solved_spot_stations(
+        &self, id: &str, with_stack: bool,
+    ) -> Result<(super::SpotStockAttachment, Vec<Value>), String> {
         let mut request: brep_kernel::HistoryRequest = serde_json::from_value(self.run_request_value())
             .map_err(|e|format!("Cannot read spot history: {e}"))?;
         let index = |name: &str| request.features.iter()
@@ -25,12 +146,10 @@ impl EngineState {
         request.stop_at_id = Some(id.to_owned());
         let tools = self.tool_bodies();
         let parts = brep_kernel::parts_library_map();
-        let mut spots = std::thread::Builder::new().stack_size(32*1024*1024).spawn(move || {
+        std::thread::Builder::new().stack_size(32*1024*1024).spawn(move || {
             brep_kernel::install_parts_library(&parts);
-            native::review(request, selected, tools)
-        }).map_err(|e| e.to_string())?.join().map_err(|_| "Spot stack replay failed".to_owned())??;
-        self.describe_stack_stock(&mut spots);
-        Ok(json!({"weld":id,"spots":spots}))
+            native::review(request, selected, tools, with_stack)
+        }).map_err(|e| e.to_string())?.join().map_err(|_| "Spot stack replay failed".to_owned())?
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -40,31 +159,86 @@ impl EngineState {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn review_spot_point_set(&self, id: &str) -> Result<Value, String> {
+        self.ensure_spot_review_ready()?;
+        let set = self.spot_point_sets()?.remove(id)
+            .ok_or_else(|| format!("Missing spot point set {id}"))?;
+        let mut report = json!({"set":id,"stage":self.weldment_state().view,"spots":[]});
+        if !set.review_limits.is_empty() {
+            report["reviewLimits"] = json!(set.review_limits);
+        }
+        if set.points.is_empty() {
+            return Ok(report);
+        }
+        let mut spots = self.replay_spot_points(set)?;
+        self.describe_stack_stock(&mut spots);
+        report["spots"] = json!(spots);
+        Ok(report)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn reattach_spot_point(&mut self, _: &str, _: &str, _: &str) -> Result<super::SpotPointSet, String> {
+        Err("Spot point reattachment requires the native application".into())
+    }
+
+    /// Change only a saved spot's attachment after checking the active stock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reattach_spot_point(
+        &mut self,
+        set_id: &str,
+        point_id: &str,
+        face: &str,
+    ) -> Result<super::SpotPointSet, String> {
+        self.ensure_spot_review_ready()?;
+        if let Some(reason) = self.history.locked() {
+            return Err(reason.into());
+        }
+        let mut set = self.spot_point_sets()?.remove(set_id)
+            .ok_or_else(|| format!("Missing spot point set {set_id}"))?;
+        let point = set.points.iter_mut().find(|point| point.id == point_id)
+            .ok_or_else(|| format!("Missing point {point_id} in {set_id}"))?;
+        let mut owners = self.scene.solids().iter()
+            .filter(|solid| solid.faces.iter().any(|candidate| candidate.name == face));
+        let owner = owners.next().ok_or_else(|| format!("Missing face {face}"))?;
+        if owners.next().is_some() {
+            return Err(format!("Face {face} belongs to more than one body"));
+        }
+        point.attachment = Some(super::SpotStockAttachment { body: owner.name.clone(), face: face.into() });
+
+        let mut proposed = super::SpotPointSet::empty(set_id.into());
+        proposed.points.push(point.clone());
+        let rows = self.replay_spot_points(proposed)?;
+        let row = rows.first().ok_or("The point could not be checked against the stock")?;
+        if row["status"] != "ATTACHED" {
+            let reason = row["warnings"][0].as_str().unwrap_or("The face could not be attached");
+            return Err(format!("{point_id} on {face}: {reason}"));
+        }
+        self.save_spot_point_set(set)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_spot_review_ready(&self) -> Result<(), String> {
         if let Some(reason) = self.history.busy() {
             return Err(reason.into());
         }
         if self.run_pending() || self.expression_preview().is_some() {
             return Err("Review requires settled model history outside expression preview".into());
         }
-        let set = self.spot_point_sets()?.remove(id)
-            .ok_or_else(|| format!("Missing spot point set {id}"))?;
-        let stage = self.weldment_state().view;
-        if set.points.is_empty() {
-            return Ok(json!({"set":id,"stage":stage,"spots":[]}));
-        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replay_spot_points(&self, set: super::SpotPointSet) -> Result<Vec<Value>, String> {
         let request = serde_json::from_value(self.run_request_value())
             .map_err(|error| format!("Cannot read stock history: {error}"))?;
         let mut excluded = self.tool_bodies();
         excluded.extend(self.scene.solids().iter()
             .filter(|body| self.resistance_nugget(&body.name)).map(|body| body.name.clone()));
         let parts = brep_kernel::parts_library_map();
-        let mut spots = std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(move || {
+        std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(move || {
             brep_kernel::install_parts_library(&parts);
             native::review_point_set(request, excluded, &set)
         }).map_err(|error| error.to_string())?.join()
-            .map_err(|_| "Spot point set replay failed".to_owned())??;
-        self.describe_stack_stock(&mut spots);
-        Ok(json!({"set":id,"stage":stage,"spots":spots}))
+            .map_err(|_| "Spot point set replay failed".to_owned())?
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -88,7 +262,7 @@ impl EngineState {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
-    use super::super::{SpotPointSet, SpotReviewPoint, SpotStockAttachment};
+    use super::super::{SpotPointSet, SpotReviewLimits, SpotReviewPoint, SpotStockAttachment};
     use brep_kernel::{
         self as k, AddedSolid, AnalyticSurface, BrepSolid, FaceRecord, FeatureResult, PointClass,
         PolygonClass, RestoredSolid, Vec2, Vec3,
@@ -98,7 +272,12 @@ mod native {
     // Geometric coincidence tolerance in model units, never a shop limit.
     const EPS: f64 = 1e-7;
 
-    pub(super) fn review(request: k::HistoryRequest, index: usize, tools: BTreeSet<String>) -> Result<Vec<Value>, String> {
+    pub(super) fn review(
+        request: k::HistoryRequest,
+        index: usize,
+        tools: BTreeSet<String>,
+        with_stack: bool,
+    ) -> Result<(SpotStockAttachment, Vec<Value>), String> {
         let history = k::execute_history(&request);
         let descriptor = &request.features[index];
         let id = descriptor.input_params["id"].as_str().ok_or("Missing weld ID")?;
@@ -112,7 +291,7 @@ mod native {
             .filter(|(_,name)| refs.contains(name)).map(move |(_,name)| (&body.name,name)));
         let (top, face) = faces.next().ok_or("Missing lap face on the solved stock")?;
         if faces.next().is_some() { return Err("Ambiguous lap face".into()); }
-        let bodies = restore_stock(stock.values().copied())?;
+        let bodies = restore_stock(stock.values().copied().filter(|body| with_stack || &body.name == top))?;
         let outer = bodies.iter().find(|b| &b.name == top).into_iter()
             .flat_map(|b| &b.solid.shells).flat_map(|s| &s.faces)
             .find(|f| f.name.as_ref() == Some(face)).ok_or("Lap face is no longer resident")?;
@@ -126,12 +305,16 @@ mod native {
             let foot = k::project_point_to_surface(&outer.surface,p)?;
             let normal = outer.surface.normal(foot.u,foot.v)?;
             let down = normal.scale(if outer.same_sense { -1. } else { 1. });
-            let (rows, warnings) = station_stack(&bodies, top, p, down);
-            spots.push(json!({"station":station,"point":[p.x,p.y,p.z],"inward":[down.x,down.y,down.z],
-                "layers":rows,"warnings":warnings}));
+            let mut row = json!({"station":station,"point":[p.x,p.y,p.z],"inward":[down.x,down.y,down.z]});
+            if with_stack {
+                let (layers, warnings) = station_stack(&bodies, top, p, down);
+                row["layers"] = json!(layers);
+                row["warnings"] = json!(warnings);
+            }
+            spots.push(row);
         }
         if spots.is_empty() { return Err("No solved spot stations".into()); }
-        Ok(spots)
+        Ok((SpotStockAttachment { body: top.clone(), face: face.clone() }, spots))
     }
 
     pub(super) fn review_point_set(
@@ -163,10 +346,41 @@ mod native {
             if let Some(id) = other {
                 warnings.push(format!("Coincident with {id}"));
             }
-            Ok(json!({"station":row.id,"point":row.point,"inward":inward,
+            let mut spot = json!({"station":row.id,"point":row.point,"inward":inward,
                 "attachment":row.attachment,"status":status,"coincidentWith":other,
-                "layers":layers,"warnings":warnings}))
+                "layers":layers,"warnings":warnings});
+            let limits = row.review_limits.with_fallback(set.review_limits);
+            if !row.review_limits.is_empty() {
+                spot["effectiveReviewLimits"] = json!(limits);
+            }
+            if !limits.is_empty() {
+                spot["limitFindings"] = Value::Array(limit_findings(&layers, limits));
+            }
+            Ok(spot)
         }).collect()
+    }
+
+    fn limit_findings(layers: &[Value], limits: SpotReviewLimits) -> Vec<Value> {
+        let mut findings = Vec::new();
+        for (index, layer) in layers.iter().enumerate() {
+            if let Some((minimum, measured)) = limits.min_edge_mm
+                .zip(layer["edgeMm"].as_f64())
+                .filter(|(minimum, measured)| measured < minimum)
+            {
+                findings.push(json!({"kind":"EDGE_DISTANCE","body":layer["body"],
+                    "measuredMm":measured,"limitMm":minimum}));
+            }
+            let following = layers.get(index + 1).filter(|_| layer["interface"] == "GAP");
+            if let Some(((maximum, measured), next)) = limits.max_gap_mm
+                .zip(layer["gapMm"].as_f64())
+                .filter(|(maximum, measured)| measured > maximum)
+                .zip(following)
+            {
+                findings.push(json!({"kind":"LAYER_GAP","body":layer["body"],"nextBody":next["body"],
+                    "measuredMm":measured,"limitMm":maximum}));
+            }
+        }
+        findings
     }
 
     fn coincident_points(points: &[SpotReviewPoint]) -> Vec<Option<&str>> {

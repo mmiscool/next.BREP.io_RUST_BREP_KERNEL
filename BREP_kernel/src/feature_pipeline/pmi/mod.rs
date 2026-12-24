@@ -1004,9 +1004,17 @@ pub enum PmiGeometry {
     Note {
         position: [f64; 3],
     },
+    /// The rim circle a hole callout points at: `anchor` its centre, `normal`
+    /// its unit axis (out of the hole for a wall). `depth` is the length of a
+    /// wall open at both ends, back along `normal` to its other rim: the
+    /// layout points at whichever rim faces the viewer (zero for a blind
+    /// hole's wall and for a picked edge).
     Hole {
         anchor: [f64; 3],
         normal: [f64; 3],
+        radius: f64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        depth: f64,
     },
     /// Display-only: keep `solids` out of the view while it is active. Draws
     /// nothing (no chip, no text, no line).

@@ -29,6 +29,11 @@ pub(crate) struct CopperCache {
 impl CopperCache {
     /// `board`'s connectivity and ratsnest under `netlist`: the last build's
     /// when neither input differs from it, else a new one.
+    /// The last build, when neither input differs from it.
+    pub(crate) fn peek(&self, board: &Board, netlist: &Netlist) -> Option<Arc<Copper>> {
+        let (b, p, copper) = self.last.as_ref()?;
+        (b == board && *p == pin_nets(netlist)).then(|| copper.clone())
+    }
     pub(crate) fn get(&mut self, board: &Board, netlist: &Netlist) -> Arc<Copper> {
         let pins = pin_nets(netlist);
         if let Some((b, p, copper)) = &self.last

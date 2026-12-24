@@ -1,4 +1,4 @@
-//! Thread milling (lane C5 row 7): helical passes of a thread mill along a
+//! Thread milling: helical passes of a thread mill along a
 //! hole (internal) or boss (external). The tool centre radius is the major
 //! radius minus the mill radius (internal) or plus it (external), approached
 //! in `passes` radial steps over the thread depth (0.6134 x pitch, ISO 60

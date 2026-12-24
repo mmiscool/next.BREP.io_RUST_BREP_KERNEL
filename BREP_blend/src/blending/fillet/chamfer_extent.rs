@@ -5,14 +5,8 @@
 //! (`support_extent`). Unlike the fillet's reading, a chamfer overrunning one
 //! face into air is not admitted: its plane keeps cutting there.
 use super::analyze::{edge_and_faces, into_face_direction};
-use crate::topology::{BrepSolid, FaceRecord};
-use crate::{KernelRefusal, KernelStage};
-
-/// `BREP_CHAMFER_EXTENT` (on by default; `=0` lets an oversized chamfer
-/// through as before).
-pub(super) fn chamfer_extent_on() -> bool {
-    crate::switch!("BREP_CHAMFER_EXTENT", true)
-}
+use crate::topology::{BrepSolid, EdgeRecord, FaceRecord};
+use crate::{KernelRefusal, KernelStage, Vec3};
 
 fn is_plane(face: &FaceRecord) -> bool {
     let s = &face.surface;
@@ -44,10 +38,8 @@ fn is_plane(face: &FaceRecord) -> bool {
 /// ([`super::self_touch`]).
 pub(super) fn check_chamfer_extent(solid: &BrepSolid, edge_id: u64, distances: [f64; 2], entry: &str) -> Result<(), KernelRefusal> {
     super::self_touch::check_not_self_touching(solid, edge_id, entry)?;
-    if !chamfer_extent_on() {
-        return Ok(());
-    }
-    check_extent_by_station(solid, edge_id, &|k, _| distances[k], entry)?;
+    let trimmed = crate::switch!("BREP_CHAMFER_TRIMMED_BY_WALLS", true);
+    check_extent_by_station(solid, edge_id, &|k, _| distances[k], trimmed, entry)?;
     if !crate::switch!("BREP_CHAMFER_PLANAR_FOLD", true) {
         return Ok(());
     }
@@ -73,7 +65,7 @@ pub(super) fn check_chamfer_extent(solid: &BrepSolid, edge_id: u64, distances: [
 /// On a plane the rail has signed speed 1 - d κ relative to the edge.
 /// Orient κ into the face so an outward offset around a hole cannot fold
 /// at a convex bend of the hole. Equality allows the rail to collapse.
-fn folded_setback(edge: &crate::topology::EdgeRecord, face: &FaceRecord, d: f64) -> Option<f64> {
+fn folded_setback(edge: &EdgeRecord, face: &FaceRecord, d: f64) -> Option<f64> {
     let curve = &edge.curve;
     let mid = 0.5 * (edge.t0 + edge.t1);
     let p = curve.evaluate(mid).ok()?;
@@ -114,9 +106,67 @@ fn folded_setback(edge: &crate::topology::EdgeRecord, face: &FaceRecord, d: f64)
     None
 }
 
+/// The ends of a straight edge.
+fn straight(edge: &EdgeRecord) -> Option<(Vec3, Vec3)> {
+    let (first, last) = (edge.curve.evaluate(edge.t0).ok()?, edge.curve.evaluate(edge.t1).ok()?);
+    let (a, b) = edge.curve.straight_segment(1e-9 * (1.0 + last.sub(first).length()))?;
+    (b.sub(a).length() > 0.0 && last.sub(first).length() > 0.0).then_some((first, last))
+}
+
+/// The two straight boundary edges of a planar face next to a straight edge of
+/// it, as the segments leaving the edge's ends into the face.
+struct Walls {
+    length: f64,
+    /// Along the edge (away from its end) and into the face, per unit length.
+    slope: [[f64; 2]; 2],
+    segments: [[Vec3; 2]; 2],
+    /// The least contact line that counts as one: the body's resolution.
+    least: f64,
+}
+
+impl Walls {
+    fn beside(solid: &BrepSolid, edge: &EdgeRecord, face: &FaceRecord) -> Option<Self> {
+        let (first, last) = straight(edge)?;
+        let length = last.sub(first).length();
+        let tangent = last.sub(first).normalized().ok()?;
+        let middle = first.add(last).scale(0.5);
+        let into = into_face_direction(face, middle, tangent, middle, tangent, 1e-3 * length.min(1.0)).ok()?;
+        let coedges = &face.loops.iter().find(|lp| lp.coedges.iter().any(|coedge| coedge.edge_id == edge.id))?.coedges;
+        let at = coedges.iter().position(|coedge| coedge.edge_id == edge.id)?;
+        let beside = [coedges[(at + coedges.len() - 1) % coedges.len()].edge_id, coedges[(at + 1) % coedges.len()].edge_id];
+        let from = |end: Vec3, along: Vec3| {
+            beside.iter().find_map(|id| {
+                let (a, b) = straight(solid.edges.iter().find(|other| other.id == *id && other.id != edge.id)?)?;
+                let [near, far] = if a.sub(end).length() <= b.sub(end).length() { [a, b] } else { [b, a] };
+                let out = far.sub(near).normalized().ok()?;
+                (near.sub(end).length() <= 1e-9 * (1.0 + length)).then(|| ([out.dot(along), out.dot(into)], [near, far]))
+            })
+        };
+        let least = crate::Resolution::of(&[solid])?.r;
+        let (start, end) = (from(first, tangent)?, from(last, tangent.scale(-1.0))?);
+        Some(Self { length, slope: [start.0, end.0], segments: [start.1, end.1], least })
+    }
+
+    /// Whether the setback line that leaves the face at `exit` is cut there by
+    /// one of the walls, and the contact line at `d` keeps some length
+    /// between them.
+    fn trim(&self, exit: Vec3, d: f64, band: f64) -> bool {
+        let on_wall = self.segments.iter().any(|[near, far]| {
+            let run = far.sub(*near);
+            let t = (exit.sub(*near).dot(run) / run.dot(run)).clamp(0.0, 1.0);
+            near.add(run.scale(t)).sub(exit).length() <= band
+        });
+        let cut: f64 = self.slope.iter().map(|[along, into]| if *into > 1e-9 { d * along / into } else { 0.0 }).sum();
+        on_wall && self.length - cut > self.least
+    }
+}
+
 /// [`check_chamfer_extent`] with the setback on face `k` at the station
 /// `fraction` of the edge's parameter (0 at its start) given by `setback`.
-fn check_extent_by_station(solid: &BrepSolid, edge_id: u64, setback: &dyn Fn(usize, f64) -> f64, entry: &str) -> Result<(), KernelRefusal> {
+/// With `trimmed`, a station that leaves the face through the wall next to an
+/// end of the edge does not count: there the chamfer is cut by that wall
+/// ([`Walls`]).
+fn check_extent_by_station(solid: &BrepSolid, edge_id: u64, setback: &dyn Fn(usize, f64) -> f64, trimmed: bool, entry: &str) -> Result<(), KernelRefusal> {
     let Ok((edge, faces)) = edge_and_faces(solid, edge_id) else { return Ok(()) };
     if faces.len() != 2 || faces[0].id == faces[1].id {
         return Ok(());
@@ -127,6 +177,7 @@ fn check_extent_by_station(solid: &BrepSolid, edge_id: u64, setback: &dyn Fn(usi
         if !is_plane(face) {
             continue;
         }
+        let walls = if trimmed { Walls::beside(solid, edge, face) } else { None };
         let mut worst: Option<(f64, f64, f64)> = None; // (how far past, how far the face reaches, the setback)
         for step in 0..=STATIONS {
             // Stations inside the edge (its ends sit on the neighbouring faces' boundaries).
@@ -157,6 +208,9 @@ fn check_extent_by_station(solid: &BrepSolid, edge_id: u64, setback: &dyn Fn(usi
                 for _ in 0..48 {
                     let m = 0.5 * (lo + hi);
                     if on_face(m).unwrap_or(false) { lo = m } else { hi = m }
+                }
+                if walls.as_ref().is_some_and(|walls| walls.trim(point.add(into.scale(lo)), d, band)) {
+                    continue;
                 }
                 let past = d - lo;
                 if past > band && worst.is_none_or(|(w, _, _)| past > w) {
@@ -198,7 +252,7 @@ pub(super) fn check_ball_extent(solid: &BrepSolid, edge_id: u64, radius: &dyn Fn
         return Ok(());
     }
     let cot = 1.0 / (0.5 * inside).tan();
-    check_extent_by_station(solid, edge_id, &|_, f| radius(f) * cot, entry)
+    check_extent_by_station(solid, edge_id, &|_, f| radius(f) * cot, false, entry)
 }
 
 #[path = "chamfer_section.rs"]

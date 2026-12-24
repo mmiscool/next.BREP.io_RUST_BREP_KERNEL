@@ -153,6 +153,8 @@ pub enum MachineKind {
     /// Lathe with a C axis (and optionally Y) for live-tool milling (lane C11b).
     /// `c_axis` must be named `C`, point along +Z and sit on the spindle axis.
     MillTurn { c_axis: RotaryAxis, y_axis: bool },
+    /// Controller-neutral welding machine. It uses the offline weld checker.
+    Welding { model: Box<crate::weld::machine::WeldMachine> },
 }
 
 impl Default for MachineKind {
@@ -259,6 +261,12 @@ impl Machine {
             return Err("tool change time must be finite and non-negative".into());
         }
         self.collision.validate()?;
+        if let MachineKind::Welding { model } = &self.kind {
+            if self.post.is_some() {
+                return Err("welding machine profiles do not take a milling or turning post".into());
+            }
+            model.validate()?;
+        }
         if let Some(t) = &self.travel {
             if !t.min.is_finite() || !t.max.is_finite() {
                 return Err("travel limits are not finite".into());
@@ -279,7 +287,7 @@ impl Machine {
             }
         }
         let axes: Vec<&RotaryAxis> = match &self.kind {
-            MachineKind::Mill3 | MachineKind::Lathe => Vec::new(),
+            MachineKind::Mill3 | MachineKind::Lathe | MachineKind::Welding { .. } => Vec::new(),
             MachineKind::MillTurn { c_axis, .. } => vec![c_axis],
             MachineKind::Mill4 { rotary } => vec![rotary],
             MachineKind::Mill5 { kinematics } => match kinematics {

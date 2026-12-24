@@ -36,6 +36,9 @@ const TAU: f64 = std::f64::consts::TAU;
 /// tolerant vertex lies within its tolerance of every curve meeting it).
 pub(crate) const VERTEX_TOLERANCE_NAME: &str = "Parasolid vertex tolerance mm ";
 
+mod args;
+mod closed_trim;
+use args::arg;
 pub(crate) mod parse;
 mod supplied;
 mod bodies;
@@ -53,10 +56,6 @@ mod pmi;
 mod precision;
 mod trim_readings;
 mod tessellated;
-/// The projected-foot refinement's body face cap (`0` = uncapped); the
-/// soundness fixture sweep reads it to know which trims the import refined.
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use builder::loops::projected_foot_refine_body_faces;
 
 use crate::appearance::{BodyAppearance, ImportedColor};
 use parse::*;
@@ -79,6 +78,10 @@ pub use trim_readings::{
     StepSuppliedTrim, StepTrimReadings,
 };
 pub(crate) use pmi::decode_step_text as decode_step_text_for_tests;
+
+pub(crate) fn clamped_boundary_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_STEP_CLAMPED_BOUNDARY", true)
+}
 
 
 // ---------------------------------------------------------------------------
@@ -172,6 +175,10 @@ pub fn import_step(text: &str) -> Result<Vec<BrepSolid>, String> {
 /// Independent components keep their own shells. Overlapping components are
 /// united by the same operation used for other solid sets.
 pub fn import_step_solid_set(text: &str) -> Result<BrepSolid, StepBodyError> {
+    args::boundary(|| import_step_solid_set_inner(text))
+}
+
+fn import_step_solid_set_inner(text: &str) -> Result<BrepSolid, StepBodyError> {
     let mut solids = import_step_bodies(text)?.solids;
     match solids.as_slice() {
         [] => Err(StepBodyError::Text("step_import: the file holds no solid".into())),
@@ -257,6 +264,10 @@ fn kept_apart_in(mode: crate::env_read::Mode, solids: &[BrepSolid], united: Brep
 /// behaviour (skipped, the rest returned) — changing that is the plan's
 /// migration of the builder boundary, not this gate's.
 pub fn import_step_bodies(text: &str) -> Result<ImportedStep, StepBodyError> {
+    args::boundary(|| import_step_bodies_inner(text))
+}
+
+fn import_step_bodies_inner(text: &str) -> Result<ImportedStep, StepBodyError> {
     // The trim readings feed only the report's diagnostics, which this lane
     // never builds.
     let imported = bodies::collect_step_solids_dropping_readings(text)?;
@@ -288,7 +299,7 @@ pub fn import_step_bodies(text: &str) -> Result<ImportedStep, StepBodyError> {
         // reads as those sheets (`BodyKind::Sheet`), as the Parasolid and IGES
         // lanes already read theirs. Until 2026-11-26 such a file was refused as
         // having no body (step-conformance's bowl_01: five faces of a revolved
-        // bowl, written by Open CASCADE). A file with any solid, or any body
+        // bowl). A file with any solid, or any body
         // that failed, is unchanged; so is a sheet read that fails or refuses.
         if imported.failed == 0 && imported.sheets_skipped > 0 {
             if let Ok(sheets) = bodies::collect_step_solids_with(text, true, false) {
@@ -509,6 +520,17 @@ fn bounded_trim_diagnostics(
         else {
             continue;
         };
+        for trim in trims.iter().filter(|t| t.retained_source) {
+            diagnostics.event(
+                crate::DiagnosticSeverity::Degraded,
+                crate::KernelStage::Collect,
+                "import.retained_source_edge",
+                format!(
+                    "body {index} edge {} kept its source curve, {:.6e} mm off face #{}. The trim follows the projected feet within {:.6e} mm.",
+                    trim.edge_id, trim.standoff, trim.face_ref, trim.image_to_foot
+                ),
+            );
+        }
         let fitters = trims.iter().filter(|trim| trim.fitter).count();
         let clamped = trims.iter().filter(|trim| trim.clamped_excursion > 0.0).count();
         let worst_clamp = trims.iter().map(|trim| trim.clamped_distance).fold(0.0f64, f64::max);
@@ -612,6 +634,10 @@ pub(crate) fn import_step_report_dropping_readings(text: &str, sheets: bool) -> 
 /// translation writes a wire body as one. Ordinary STEP import does not read
 /// wireframes yet.
 pub(crate) fn import_step_wires(text: &str) -> Result<Vec<BrepSolid>, String> {
+    args::boundary(|| import_step_wires_inner(text))
+}
+
+fn import_step_wires_inner(text: &str) -> Result<Vec<BrepSolid>, String> {
     let entities = parse_data_section(text)?;
     let resolver = Resolver::new(&entities, derive_length_scale_mm(&entities));
     let mut models: Vec<usize> =
@@ -621,6 +647,10 @@ pub(crate) fn import_step_wires(text: &str) -> Result<Vec<BrepSolid>, String> {
 }
 
 fn import_step_report_with(text: &str, sheets: bool, readings: bool) -> Result<StepImportReport, String> {
+    args::boundary(|| import_step_report_with_inner(text, sheets, readings))
+}
+
+fn import_step_report_with_inner(text: &str, sheets: bool, readings: bool) -> Result<StepImportReport, String> {
     let imported = bodies::collect_step_solids_with(text, sheets, readings)?;
     let mut diagnostics =
         precision::stated_precision_diagnostics(&imported.stated_precisions_mm, &imported.solids);

@@ -90,7 +90,7 @@ fn note_coarse(update: impl FnOnce(&mut CoarseMeasure)) {
     });
 }
 
-/// What the sliver bound (`BREP_SIGN_SLIVER_BOUND`, `solid_props`) reads in
+/// What the sliver bound (`solid_props`) reads in
 /// place of the chord corrections: `measure` is the sum, over every station
 /// [`curved_boundary_correction`] would have evaluated, of the station's
 /// |weight · jacobian| (the factor its integrand is multiplied by), so the
@@ -158,36 +158,12 @@ pub fn integrate_trimmed_multi_with(
     kinds: &[Integrand],
     allow_winding: bool,
 ) -> Result<Vec<f64>, String> {
-    // `BREP_MASS_SPHERE_CAPS` (default off): a sphere face trimmed only by
-    // circles is read in closed form (`sphere_caps`). Not while a coarse or
-    // sliver-bound measure runs: those read the trimmed route's own cells.
-    let caps_mode = super::sphere_caps::sphere_caps_mode();
-    if caps_mode != crate::env_read::Mode::Off
-        && COARSE_QUADTREE.with(|cell| cell.get().is_none())
-        && !sliver_measure_active()
-    {
+    // A sphere face trimmed only by circles is read in closed form
+    // (`sphere_caps`). Not while a coarse or sliver-bound measure runs: those
+    // read the trimmed route's own cells.
+    if super::sphere_caps::sphere_caps_on() && COARSE_QUADTREE.with(|cell| cell.get().is_none()) && !sliver_measure_active() {
         if let Some(closed) = super::sphere_caps::sphere_caps_integral(face, kinds)? {
-            if caps_mode == crate::env_read::Mode::On {
-                return Ok(closed);
-            }
-            let trimmed = integrate_trimmed_route(face, kinds, allow_winding)?;
-            let scale = trimmed.iter().chain(&closed).map(|v| v.abs()).fold(0.0, f64::max).max(1e-300);
-            let worst = trimmed.iter().zip(&closed).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-            let area = kinds.iter().position(|k| matches!(k, Integrand::Area));
-            eprintln!(
-                "MASS-SPHERE-CAPS face={} kinds={} worst_abs={worst:.3e} worst_rel={:.3e} area={:?}",
-                face.id,
-                kinds.len(),
-                worst / scale,
-                area.map(|i| (trimmed[i], closed[i])),
-            );
-            return Ok(trimmed);
-        } else if caps_mode == crate::env_read::Mode::Check {
-            if let Ok(Err(reason)) = super::sphere_caps::sphere_face_caps(face) {
-                if reason != "not a sphere" {
-                    eprintln!("MASS-SPHERE-CAPS face={} declined={reason}", face.id);
-                }
-            }
+            return Ok(closed);
         }
     }
     integrate_trimmed_route(face, kinds, allow_winding)
@@ -346,9 +322,8 @@ fn integrate_trimmed_route(
     // accepts counter-clockwise loops, and on a reversed face
     // (`same_sense = false`) a counter-clockwise loop bounds the COMPLEMENT
     // of the rectangle (`spherical_hole_measures_the_complement_in_both_face_
-    // orientations`). `BREP_MASS_ISO_RECT=0` keeps it off with the sign
-    // reading's own route.
-    if face.same_sense && super::measures::iso_rectangle_route_on() {
+    // orientations`).
+    if face.same_sense {
         if let Some(rectangle) = iso_rectangle_trim(face)? {
             return integrate_iso_rectangle_multi(face, rectangle, kinds);
         }
@@ -359,7 +334,6 @@ fn integrate_trimmed_route(
     // admission and its bound).
     let roundoff = super::polygons::iso_rect_roundoff_mode();
     if roundoff != crate::env_read::Mode::Off
-        && super::measures::iso_rectangle_route_on()
         && !ROUNDOFF_COMPARING.with(|cell| cell.get())
     {
         if let Some(rectangle) = super::polygons::iso_rectangle_trim_roundoff(face)? {
@@ -529,31 +503,25 @@ fn runs_past_domain(face: &FaceRecord, polygons: &[TrimPolygon], [u0, u1, v0, v1
     static OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let open = *OPEN.get_or_init(|| brep_geometry::env_read::var("BREP_MASS_OPEN_EXTENSION").as_deref() != Ok("0"));
     let (closed_u, closed_v) = face.surface.closed_directions()?;
-    if switch!("BREP_MASS_EXACT_DOMAIN_COVER", true) {
-        // Sampled chord vertices cannot certify that the arcs stay inside:
-        // a trim can leave the carrier between two samples. Positive-weight
-        // control hulls provide the conservative certificate instead. An
-        // uncertain hull takes the existing extended evaluator; no geometry
-        // is replaced or clamped to make the shortcut applicable.
-        for coedge in face.loops.iter().flat_map(|rim| &rim.coedges) {
-            for control in &coedge.pcurve.control_points {
-                if control.w <= 0.0 { return Ok(true); }
-                let point = control.point()?;
-                if ((open || closed_u) && (point.x < u0 || point.x > u1))
-                    || ((open || closed_v) && (point.y < v0 || point.y > v1))
-                {
-                    return Ok(true);
-                }
+    // Sampled chord vertices cannot certify that the arcs stay inside:
+    // a trim can leave the carrier between two samples. Positive-weight
+    // control hulls provide the conservative certificate instead. An
+    // uncertain hull takes the existing extended evaluator; no geometry
+    // is replaced or clamped to make the shortcut applicable.
+    for coedge in face.loops.iter().flat_map(|rim| &rim.coedges) {
+        for control in &coedge.pcurve.control_points {
+            if control.w <= 0.0 { return Ok(true); }
+            let point = control.point()?;
+            if ((open || closed_u) && (point.x < u0 || point.x > u1))
+                || ((open || closed_v) && (point.y < v0 || point.y > v1))
+            {
+                return Ok(true);
             }
         }
-        return Ok(polygons.iter().flat_map(|p| &p.points).any(|point| {
-            ((open || closed_u) && (point[0] < u0 || point[0] > u1))
-                || ((open || closed_v) && (point[1] < v0 || point[1] > v1))
-        }));
     }
-    Ok(polygons.iter().flat_map(|p| p.points.iter()).any(|point| {
-        ((open || closed_u) && (point[0] < u0 - 1e-9 || point[0] > u1 + 1e-9))
-            || ((open || closed_v) && (point[1] < v0 - 1e-9 || point[1] > v1 + 1e-9))
+    Ok(polygons.iter().flat_map(|p| &p.points).any(|point| {
+        ((open || closed_u) && (point[0] < u0 || point[0] > u1))
+            || ((open || closed_v) && (point[1] < v0 || point[1] > v1))
     }))
 }
 
@@ -646,8 +614,7 @@ pub fn integrate_trimmed_polys(
     // covering-plane path keeps the per-station `deriv1_extended` (its wrap is
     // a per-station decision), and so does a patch above the stack-basis
     // degree.
-    let extension_partials = switch!("BREP_MASS_EXTENSION_PARTIALS", true);
-    let prepared_trim = if extended && switch!("BREP_MASS_TRIM_BASIS", true) {
+    let prepared_trim = if extended {
         crate::surface::PreparedTrimPartials::new(&face.surface).ok().flatten()
     } else { None };
     let tensor_block = !extended && face.surface.deriv1_tensor_supported();
@@ -666,8 +633,7 @@ pub fn integrate_trimmed_polys(
         let (point, su, sv) = if let Some(prepared) = &prepared_trim {
             prepared.deriv1(u,v)?
         } else if extended && !in_domain {
-            if extension_partials { face.surface.deriv1_extended_trim(u,v)? }
-            else { face.surface.deriv1_extended(u,v)? }
+            face.surface.deriv1_extended_trim(u,v)?
         } else {
             face.surface.deriv1(u, v)?
         };
@@ -754,7 +720,6 @@ pub fn integrate_trimmed_polys(
         p.base_cells += stack.len() as u64;
         p.base_clip_ms += super::profile::elapsed_ms(base_clip_started);
     });
-    let memo_before = super::cell_memo::counts();
     let cells_started = super::profile::profile_started();
     while let Some((cell, depth, clipped)) = stack.pop() {
         // Inside [`with_coarse_quadtree`], a face's cells stop at the first
@@ -944,10 +909,6 @@ pub fn integrate_trimmed_polys(
     }
     mass_profile(|p| p.cells_ms += super::profile::elapsed_ms(cells_started));
     rules.ruled_area.report(rules.ruled_area_mode);
-    if crate::profile::profile_enabled() {
-        let after = super::cell_memo::counts();
-        eprintln!("mass.cell_memo hits={} misses={}", after.0 - memo_before.0, after.1 - memo_before.1);
-    }
     let corr_started = super::profile::profile_started();
     curved_boundary_correction(face, polygons, extended, domain, orientation, &station, &mut totals)?;
     mass_profile(|p| p.corr_ms += super::profile::elapsed_ms(corr_started));

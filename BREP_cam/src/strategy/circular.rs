@@ -1,4 +1,4 @@
-//! Circular (lane C5 row 7): concentric circular passes clearing a hole
+//! Circular: concentric circular passes clearing a hole
 //! (inside out, down to a centre circle no larger than the cutter radius so
 //! the centre is covered) or the ring around a boss out to the given outer
 //! radius (outside in), at every depth level. Passes go through the linker

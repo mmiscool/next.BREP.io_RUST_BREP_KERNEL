@@ -78,8 +78,8 @@ pub struct NurbsSurface {
     #[serde(skip, default)]
     revolution_generatrix: std::cell::OnceCell<Option<crate::projection::HeldCurve>>,
     /// Lazily recognized affine sphere (`geometry/affine_sphere.rs`), read
-    /// only under `BREP_AFFINE_SPHERE` and only when no analytic carrier was
-    /// recognized; an acceleration cache like `analytic`.
+    /// only when no analytic carrier was recognized; an acceleration cache
+    /// like `analytic`.
     #[serde(skip, default)]
     affine_sphere: std::cell::OnceCell<Option<crate::affine_sphere::AffineSphere>>,
     /// One-time validation cache (see `NurbsCurve::ensure_valid`).
@@ -351,13 +351,12 @@ impl NurbsSurface {
             .as_ref()
     }
 
-    /// The recognized affine sphere (an ellipsoid), under `BREP_AFFINE_SPHERE`
-    /// and only when this net is not an analytic carrier; `None` otherwise.
-    #[allow(deprecated)]
+    /// The recognized affine sphere (an ellipsoid), only when this net is not
+    /// an analytic carrier; `None` otherwise.
     pub fn affine_sphere(&self) -> Option<&crate::affine_sphere::AffineSphere> {
         self.affine_sphere
             .get_or_init(|| {
-                if !crate::affine_sphere::affine_sphere_enabled() || self.analytic().is_some() {
+                if self.analytic().is_some() {
                     None
                 } else {
                     crate::affine_sphere::recognize(self)
@@ -459,20 +458,6 @@ impl NurbsSurface {
         let v = knot_clamp(&self.knots_v, self.degree_v, v);
         let span_u = knot_find_span(&self.knots_u, self.degree_u, u);
         let span_v = knot_find_span(&self.knots_v, self.degree_v, v);
-        // Recognition evaluates points itself. Inspect only an initialized cache:
-        // asking analytic() here would recursively initialize that same cache.
-        if analytic_point_on() && matches!((self.degree_u, self.degree_v), (1, 1) | (2, 1) | (1, 2) | (2, 2))
-            && matches!(self.analytic.get().and_then(|carrier| carrier.as_ref()),
-                Some(crate::AnalyticSurface::Plane { .. } | crate::AnalyticSurface::RuledRevolution { .. }
-                    | crate::AnalyticSurface::Sphere { .. } | crate::AnalyticSurface::Torus { .. })) {
-            return Ok(match (self.degree_u, self.degree_v) {
-                (1, 1) => self.analytic_point_small::<1, 1>(u, v, span_u, span_v),
-                (2, 1) => self.analytic_point_small::<2, 1>(u, v, span_u, span_v),
-                (1, 2) => self.analytic_point_small::<1, 2>(u, v, span_u, span_v),
-                (2, 2) => self.analytic_point_small::<2, 2>(u, v, span_u, span_v),
-                _ => unreachable!(),
-            });
-        }
         let mut basis_u = [0.0f64; MAX_STACK_ORDER];
         let mut basis_v = [0.0f64; MAX_STACK_ORDER];
         basis_functions_into(&self.knots_u, self.degree_u, span_u, u, &mut basis_u);
@@ -491,43 +476,6 @@ impl NurbsSurface {
             }
         }
         Ok(point)
-    }
-
-    /// The stored rational net, with the general evaluator's arithmetic order.
-    /// Const degrees shrink the scratch arrays and specialize the short loops;
-    /// this is not a trigonometric replacement of the rational parameterization.
-    fn analytic_point_small<const DU: usize, const DV: usize>(&self, u: f64, v: f64, span_u: usize, span_v: usize) -> Vec4 {
-        fn basis<const D: usize>(knots: &[f64], span: usize, parameter: f64) -> [f64; 3] {
-        let _reader_part = crate::reader_profile::Part::open(crate::reader_profile::BASIS);
-            let mut values = [0.0; 3];
-            let mut left = [0.0; 3];
-            let mut right = [0.0; 3];
-            values[0] = 1.0;
-            for j in 1..=D {
-                left[j] = parameter - knots[span + 1 - j];
-                right[j] = knots[span + j] - parameter;
-                let mut saved = 0.0;
-                for r in 0..j {
-                    let denominator = right[r + 1] + left[j - r];
-                    let temporary = if denominator.abs() <= EPS { 0.0 } else { values[r] / denominator };
-                    values[r] = saved + right[r + 1] * temporary;
-                    saved = left[j - r] * temporary;
-                }
-                values[j] = saved;
-            }
-            values
-        }
-        let basis_u = basis::<DU>(&self.knots_u, span_u, u);
-        let basis_v = basis::<DV>(&self.knots_v, span_v, v);
-        let _reader_part = crate::reader_profile::Part::open(crate::reader_profile::ACCUMULATE);
-        let mut point = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
-        for (i, value_u) in basis_u[..=DU].iter().enumerate() {
-            let row = &self.control_points[span_u - DU + i];
-            for (j, value_v) in basis_v[..=DV].iter().enumerate() {
-                point = point.add(row[span_v - DV + j].scale(value_u * value_v));
-            }
-        }
-        point
     }
 
     fn evaluate_homogeneous_heap(&self, u: f64, v: f64) -> Result<Vec4, String> {
@@ -570,15 +518,11 @@ impl NurbsSurface {
     pub fn evaluate_extended(&self, u: f64, v: f64) -> Result<Vec3, String> {
         let _reader = crate::reader_profile::Point::open(crate::reader_profile::SURFACE, std::panic::Location::caller());
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::POINT);
-        #[allow(deprecated)]
-        if small_derivatives_enabled() {
-            return Ok(self.derivatives_extended_small(u, v, 0)?[0][0]);
-        }
-        Ok(self.derivatives_extended(u, v, 0)?[0][0])
+        Ok(self.derivatives_extended_small(u, v, 0)?[0][0])
     }
 
     /// Allocation-free twin of [`Self::derivatives_extended`] for
-    /// `derivative_count <= 2` (lane O row 20): the same wrap, anchor and
+    /// `derivative_count <= 2`: the same wrap, anchor and
     /// bilinear extension, over [`Self::derivatives_small`], which is the
     /// byte-faithful stack copy of [`Self::derivatives`]. Entries outside
     /// `k + l <= derivative_count` stay `Vec3::default()`, as the Vec form
@@ -640,8 +584,7 @@ impl NurbsSurface {
         v: f64,
         derivative_count: usize,
     ) -> Result<Vec<Vec<Vec3>>, String> {
-        #[allow(deprecated)]
-        if derivative_count <= 2 && small_derivatives_enabled() {
+        if derivative_count <= 2 {
             let small = self.derivatives_extended_small(u, v, derivative_count)?;
             let order = derivative_count + 1;
             return Ok((0..order).map(|k| (0..order).map(|l| small[k][l]).collect()).collect());
@@ -881,23 +824,6 @@ impl NurbsSurface {
         let degree_u = if U == usize::MAX { self.degree_u } else { U };
         let degree_v = if V == usize::MAX { self.degree_v } else { V };
         let derivative_count = if COUNT == usize::MAX { derivative_count } else { COUNT };
-        // Row zero of the derivative basis has the value recurrence's exact
-        // arithmetic. Keep its row-major sum and reciprocal multiplication,
-        // but avoid the derivative scratch grids for a point-only request.
-        // The experimental analytic evaluator is a separate policy: retain
-        // the original derivative path whenever that policy is enabled.
-        if derivative_count == 0 && switch!("BREP_SURFACE_POINT_ONLY", false)
-            && u.is_finite() && v.is_finite()
-            && degree_u <= MAX_STACK_DEGREE && degree_v <= MAX_STACK_DEGREE
-            && !analytic_point_on() {
-            let point = self.evaluate_homogeneous(u, v)?;
-            if point.w.abs() <= EPS {
-                return Err("NurbsSurface: zero evaluated weight".into());
-            }
-            let mut result = [[Vec3::default(); 3]; 3];
-            result[0][0] = Vec3::new(point.x, point.y, point.z).scale(1.0 / point.w);
-            return Ok(result);
-        }
         debug_assert!(derivative_count <= 2);
         self.ensure_valid()?;
         let du = derivative_count.min(degree_u);
@@ -1534,12 +1460,7 @@ impl NurbsSurface {
     }
 
     pub fn normal(&self, u: f64, v: f64) -> Result<Vec3, String> {
-        #[allow(deprecated)]
-        if small_derivatives_enabled() {
-            let derivatives = self.derivatives_small(u, v, 1)?;
-            return derivatives[1][0].cross(derivatives[0][1]).normalized();
-        }
-        let derivatives = self.derivatives(u, v, 1)?;
+        let derivatives = self.derivatives_small(u, v, 1)?;
         derivatives[1][0].cross(derivatives[0][1]).normalized()
     }
 
@@ -1558,13 +1479,7 @@ impl NurbsSurface {
     /// `Su` and `Sv` it was read from, so a caller can judge how well
     /// conditioned the reading is without evaluating the surface twice.
     pub fn principal_curvatures_and_tangents(&self, u: f64, v: f64) -> Result<(f64, f64, Vec3, Vec3), String> {
-        #[allow(deprecated)]
-        let derivatives: [[Vec3; 3]; 3] = if small_derivatives_enabled() {
-            self.derivatives_small(u, v, 2)?
-        } else {
-            let heap = self.derivatives(u, v, 2)?;
-            [[heap[0][0], heap[0][1], heap[0][2]], [heap[1][0], heap[1][1], Vec3::default()], [heap[2][0], Vec3::default(), Vec3::default()]]
-        };
+        let derivatives: [[Vec3; 3]; 3] = self.derivatives_small(u, v, 2)?;
         let su = derivatives[1][0];
         let sv = derivatives[0][1];
         let cross = su.cross(sv);
@@ -1637,6 +1552,12 @@ impl NurbsSurface {
         .iter()
         .map(|delta| delta.length())
         .fold(0.0, f64::max);
+        if crate::switch!("BREP_SURFACE_AFFINE_BY_EXTENT", true) {
+            // Relative to the patch alone: a fixed allowance would hide the
+            // taper of a small wall. The floor is the corners' own rounding.
+            let largest = [p00, p01, p10, p11].iter().flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()]).fold(0.0, f64::max);
+            return Ok(gap <= (1e-9 * extent).max(64.0 * f64::EPSILON * largest));
+        }
         Ok(gap <= 1e-9 * (1.0 + extent))
     }
 
@@ -1752,7 +1673,7 @@ pub fn make_revolution(
     generatrix: &NurbsCurve,
     theta: f64,
 ) -> Result<NurbsSurface, String> {
-    revolution_in_spans(axis_point, axis_direction, generatrix, theta, None)
+    revolution_in_spans(axis_point, axis_direction, generatrix, theta, None, false)
 }
 
 /// [`make_revolution`] with the turn in ONE rational quadratic span (middle
@@ -1769,7 +1690,135 @@ pub fn make_revolution_one_span(
     if !(theta < std::f64::consts::PI - 1e-6) {
         return Err("makeRevolution: one span needs theta under PI".into());
     }
-    revolution_in_spans(axis_point, axis_direction, generatrix, theta, Some(1))
+    revolution_in_spans(axis_point, axis_direction, generatrix, theta, Some(1), false)
+}
+
+/// Full revolution of a meridian with a known positive inner radius.
+/// A positive-weight control hull strictly outside a tangent plane of
+/// the excluded cylinder cannot pinch. This route is for callers that
+/// constructed an intentional small circle. Unconstrained curves retain
+/// the normal fuzzy-pole check.
+#[doc(hidden)]
+pub fn revolve_clear_of_axis(
+    origin: Vec3,
+    axis: Vec3,
+    curve: &NurbsCurve,
+    inner_radius: f64,
+) -> Option<NurbsSurface> {
+    revolve_angle_clear_of_axis(
+        origin, axis, curve, inner_radius, std::f64::consts::TAU, crate::tolerance::DEFAULT_MODEL,
+    )
+}
+
+/// The caller supplies a radial lower bound and its exclusion threshold.
+/// The entire positive-weight control hull must stay beyond the excluded
+/// cylinder. The pole-snap test in the revolution builder still applies.
+#[doc(hidden)]
+pub fn revolve_angle_clear_of_axis(
+    origin: Vec3,
+    axis: Vec3,
+    curve: &NurbsCurve,
+    inner_radius: f64,
+    angle: f64,
+    floor: f64,
+) -> Option<NurbsSurface> {
+    let axis = axis.normalized().ok()?;
+    let first = curve.control_points.first()?.point().ok()?.sub(origin);
+    let radial = first.sub(axis.scale(first.dot(axis))).normalized().ok()?;
+    if !(inner_radius > floor && inner_radius > EPS) {
+        return None;
+    }
+    let mut extent = 0.0_f64;
+    for control in &curve.control_points {
+        let v = control.point().ok()?.sub(origin);
+        if !(control.w > 0.0 && v.dot(radial) >= inner_radius) {
+            return None;
+        }
+        extent = extent.max(v.sub(axis.scale(v.dot(axis))).length());
+    }
+    // Keep the pole-snap band inviolate even on very large bodies.
+    if inner_radius <= extent * 1e-8 {
+        return None;
+    }
+    revolution_in_spans(origin, axis, curve, angle, None, true).ok()
+}
+
+/// `BREP_REVOLVE_TANGENT_POLE`: a meridian that ends exactly on the axis and
+/// leaves it as x ~ h^(3/4) may be turned (off by default).
+#[doc(hidden)]
+pub fn tangent_pole_on() -> bool {
+    crate::switch!("BREP_REVOLVE_TANGENT_POLE", false)
+}
+
+/// Full revolution of a meridian that ends on the axis, some of whose control
+/// points stand closer to the axis than [`make_revolution`] tells from a fuzzy
+/// pole. That is right for a curve fitted finely up to a pole of vanishing
+/// radius of curvature. Admitted only where nothing is fuzzy about it:
+///
+/// - each end of the control polygon is on the axis to the pole snap, or clear
+///   of the near-axis band; at least one is on it;
+/// - the controls within the band run on unbroken from such an end, their
+///   radii strictly rising and past the snap;
+/// - those controls stand on the meridian's own side of the axis;
+/// - every weight is positive.
+///
+/// The pole is the end control's own foot on the axis.
+#[doc(hidden)]
+pub fn revolve_from_exact_pole(origin: Vec3, axis: Vec3, curve: &NurbsCurve) -> Option<NurbsSurface> {
+    let axis = axis.normalized().ok()?;
+    let mut arms = Vec::with_capacity(curve.control_points.len());
+    for control in &curve.control_points {
+        let v = control.point().ok()?.sub(origin);
+        if !(control.w > 0.0) {
+            return None;
+        }
+        arms.push(v.sub(axis.scale(v.dot(axis))));
+    }
+    let far = arms.iter().copied().max_by(|a, b| a.length().total_cmp(&b.length()))?;
+    let extent = far.length();
+    let side = far.normalized().ok()?;
+    let snap = EPS.max(1e-8 * extent);
+    let band = NEAR_AXIS_RELATIVE_TOLERANCE * extent;
+    if !(extent.is_finite() && band > snap) {
+        return None;
+    }
+    // How many controls the run from an end takes, the pole among them: none
+    // for an end clear of the axis.
+    let run = |from_end: bool| -> Option<usize> {
+        let at = |k: usize| arms[if from_end { arms.len() - 1 - k } else { k }];
+        let first = at(0).length();
+        if first > band {
+            return Some(0);
+        }
+        if !(first <= snap) {
+            return None;
+        }
+        let (mut taken, mut before) = (1, snap);
+        while taken < arms.len() && at(taken).length() <= band {
+            let radius = at(taken).length();
+            if !(radius > before && at(taken).dot(side) >= 0.999 * radius) {
+                return None;
+            }
+            before = radius;
+            taken += 1;
+        }
+        Some(taken)
+    };
+    let (head, tail) = (run(false)?, run(true)?);
+    let near = arms.iter().filter(|arm| !(arm.length() > band)).count();
+    if near == 0 || head + tail != near {
+        return None;
+    }
+    let mut curve = curve.clone();
+    let last = curve.control_points.len() - 1;
+    for (taken, end) in [(head, 0), (tail, last)] {
+        if taken > 0 {
+            let control = curve.control_points[end];
+            let along = control.point().ok()?.sub(origin).dot(axis);
+            curve.control_points[end] = Vec4::from_point(origin.add(axis.scale(along)), control.w);
+        }
+    }
+    revolution_in_spans(origin, axis, &curve, std::f64::consts::TAU, None, true).ok()
 }
 
 fn revolution_in_spans(
@@ -1778,6 +1827,7 @@ fn revolution_in_spans(
     generatrix: &NurbsCurve,
     theta: f64,
     spans: Option<usize>,
+    clear_of_axis: bool,
 ) -> Result<NurbsSurface, String> {
     if theta <= EPS || theta > std::f64::consts::TAU + EPS {
         return Err("makeRevolution: theta must be in (0, 2*PI]".into());
@@ -1850,7 +1900,7 @@ fn revolution_in_spans(
             // healthy 1.524e-4 cylinder in the part. Relative to the
             // generatrix's own radial extent it catches the fuzzy pole at any
             // model scale and lets real geometry through at any size.
-            if radius <= NEAR_AXIS_RELATIVE_TOLERANCE * radial_extent {
+            if !clear_of_axis && radius <= NEAR_AXIS_RELATIVE_TOLERANCE * radial_extent {
                 return Err(format!(
                     "makeRevolution: generatrix control point {column} sits {radius:e} from the \
                      axis, neither on it nor clear of it against the generatrix's {radial_extent:e} \
@@ -2160,25 +2210,6 @@ fn normalized(parameters: &[f64]) -> Vec<f64> {
 }
 
 
-
-
-
-
-/// Default-off until the evaluator's bitwise and complete-body gates qualify it.
-fn analytic_point_on() -> bool {
-    switch!("BREP_ANALYTIC_POINT", false)
-}
-
-/// SMALL DERIVATIVES (lane O row 20, 2026-10-29; on by default since the batch 5
-/// promotion, `BREP_SURFACE_SMALL_DERIVATIVES=0` reads the heap grid): `evaluate_extended`, `derivatives_extended` up to second order,
-/// `normal` and `principal_curvatures` read the stack twin
-/// [`NurbsSurface::derivatives_small`] instead of the heap grid. A third of the
-/// D2 outward shell's heap allocations were `NurbsSurface::derivatives` (a
-/// sampled-backtrace allocation census); the values are the same bits.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn small_derivatives_enabled() -> bool {
-    switch!("BREP_SURFACE_SMALL_DERIVATIVES", true)
-}
 
 
 

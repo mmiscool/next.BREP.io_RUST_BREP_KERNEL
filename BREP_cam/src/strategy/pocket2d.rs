@@ -1,4 +1,4 @@
-//! 2D pocket (lane C5 row 4): contour-parallel clearing of planar regions
+//! 2D pocket: contour-parallel clearing of planar regions
 //! with islands, inside out, in depth levels, with a wall finishing pass
 //! and radial/axial stock to leave. Offsets are exact (arcs preserved) and
 //! the stepover is capped at the cutter radius so the core of every level

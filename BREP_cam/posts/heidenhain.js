@@ -112,7 +112,7 @@ post.define({
     if (w) this.block('L ' + w + ' R0 FMAX');
   },
   onTcpMode(t) { this.block(t.enabled ? 'M128' : 'M129'); },
-  // Manual NC entries (lane C15): M0 / M1 as blocks of their own; user text
+  // Manual NC entries: M0 / M1 as blocks of their own; user text
   // untouched behind the block number every line of the program carries.
   onStop(s) { this.block(s.optional ? 'M1' : 'M0'); },
   onPassThrough(t) { this.block(t.text); },

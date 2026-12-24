@@ -9,9 +9,9 @@
 //! extruded circle) falls back to a bare `⌀d` from the face metadata.
 
 use super::{boolean_field, id_field, number_field, params, reference_field, schema_entry, string_field, PmiTypeDef};
-use crate::feature_pipeline::pmi::resolve::{a3, resolve_reference};
+use crate::feature_pipeline::pmi::resolve::{a3, resolve_reference, wall_rim};
 use crate::feature_pipeline::pmi::{format_number, PmiAnnotation, PmiContext, PmiGeometry, Resolved};
-use crate::feature_pipeline::{FeatureDescriptor, SelectionProbe};
+use crate::feature_pipeline::{canonical_sketch_name, standard_hole_size, FeatureDescriptor, SelectionProbe, StandardHoleSize};
 use crate::{SelectionGeometry, Vec3};
 
 pub const DEF: PmiTypeDef = PmiTypeDef {
@@ -89,7 +89,7 @@ fn hole_feature<'a>(request: &'a crate::feature_pipeline::HistoryRequest, sketch
             Some(serde_json::Value::Array(items)) => items.first().and_then(serde_json::Value::as_str).map(str::trim),
             _ => None,
         };
-        named == Some(sketch_id)
+        named.is_some_and(|name| canonical_sketch_name(name) == sketch_id)
     })
 }
 
@@ -103,14 +103,13 @@ fn hole_number(feature: &FeatureDescriptor, key: &str, context: &PmiContext<'_>,
 }
 
 /// The hole descriptor text lines for a Hole feature.
-fn describe_hole(feature: &FeatureDescriptor, context: &PmiContext<'_>, decimals: usize) -> String {
+fn describe_hole(feature: &FeatureDescriptor, context: &PmiContext<'_>, decimals: usize) -> Result<String, String> {
     let hole_type = feature
         .input_params
         .get("holeType")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("SIMPLE")
         .to_ascii_uppercase();
-    let diameter = hole_number(feature, "diameter", context, 0.0);
     let depth = hole_number(feature, "depth", context, 0.0);
     let through = feature
         .input_params
@@ -122,6 +121,14 @@ fn describe_hole(feature: &FeatureDescriptor, context: &PmiContext<'_>, decimals
     } else {
         format!(" \u{21A7}{}", format_number(depth, decimals))
     };
+    let standard_size = standard_hole_size(&feature.input_params)?;
+    if let Some(StandardHoleSize::Thread(thread)) = standard_size {
+        return Ok(format!("{}{depth_text}", thread.designation));
+    }
+    let diameter = standard_size.map_or_else(
+        || hole_number(feature, "diameter", context, 0.0),
+        StandardHoleSize::bore_diameter_mm,
+    );
     let mut text = format!("\u{2300}{}{depth_text}", format_number(diameter, decimals));
     match hole_type.as_str() {
         "THREADED" => text.push_str(" THD"),
@@ -145,7 +152,7 @@ fn describe_hole(feature: &FeatureDescriptor, context: &PmiContext<'_>, decimals
         }
         _ => {}
     }
-    text
+    Ok(text)
 }
 
 fn resolve(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Resolved, String> {
@@ -154,13 +161,18 @@ fn resolve(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Resol
         return Err("select a hole wall face or a circular edge on it".into());
     };
     let geometry = resolve_reference(context.scene, target)?;
-    let (anchor, normal, radius) = match geometry {
+    let (anchor, normal, radius, depth) = match geometry {
         SelectionGeometry::Axis {
             origin,
             direction,
-            radius,
-        } => (origin, direction, radius),
-        SelectionGeometry::Circle { center, axis, radius } => (center, axis, Some(radius)),
+            radius: Some(radius),
+        } => {
+            let direction = direction.normalized().map_err(|_| format!("'{target}' has no axis direction"))?;
+            let rim = wall_rim(context.scene, target, origin, direction)?;
+            (rim.center, rim.outward, radius, rim.depth)
+        }
+        SelectionGeometry::Axis { radius: None, .. } => return Err(format!("'{target}' has no constant diameter")),
+        SelectionGeometry::Circle { center, axis, radius } => (center, axis, radius, 0.0),
         other => {
             return Err(format!(
                 "'{target}' is not a hole: pick the cylindrical wall or a circular edge ({} found)",
@@ -176,11 +188,8 @@ fn resolve(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Resol
         .filter(|(prefix, _, _)| prefix.is_empty())
         .and_then(|(_, sketch, _)| hole_feature(context.request, sketch));
     let mut body = match (feature, parsed.as_ref()) {
-        (Some(feature), _) => describe_hole(feature, context, decimals),
-        _ => match radius {
-            Some(radius) => format!("\u{2300}{}", format_number(radius * 2.0, decimals)),
-            None => return Err(format!("'{target}' has no constant diameter")),
-        },
+        (Some(feature), _) => describe_hole(feature, context, decimals)?,
+        _ => format!("\u{2300}{}", format_number(radius * 2.0, decimals)),
     };
     // Quantity: the explicit count, or every wall of the same feature in the scene.
     let explicit = annotation.number("quantity", context.env, 0.0)?.round().max(0.0) as usize;
@@ -210,15 +219,17 @@ fn resolve(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Resol
     let before = annotation.text("beforeText");
     let after = annotation.text("afterText");
     let text = format!("{}{}{}", if before.is_empty() { String::new() } else { format!("{before} ") }, body, if after.is_empty() { String::new() } else { format!(" {after}") });
-    let default_label = anchor.add(normal.scale(radius.unwrap_or(1.0) * 2.0 + 2.0)).add(Vec3::new(1.0, 1.0, 0.0).scale(radius.unwrap_or(1.0)));
+    let default_label = anchor.add(normal.scale(radius * 2.0 + 2.0)).add(Vec3::new(1.0, 1.0, 0.0).scale(radius));
     Ok(Resolved {
         text,
-        value: radius.map(|r| r * 2.0),
+        value: Some(radius * 2.0),
         unit: "mm",
         references: targets,
         geometry: PmiGeometry::Hole {
             anchor: a3(anchor),
             normal: a3(normal),
+            radius,
+            depth,
         },
         default_label: a3(default_label),
     })

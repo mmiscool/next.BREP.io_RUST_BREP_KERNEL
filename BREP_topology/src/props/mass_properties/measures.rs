@@ -230,13 +230,13 @@ pub fn face_volume_terms_about(face: &FaceRecord, reference: Vec3) -> Result<[f6
         mass_profile(|p| p.untrimmed_ms += super::profile::elapsed_ms(started));
         values
     } else if let Some(rectangle) =
-        (face.same_sense && iso_rectangle_route_on()).then(|| iso_rectangle_trim(face)).transpose()?.flatten()
+        face.same_sense.then(|| iso_rectangle_trim(face)).transpose()?.flatten()
     {
-        // The sign reading's iso-rectangle route (lane O, 2026-10-28): a
+        // The sign reading's iso-rectangle route: a
         // single loop of four axis-parallel line pcurves is a sub-rectangle
         // of the knot grid, read with the untrimmed sweep's rules on the
         // clipped cells instead of the trimmed route's chord polygons and
-        // cell quadtree. `BREP_MASS_ISO_RECT=0` keeps the trimmed route.
+        // cell quadtree.
         // Only on a face that keeps its carrier's orientation: the recognizer
         // accepts counter-clockwise loops, and on a reversed face such a loop
         // bounds the COMPLEMENT of the rectangle (read -R*cap/3 for
@@ -259,10 +259,3 @@ pub fn face_volume_terms_about(face: &FaceRecord, reference: Vec3) -> Result<[f6
     };
     Ok([values[0] / 3.0, values[1] / 3.0, values[2] / 3.0, values[3] / 3.0])
 }
-
-/// The iso-rectangle route of [`face_volume_terms_about`], on unless
-/// `BREP_MASS_ISO_RECT` is `0`/`off`. Read once.
-pub(super) fn iso_rectangle_route_on() -> bool {
-    switch!("BREP_MASS_ISO_RECT", true)
-}
-

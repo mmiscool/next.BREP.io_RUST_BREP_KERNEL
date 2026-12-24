@@ -63,7 +63,7 @@ post.define({
   onCircular(a) {
     post.writeBlock(gMotion(a.clockwise ? 'G2' : 'G3'), xOut(a.to.x), yOut(a.to.y), zOut(a.to.z), iOut(a.center.x - a.from.x), jOut(a.center.y - a.from.y), fOut(a.feed));
   },
-  // Manual NC entries (lane C15). Marlin's M1 is an unconditional stop (an
+  // Manual NC entries. Marlin's M1 is an unconditional stop (an
   // alias of M0), so an optional stop is refused rather than made mandatory.
   onStop(s) {
     if (s.optional) throw new Error('optional stop: Marlin has no optional stop (its M1 is an unconditional stop like M0); use a program stop');

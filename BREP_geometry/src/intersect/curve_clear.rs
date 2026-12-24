@@ -8,20 +8,8 @@
 //! no such pair, and a pair that does not stand apart is halved (the larger one, by de Casteljau)
 //! until it does. Where every pair is cleared, the search's answer is known to be empty; where any
 //! pair will not clear within the budget, the proof says nothing. Callers (the imprint's pierce
-//! search, the point classifier's rays) each put it behind their own switch, and
-//! `BREP_CURVE_CLEAR_CHECK=1` makes both run the search anyway and stop on any disagreement.
+//! search, the point classifier's rays) each put it behind their own switch.
 use crate::{NurbsCurve, NurbsSurface, Vec4};
-
-/// `BREP_CURVE_CLEAR_CHECK=1` (default off): callers run the full search as well and stop on a
-/// curve the proof clears that the search finds a hit on.
-pub fn check_mode() -> bool {
-    switch!("BREP_CURVE_CLEAR_CHECK", false)
-}
-
-/// The check mode's verdict: the proof cleared the curve and the search still found `hits`.
-pub fn disagreement(lane: &str, hits: usize) -> ! {
-    panic!("curve clear check ({lane}): the proof cleared a curve the full search hits {hits} times")
-}
 
 /// Close pairs met plus pairs halved before the proof gives up (each halving costs two hull boxes).
 const SPLIT_BUDGET: usize = 4096;
@@ -194,33 +182,9 @@ pub fn curve_clear_within(curve: &NurbsCurve, surface: &NurbsSurface, tolerance:
         .fold(1.0f64, |m, x| m.max(x.abs()));
     let degrees = (curve.degree + 1 + surface.degree_u + 1 + surface.degree_v + 1) as f64;
     let margin = tolerance + 1024.0 * f64::EPSILON * scale * degrees * (DEPTH_LIMIT as f64 + 1.0);
-    let (flat, check) = (flat_enabled(), flat_check());
-    if flat || check {
-        let answer = descend_flat(&pieces, &piece_boxes, patches, patch_boxes, margin, split_budget);
-        if !check {
-            return answer;
-        }
-        let nested = descend_nested(&pieces, &piece_boxes, patches, patch_boxes, margin, split_budget);
-        // One write per line: worker processes share the stream.
-        let line = format!("CURVE_CLEAR_FLAT clear={nested} disagree={} applied={flat}\n", answer != nested);
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-        return if flat { answer } else { nested };
-    }
-    descend_nested(&pieces, &piece_boxes, patches, patch_boxes, margin, split_budget)
-}
-
-/// `BREP_CURVE_CLEAR_FLAT` (default on since 0.37.0, `=0` restores the old path): [`curve_clear_within`]'s descent runs
-/// in [`descend_flat`], which settles the same pairs as [`descend_nested`] in
-/// the same order with the same arithmetic, without allocating per halving.
-fn flat_enabled() -> bool {
-    switch!("BREP_CURVE_CLEAR_FLAT", true)
-}
-
-/// `BREP_CURVE_CLEAR_FLAT_CHECK=1`: both descents run and one
-/// `CURVE_CLEAR_FLAT` line per proof says whether they differ; the answer is
-/// the one `BREP_CURVE_CLEAR_FLAT` selects.
-fn flat_check() -> bool {
-    switch!("BREP_CURVE_CLEAR_FLAT_CHECK", false)
+    // The flat descent settles the same pairs as the nested one in the same
+    // order with the same arithmetic, without allocating per halving.
+    descend_flat(&pieces, &piece_boxes, patches, patch_boxes, margin, split_budget)
 }
 
 /// The hull-box descent of [`curve_clear_within`] over every close pair of a
@@ -428,23 +392,6 @@ fn bezier_piece(polygon: &[Vec4], low: f64, high: f64) -> Vec<Vec4> {
     piece
 }
 
-/// The hull box of the piece `[u0, u1] × [v0, v1]` (fractions of the span,
-/// each in [0, 1]) of the Bézier patch of `surface`'s knot spans `u_span`,
-/// `v_span` ([`NurbsSurface::bezier_patches`], built once per surface), as
-/// (low, high); `None` where the net does not decompose, a span is out of
-/// range or a weight is not positive.
-pub fn patch_piece_box(surface: &NurbsSurface, u_span: usize, v_span: usize, range_u: [f64; 2], range_v: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
-    let (controls, _) = patch_piece_controls(surface, u_span, v_span, range_u, range_v)?;
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for point in controls {
-        for (k, value) in [point.x, point.y, point.z].into_iter().enumerate() {
-            lo[k] = lo[k].min(value);
-            hi[k] = hi[k].max(value);
-        }
-    }
-    Some((lo, hi))
-}
 
 /// [`bezier_piece`] into a caller buffer: the same splits, the same blends
 /// in the same order, so the piece is bit for bit [`bezier_piece`]'s.
@@ -468,14 +415,11 @@ fn bezier_piece_into(polygon: &[Vec4], low: f64, high: f64, piece: &mut [Vec4]) 
     }
 }
 
-/// `BREP_RAY_HULL_BOX_MEMO` (default on since 0.37.0, `=0` restores the old path): [`PatchPieceReader::piece_box`]
-/// keeps the boxes it splits, by carrier and range bits, for the next ray on
-/// the same carrier. A box is a function of the patch controls and the range
-/// alone, so a kept box is the one a split would read.
-fn piece_box_memo_enabled() -> bool {
-    switch!("BREP_RAY_HULL_BOX_MEMO", true)
-}
-
+/// The piece-box memo: [`PatchPieceReader::piece_box`] keeps the boxes it
+/// splits, by carrier and range bits, for the next ray on the same carrier. A
+/// box is a function of the patch controls and the range alone, so a kept box
+/// is the one a split would read.
+///
 /// Entries the piece-box memo keeps before it starts over (about 6 MB).
 const PIECE_BOX_MEMO_ENTRIES: usize = 1 << 16;
 
@@ -491,9 +435,9 @@ thread_local! {
     static PIECE_BOX_MEMO: std::cell::RefCell<PieceBoxMemo> = std::cell::RefCell::new(PieceBoxMemo::default());
 }
 
-/// [`patch_piece_box`] for many pieces of one surface, reading its patches
-/// once and splitting into reused buffers. Every box is the one
-/// [`patch_piece_box`] returns for the same arguments: the same splits of the
+/// The hull box of a piece of one surface's Bézier patches, for many pieces,
+/// reading its patches once and splitting into reused buffers. Every box is the one
+/// a fresh split of the piece's controls ([`patch_piece_controls`]) gives: the same splits of the
 /// same polygons in the same order, the same checks and the same folds.
 pub struct PatchPieceReader {
     carrier: std::sync::Arc<SurfacePatches>,
@@ -503,7 +447,7 @@ pub struct PatchPieceReader {
 }
 
 impl PatchPieceReader {
-    /// `None` where [`patch_piece_box`] would read no patches.
+    /// `None` where the surface's net does not decompose into patches.
     pub fn new(surface: &NurbsSurface) -> Option<Self> {
         let carrier = surface.bezier_patches.get_or_init(|| surface_patches(surface).map(std::sync::Arc::new)).clone()?;
         Some(Self { carrier, across_u: Vec::new(), polygon: Vec::new(), piece: Vec::new() })
@@ -516,7 +460,8 @@ impl PatchPieceReader {
         self.carrier.patches.get(u_span * self.carrier.v_spans + v_span).map(Vec::as_slice)
     }
 
-    /// [`patch_piece_box`]`(surface, u_span, v_span, range_u, range_v)`.
+    /// The hull box of the piece `[u0, u1] × [v0, v1]` (fractions of the span) of
+    /// the patch of knot spans `u_span`, `v_span`, as (low, high).
     pub fn piece_box(&mut self, u_span: usize, v_span: usize, [u0, u1]: [f64; 2], [v0, v1]: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
         let carrier = &*self.carrier;
         if v_span >= carrier.v_spans {
@@ -530,25 +475,22 @@ impl PatchPieceReader {
         if [u0, u1] == [0.0, 1.0] && [v0, v1] == [0.0, 1.0] {
             return carrier.boxes.get(index).copied();
         }
-        if piece_box_memo_enabled() {
-            let key = (std::sync::Arc::as_ptr(&self.carrier) as usize, index, [u0.to_bits(), u1.to_bits(), v0.to_bits(), v1.to_bits()]);
-            if let Some(hit) = PIECE_BOX_MEMO.with(|memo| memo.borrow().boxes.get(&key).copied()) {
-                return hit;
-            }
-            let read = self.read_piece_box(index, [u0, u1], [v0, v1]);
-            PIECE_BOX_MEMO.with(|memo| {
-                let mut memo = memo.borrow_mut();
-                if memo.boxes.len() >= PIECE_BOX_MEMO_ENTRIES {
-                    memo.boxes.clear();
-                    memo.pinned.clear();
-                }
-                // The carrier stays alive while its boxes are kept, so its address names it.
-                memo.pinned.entry(key.0).or_insert_with(|| self.carrier.clone());
-                memo.boxes.insert(key, read);
-            });
-            return read;
+        let key = (std::sync::Arc::as_ptr(&self.carrier) as usize, index, [u0.to_bits(), u1.to_bits(), v0.to_bits(), v1.to_bits()]);
+        if let Some(hit) = PIECE_BOX_MEMO.with(|memo| memo.borrow().boxes.get(&key).copied()) {
+            return hit;
         }
-        self.read_piece_box(index, [u0, u1], [v0, v1])
+        let read = self.read_piece_box(index, [u0, u1], [v0, v1]);
+        PIECE_BOX_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.boxes.len() >= PIECE_BOX_MEMO_ENTRIES {
+                memo.boxes.clear();
+                memo.pinned.clear();
+            }
+            // The carrier stays alive while its boxes are kept, so its address names it.
+            memo.pinned.entry(key.0).or_insert_with(|| self.carrier.clone());
+            memo.boxes.insert(key, read);
+        });
+        read
     }
 
     /// The box [`Self::piece_box`] reads for patch `index`, split afresh.
@@ -606,7 +548,8 @@ pub fn patch_span_counts(surface: &NurbsSurface) -> Option<(usize, usize)> {
 
 /// The control points (Cartesian, row-major along u, `columns` per row) of
 /// the piece `[u0, u1] × [v0, v1]` of the Bézier patch of `surface`'s knot
-/// spans `u_span`, `v_span`, and `columns`; `None` as [`patch_piece_box`].
+/// spans `u_span`, `v_span`, and `columns`; `None` where the net does not
+/// decompose, a span is out of range or a weight is not positive.
 pub fn patch_piece_controls(surface: &NurbsSurface, u_span: usize, v_span: usize, [u0, u1]: [f64; 2], [v0, v1]: [f64; 2]) -> Option<(Vec<crate::Vec3>, usize)> {
     let carrier = surface.bezier_patches.get_or_init(|| surface_patches(surface).map(std::sync::Arc::new)).clone()?;
     if v_span >= carrier.v_spans {

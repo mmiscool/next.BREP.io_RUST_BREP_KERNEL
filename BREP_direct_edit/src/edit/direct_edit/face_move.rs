@@ -1,6 +1,9 @@
 use super::*;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 
+#[path = "face_move_torus.rs"]
+mod torus;
+
 // ---------------------------------------------------------------------------
 // §6.12 sibling operation: move a face group.
 // ---------------------------------------------------------------------------
@@ -366,18 +369,11 @@ fn plane_parallel_to(
 /// axis-parallel partial cylinder) and a parallel wall ride rigidly under an
 /// axis-parallel push, while any oblique push falls through to the (planar-only)
 /// re-intersection path and refuses.
-/// `BREP_MOVE_INVARIANT_RULED_SLIDE` (default on; `=0` restores): a moved
-/// carrier that is not a plane (a bore wall) meeting a fixed ruled carrier the
-/// translation leaves INVARIANT (a cylinder slid along its own axis) has its
-/// corners and rims carried rigidly by the translation, and a fixed face that
-/// measures flat without a plane tag (a revolved radial line — a counterbore's
-/// shoulder) is moved against and re-trimmed as the plane it is; off, such a
-/// corner refuses as "the MOVED cap meeting a ruled neighbour" and such a rim
-/// as "SM3 territory".
-fn invariant_ruled_slide_enabled() -> bool {
-    crate::switch!(live "BREP_MOVE_INVARIANT_RULED_SLIDE", true)
-}
-
+/// A moved carrier that is not a plane (a bore wall) meeting a fixed ruled
+/// carrier the translation leaves INVARIANT (a cylinder slid along its own
+/// axis) has its corners and rims carried rigidly by the translation, and a
+/// fixed face that measures flat without a plane tag (a revolved radial line —
+/// a counterbore's shoulder) is moved against and re-trimmed as the plane it is.
 fn carrier_invariant_under(
     solid: &BrepSolid,
     face_lookup: &HashMap<u64, (usize, usize)>,
@@ -1510,7 +1506,9 @@ pub(super) fn resolve_corner_on_fixed_edge(
 /// (`conic_arc_on_ruled`, `EdgeMoveAction::Replace`); the corner itself comes
 /// from the carrier-level solve `corner_on_plane_and_ruled`. A curved fixed edge
 /// rebuilds on a CYLINDER carrier as its ellipse and on a cone as its conic.
-/// Spheres (outside their dedicated route), tori, general revolutions and a cap
+/// With `BREP_MOVE_TORUS_CAP` enabled, a plane normal to a ring torus's axis
+/// can also move when the two faces alone bound the body. Other tori,
+/// spheres outside their dedicated route, general revolutions and a cap
 /// pushed to/through the apex are refused (SM3 is the general offset path).
 /// A translation that collapses an adjacent edge to zero length or reverses
 /// its direction (moving a box face onto or past its opposite face) is
@@ -1533,7 +1531,16 @@ pub fn move_faces(
     face_ids: &[u64],
     translation: Vec3,
 ) -> Result<BrepSolid, KernelRefusal> {
-    crate::accept_sound(move_faces_unchecked(solid, face_ids, translation)?, "moveFaces")
+    let refusal = match move_faces_unchecked(solid, face_ids, translation) {
+        Ok(moved) => return crate::accept_sound(moved, "moveFaces"),
+        Err(refusal) => refusal,
+    };
+    // A turned part's shoulder moved past the pieces next to it, by its
+    // meridian (`turned_heal.rs`), only where the direct re-solve has refused.
+    match super::turned_heal::move_turned_shoulder(solid, face_ids, translation) {
+        Some(Ok(moved)) => Ok(moved),
+        _ => Err(refusal),
+    }
 }
 
 /// [`move_faces`] without its soundness floor: the direct re-solve, returned as
@@ -1704,6 +1711,11 @@ pub fn move_faces_unchecked(
                 // only its message changes. A genuinely curved carrier refuses,
                 // and this is the arm it refuses at: the classification loop,
                 // long before the face-action loop the census cites.
+                if crate::switch!("BREP_MOVE_TORUS_CAP", true) && moved.len() == 1 {
+                    if let Some(body) = torus::move_cap(solid, moved_face, translation, scale) {
+                        return Ok(body);
+                    }
+                }
                 cached_plane(&mut planes, solid, &face_lookup, fixed_face, plane_tolerance)
                     .map_err(|_| {
                         unsupported_carrier(
@@ -1776,7 +1788,6 @@ pub fn move_faces_unchecked(
                     let cap_plane =
                         cached_plane(&mut planes, solid, &face_lookup, cap, plane_tolerance);
                     if cap_plane.is_err()
-                        && invariant_ruled_slide_enabled()
                         && carrier_invariant_under(
                             solid,
                             &face_lookup,
@@ -2292,7 +2303,6 @@ pub fn move_faces_unchecked(
                 fixed_face,
             } => {
                 if rigid
-                    && invariant_ruled_slide_enabled()
                     && carrier_ruled(solid, &face_lookup, *fixed_face).is_some()
                     && carrier_invariant_under(solid, &face_lookup, *fixed_face, translation, parallel_tolerance)
                     && cached_plane(&mut planes, solid, &face_lookup, *moved_face, plane_tolerance).is_err()
@@ -2403,7 +2413,7 @@ pub fn move_faces_unchecked(
                     // A flat the recognizer did not TAG as a plane (a revolved
                     // radial line — a hole's shoulder annulus) that the
                     // classification already measured flat and cached.
-                    || (invariant_ruled_slide_enabled() && planes.contains_key(fixed_face))
+                    || planes.contains_key(fixed_face)
                 {
                     let fixed_plane = planes[fixed_face];
                     if rigid && translation.dot(fixed_plane.normal).abs() <= parallel_tolerance {
@@ -2623,9 +2633,7 @@ pub fn move_faces_unchecked(
                     // It measured flat: re-trim it as the plane it is, so the
                     // pcurves of its moved rim are rebuilt rather than left
                     // on the edge's old station.
-                    if invariant_ruled_slide_enabled() {
-                        face_actions.push((shell_index, face_index, FaceMoveAction::Retrim(plane)));
-                    }
+                    face_actions.push((shell_index, face_index, FaceMoveAction::Retrim(plane)));
                 }
             }
         }

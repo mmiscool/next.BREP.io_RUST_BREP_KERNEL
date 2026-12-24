@@ -650,6 +650,70 @@ fn cut_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     Ok(Outcome::Done(ctx.app.docs.engine().cut_list()))
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SaveStockPlan {
+    /// Revision from scene.stock_plan before the inventory was edited.
+    issue_revision: u64,
+    #[schemars(schema_with = "stock_input_schema")]
+    input: brep_render::engine_state::stock_plan::StockInput,
+}
+
+fn stock_input_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    stock_input().try_into().expect("stock input schema is an object")
+}
+
+fn stock_input() -> Value {
+    use super::schema_dsl::{array, closed_object_all};
+    let length = json!({"type":"number","minimum":0,"maximum":1e9});
+    let entry = closed_object_all(json!({
+        "name":{"type":"string"},"group":{"type":"string"},"kind":{"enum":["bar","remnant"]},
+        "lengthMm":{"type":"number","exclusiveMinimum":0,"maximum":1e9},
+        "quantity":{"type":"integer","minimum":0,"maximum":u32::MAX}
+    }));
+    let mut entries = array(entry);
+    entries["maxItems"] = json!(256);
+    closed_object_all(json!({"entries":entries,"kerfMm":length,"endTrimMm":length,"minRemnantMm":length}))
+}
+
+fn stock_plan_schema() -> Value {
+    use super::schema_dsl::{array, closed_object_all, vector};
+    let text = json!({"type":"string"});
+    let number = json!({"type":"number"});
+    let group = closed_object_all(json!({"key":text,"profile":text,"material":text}));
+    let cut = closed_object_all(json!({
+        "group":group,"blank":text,"piece":text,"member":text,"longPointMm":number,"consumedMm":number,
+        "angleDeg":vector(2),"clockDeg":vector(2),"kerfAxialMm":vector(2)
+    }));
+    let bar = closed_object_all(json!({
+        "entry":text,"number":{"type":"integer","minimum":1},"kind":{"enum":["bar","remnant"]},
+        "group":group,"lengthMm":number,"remnantMm":number,"wasteMm":number,"cuts":array(cut.clone())
+    }));
+    let shortage = closed_object_all(json!({"cut":cut,"reason":text}));
+    let mut plan = closed_object_all(json!({
+        "version":{"const":1},"issueRevision":{"type":"integer","minimum":1},"input":stock_input(),
+        "usedBars":array(bar),"shortages":array(shortage),"excluded":array(text),
+        "wastePercent":{"type":["number","null"]}
+    }));
+    plan["type"] = json!(["object","null"]);
+    closed_object_all(json!({
+        "issueRevision":{"type":["integer","null"],"minimum":1},
+        "issueStatus":{"enum":["UNISSUED","REISSUE","STALE","CURRENT"]},
+        "planStatus":{"enum":["UNPLANNED","STALE","CURRENT"]},"groups":array(group),"plan":plan
+    }))
+}
+
+fn stock_plan(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    Ok(Outcome::Done(json!(ctx.app.docs.engine().stock_plan()?)))
+}
+
+fn stock_plan_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: SaveStockPlan = parse_args(args)?;
+    let report = ctx.app.docs.engine_mut().save_stock_plan(args.issue_revision, args.input)?;
+    Ok(Outcome::Done(json!(report)))
+}
+
 fn bend_schedule(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     Ok(Outcome::Done(json!({"bends": ctx.app.docs.engine().member_bends()})))
@@ -791,6 +855,131 @@ fn batch_schema() -> Value {
         "ids":{"type":"array","items":{"type":"string"}}}})
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WeldFacesArgs {
+    /// Resident joint face names, in leg order.
+    faces: Option<Vec<String>>,
+    /// Resident solids or assembly components to search for mating faces.
+    members: Option<Vec<String>>,
+    leg_size: f64,
+    leg_size2: Option<f64>,
+    /// Neighbour search distance in mm. Defaults to twice the larger leg.
+    review_distance_mm: Option<f64>,
+}
+
+impl From<WeldFacesArgs> for brep_render::engine_state::WeldFacePicks {
+    fn from(args: WeldFacesArgs) -> Self {
+        Self {
+            faces: args.faces.unwrap_or_default(), members: args.members.unwrap_or_default(),
+            leg_size: args.leg_size, leg_size2: args.leg_size2, review_distance_mm: args.review_distance_mm,
+        }
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ApplyWeldFacesArgs {
+    picks: WeldFacesArgs,
+    preview_key: String,
+    /// The indexes of the checked rows in the current preview.
+    accepted: Vec<usize>,
+}
+
+fn weld_faces_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldFacesArgs = parse_args(args)?;
+    let report = ctx.app.docs.engine().review_weld_faces(&args.into())?;
+    serde_json::to_value(report).map(Outcome::Done).map_err(|error| error.to_string())
+}
+
+fn weld_faces_apply(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: ApplyWeldFacesArgs = parse_args(args)?;
+    ctx.app.docs.engine_mut().apply_weld_faces(&args.picks.into(), &args.preview_key, &args.accepted)
+        .map(Outcome::Done)
+}
+
+fn weld_faces_schema() -> Value {
+    use super::schema_dsl::{array, closed_object_all, vector};
+    let names = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"}});
+    let row = closed_object_all(json!({
+        "index":{"type":"integer","minimum":0},"faces":names,"members":names,
+        "edge":{"type":["string","null"]},"reason":{"type":["string","null"]},
+        "stations":{"anyOf":[{"type":"null"},{"type":"array","minItems":2,"maxItems":2,"items":vector(3)}]}
+    }));
+    closed_object_all(json!({
+        "previewKey":{"type":"string"},"reviewDistanceMm":{"type":"number"},"rows":array(row)
+    }))
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldClashStart {
+    /// Limit the focal deposits to these weld IDs. Other welds can
+    /// still appear as the second operand. Omit to review every weld.
+    welds: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldClashJob {
+    /// The job returned by weld_clash_start in the active document.
+    job: u64,
+}
+
+fn weld_clash_start(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldClashStart = parse_args(args)?;
+    let job = ctx.app.docs.engine_mut().start_weld_clash(args.welds.as_deref())?;
+    Ok(Outcome::Done(json!({"job":job})))
+}
+
+fn weld_clash_start_schema() -> Value {
+    super::schema_dsl::closed_object_all(json!({"job":{"type":"integer","minimum":1}}))
+}
+
+fn weld_clash_state(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldClashJob = parse_args(args)?;
+    let state = ctx.app.docs.engine_mut();
+    state.refresh_weld_clash();
+    let report = state.weld_clash_report().filter(|report| report.job == args.job)
+        .ok_or_else(|| format!("No weld clash review {} in this document.", args.job))?;
+    serde_json::to_value(report).map(Outcome::Done).map_err(|error| error.to_string())
+}
+
+fn weld_clash_cancel(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    super::command::engine_call(ctx, args, |state, args: WeldClashJob| state.cancel_weld_clash(args.job))
+}
+
+fn weld_clash_report_schema() -> Value {
+    use super::schema_dsl::{array, closed_object_all, vector};
+    let names = || array(json!({"type":"string"}));
+    let nullable_string = || json!({"type":["string","null"]});
+    let count = || json!({"type":"integer","minimum":0});
+    let participant = closed_object_all(json!({
+        "solid":{"type":"string"}, "occurrencePath":nullable_string(), "present":{"type":"boolean"}
+    }));
+    let joint = closed_object_all(json!({
+        "weld":{"type":"string"}, "status":{"type":"string"}, "beads":names(),
+        "intendedContacts":array(participant)
+    }));
+    let operand = closed_object_all(json!({
+        "body":{"type":"string"}, "weld":nullable_string(), "occurrence":nullable_string(),
+        "hidden":{"type":"boolean"}
+    }));
+    let finding = closed_object_all(json!({
+        "kind":{"enum":["overlap","touching","unverified","missingBead","missingParticipant","missingGeometry","ambiguousOwnership"]},
+        "welds":names(), "operands":array(operand), "message":{"type":"string"},
+        "volumeMm3":{"type":["number","null"]},
+        "witnessMm":{"anyOf":[vector(3),{"type":"null"}]}
+    }));
+    closed_object_all(json!({
+        "job":{"type":"integer","minimum":1},
+        "phase":{"enum":["planning","checking","complete","cancelled","stale","failed"]},
+        "stage":{"enum":["PREPARED","AS_WELDED","AS_MACHINED"]}, "joints":array(joint),
+        "candidatePairs":count(), "exactCheckedPairs":count(), "skippedPairs":count(),
+        "volumeToleranceMm3":{"type":"number"}, "findings":array(finding), "message":nullable_string()
+    }))
+}
+
 #[derive(Deserialize,schemars::JsonSchema)]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
 pub struct CalloutCoverage {
@@ -813,6 +1002,12 @@ use crate::panels::procedures::{self,PlanEdit};
 fn weld_plan(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
     procedures::update(ctx.app.docs.engine_mut(),parse_args(args)?).map(Outcome::Done)
 }
+use crate::panels::weld_qualification;
+fn weld_qualification(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let book = weld_qualification::update(ctx.app.docs.engine_mut(), parse_args(args)?)?;
+    serde_json::to_value(book).map(Outcome::Done).map_err(|error| error.to_string())
+}
+
 fn plan_schema()->Value {
     let record=serde_json::to_value(schemars::schema_for!(procedures::Procedure)).unwrap();
     json!({"type":"object","additionalProperties":false,"required":["records","assignments","sequence","stale"],
@@ -869,6 +1064,17 @@ struct SpotPointSetReview {
     id: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpotPointReattach {
+    /// ID of a saved point set.
+    id: String,
+    /// ID of the point in that set.
+    point: String,
+    /// Exact scene name of the replacement stock face, including any occurrence prefix.
+    face: String,
+}
+
 fn spot_point_sets(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     ctx.app.docs.engine().spot_point_sets().map(|sets| Outcome::Done(json!({"sets":sets})))
@@ -877,6 +1083,12 @@ fn spot_point_sets(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
 fn spot_point_set_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let args: SpotPointSetSave = parse_args(args)?;
     ctx.app.docs.engine_mut().save_spot_point_set(args.set).map(|set| Outcome::Done(json!({"set":set})))
+}
+
+fn spot_point_reattach(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: SpotPointReattach = parse_args(args)?;
+    ctx.app.docs.engine_mut().reattach_spot_point(&args.id, &args.point, &args.face)
+        .map(|set| Outcome::Done(json!({"set":set})))
 }
 
 fn spot_point_set_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
@@ -890,22 +1102,33 @@ fn spot_attachment_schema() -> Value {
     nullable(closed_object_all(json!({"body":name,"face":name})))
 }
 
+fn spot_review_limits_schema() -> Value {
+    let length = json!({"type":"number","minimum":0});
+    super::schema_dsl::closed_object_optional(
+        json!({"minEdgeMm":length,"maxGapMm":length}),
+        &["minEdgeMm","maxGapMm"],
+    )
+}
+
 fn spot_point_set_schema(saved: bool) -> Value {
-    use super::schema_dsl::{array, closed_object_all, closed_object_optional, vector};
+    use super::schema_dsl::{array, closed_object_optional, vector};
     let name = json!({"type":"string","minLength":1});
-    let properties = json!({"id":name,"point":vector(3),"inward":vector(3),"attachment":spot_attachment_schema()});
-    let point = if saved {
-        closed_object_all(properties)
+    let optional: &[&str] = if saved {
+        &["reviewLimits"]
     } else {
-        closed_object_optional(properties, &["attachment"])
+        &["attachment", "reviewLimits"]
     };
-    closed_object_all(json!({
+    let point = closed_object_optional(json!({
+        "id":name,"point":vector(3),"inward":vector(3),"attachment":spot_attachment_schema(),
+        "reviewLimits":spot_review_limits_schema()
+    }), optional);
+    closed_object_optional(json!({
         "format":{"type":"string","const":"brep-spot-points"},
         "version":{"type":"integer","const":1},
         "units":{"type":"string","const":"mm"},
         "coordinateSpace":{"type":"string","const":"DOCUMENT_WORLD"},
-        "id":name,"points":array(point)
-    }))
+        "id":name,"points":array(point),"reviewLimits":spot_review_limits_schema()
+    }), &["reviewLimits"])
 }
 
 fn spot_point_set_input_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -923,16 +1146,23 @@ fn saved_spot_point_set_schema() -> Value {
 }
 
 fn spot_point_set_review_schema() -> Value {
-    use super::schema_dsl::{array, closed_object_all, vector};
+    use super::schema_dsl::{array, closed_object_optional, vector};
     let text = json!({"type":"string"});
-    let spot = closed_object_all(json!({
+    let length = json!({"type":"number","minimum":0});
+    let finding = closed_object_optional(json!({
+        "kind":{"type":"string","enum":["EDGE_DISTANCE","LAYER_GAP"]},
+        "body":text,"nextBody":text,"measuredMm":length,"limitMm":length
+    }), &["nextBody"]);
+    let spot = closed_object_optional(json!({
         "station":text,"point":vector(3),"inward":vector(3),"attachment":spot_attachment_schema(),
         "status":{"type":"string","enum":["UNASSIGNED","MISSING_BODY","MISSING_FACE","AMBIGUOUS_FACE",
             "NON_PLANAR","OFF_FACE","BOUNDARY","OUTSIDE_TRIM","NORMAL_MISMATCH","ATTACHMENT_ERROR","ATTACHED"]},
-        "coincidentWith":{"type":["string","null"]},"layers":array(stack_layer_schema()),"warnings":array(text.clone())
-    }));
-    closed_object_all(json!({"set":text,"stage":{"type":"string","enum":["PREPARED","AS_WELDED","AS_MACHINED"]},
-        "spots":array(spot)}))
+        "coincidentWith":{"type":["string","null"]},"layers":array(stack_layer_schema()),
+        "warnings":array(text.clone()),"limitFindings":array(finding),
+        "effectiveReviewLimits":spot_review_limits_schema()
+    }), &["limitFindings","effectiveReviewLimits"]);
+    closed_object_optional(json!({"set":text,"stage":{"type":"string","enum":["PREPARED","AS_WELDED","AS_MACHINED"]},
+        "spots":array(spot),"reviewLimits":spot_review_limits_schema()}), &["reviewLimits"])
 }
 
 use crate::panels::gusset_pairs::{self, Template as GussetPairTemplate};
@@ -1120,6 +1350,7 @@ fn weld_joint_result_schema() -> Value {
 }
 
 fn weld_list_result_schema() -> Value {
+    use super::schema_dsl::closed_object_all;
     let mut estimate=json!({"type":["object","null"],"additionalProperties":false,
         "required":["arcMin","setupMin","depositedKg","allowanceKg","laborCost","currency","process","filler","fillerRevision","status"],
         "properties":{}});
@@ -1129,6 +1360,11 @@ fn weld_list_result_schema() -> Value {
     for key in ["currency","process","filler","fillerRevision","status"] {
         estimate["properties"][key]=json!({"type":["string","null"]});
     }
+    let station_run = closed_object_all(json!({
+        "bead":{"type":"string"},"side":{"enum":["Near","Far"]},
+        "interval":{"type":"integer","minimum":1},"startMm":{"type":"number","minimum":0},
+        "stopMm":{"type":"number","exclusiveMinimum":0}
+    }));
     let row = json!({"type":"object","properties":{
         "procedure":{"type":["string","null"]},"estimate":estimate,"order":{"type":"integer"},
         "id":{"type":"string"},"type":{"type":"string"},"name":{"type":"string"},"size":{"type":"string"},
@@ -1136,6 +1372,7 @@ fn weld_list_result_schema() -> Value {
             "CUSTOM","DUPLICATE_FILLER","INVALID_FILLER","UNMEASURED_FILLER"]},
         "jointSolids":{"type":"array","items":{"type":"string"}},"preparedSolids":{"type":"array","items":{"type":"string"}},
         "depositedLength":{"type":["number","null"]},
+        "stationRuns":{"type":"array","items":station_run,"minItems":1},
         "run":{"type":"string"},"seamLength":{"type":"number"},"bodies":{"type":"integer","minimum":0},
         "volume":{"type":"number"},"mass":{"type":"number"}},
         "required":["id","type","name","size","run","status","jointSolids","preparedSolids","depositedLength","seamLength","bodies","volume","mass"],"additionalProperties":false});
@@ -1184,17 +1421,26 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("scene", "volume", "Volume and surface area of one solid or of the model (gross includes internal resistance nuggets). Results are bit-identical to `mass_properties`' `volume` and `surfaceArea`, at about half its cost (no centroid, inertia or principal moments). For a check that reads only the volume.", VolumeArgs, volume, Read, READ, volume_result_schema),
     app_command!("scene", "mass_properties", "Volume, surface area, mass, centroid, inertia and principal moments of one solid or the whole model. Set gross to include internal resistance nuggets.", MassArgs, mass_properties, Read, READ, mass_properties_result_schema),
     app_command!("scene", "issue_members", "Assign persistent blank and finished piece marks from the current rebuild, optionally creating a drawing set. Returns the new issue and CSV.", IssueMembers, issue_members, Mutate, MUTATE, issue_schema),
+    app_command!("scene", "stock_plan", "Read the issued stock groups, mark revision, and saved allocation with current or stale status, bars, ordered cuts, remnants, waste and shortages.", NoArgs, stock_plan, Read, READ, stock_plan_schema),
+    app_command!("scene", "stock_plan_save", "Generate and save a finite-stock saw plan on the expected issued mark revision in one undo step. Enter inventory by stock group key. Kerf, trim per end, lengths and minimum remnant are in mm. Input quantities are retained.", SaveStockPlan, stock_plan_save, Mutate, MUTATE, stock_plan_schema),
     app_command!("scene", "cut_list", "Structural member blanks grouped by section, material, density and length, with angles from square, total row mass in kg when density resolves, and CSV.", NoArgs, cut_list, Read, READ, cut_list_result_schema),
     app_command!("scene", "bend_schedule", "Solved member bends in this part. Returns each directed arc, section data, modelled volume and centreline length, with authored stations for multi-span members. Company sections report code, revision, insertion datum and roll. Spatial company bends also report rotation-minimizing frame transport, rolled entry axes and the angle from the previous bend plane. Trimmed members report finished centreline length and both inward trim offsets. Members with a shop allowance report a planned blank length and finished centreline length.", NoArgs, bend_schedule, Read, READ, bend_schedule_schema),
     app_command!("scene", "weldment_state", "Set the document weldment view. Prepared omits deposits. Only as machined includes the suffix beginning at machiningStart after the last weld. Omit machiningStart to retain it or pass an empty string to clear.", WeldmentArgs, weldment_state, Mutate, MUTATE, weldment_schema),
+    app_command!("scene", "weld_clash_start", "Start a background check of the current fabrication stage for exact clashes between weld deposits or between a deposit and an unrelated solid, including hidden solids. Omit welds to check all welds or pass focal weld IDs. Returns a transient job ID. Run after the document has settled.", WeldClashStart, weld_clash_start, Mutate, MUTATE_NOWAIT, weld_clash_start_schema),
+    app_command!("scene", "weld_clash_state", "Read progress and findings for a weld clash review in the active document. Candidate pairs passed bounds and ownership filters, exact checked pairs include Boolean refusals, and skipped pairs include separated bounds, intended contacts and unavailable operands. Overlap volumes are in mm³ and witnesses are world-space mm. A cancelled or failed result is partial. A stale result needs a new review.", WeldClashJob, weld_clash_state, Read, READ, weld_clash_report_schema),
+    app_command!("scene", "weld_clash_cancel", "Stop scheduling intersection batches for a running weld clash job. The current batch can finish in the background and its late result is ignored. Read weld_clash_state for partial findings and counts.", WeldClashJob, weld_clash_cancel, Mutate, MUTATE_NOWAIT),
+    app_command!("scene", "weld_faces_review", "Review straight fitted fillets from selected joint faces or from whole members against neighbouring members. Returns each seam's named faces, edge and directed endpoints, with named findings for rows that cannot be fitted. Use the preview key and row indexes to apply checked seams.", WeldFacesArgs, weld_faces_review, Read, READ, weld_faces_schema),
+    app_command!("scene", "weld_faces_apply", "Apply the checked fitted weld seams in one undo step using the current preview and original picks. Rechecks all checked welds together before saving. A changed preview or a failed deposit preserves the document.", ApplyWeldFacesArgs, weld_faces_apply, Mutate, MUTATE, batch_schema),
     app_command!("scene", "weld_candidates", "Review selected seam edges or shortlist possible contacts by selected body bounds. Only applying checks exact fit.", JointReview, joint_review, Read, READ, review_schema),
     app_command!("scene", "weld_batch", "Validate a batch of selected edges together. Apply one fitted fillet per edge in one undo group.", JointBatch, joint_batch, Mutate, MUTATE, batch_schema),
     app_command!("scene", "weld_coverage", "Review linked weld callouts in one view and optionally add selected missing leaders.", CalloutCoverage, coverage, Mutate, MUTATE, coverage_schema),
-    app_command!("scene", "weld_plan", "Read the fabrication plan or append a procedure revision, assign it to weld IDs and set an independent sequence. No supplied defaults or machine output.", PlanEdit, weld_plan, Mutate, MUTATE, plan_schema),
+    app_command!("scene", "weld_qualification", "Read the versioned weld qualification book, append evidence for an exact procedure revision, or declare an ambiguous weld's joint family. Records carry a reviewer, date, allowed family and material pairs, and an inclusive stock thickness range in mm. An optional positions list declares geometric weld positions for this revision.", weld_qualification::Edit, weld_qualification, Mutate, MUTATE, schema_of::<weld_qualification::Book>),
+    app_command!("scene", "weld_plan", "Read the fabrication plan or append a procedure revision, assign it to weld IDs and set an independent sequence. Supply travel rate, filler density, wire feed, wire diameter and shielding gas flow to include those inputs in saved job estimates.", PlanEdit, weld_plan, Mutate, MUTATE, plan_schema),
     app_command!("scene", "spot_stack", "Review a solved WELD.SPOT pattern at its history step. Lists stock in inward order, planar thickness, edge distance and gap in mm, with warnings. inStack identifies contiguous stock, not nugget penetration or acceptance.", SpotReview, spot_stack, Read, READ, stack_schema),
     app_command!("scene", "spot_point_sets", "List imported spot review point sets saved in the current document, keyed by set ID.", NoArgs, spot_point_sets, Read, READ, spot_point_sets_schema),
-    app_command!("scene", "spot_point_set_save", "Import or replace a version 1 spot review point set by ID in one undo step. Supply document-world millimetres, unique point IDs and nonzero inward normals, with optional exact stock body and face names. Omit removed points when replacing the set.", SpotPointSetSave, spot_point_set_save, Mutate, MUTATE_NOWAIT, saved_spot_point_set_schema),
-    app_command!("scene", "spot_point_set_review", "Review imported positions against planar stock in the active history and fabrication view. Reports attachment status, coincident IDs and read-only stack measurements.", SpotPointSetReview, spot_point_set_review, Read, READ, spot_point_set_review_schema),
+    app_command!("scene", "spot_point_set_save", "Import or replace a version 1 spot review point set by ID in one undo step. Supply document-world millimetres, unique point IDs and nonzero inward normals, with optional exact stock body and face names. Optional reviewLimits contains minEdgeMm, maxGapMm or both. A point can override either limit and inherits omitted fields from its set. Omit removed points when replacing the set.", SpotPointSetSave, spot_point_set_save, Mutate, MUTATE_NOWAIT, saved_spot_point_set_schema),
+    app_command!("scene", "spot_point_reattach", "Change the attachment of a saved spot to the named stock face in the native application. Uses the same active-stage check as Use selected face in the BOM. The authored world point must be inside the planar face and its inward normal must match. Returns the updated set. A changed attachment is one undo step.", SpotPointReattach, spot_point_reattach, Mutate, MUTATE_NOWAIT, saved_spot_point_set_schema),
+    app_command!("scene", "spot_point_set_review", "Review imported positions against planar stock in the active history and fabrication view. Reports attachment status, coincident IDs and read-only stack measurements. Reports set limits and effectiveReviewLimits for points with overrides in mm. Lists each out-of-limit measurement separately from geometry warnings.", SpotPointSetReview, spot_point_set_review, Read, READ, spot_point_set_review_schema),
     app_command!("scene", "gusset_pair_templates", "List saved gusset pair revisions in the current document, keyed by name@revision.", NoArgs, gusset_pair_list, Read, READ, gusset_pair_library_schema),
     app_command!("scene", "gusset_pair_template_save", "Save an immutable gusset pair revision with both leg lengths, plate thickness and centre spacing in mm.", GussetPairTemplate, gusset_pair_save, Mutate, MUTATE_NOWAIT, gusset_pair_library_schema),
     app_command!("scene", "gusset_pair_place", "Place two editable gussets on the same ordered planar seats in a member part. Both plates must fit before placement commits in one undo step.", GussetPairPlace, gusset_pair_place, Mutate, MUTATE, gusset_pair_placement_schema),
@@ -1203,7 +1449,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("scene", "foot_place", "Copy a mounting foot onto a rectangular seat and drill it with a separate through Hole in one undo step.", FootSeat, foot_place, Mutate, MUTATE, foot_placement_schema),
     app_command!("scene", "weld_inspections", "Read inspection history, model and procedure linkage, and the revision token for each weld. Only CURRENT dispositions apply. Never infer acceptance from geometry.", NoArgs, inspection_read, Read, READ, inspection_schema),
     app_command!("scene", "weld_inspection_append", "Record a supplied inspection decision on a modeled weld. Use its current weld_inspections revision token, method, reviewer, YYYY-MM-DD date and optional evidence reference.", InspectionEntry, inspection_append, Mutate, MUTATE, inspection_schema),
-    app_command!("scene", "weld_list", "Weld schedule and CSV. Includes status, joint and prepared solids, complete seam length, deposited root stretches in mm where applicable, symbol size and run, generated beads and custom filler, volume and mass.", NoArgs, weld_list, Read, READ, weld_list_result_schema),
+    app_command!("scene", "weld_list", "Weld schedule and CSV. Includes status, joint and prepared solids, complete seam length, deposited length, symbol size and run, generated beads and custom filler, volume and mass. A solved station-controlled fillet also reports each side, bead, interval and directed start and stop in mm, in natural path order.", NoArgs, weld_list, Read, READ, weld_list_result_schema),
     app_command!("scene", "weld_joints", "Read the current document's weld joint tree. Uses weld feature IDs, the active fabrication stage, authored references, solved participants and fitted faces where available, bead and custom filler bodies, procedure revision, linked PMI callouts and their drawing placements.", NoArgs, weld_joints, Read, READ, weld_joint_result_schema),
     app_command!("scene", "weld_show_drawing", "Open the drawing and accent a weld callout in its exact placement. Use the weld, sheet, placement and annotation IDs returned by weld_joints. The callout must be drawn in that placement.", WeldDrawingArgs, weld_show_drawing, Mutate, MUTATE_NOWAIT, schema_of::<WeldDrawingArgs>),
     app_command!("scene", "weld_packet", "Make a version 1 internal weld JSON packet from a trailing group of fillet, groove or custom welds. Carries authored parameters, references and the matching preparation and occurrence poses in document-world millimetres.", NoArgs, weld_packet, Read, READ, schema_of::<PacketExport>),

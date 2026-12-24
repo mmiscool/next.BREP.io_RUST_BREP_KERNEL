@@ -1,5 +1,5 @@
-//! `BREP_BLEND_SAME_PARAMETER` (on unless `=0`/`off`; promoted 2026-11-19): a blend's iso-line trims made to
-//! share their edges' parameter.
+//! A blend's iso-line trims made to share their edges' parameter (promoted
+//! 2026-11-19).
 //!
 //! A corner patch, a canal corner or a revolved sector meets the edge it
 //! shares with a stripe along one of its own iso rows, and the trim on it is
@@ -58,10 +58,6 @@ pub const TARGET_REL: f64 = 1e-6;
 /// A matched gap at or under this (relative to the diagonal) is left alone.
 const TRIGGER_REL: f64 = 1e-9;
 
-pub(crate) fn same_parameter_on() -> bool {
-    crate::switch!(live "BREP_BLEND_SAME_PARAMETER", true)
-}
-
 /// `BREP_BLEND_SAME_PARAMETER_ROW_GUARD` (default on since
 /// 0.38.0; `0` restores the old verdict; `check` keeps the old
 /// verdict and prints): a rebuilt trim that lies on the old trim's own row
@@ -114,9 +110,6 @@ pub fn same_parameter_trims(input: &BrepSolid, result: &mut BrepSolid) -> usize 
 }
 
 fn same_parameter_trims_unread(input: &BrepSolid, result: &mut BrepSolid) -> usize {
-    if !same_parameter_on() {
-        return 0;
-    }
     let existing: HashSet<u64> = input.edges.iter().map(|edge| edge.id).collect();
     // The true extent: a relative target stays relative on a sub-unit part.
     let diagonal = vertex_diagonal(result);

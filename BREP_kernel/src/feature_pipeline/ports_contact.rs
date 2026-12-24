@@ -592,7 +592,7 @@ fn body_ends(solid: &crate::BrepSolid, name: &str, direction: Option<Vec3>) -> R
 /// one round bend): `BREP_CONTACT_STRIP_AXIS`, OFF unless set. It moves a
 /// seat that resolved before, so it waits for promotion.
 fn strip_axis_enabled() -> bool {
-    crate::switch!("BREP_CONTACT_STRIP_AXIS", false)
+    crate::switch!("BREP_CONTACT_STRIP_AXIS", true)
 }
 
 /// The two ends of a bent strip (a gull-wing or J lead, a bent tab): the

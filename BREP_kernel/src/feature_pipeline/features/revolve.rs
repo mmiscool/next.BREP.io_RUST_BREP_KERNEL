@@ -35,14 +35,19 @@ use crate::revolve_profile_brep_named_seamed;
 use crate::Vec3;
 use serde_json::Value;
 
+#[path = "revolve_hole_side.rs"]
+mod hole_side;
+
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
-    match build(ctx) {
-        Ok(result) => result,
-        Err(error) => ctx.fail(error),
+    let mut review = hole_side::Review::default();
+    let result = build(ctx, &mut review).unwrap_or_else(|error| ctx.fail(error));
+    if let Some(original) = review.refusal.filter(|_| result.error.is_some()) {
+        return ctx.fail(original);
     }
+    result
 }
 
-fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
+fn build(ctx: &FeatureContext, review: &mut hole_side::Review) -> Result<FeatureResult, FeatureRefusal> {
     // Normalize a `{sketch}:FACE` display-sheet pick to the sketch profile base.
     let name = common::normalize_profile_alias(
         common::first_reference_name(ctx.param("profile"))
@@ -115,7 +120,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             ).into());
         }
         for (index, hole) in region.iter().enumerate().skip(1) {
-            reject_axis_touching_hole(profile, hole, &common::hole_key(hole, index), &axis)?;
+            reject_axis_touching_hole(profile, hole, &common::hole_key(hole, index), &axis, radians, review)?;
         }
         let side_names: Vec<Option<String>> = outer
             .edge_names
@@ -192,7 +197,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
 
 /// Reject a hole loop that touches or crosses the revolve axis — revolving it
 /// would produce a self-intersecting solid of revolution, not a hole cutter.
-/// EXACT via the convex-hull property: the signed in-plane distance from the
+/// A sufficient test via the convex-hull property: the signed in-plane distance from the
 /// axis line is linear in position, and `{signed >= tol}` is a half-plane
 /// (convex), so all control points strictly on one side puts the whole curve
 /// strictly on that side.
@@ -201,6 +206,8 @@ fn reject_axis_touching_hole(
     hole: &crate::feature_pipeline::ProfileLoop,
     key: &str,
     axis: &Axis,
+    radians: f64,
+    review: &mut hole_side::Review,
 ) -> Result<(), String> {
     // In-plane direction perpendicular to the axis (the signed-radial axis).
     let side = profile
@@ -226,11 +233,12 @@ fn reject_axis_touching_hole(
     }
     const AXIS_TOLERANCE: f64 = 1e-9;
     if (has_positive && has_negative) || min_abs <= AXIS_TOLERANCE {
-        return Err(format!(
+        let refusal = format!(
             "revolve: hole loop {key} touches or crosses the revolve axis \
              (min radial distance {min_abs:.3e}) — revolving it would self-intersect; \
              a hole must stay strictly on one side of the axis"
-        ).into());
+        );
+        return review.check(profile, hole, axis.point, side, radians, refusal);
     }
     Ok(())
 }

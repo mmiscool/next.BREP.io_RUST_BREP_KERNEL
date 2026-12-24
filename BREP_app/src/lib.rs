@@ -177,6 +177,7 @@ mod web {
             .ok_or_else(|| JsValue::from_str("canvas element not found"))?
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .map_err(|_| JsValue::from_str("element is not a <canvas>"))?;
+        crate::viewport::touch::listen_for_finger_times(&document)?;
 
         let runner = eframe::WebRunner::new();
         // The automation pump borrows the app from this runner between
@@ -198,7 +199,7 @@ mod web {
                             // the app's own automation queue: hand it over
                             // here, where the app first exists.
                             #[cfg(feature = "mcp")]
-                            crate::webmcp::attach(app.automation().clone(), app.diagnostics().adapter_line());
+                            crate::webmcp::attach(app.automation().clone(), app.diagnostics().adapter_line(), &cc.egui_ctx);
                             Box::new(app) as Box<dyn eframe::App>
                         })
                         .map_err(|e| e.into())

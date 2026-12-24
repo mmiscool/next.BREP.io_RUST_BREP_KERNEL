@@ -13,10 +13,6 @@ use super::*;
 /// body certificate holds its planes and cylinders).
 const DELTA: f64 = 1e-12;
 
-pub(super) fn chart_check_mode() -> bool {
-    crate::switch!("BREP_SOUNDNESS_TORUS_CHART_CHECK", false)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Certificate {
     Canonical,

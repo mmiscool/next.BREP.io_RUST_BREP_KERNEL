@@ -281,6 +281,8 @@ pub fn media_type(file_name: &str) -> &'static str {
         "iges" | "igs" => "model/iges",
         "x_t" | "xmt_txt" | "p_t" => "model/vnd.parasolid.transmit.text",
         "x_b" | "xmt_bin" | "p_b" => "model/vnd.parasolid.transmit.binary",
+        "brep" | "brp" => "model/x-opencascade-brep",
+        "fcstd" => "application/x-extension-fcstd",
         "stl" => "model/stl",
         "obj" => "model/obj",
         "dxf" => "image/vnd.dxf",
@@ -757,6 +759,12 @@ pub trait ModelStore {
     /// Read one entry returned by [`Self::list_external_files`].
     fn read_external_file(&self, _name: &str) -> Option<Vec<u8>> {
         None
+    }
+
+    /// Read an optional companion file. A missing file is an ordinary
+    /// result, while an existing file that cannot be read is an error.
+    fn read_optional_external_file(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.read_external_file(name))
     }
 
     // --- real-file interchange (the platform "fallback") ----------------------
@@ -1377,6 +1385,9 @@ mod native_boot {
         }
         fn read_external_file(&self, name: &str) -> Option<Vec<u8>> {
             self.files.read_external_file(name)
+        }
+        fn read_optional_external_file(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+            self.files.read_optional_external_file(name)
         }
         fn export_file_named(&self, file_name: &str, contents: &str) -> Result<(), String> {
             self.files.export_file_named(file_name, contents)
@@ -2906,6 +2917,10 @@ mod native_model {
         }
 
         fn read_external_file(&self, name: &str) -> Option<Vec<u8>> {
+            self.read_optional_external_file(name).ok().flatten()
+        }
+
+        fn read_optional_external_file(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
             let path = PathBuf::from(name);
             let path = if path.is_absolute() || path.components().count() > 1 {
                 path
@@ -2913,12 +2928,16 @@ mod native_model {
                 self.browser_dir.borrow().join(path)
             };
             if !crate::files_root::allowed(&path) {
-                return None;
+                return Err(format!("'{name}' is outside the allowed files root"));
             }
             if let Some(pending) = write_behind::pending_bytes(&path) {
-                return pending;
+                return Ok(pending);
             }
-            std::fs::read(path).ok()
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(format!("cannot read '{name}': {error}")),
+            }
         }
 
         fn export_file_named(&self, file_name: &str, contents: &str) -> Result<(), String> {

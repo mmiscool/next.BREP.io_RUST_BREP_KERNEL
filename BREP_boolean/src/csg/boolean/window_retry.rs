@@ -13,19 +13,13 @@
 
 use crate::{BooleanOperation, BooleanOptions, BrepSolid, KernelRefusal};
 
-/// `BREP_BOOLEAN_WINDOW_RETRY` (default on; `=0` restores the first refusal): [`retry`] answers a refused
-/// Boolean whose operands have a face to re-carry. The result's re-carried
-/// faces keep their windows as their surfaces (the same geometry over each
-/// face, in the same parameters).
+/// [`retry`] answers a refused Boolean whose operands have a face to
+/// re-carry. The result's re-carried faces keep their windows as their
+/// surfaces (the same geometry over each face, in the same parameters). Tests
+/// that read another mechanism alone hold it off with the test key
+/// `test:window_retry`.
 fn window_retry_on() -> bool {
-    crate::switch!("BREP_BOOLEAN_WINDOW_RETRY", true)
-}
-
-/// `BREP_BOOLEAN_WINDOW_RETRY_CHECK`: say, for every refused Boolean with a
-/// face to re-carry, whether the retry builds (stderr), without changing the
-/// outcome.
-fn window_retry_check() -> bool {
-    crate::debug_flag!("BREP_BOOLEAN_WINDOW_RETRY_CHECK")
+    true
 }
 
 /// `solid` with each curved freeform face whose window is smaller than its
@@ -65,23 +59,12 @@ pub(super) fn retry(
     refused: KernelRefusal,
     run: impl FnOnce(&BrepSolid, &BrepSolid, BooleanOperation, &BooleanOptions) -> Result<BrepSolid, KernelRefusal>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    let (on, check) = (window_retry_on(), window_retry_check());
-    if !(on || check) {
+    if !window_retry_on() {
         return Err(refused);
     }
     let (left, right) = (windowed(first), windowed(second));
     if left.is_none() && right.is_none() {
         return Err(refused);
     }
-    let answer = run(left.as_ref().unwrap_or(first), right.as_ref().unwrap_or(second), operation, options);
-    if check {
-        match &answer {
-            Ok(_) => eprintln!("BOOLEAN_WINDOW_RETRY check: refused ({refused}); on the windows it builds"),
-            Err(other) => eprintln!("BOOLEAN_WINDOW_RETRY check: refused ({refused}); on the windows refused too ({other})"),
-        }
-    }
-    match answer {
-        Ok(solid) if on => Ok(solid),
-        _ => Err(refused),
-    }
+    run(left.as_ref().unwrap_or(first), right.as_ref().unwrap_or(second), operation, options).map_err(|_| refused)
 }

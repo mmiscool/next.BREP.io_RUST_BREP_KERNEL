@@ -1,3 +1,5 @@
+//! The crossed-rail stripe's conversion — the geometry.
+//!
 //! A stripe between two miters on one shared face whose corner stops run
 //! past each other has no rail: the radius exceeds the face between its two
 //! corners, and no ball of that radius fits between the two neighbouring

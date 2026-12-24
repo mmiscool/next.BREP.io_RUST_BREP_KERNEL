@@ -77,9 +77,8 @@
 //! a cusped end whose taper cannot be planned; `fillet/analyze.rs`'s support
 //! check admits the overrun of a cusped support as the taper's.
 //!
-//! `BREP_BLEND_TAPER_RUNOUT=0`/`off` is the escape hatch: the network never
-//! asks and the end goes to the free end and the cutter as before. On by
-//! default since its census (promoted 2026-10-19).
+//! Before its census (promoted 2026-10-19) the network never asked and the
+//! end went to the free end and the cutter.
 
 use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, LoopRecord, VertexRecord};
 use crate::{project_point_to_curve, project_point_to_surface, KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, OrRefuse, Vec3, Vec4};
@@ -105,20 +104,6 @@ const SECTION_NEWTON: usize = 60;
 
 /// Samples of B's piece H -> V read onto the round for its pcurve there.
 const PIECE_SAMPLES: usize = 17;
-
-/// Promoted 2026-10-19 (lane R7).
-const TAPER_RUNOUT_DEFAULT: bool = true;
-
-/// `BREP_BLEND_TAPER_RUNOUT=1`/`on` (the default) builds the tapered cusp
-/// runout; `=0`/`off` leaves the end to the network's free end and the cutter.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn taper_runout_on() -> bool {
-    taper_runout_switch()
-}
-
-pub(crate) fn taper_runout_switch() -> bool {
-    switch!(live "BREP_BLEND_TAPER_RUNOUT", TAPER_RUNOUT_DEFAULT)
-}
 
 fn debug_on() -> bool {
     debug_flag!(live "BREP_DEBUG_NETWORK")
@@ -652,7 +637,7 @@ pub(in crate::blend) fn plan_taper_end(
     vertex: u64,
     pending: &mut Vec<PendingTaper>,
 ) -> Result<Option<CapEnd>, KernelRefusal> {
-    if !taper_runout_switch() || chamfer {
+    if chamfer {
         return Ok(None);
     }
     let Some(radius) = constant_radius.filter(|radius| radius.is_finite() && *radius > 0.0) else {

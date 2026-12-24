@@ -2,6 +2,9 @@
 //! Display extents are a shortlist only. Only the kernel can establish fit.
 use super::EngineState;
 use serde_json::{Value,json};
+
+#[path = "weld_face_batch.rs"]
+pub(super) mod face_batch;
 use std::collections::{BTreeMap,BTreeSet};
 
 impl EngineState {
@@ -65,37 +68,76 @@ impl EngineState {
         for row in review["candidates"].as_array().into_iter().flatten() {
             if let Some(id)=row["coveredBy"].as_str() { return Err(format!("Seam already referenced by {id}")); }
         }
-        let mut staged=self.history.clone();
-        let mut request:brep_kernel::HistoryRequest=serde_json::from_value(self.run_request_value()).map_err(|e|e.to_string())?;
-        if self.history.rollback()!=self.history.len().saturating_sub(1) {
+        let references = edges.iter().map(|edge| vec![edge.clone()]).collect::<Vec<_>>();
+        let batch = self.trial_fillet_batch(&references, leg, second)?;
+        self.commit_fillet_batch(batch)
+    }
+
+    fn trial_fillet_batch(
+        &self, references: &[Vec<String>], leg: f64, second: Option<f64>,
+    ) -> Result<TrialFillets, String> {
+        let mut staged = self.history.clone();
+        let mut request: brep_kernel::HistoryRequest = serde_json::from_value(self.run_request_value())
+            .map_err(|error| error.to_string())?;
+        if self.history.rollback() != self.history.len().saturating_sub(1) {
             return Err("Roll to the end before adding a batch".into());
         }
-        // The live prefix stops after the old tail even with a fully
-        // unrolled document. Include the proposed suffix in this trial.
-        request.stop_at_id=None;
-        let mut ids=Vec::new();
-        let mut features=Vec::new();
-        let mut seen=BTreeSet::new();
-        for edge in edges {
-            if !seen.insert(edge) { return Err(format!("Repeated seam {edge}")); }
-            let id=staged.next_feature_id("WELD");
-            let feature=json!({"type":"WELD","inputParams":{"id":id,"seam":[edge],"legSize":leg,"legSize2":second.unwrap_or(0.),
+        request.stop_at_id = None;
+        let mut ids = Vec::new();
+        let mut features = Vec::new();
+        let mut seen = BTreeSet::new();
+        for picks in references {
+            if !seen.insert(picks) {
+                return Err(format!("Repeated seam {}", picks[0]));
+            }
+            let id = staged.next_feature_id("WELD");
+            let feature = json!({"type":"WELD","inputParams":{"id":id,"seam":picks,"legSize":leg,"legSize2":second.unwrap_or(0.),
                 "placement":"FITTED","generateSolid":true}});
-            request.features.push(serde_json::from_value(feature.clone()).map_err(|e|e.to_string())?);
+            request.features.push(serde_json::from_value(feature.clone()).map_err(|error| error.to_string())?);
             features.push(feature);
             ids.push(id);
         }
-        let outcome=self.execute_plugin_history(&request);
-        for (edge,id) in edges.iter().zip(&ids) {
-            let Some(result)=outcome.results.iter().find(|r|r.id==*id) else { return Err(format!("Could not evaluate {edge}")); };
-            if let Some(reason)=&result.error { return Err(format!("{edge} — {reason}")); }
-            if result.fillet_runs.is_empty() || result.added.is_empty() { return Err(format!("No fitted deposit for {edge}")); }
+        let outcome = self.execute_plugin_history(&request);
+        let mut runs = Vec::new();
+        for (picks, id) in references.iter().zip(&ids) {
+            let edge = &picks[0];
+            let Some(result) = outcome.results.iter().find(|result| result.id == *id) else {
+                return Err(format!("Could not evaluate {edge}"));
+            };
+            if let Some(reason) = &result.error {
+                return Err(format!("{edge} — {reason}"));
+            }
+            let rejection = result.fulfilment.as_ref().and_then(|fulfilment| fulfilment.rejected.first());
+            // The legacy edge-only tool promises CAM-ready fitted runs.
+            // Face batches also build a verified bridged fillet, which has
+            // a deposit but deliberately publishes no CAM joint target.
+            let fitted = !result.added.is_empty() && if picks.len() == 1 {
+                !result.fillet_runs.is_empty()
+            } else {
+                rejection.is_none() && !result.weld_joint_solids.is_empty()
+            };
+            if !fitted {
+                let detail = rejection.filter(|_| picks.len() > 1)
+                    .map(|item| format!(" · {}", item.reason)).unwrap_or_default();
+                return Err(format!("No fitted deposit for {edge}{detail}"));
+            }
+            runs.extend(result.fillet_runs.iter().cloned());
         }
-        if let Some(e)=outcome.results.iter().find_map(|r|r.error.as_ref()) { return Err(e.clone()); }
-        self.history.retain_feature_allocations(&staged);
-        let report=self.add_features(&features);
-        if let Some(e)=serde_json::from_str::<Value>(&report).ok().and_then(|v|v["error"].as_str().map(str::to_owned)) { return Err(e); }
-        Ok(json!({"ids":ids}))
+        if let Some(reason) = outcome.results.iter().find_map(|result| result.error.as_ref()) {
+            return Err(reason.clone());
+        }
+        Ok(TrialFillets { ids, features, staged, runs })
+    }
+
+    fn commit_fillet_batch(&mut self, batch: TrialFillets) -> Result<Value, String> {
+        self.history.retain_feature_allocations(&batch.staged);
+        let report = self.add_features(&batch.features);
+        if let Some(error) = serde_json::from_str::<Value>(&report).ok()
+            .and_then(|value| value["error"].as_str().map(str::to_owned))
+        {
+            return Err(error);
+        }
+        Ok(json!({"ids":batch.ids}))
     }
 
     pub fn callout_review(&mut self,view:&str,add:&[String]) -> Result<Value,String> {
@@ -147,4 +189,11 @@ impl EngineState {
         }
         Ok(json!({"missing":missing,"duplicate":duplicate,"stale":stale,"textOnly":text,"disabled":disabled,"added":added}))
     }
+}
+
+struct TrialFillets {
+    ids: Vec<String>,
+    features: Vec<Value>,
+    staged: crate::history::History,
+    runs: Vec<brep_kernel::feature_pipeline::FilletRun>,
 }

@@ -62,14 +62,15 @@ pub enum Integrand {
 /// A bounded, per-solid memo for exact area and volume. Geometry edits are
 /// detected by the face-set content identity; callers never invalidate it.
 /// The contents are private so external code cannot supply a fabricated result.
-/// `full` holds the moments too (`BREP_MASS_MOMENTS_MEMO`), under the same
-/// identity and the sphere caps route it was read under. The optional
+/// `full` holds the moments too, under the same
+/// identity and the sphere caps route it was read under (on, unless a test
+/// holds it off). The optional
 /// Boolean operand reading is kept separately and also checks the read
 /// policy before use.
 #[derive(Clone, Debug, Default)]
 pub struct MassPropertiesCache {
     pub entry: std::cell::Cell<Option<(FaceSetIdentity, MassProperties)>>,
-    pub full: std::cell::Cell<Option<(FaceSetIdentity, crate::env_read::Mode, FullMassProperties)>>,
+    pub full: std::cell::Cell<Option<(FaceSetIdentity, bool, FullMassProperties)>>,
     operand: std::cell::Cell<Option<operand_memo::Reading>>,
     // The polygon proof reads vertices and 3D edges as well as face nets.
     // Keep its optional, full-content-keyed result separate from both memos.
@@ -189,11 +190,12 @@ mod identity;
 #[path = "mass_properties/operand_memo.rs"]
 mod operand_memo;
 
-#[path = "mass_properties/cell_memo.rs"]
-pub mod cell_memo;
-pub use cell_memo::clear as clear_cell_memo;
+#[path = "mass_properties/affine_centred.rs"]
+mod affine_centred;
 #[path = "mass_properties/integration.rs"]
 pub mod integration;
+#[path = "mass_properties/iso_flux.rs"]
+mod iso_flux;
 #[path = "mass_properties/measures.rs"]
 pub mod measures;
 #[path = "mass_properties/polygons.rs"]
@@ -235,11 +237,10 @@ pub use measures::{
     curve_arc_length, edge_arc_length, face_area, face_boundary_length,
     face_volume_contribution, solid_edge_length_total,
 };
-#[allow(deprecated)] // re-exports sign_coarse_thin_enabled, deprecated in 0.40.0
 pub use solid_props::{
     solid_mass_properties, solid_mass_properties_full, solid_mass_properties_query,
     signed_volume_against, solid_signed_volume, solid_signed_volume_for_sign,
-    solid_sign_coarse_certificate, solid_sign_coarse_certificate_exact_declined, sign_coarse_thin_enabled, CoarseSign, COARSE_SIGN_DEPTH,
+    solid_sign_coarse_certificate, solid_sign_coarse_certificate_exact_declined, CoarseSign, COARSE_SIGN_DEPTH,
 };
 pub use solid_props::shell_signed_volume;
 #[doc(hidden)]

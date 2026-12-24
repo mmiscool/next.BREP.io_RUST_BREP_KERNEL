@@ -294,7 +294,7 @@ impl EngineState {
         // The board is a product of its own, placed in the root at identity,
         // so a receiving system's tree lists it by name (`PCB`) beside the
         // parts. As the root's own geometry it read as an unnamed compound
-        // (OpenCascade: `=>[0:1:1:6]`). Its colours are keyed again under the
+        // (a bare label such as `=>[0:1:1:6]`). Its colours are keyed again under the
         // occurrence's namespace, which is how the writer resolves them.
         if !board.bodies.is_empty() {
             for (name, rgb) in &board.colors {
@@ -567,6 +567,54 @@ impl EngineState {
         self.add_feature(&feature.to_string())
     }
 
+    /// Import OpenCASCADE BRep text (`.brep`, `.brp`) as an IMPORT3D feature
+    /// whose `inputParams.opencascadeBrepText` is the raw text (the kernel
+    /// reads it via [`brep_kernel::opencascade_brep::import_opencascade_brep`]).
+    /// Refuses the format's binary form, and anything else, up front.
+    pub fn import_opencascade_brep_feature(&mut self, bytes: &[u8]) -> Result<String, String> {
+        use brep_kernel::opencascade_brep::{is_opencascade_brep_binary, is_opencascade_brep_text};
+        if is_opencascade_brep_binary(bytes) {
+            return Err("this is a binary OpenCASCADE BRep file, which is not read; save it as text".into());
+        }
+        let text = std::str::from_utf8(bytes).ok().filter(|text| is_opencascade_brep_text(text));
+        let text = text.ok_or("not an OpenCASCADE BRep file (its version line is not there)")?;
+        let id = self.next_feature_id(&crate::features::feature_short_name("IMPORT3D"));
+        let feature = serde_json::json!({
+            "type": "IMPORT3D",
+            "inputParams": { "id": id, "opencascadeBrepText": text },
+            "persistentData": {},
+        });
+        self.pending_fit = true;
+        self.add_feature(&feature.to_string())
+    }
+
+    /// Import a FreeCAD document (`.FCStd`): what it shows, placed, in one
+    /// IMPORT3D feature carrying the bodies (`nativeBrep`), each named for its
+    /// object. The feature history is not rebuilt, and a warning notice says
+    /// so and names what was left out.
+    pub fn import_fcstd_feature(&mut self, bytes: &[u8]) -> Result<String, String> {
+        /// The left-out objects a notice names; it counts the rest.
+        const MOST_NAMED: usize = 8;
+        let read = brep_kernel::freecad::import_fcstd(bytes)?;
+        let id = self.next_feature_id(&crate::features::feature_short_name("IMPORT3D"));
+        let payload = brep_kernel::native_import_payload_named(&id, &read.bodies)?;
+        let mut notice = "Imported the final shapes of the FreeCAD document; its feature history is not rebuilt.".to_string();
+        if !read.left_out.is_empty() {
+            let named = read.left_out.iter().take(MOST_NAMED).cloned().collect::<Vec<_>>().join("; ");
+            let rest = read.left_out.len().saturating_sub(MOST_NAMED);
+            let more = if rest > 0 { format!("; and {rest} more") } else { String::new() };
+            notice.push_str(&format!(" Left out: {named}{more}."));
+        }
+        self.push_notice_as(super::NoticeSeverity::Warning, notice);
+        let feature = serde_json::json!({
+            "type": "IMPORT3D",
+            "inputParams": { "id": id, "nativeBrep": payload },
+            "persistentData": {},
+        });
+        self.pending_fit = true;
+        self.add_feature(&feature.to_string())
+    }
+
     /// Export the CURRENT model to an IGES 5.3 document of Manifold Solid
     /// B-Reps — the IGES analogue of [`Self::export_step_text`].
     pub fn export_iges_text(&self) -> Result<String, String> {
@@ -670,26 +718,7 @@ impl EngineState {
     /// and the colour the STEP export would give it. An assembly document is
     /// not written yet (STEP carries its structure).
     pub fn export_parasolid_selected(&self, document_name: &str, only: Option<&[String]>, binary: bool) -> Result<Vec<u8>, String> {
-        self.plugin_export_ready()?;
-        if !self.assembly_components.is_empty() {
-            return Err("export Parasolid: an assembly document is not written as Parasolid yet; export it as STEP".into());
-        }
-        let request: HistoryRequest = serde_json::from_value(self.run_request_value())
-            .map_err(|e| format!("export Parasolid: history request: {e}"))?;
-        let mut named = self.plugin_resident_handles(&request)?;
-        let tools = self.tool_bodies();
-        named.retain(|(name, _)| !tools.contains(name));
-        if let Some(only) = only {
-            for name in only {
-                if !named.iter().any(|(n, _)| n == name) {
-                    return Err(format!("export Parasolid: `{name}` is not a solid of this model"));
-                }
-            }
-            named.retain(|(n, _)| only.contains(n));
-        }
-        if named.is_empty() {
-            return Err("nothing to export: the model has no solids".into());
-        }
+        let named = self.part_export_handles("Parasolid", only)?;
         let colors = self.step_export_colors(&named);
         let solids: Vec<(String, brep_kernel::BrepSolid)> = named
             .iter()
@@ -711,6 +740,59 @@ impl EngineState {
         } else {
             brep_kernel::parasolid::export_parasolid_text(&bodies, "BREP").map(String::into_bytes)
         }
+    }
+
+    /// Export the resident solids (those named in `only`, or all) as
+    /// OpenCASCADE BRep text (`.brep`), millimetres: one body as itself,
+    /// several as a compound. The format has no names or colours. An assembly
+    /// document is not written (STEP carries its structure).
+    pub fn export_opencascade_brep_selected(&self, only: Option<&[String]>) -> Result<String, String> {
+        let named = self.part_export_handles("OpenCASCADE BRep", only)?;
+        let solids = named
+            .iter()
+            .map(|(_, handle)| brep_kernel::registered_solid_clone(*handle))
+            .collect::<Result<Vec<_>, String>>()?;
+        brep_kernel::opencascade_brep::export_opencascade_brep(&solids.iter().collect::<Vec<_>>())
+    }
+
+    /// Export the resident solids (those named in `only`, or all) as a FreeCAD
+    /// document (`.FCStd`), millimetres: an object per solid, labelled with
+    /// its scene name. Colours are not written, nor is an assembly document
+    /// (STEP carries both).
+    pub fn export_fcstd_selected(&self, document_name: &str, only: Option<&[String]>) -> Result<Vec<u8>, String> {
+        let solids = self
+            .part_export_handles("FCStd", only)?
+            .into_iter()
+            .map(|(name, handle)| Ok((name, brep_kernel::registered_solid_clone(handle)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        brep_kernel::freecad::export_fcstd(document_name, &solids.iter().map(|(name, solid)| (name.as_str(), solid)).collect::<Vec<_>>())
+    }
+
+    /// The solids a part document writes to a `format` that carries no
+    /// assembly structure: every resident one that is not a tool body, or
+    /// those named in `only`.
+    fn part_export_handles(&self, format: &str, only: Option<&[String]>) -> Result<Vec<(String, u32)>, String> {
+        self.plugin_export_ready()?;
+        if !self.assembly_components.is_empty() {
+            return Err(format!("export {format}: an assembly document is not written as {format} yet; export it as STEP"));
+        }
+        let request: HistoryRequest = serde_json::from_value(self.run_request_value())
+            .map_err(|e| format!("export {format}: history request: {e}"))?;
+        let mut named = self.plugin_resident_handles(&request)?;
+        let tools = self.tool_bodies();
+        named.retain(|(name, _)| !tools.contains(name));
+        if let Some(only) = only {
+            for name in only {
+                if !named.iter().any(|(n, _)| n == name) {
+                    return Err(format!("export {format}: `{name}` is not a solid of this model"));
+                }
+            }
+            named.retain(|(n, _)| only.contains(n));
+        }
+        if named.is_empty() {
+            return Err("nothing to export: the model has no solids".into());
+        }
+        Ok(named)
     }
 
     /// The flat import of a STEP, IGES or Parasolid text, whichever it is: the
@@ -1849,7 +1931,7 @@ struct Plan {
 }
 
 /// **FLAT**: flatten the occurrence tree to its geometry-bearing nodes, each
-/// carrying the COMPOSED world pose. Byte-for-byte the lane A6 shipped.
+/// carrying the COMPOSED world pose. Byte-for-byte as before.
 fn plan_flat(assembly: &brep_kernel::StepAssembly, first_error: &mut Option<String>) -> Plan {
     let mut plan = Plan::default();
     for placed in &compose_world_occurrences(assembly) {

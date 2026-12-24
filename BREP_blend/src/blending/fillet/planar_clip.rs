@@ -1,6 +1,5 @@
 //! A symmetric CHAMFER of one straight edge of a CONVEX POLYHEDRON, as one
-//! plane clip: `BREP_CHAMFER_PLANAR_CLIP` (default off; `check` builds both
-//! this answer and the cutter composition's and compares them).
+//! plane clip.
 //!
 //! A body whose faces are all planes, each with one loop, and which is exactly
 //! the convex polyhedron of those planes, chamfered along an edge between two
@@ -22,13 +21,6 @@
 //! chamfer's name. Edges, coedges, loops and vertices are new.
 use crate::analytic_surface::AnalyticSurface;
 use crate::{BrepSolid, Vec3};
-
-/// `BREP_CHAMFER_PLANAR_CLIP`: on by default; `=0` answers from the
-/// composition; `check` answers from the composition and reports where the
-/// two disagree.
-pub(crate) fn planar_clip_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_CHAMFER_PLANAR_CLIP", true)
-}
 
 /// A face's outward plane `(n, d)`, `n · p = d`, when it is a plane with one
 /// loop.

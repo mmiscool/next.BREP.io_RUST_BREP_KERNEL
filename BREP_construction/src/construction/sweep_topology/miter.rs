@@ -552,6 +552,13 @@ pub(super) fn sweep_section_mitered(
     // the closing joint is the one no open run has. The room check is a proof and
     // this is the independent reading of the same thing: a frame that gets past
     // both is one whose inner side neither computes nor measures as folded.
+    if bands.is_none()
+        && shift == 0
+        && crate::star_stack::enabled()
+        && crate::star_stack::mitred_run_is_simple(&rings[..ring_count], closed)
+    {
+        return crate::accept_proved(solid, "sweepSolid", "mitred_prisms");
+    }
     crate::accept_sound(solid, "sweepSolid")
 }
 

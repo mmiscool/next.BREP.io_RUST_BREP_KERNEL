@@ -86,8 +86,8 @@ pub trait Platform: Send + Sync {
         self.write_file(path, bytes, false)
     }
 
-    /// Publish a Bend schedule CSV atomically to an unused native path, or offer a browser download.
-    fn write_bend_schedule_csv(&self, _path: String, _bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+    /// Publish a CSV atomically to an unused native path, or offer a browser download.
+    fn write_new_csv(&self, _path: String, _bytes: Vec<u8>, _label: &'static str) -> PlatformFuture<'_, Result<String, String>> {
         Box::pin(std::future::ready(Err("this host cannot publish a new export".into())))
     }
 
@@ -105,7 +105,7 @@ pub struct NativePlatform;
 #[cfg(feature = "server")]
 enum NewExport {
     KiCadArchive,
-    BendSchedule,
+    Csv(&'static str),
 }
 
 #[cfg(feature = "server")]
@@ -119,10 +119,10 @@ impl NativePlatform {
         use std::{fs, io::Write, path::Path};
         let (folder_label, file_label, prefix, file_name, collision) = match kind {
             NewExport::KiCadArchive => (
-                "KiCad export", "KiCad project ZIP", ".brep-kicad-", "project.zip", "KiCad export destination",
+                "KiCad export", "KiCad project ZIP".to_owned(), ".brep-kicad-", "project.zip", "KiCad export destination",
             ),
-            NewExport::BendSchedule => (
-                "export", "Bend schedule CSV", ".brep-export-", "schedule.csv", "overwrite_refused: Export destination",
+            NewExport::Csv(label) => (
+                "export", format!("{label} CSV"), ".brep-export-", "export.csv", "overwrite_refused: Export destination",
             ),
         };
         let target = Path::new(path);
@@ -227,13 +227,13 @@ impl Platform for NativePlatform {
         Box::pin(std::future::ready(Self::publish_new_file(&path, &bytes, NewExport::KiCadArchive).map(|()| path)))
     }
 
-    fn write_bend_schedule_csv(&self, path: String, bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+    fn write_new_csv(&self, path: String, bytes: Vec<u8>, label: &'static str) -> PlatformFuture<'_, Result<String, String>> {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                Self::publish_new_file(&path, &bytes, NewExport::BendSchedule).map(|()| path)
+                Self::publish_new_file(&path, &bytes, NewExport::Csv(label)).map(|()| path)
             })
             .await
-            .map_err(|error| format!("external_io_failed: Bend schedule export: {error}"))?
+            .map_err(|error| format!("external_io_failed: {label} export: {error}"))?
         })
     }
 

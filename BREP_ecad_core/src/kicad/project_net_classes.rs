@@ -123,19 +123,31 @@ pub(super) fn read_assignments(settings: &Value) -> Result<BTreeMap<String, Stri
     Ok(assignments)
 }
 
-pub(super) fn check_class_fields(name: &str, class: &Value) -> Result<(), String> {
+/// Refuse a net class field the native model cannot hold; return a warning
+/// for each field it leaves out without changing the board.
+pub(super) fn check_class_fields(name: &str, class: &Value) -> Result<Vec<String>, String> {
     let fields = class.as_object().ok_or("Invalid KiCad net class")?;
+    let mut warnings = Vec::new();
     for (key, value) in fields {
         let supported = match key.as_str() {
             "name" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "priority" => {
+                true
+            }
+            // Held on the class ([`NetClass::diff_pair_width`]) and written back.
+            "diff_pair_width" | "diff_pair_gap" => value.is_null() || value.is_number(),
+            // The gap between a pair's vias: no native rule holds it.
+            "diff_pair_via_gap" if value.is_number() => {
+                warnings.push(format!(
+                    "KiCad net class '{name}' field 'diff_pair_via_gap' ({value} mm) is not carried"
+                ));
                 true
             }
             "pcb_color" | "schematic_color" => {
                 value.is_null() || value.as_str() == Some("rgba(0, 0, 0, 0.000)")
             }
             "description" | "tuning_profile" => value.is_null() || value.as_str() == Some(""),
-            "bus_width" | "wire_width" | "line_style" | "diff_pair_width" | "diff_pair_gap"
-            | "diff_pair_via_gap" | "microvia_diameter" | "microvia_drill" => value.is_null(),
+            "bus_width" | "wire_width" | "line_style" | "diff_pair_via_gap" | "microvia_diameter"
+            | "microvia_drill" => value.is_null(),
             _ => false,
         };
         if !supported {
@@ -144,7 +156,7 @@ pub(super) fn check_class_fields(name: &str, class: &Value) -> Result<(), String
             ));
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 pub(super) fn read_class(name: &str, class: &Value) -> Result<(u32, NetClass), String> {
@@ -162,6 +174,11 @@ pub(super) fn read_class(name: &str, class: &Value) -> Result<(u32, NetClass), S
             ));
         }
         Ok(rounded as i32)
+    };
+    // A width or gap KiCad leaves unset is null or absent.
+    let optional_um = |key: &str| match class.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => read_um(key).map(Some),
     };
     let priority = match class.get("priority") {
         None if name == DEFAULT_CLASS => Some(i32::MAX as u32),
@@ -185,8 +202,8 @@ pub(super) fn read_class(name: &str, class: &Value) -> Result<(u32, NetClass), S
             via_diameter: read_um("via_diameter")?,
             via_drill: read_um("via_drill")?,
             patterns: Vec::new(),
-            diff_pair_width: None,
-            diff_pair_gap: None,
+            diff_pair_width: optional_um("diff_pair_width")?,
+            diff_pair_gap: optional_um("diff_pair_gap")?,
         },
     ))
 }
@@ -229,6 +246,12 @@ pub(super) fn write_settings(settings: &mut Value, rules: &DesignRules) {
             "via_drill": mm(class.via_drill),
             "priority": index,
         }));
+        let written = classes.last_mut().unwrap();
+        for (key, value) in [("diff_pair_width", class.diff_pair_width), ("diff_pair_gap", class.diff_pair_gap)] {
+            if let Some(value) = value {
+                written[key] = json!(mm(value));
+            }
+        }
     }
     if !rules.net_class_of.is_empty() {
         net_settings["netclass_assignments"] = json!(
@@ -241,14 +264,12 @@ pub(super) fn write_settings(settings: &mut Value, rules: &DesignRules) {
     }
 }
 
-pub(super) fn export_labels(
-    document: &Document,
-    known_nets: &BTreeSet<&str>,
-) -> Result<BTreeMap<Uuid, String>, String> {
-    let rules = &document.board.rules;
-    if rules.net_classes.is_empty() && rules.net_class_of.is_empty() {
-        return Ok(BTreeMap::new());
-    }
+/// The checks on the classes themselves that a KiCad project must pass: a
+/// name KiCad can store, no pattern BREP cannot write back, and settings in
+/// KiCad's range. The import runs these; whether each assigned net has a
+/// schematic label to carry its class is the export's question
+/// ([`export_labels`]).
+pub(super) fn check_classes(rules: &DesignRules) -> Result<(), String> {
     let default = rules.default_class();
     for class in std::iter::once(&default).chain(&rules.net_classes) {
         check_class_name(&class.name)?;
@@ -257,17 +278,6 @@ pub(super) fn export_labels(
                 "KiCad export cannot preserve pattern '{pattern}' on net class '{}'",
                 class.name
             ));
-        }
-        for (field, value) in [
-            ("diff_pair_width", class.diff_pair_width),
-            ("diff_pair_gap", class.diff_pair_gap),
-        ] {
-            if value.is_some() {
-                return Err(format!(
-                    "KiCad export cannot preserve '{field}' on net class '{}'",
-                    class.name
-                ));
-            }
         }
         for (field, value) in [
             ("clearance", class.clearance),
@@ -283,6 +293,18 @@ pub(super) fn export_labels(
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn export_labels(
+    document: &Document,
+    known_nets: &BTreeSet<&str>,
+) -> Result<BTreeMap<Uuid, String>, String> {
+    let rules = &document.board.rules;
+    if rules.net_classes.is_empty() && rules.net_class_of.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    check_classes(rules)?;
     check_assignments(rules, known_nets)?;
     let mut assigned = BTreeMap::new();
     let mut covered = BTreeSet::new();

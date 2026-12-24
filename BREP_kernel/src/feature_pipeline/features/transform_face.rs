@@ -753,13 +753,26 @@ pub(crate) fn with_declines_class(mut refusal: KernelRefusal, declines: &[&Kerne
 /// body it refuses is refused by name rather than returned. Fillets the re-cut
 /// filled in are then re-made one by one, and the second value names any that
 /// could not be.
+///
+/// Where the re-cut declines a slide, a turned part's shoulder is moved by the
+/// part's meridian ([`brep_direct_edit::direct_edit::move_turned_shoulder`]);
+/// where that is no answer either, the re-cut's refusal stands.
 pub(crate) fn recut_past_a_refusal(
     solid: &BrepSolid,
     face_ids: &[u64],
     turn: Option<(Vec3, Vec3, f64)>,
     translation: Vec3,
 ) -> Result<(BrepSolid, Vec<String>), KernelRefusal> {
-    let body = crate::recut_moved_planes_rigid(solid, face_ids, turn, translation)?;
+    let body = match crate::recut_moved_planes_rigid(solid, face_ids, turn, translation) {
+        Ok(body) => body,
+        Err(reason) => {
+            let slid = if turn.is_none() { brep_direct_edit::direct_edit::move_turned_shoulder(solid, face_ids, translation) } else { None };
+            return match slid {
+                Some(Ok(body)) => Ok((body, Vec::new())),
+                _ => Err(reason),
+            };
+        }
+    };
     let body = crate::accept_sound(body, "transformFace").map_err(|reason| {
         reason.with_message(|reason| format!("the re-cut built a body the acceptance refused — {reason}"))
     })?;

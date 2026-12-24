@@ -1,4 +1,4 @@
-//! `BREP_BOOLEAN_ISOTROPIC_CHART` (default on since 2026-11-28; `=0` off): the boolean's chart
+//! The boolean's chart
 //! tolerances (the loop split's band and clearance, the arrangement's junction
 //! match) are lengths in a face's (u, v) chart, read the same way in both
 //! directions. A face whose chart is far from isotropic (the benchy bow side:
@@ -7,7 +7,7 @@
 //! a vertex there reads as crossing the loop: the face was declined by the loop
 //! split and left unsplit by the arrangement, and the result had a hole.
 //!
-//! With the switch on, a boolean that REFUSES is retried, FIRST (ahead of the
+//! A boolean that REFUSES is retried, FIRST (ahead of the
 //! perturbation and window ladders: on the benchy port cut they spent 71 s
 //! failing before it), with every face whose
 //! mean parameter speeds differ by more than [`ANISOTROPY`] rescaled linearly
@@ -21,10 +21,6 @@ use crate::{BrepSolid, NurbsCurve, Vec4};
 
 /// The parameter-speed ratio past which a face's chart is rescaled.
 const ANISOTROPY: f64 = 20.0;
-
-pub(crate) fn isotropic_chart_on() -> bool {
-    crate::switch!(live "BREP_BOOLEAN_ISOTROPIC_CHART", true)
-}
 
 thread_local! {
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

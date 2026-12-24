@@ -812,9 +812,11 @@ pub fn euler_handle_native(handle: u32) -> Result<crate::EulerReport, String> {
     with_registered_solid_str(handle, |solid| Ok(crate::solid_euler(solid)))
 }
 
-/// The body-kind report of a resident solid. A report beside the Euler
-/// one, not a gate: no body carries a kind yet. Pure counting, one
-/// registry borrow.
+/// The body-kind report of a resident solid: its class (manifold solid,
+/// sheet, non-manifold solid, wire, mixed, empty) read from the edge-use
+/// census, with the lamina / manifold / spine / wire counts and the shells
+/// left open. A report beside the Euler one, not a gate: no body carries a
+/// kind yet. Pure counting, one registry borrow.
 pub fn topology_kind_handle_native(handle: u32) -> Result<crate::KindReport, String> {
     with_registered_solid_str(handle, |solid| Ok(crate::topology_kind(solid)))
 }

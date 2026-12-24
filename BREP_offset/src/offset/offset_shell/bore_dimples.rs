@@ -18,6 +18,17 @@
 //! conservative), and the grown body still fills the dimple. Anything else
 //! leaves the grown body as it was.
 use super::debug_enabled;
+#[path = "blind_dimple.rs"]
+mod blind_dimple;
+#[path = "subresolution_dimple.rs"]
+pub(super) mod subresolution_dimple;
+pub(super) use blind_dimple::{grow_blind_bore, grow_rounded_bore};
+#[path = "blind_floor.rs"]
+mod blind_floor;
+pub(super) use blind_floor::grow_to_floor;
+#[path = "rolled_pocket.rs"]
+mod rolled_pocket;
+pub(super) use rolled_pocket::rolled_pocket;
 use crate::analytic_surface::AnalyticSurface;
 use crate::topology::{BrepSolid, FaceRecord};
 use crate::{boolean_operation, classify_point, make_arc, make_line, revolve_profile_brep_seamed, BooleanOperation, BooleanOptions, PointClass, Vec3};

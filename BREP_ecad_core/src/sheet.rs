@@ -609,6 +609,7 @@ impl Document {
             sheet.replace_board(p.board.clone());
             sheet.no_connects = p.no_connects.clone();
             sheet.power_flags = p.power_flags.clone();
+            sheet.notes = p.notes.clone();
         } else if let Some(d) = diagram.as_ref() {
             sheet.title = d.title.clone();
         }
@@ -732,6 +733,8 @@ impl Document {
                 }
             }
         }
+        // A mirrored part from either side puts the sheet at the mirror's version.
+        sheet.refresh_version();
         sheet.validate()?;
         let zones = sheet.zones.clone();
         Ok((sheet, SheetSource { pcb, diagram, offset, twins, moved_wires, zones }))
@@ -776,6 +779,7 @@ impl Document {
             || !nets.is_empty()
             || !labels.is_empty()
             || !junctions.is_empty()
+            || !self.notes.is_empty()
             || self.schematic_hierarchy_root().is_some()
             || self.board != crate::board::Board::default();
         let pcb = board_has_content.then(|| {
@@ -790,6 +794,7 @@ impl Document {
             p.board.placements.retain(|pl| on_ids.contains(&pl.component));
             p.no_connects = self.no_connects.clone();
             p.power_flags = self.power_flags.clone();
+            p.notes = self.notes.clone();
             p
         });
 
@@ -818,6 +823,7 @@ impl Document {
                     if c.symbol == t.symbol {
                         out.at = t.at;
                         out.rotation = t.rotation;
+                        out.mirror = t.mirror;
                         out.gates = t.gates.clone();
                     } else {
                         shift_component(&mut out, offset);
@@ -935,6 +941,11 @@ impl Document {
             }
             d
         });
+        // Each side is at the version its own parts need: a mirror goes where its part goes.
+        let (mut pcb, mut diagram) = (pcb, diagram);
+        for side in pcb.iter_mut().chain(diagram.iter_mut()) {
+            side.refresh_version();
+        }
         Ok(SplitSheet { pcb, diagram, diagram_ids: diagram_id })
     }
 }

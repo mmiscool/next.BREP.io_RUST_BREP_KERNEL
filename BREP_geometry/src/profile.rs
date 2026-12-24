@@ -6,7 +6,7 @@
 //! - [`profile_emit`] / `profile_line!` and [`ProfileSink`] (lane P3b row 3,
 //!   2026-10-26): the profile lines of one operation are gathered in a
 //!   thread-local buffer and written to stderr ONCE when the outermost sink
-//!   closes, instead of one unbuffered write per line (the `bench-occ`
+//!   closes, instead of one unbuffered write per line (a bench
 //!   comparator timed our driver with `BREP_PROFILE=1` until row 5, and an
 //!   outward box shell emitted ~435 lines). Line content is unchanged; lines
 //!   emitted outside any open sink go straight to stderr.
@@ -24,7 +24,7 @@ use web_time::Instant;
 /// Whether `BREP_PROFILE` is on, read once per process with the flag grammar
 /// (`debug_flag!`): set to anything but `0`, `off` or `false`. A bare presence
 /// test made `BREP_PROFILE=0` profile, and readings labelled "off" were
-/// instrumented.
+/// instrumented (measured 2026-11-02).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn profile_enabled() -> bool {
     crate::debug_flag!("BREP_PROFILE")

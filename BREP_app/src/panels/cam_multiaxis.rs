@@ -1,4 +1,4 @@
-//! A multi-axis finish's three-axis SOURCE (lane C17, the blade row): the
+//! A multi-axis finish's three-axis SOURCE (the blade row): the
 //! generator tilts an explicitly designated finishing operation's path and
 //! never guesses one (`brep_cam::dispatch`). The designation is kept in the
 //! document beside the operation (`CamDocument::multi_axis_sources`, like a

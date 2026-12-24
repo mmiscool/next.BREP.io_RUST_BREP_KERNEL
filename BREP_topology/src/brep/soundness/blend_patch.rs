@@ -1,4 +1,4 @@
-//! Blend-band body certificate (lane K2, `BREP_SOUNDNESS_BLEND_BODY`, on by
+//! Blend-band body certificate (`BREP_SOUNDNESS_BLEND_BODY`, on by
 //! default, `=0` to disable): the analytic body certificate's proof over a
 //! body whose faces are native planes and cylinders plus NURBS PATCHES, each
 //! proved fold-free from its own control net and kept to one side of every
@@ -23,17 +23,6 @@ pub(super) fn enabled() -> bool {
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,
     }
-}
-
-/// Lane K2 closed-patch row (`BREP_SOUNDNESS_BLEND_CLOSED`, on by default,
-/// `=0` to disable): a patch
-/// closed along its rational direction (a full-turn chamfer cone) is glued
-/// into a cyclic grid, as tube_grid glues a ring, instead of declining on its
-/// own seam.
-pub(super) fn closed_enabled() -> bool {
-    // On by default (promoted 2026-10-16); `BREP_SOUNDNESS_BLEND_CLOSED=0`
-    // (any value but 1/on) declines a closed patch on its seam again.
-    switch!(live "BREP_SOUNDNESS_BLEND_CLOSED", true)
 }
 
 pub(super) fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
@@ -111,7 +100,7 @@ const CLOSED_DELTA: f64 = 1e-12;
 /// Cheap shape checks, no cells: a face this proof could read as a patch.
 pub(super) fn screen(record: &FaceRecord) -> Result<(), Decline> {
     let (net, ku, kv, pu, pv, _) = match oriented(&record.surface) {
-        Err(BOTH_WAYS) if super::blend_curved::enabled() => return super::blend_curved::screen(record),
+        Err(BOTH_WAYS) => return super::blend_curved::screen(record),
         oriented => oriented?,
     };
     if ku.len() != net.len() + pu + 1 || kv.len() != net[0].len() + pv + 1 {
@@ -177,7 +166,7 @@ pub fn local(a: f64, b: f64, lo: f64, hi: f64) -> Option<(f64, f64)> {
 
 /// The face restricted to its trims' chart box, as cells, proved fold-free.
 pub(super) fn patch(record: &FaceRecord, tau: f64) -> Result<Patch, Decline> {
-    if super::blend_curved::enabled() && matches!(oriented(&record.surface), Err(BOTH_WAYS)) {
+    if matches!(oriented(&record.surface), Err(BOTH_WAYS)) {
         let nets = super::blend_curved::patch(record, tau)?;
         let points: Vec<Vec3> = nets.iter().flatten().flatten().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect();
         let lo = points.iter().fold(points[0], |m, q| Vec3::new(m.x.min(q.x), m.y.min(q.y), m.z.min(q.z)));
@@ -259,7 +248,9 @@ pub(super) fn patch(record: &FaceRecord, tau: f64) -> Result<Patch, Decline> {
     }
     // Closed along u: the box spans the whole u range and the net's first and
     // last rows agree to `CLOSED_DELTA` of its size (the seam is one curve).
-    let closed = closed_enabled() && u0 == bu[0] && u1 == bu[bu.len() - 1] && {
+    // A patch closed along its rational direction (a full-turn chamfer cone)
+    // is glued into a cyclic grid, as tube_grid glues a ring.
+    let closed = u0 == bu[0] && u1 == bu[bu.len() - 1] && {
         let size = net.iter().flatten().fold(0f64, |m, c| m.max((c.x / c.w).abs()).max((c.y / c.w).abs()).max((c.z / c.w).abs()));
         net[0].iter().zip(&net[net.len() - 1]).all(|(a, b)| {
             [a.x / a.w - b.x / b.w, a.y / a.w - b.y / b.w, a.z / a.w - b.z / b.w].iter().all(|d| d.abs() <= CLOSED_DELTA * size)
@@ -294,21 +285,16 @@ pub(super) fn one_sided(points: &[Vec3], plane: &Plane, tau: f64) -> bool {
 pub fn verdict(solid: &BrepSolid, options: SelfIntersectionOptions) -> Result<usize, Decline> {
     let _timing = crate::blend_timing::BlendTimer::start("timing.soundness.blend_patch_verdict_ms");
     // Cheap gates first, no cells: at least one patch, every other face a
-    // native carrier, every patch shaped for this proof, and no patch next to
-    // a cylinder or another patch.
+    // native carrier, and every patch shaped for this proof.
     let records: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
     // The analytic body's own bound, before any carrier is read.
     if records.is_empty() || records.len() > 256 {
         return Err("face count outside 1..=256");
     }
     let mut is_patch = HashMap::default();
-    let mut cylinder = HashMap::default();
     for record in &records {
         match carrier_of(&record.surface) {
-            Some(Carrier::Cylinder(_)) => {
-                cylinder.insert(record.id, ());
-            }
-            Some(Carrier::Plane(_)) => {}
+            Some(Carrier::Cylinder(_)) | Some(Carrier::Plane(_)) => {}
             None => {
                 screen(record)?;
                 is_patch.insert(record.id, ());
@@ -317,25 +303,6 @@ pub fn verdict(solid: &BrepSolid, options: SelfIntersectionOptions) -> Result<us
     }
     if is_patch.is_empty() {
         return Err("no patch face (the analytic body's case)");
-    }
-    let mut users: HashMap<u64, Vec<u64>> = HashMap::default();
-    for record in &records {
-        for coedge in record.loops.iter().flat_map(|l| &l.coedges) {
-            users.entry(coedge.edge_id).or_default().push(record.id);
-        }
-    }
-    for faces in users.values() {
-        if let [a, b] = faces[..] {
-            if a != b && (is_patch.contains_key(&a) || is_patch.contains_key(&b)) {
-                let other = if is_patch.contains_key(&a) { b } else { a };
-                if is_patch.contains_key(&other) || cylinder.contains_key(&other) {
-                    // A curved neighbour is analytic_body's call, face by face.
-                    if !super::blend_curved::enabled() {
-                        return Err("a patch meets a cylinder or another patch");
-                    }
-                }
-            }
-        }
     }
     super::analytic_body::verdict_with_patches(solid, options)
 }

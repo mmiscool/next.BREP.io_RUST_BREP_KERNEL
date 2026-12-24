@@ -94,7 +94,7 @@ post.define({
     w.push(...rotaryWords(a), ...feedWords(a));
     post.writeBlock(w);
   },
-  // Manual NC entries (lane C15): program stop / optional stop, and user text
+  // Manual NC entries: program stop / optional stop, and user text
   // written as a line of its own, byte for byte.
   onStop(s) { post.writeBlock(s.optional ? 'M1' : 'M0'); },
   onPassThrough(t) { post.writeln(t.text); },

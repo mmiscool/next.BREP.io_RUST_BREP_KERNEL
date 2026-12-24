@@ -386,12 +386,9 @@ struct Engine {
     pass_token: String,
     sig_scratch_before: Vec<SigEntry>,
     sig_scratch_after: Vec<SigEntry>,
-    /// An interactive drag frame ([`solve_sketch_min_change`]): try the smallest
-    /// change from the given coordinates first, relaxation only if that fails.
-    min_change: bool,
-    /// A drag frame ([`solve_sketch_drag`], [`solve_sketch_min_change`]): the
+    /// A drag frame ([`solve_sketch_drag`]): the
     /// caller's `fixed` points are the dragged points, held at the cursor while the
-    /// polish solves from where the points stand (`BREP_SKETCH_DRAG_HOLD`, see
+    /// polish solves from where the points stand (see
     /// `Engine::held_drag_step`).
     hold_pins: bool,
     /// Set by a solve with `hold_pins` when the held step did not meet every row (a
@@ -438,7 +435,7 @@ use constraints_shape::{
 };
 use jsnum::*;
 
-pub use api::{solve_sketch, solve_sketch_drag, solve_sketch_from_json, solve_sketch_min_change};
+pub use api::{solve_sketch, solve_sketch_drag, solve_sketch_from_json};
 
 /// Screen a planar sketch coming IN (automation, plugins, generators) for the
 /// retired point flag `fixed: true`. A flagged point a `⏚` already grounds keeps

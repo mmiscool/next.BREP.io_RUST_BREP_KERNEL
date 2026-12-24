@@ -148,14 +148,23 @@ pub struct SceneBuildReport {
     pub member_cuts: Vec<brep_kernel::feature_pipeline::MemberCut>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_bends: Vec<brep_kernel::feature_pipeline::MemberBend>,
+    /// Feature id, directed arc path, and the faces swept by that arc.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub member_bend_faces: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub weld_records: std::collections::BTreeMap<String,WeldRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fillet_joints: Vec<brep_kernel::feature_pipeline::FilletJoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fillet_runs: Vec<brep_kernel::feature_pipeline::FilletRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tack_runs: Vec<brep_kernel::feature_pipeline::FilletRun>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub groove_fills: Vec<brep_kernel::feature_pipeline::GrooveFill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub double_groove_fills: Vec<brep_kernel::feature_pipeline::DoubleGrooveFill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub circumferential_grooves: Vec<brep_kernel::feature_pipeline::CircumferentialGroove>,
     #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
     pub weld_path_limits: std::collections::BTreeMap<String,String>,
     /// Named world POINTS this run produced `(point name, point)`, in run order —
@@ -304,11 +313,31 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
             creators.remove(removed);
             // A consumed stretch invalidates the whole set. Replanning just
             // the surviving bodies would silently change manual run numbers.
-            let invalid:std::collections::BTreeSet<_> = report.fillet_runs.iter()
-                .filter(|r| &r.bead==removed || r.joint.solids.contains(removed))
-                .map(|r|r.joint.id.clone()).collect();
+            for runs in [&mut report.fillet_runs, &mut report.tack_runs] {
+                let invalid:std::collections::BTreeSet<_> = runs.iter()
+                    .filter(|r| &r.bead==removed || r.joint.solids.contains(removed))
+                    .map(|r|r.joint.id.clone()).collect();
+                runs.retain(|r| !invalid.contains(&r.joint.id));
+            }
             report.groove_fills.retain(|g| &g.id!=removed && !g.solids.contains(removed));
-            report.fillet_runs.retain(|r| !invalid.contains(&r.joint.id));
+            report.double_groove_fills.retain(|g| {
+                let consumed = &g.opening.id == removed || &g.opposite.id == removed || g.opening.solids.contains(removed);
+                if consumed {
+                    report.weld_path_limits.insert(g.opening.id.clone(), format!("Both double-groove deposits and their supports are required. {removed} was consumed"));
+                }
+                !consumed
+            });
+            report.circumferential_grooves.retain(|groove| {
+                let preserved = feature.preserved_circumferential_supports.iter()
+                    .any(|(pipe, weld)| pipe == removed && weld == &groove.id);
+                let consumed = &groove.id == removed || groove.solids.contains(removed) && !preserved;
+                if consumed {
+                    report.weld_path_limits.insert(groove.id.clone(), format!(
+                        "The circular pass needs the bead and both pipe supports. {removed} was consumed"
+                    ));
+                }
+                !consumed
+            });
             report.fillet_joints.retain(|j| &j.id != removed && !j.solids.contains(removed));
             // NOTE: `entity_origin` is deliberately NOT pruned here — see its doc on
             // `SceneLayout`. First-writer-with-no-pruning is the whole point.
@@ -407,7 +436,10 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
         if feature.error.is_none() {
             if feature.fulfilment.is_none() && feature.suppressed_by.is_none() {
                 report.groove_fills.extend(feature.groove_fill.iter().cloned());
+                report.double_groove_fills.extend(feature.double_groove_fill.iter().cloned());
+                report.circumferential_grooves.extend(feature.circumferential_groove.iter().cloned());
                 report.fillet_runs.extend(feature.fillet_runs.iter().cloned());
+                report.tack_runs.extend(feature.tack_runs.iter().cloned());
             }
             report.fillet_joints.extend(feature.fillet_joint.iter().cloned());
         }
@@ -415,11 +447,14 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
         if feature.error.is_none() && feature.suppressed_by.is_none() {
             report.member_bends.extend(feature.member_bend.iter().cloned());
             report.member_bends.extend(feature.member_bend_rows.iter().cloned());
+            if !feature.member_bend_faces.is_empty() {
+                report.member_bend_faces.insert(feature.id.clone(), feature.member_bend_faces.clone());
+            }
         }
         if brep_kernel::is_weld_type(&feature.feature_type) {
             let reason = feature.weld_path_limit.as_deref().or_else(|| {
                 if feature.fulfilment.is_some() { Some("Incomplete joint fit. Rebuild every bead against its supports.") }
-                else if feature.feature_type=="WELD.GROOVE" && feature.groove_fill.is_none() {
+                else if feature.feature_type=="WELD.GROOVE" && feature.groove_fill.is_none() && feature.circumferential_groove.is_none() {
                     Some("Select a verified flush groove with one opening and straight flanks")
                 } else { None }
             });

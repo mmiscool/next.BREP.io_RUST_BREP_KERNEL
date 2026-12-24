@@ -82,6 +82,10 @@ const STATIONS: usize = 64;
 
 /// Build every flat body of `text` with the per-edge provenance captured.
 pub fn import_step_trim_readings(text: &str) -> Result<StepTrimReadings, String> {
+    super::args::boundary(|| import_step_trim_readings_inner(text))
+}
+
+fn import_step_trim_readings_inner(text: &str) -> Result<StepTrimReadings, String> {
     if !text.contains("ISO-10303-21") {
         return Err("step_import: not an ISO-10303-21 Part 21 file".into());
     }

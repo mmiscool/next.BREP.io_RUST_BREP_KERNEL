@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use brep_render::brep_kernel::HistoryRequest;
 use brep_render::runner::{
-    CamJob, CamProgress, CamReply, CamSimJob, CamSimProgress, CamSimReply, Command, HistoryRunner, MeasureQuery, MeasureReply, MeshImportPhaseReply, MeshImportReply, MeshImportRequest, RegionFitJob, RegionFitReply, ApplyRegionChoicesJob, ApplyRegionChoicesReply, Reply,
+    CamJob, CamProgress, CamReply, CamSimJob, CamSimProgress, CamSimReply, Command, HistoryRunner, MeasureQuery, MeasureReply, MeshImportPhaseReply, MeshImportReply, MeshImportRequest, RegionFitJob, RegionFitReply, WeldClashWork, WeldClashReply, ApplyRegionChoicesJob, ApplyRegionChoicesReply, Reply,
     RunProgress, RunReply, SheetLinesReply, SheetLinesRequest, StepProbeReply, StepProbeRequest,
     TopologyReply, TopologyRequest, PluginActionRequest, PluginActionReply, PluginInstallRequest, PluginInstallReply,
 };
@@ -55,6 +55,7 @@ pub struct WorkerRunner {
     /// Phases of interactive imports, and region refits, awaiting the pump.
     mesh_phase_buf: VecDeque<MeshImportPhaseReply>,
     region_fit_buf: VecDeque<RegionFitReply>,
+    weld_clash_buf: VecDeque<WeldClashReply>,
     apply_choices_buf: VecDeque<ApplyRegionChoicesReply>,
     /// Answered STEP structure probes awaiting the engine pump.
     step_probe_buf: VecDeque<StepProbeReply>,
@@ -171,6 +172,7 @@ impl WorkerRunner {
             mesh_import_buf: VecDeque::new(),
             mesh_phase_buf: VecDeque::new(),
             region_fit_buf: VecDeque::new(),
+            weld_clash_buf: VecDeque::new(),
             apply_choices_buf: VecDeque::new(),
             step_probe_buf: VecDeque::new(),
             topology_buf: VecDeque::new(),
@@ -237,6 +239,7 @@ impl WorkerRunner {
                 Reply::MeshImport(reply) => self.mesh_import_buf.push_back(reply),
                 Reply::MeshImportPhase(reply) => self.mesh_phase_buf.push_back(reply),
                 Reply::RegionFit(reply) => self.region_fit_buf.push_back(reply),
+                Reply::WeldClash(reply) => self.weld_clash_buf.push_back(reply),
                 Reply::ApplyRegionChoices(reply) => self.apply_choices_buf.push_back(reply),
                 Reply::StepProbe(reply) => self.step_probe_buf.push_back(reply),
                 Reply::Topology(reply) => self.topology_buf.push_back(reply),
@@ -428,6 +431,15 @@ impl HistoryRunner for WorkerRunner {
         self.post(&Command::RegionFit(job)).is_ok()
     }
 
+    fn submit_weld_clash(&mut self, work: WeldClashWork) -> bool {
+        self.post(&Command::WeldClash(work)).is_ok()
+    }
+
+    fn poll_weld_clash(&mut self) -> Option<WeldClashReply> {
+        self.drain();
+        self.weld_clash_buf.pop_front()
+    }
+
     fn poll_region_fit(&mut self) -> Option<RegionFitReply> {
         self.drain();
         self.region_fit_buf.pop_front()
@@ -556,6 +568,7 @@ impl HistoryRunner for WorkerRunner {
         self.mesh_import_buf.clear();
         self.mesh_phase_buf.clear();
         self.region_fit_buf.clear();
+        self.weld_clash_buf.clear();
         self.apply_choices_buf.clear();
         self.step_probe_buf.clear();
         self.topology_buf.clear();
@@ -588,6 +601,7 @@ impl HistoryRunner for WorkerRunner {
         self.mesh_import_buf.clear();
         self.mesh_phase_buf.clear();
         self.region_fit_buf.clear();
+        self.weld_clash_buf.clear();
         self.apply_choices_buf.clear();
         self.step_probe_buf.clear();
         self.topology_buf.clear();

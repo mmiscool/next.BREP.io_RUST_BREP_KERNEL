@@ -44,7 +44,7 @@ pub(super) fn retry(
     }).collect();
     let segments = &padded;
     let _scope = dense_contact_scope();
-    let mut budget = ChainBudget::for_chain(segments, CHAIN_PER_SEGMENT).ok()?;
+    let mut budget = ChainBudget::uniform(CHAIN_PER_SEGMENT, segments.len());
     if crate::debug_flag!("BREP_DEBUG_CHAMFER_JOIN") {
         eprintln!("chamfer joins: split chord rail fit");
     }
@@ -226,18 +226,29 @@ fn wall_trims(
                 continue;
             }
             let edge = body.edges.iter().find(|edge| edge.id == coedge.edge_id)?;
-            let piece = &edge.curve;
-            let uv = project_piece_pcurve_within_knot_retry(piece, &face.surface, false, false, None, &[]).ok()?;
-            coedge.pcurve = if coedge.forward { uv } else { uv.reversed().ok()? };
-            for window in piece.knots.windows(2).filter(|w| w[0] < w[1]) {
-                for i in 0..=8 {
-                    let t = window[0] + (window[1] - window[0]) * (i as f64 / 8.);
-                    let [u, v] = crate::blend::stations::edge_uv_on_face(coedge, edge, t).ok()?;
-                    let miss = piece.evaluate(t).ok()?.sub(face.surface.evaluate(u, v).ok()?).length();
-                    if !(miss <= bar) {
-                        return None;
-                    }
-                }
+            refit_wall_trim(edge, &face.surface, coedge, bar)?;
+        }
+    }
+    Some(())
+}
+
+/// Fit a finished rail to the original wall and check its lift on every rail span.
+pub(super) fn refit_wall_trim(
+    edge: &EdgeRecord,
+    surface: &NurbsSurface,
+    coedge: &mut CoedgeRecord,
+    bar: f64,
+) -> Option<()> {
+    let piece = &edge.curve;
+    let uv = project_piece_pcurve_within_knot_retry(piece, surface, false, false, None, &[]).ok()?;
+    coedge.pcurve = if coedge.forward { uv } else { uv.reversed().ok()? };
+    for window in piece.knots.windows(2).filter(|w| w[0] < w[1]) {
+        for i in 0..=8 {
+            let t = window[0] + (window[1] - window[0]) * (i as f64 / 8.);
+            let [u, v] = crate::blend::stations::edge_uv_on_face(coedge, edge, t).ok()?;
+            let miss = piece.evaluate(t).ok()?.sub(surface.evaluate(u, v).ok()?).length();
+            if !(miss <= bar) {
+                return None;
             }
         }
     }

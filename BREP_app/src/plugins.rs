@@ -441,7 +441,7 @@ impl PluginsPanel {
             // Wrapped rows: on a phone the field and its button go to the next
             // line instead of pushing the window past the screen.
             ui.horizontal_wrapped(|ui| {
-                // Labelled like the local path row below it; the field said nothing (lane U item 15).
+                // Labelled like the local path row below it; the field said nothing.
                 ui.label("Package URL");
                 ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("https://… or a github.com repository"));
                 if ui_kit::button::add_enabled(ui, self.download.is_none(), ui_kit::Button::new("Install URL / GitHub")).clicked() {

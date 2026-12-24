@@ -1,4 +1,8 @@
 use super::*;
+#[path = "segment_scale.rs"]
+mod segment_scale;
+use segment_scale::Scale;
+use crate::env_read::Mode;
 use crate::{classify_point, PointClass, SolidClassifier};
 use serde::{Deserialize, Serialize};
 
@@ -127,9 +131,17 @@ pub(super) fn junction_edge_curve(
     }
     // 2D frame in the conic's plane (it contains a, b, m by construction).
     let e1 = chord.scale(1.0 / length);
-    let plane_normal = chord
-        .cross(m.sub(a))
-        .normalized()
+    let cross = chord.cross(m.sub(a));
+    let plane_normal = cross.normalized()
+        .or_else(|err| {
+            if Scale::mode() == Mode::Off {
+                return Err(err);
+            }
+            // The collinearity test above already bounds the relative
+            // deviation. Normalize in a unit-chord frame so a small area
+            // is not mistaken for a zero direction.
+            e1.cross(m.sub(a).scale(1.0 / length)).normalized()
+        })
         .or_refuse(KernelStage::Fragment, "normalized")?;
     let e2 = plane_normal
         .cross(e1)
@@ -286,6 +298,7 @@ fn intersect_offset_circles(
 #[derive(Clone)]
 pub(super) enum SegGeom {
     Line {
+        tolerance: f64,
         start: Vec3,
         end: Vec3,
         /// Unit chord direction.
@@ -294,6 +307,7 @@ pub(super) enum SegGeom {
         normal: Vec3,
     },
     Arc {
+        tolerance: f64,
         center: Vec3,
         radius: f64,
         /// +1 when the arc bends CCW about the plane normal (a convex arc on a
@@ -307,6 +321,12 @@ pub(super) enum SegGeom {
 }
 
 impl SegGeom {
+    pub(super) fn segment_tolerance(&self) -> f64 {
+        match self {
+            SegGeom::Line { tolerance, .. } | SegGeom::Arc { tolerance, .. } => *tolerance,
+        }
+    }
+
     fn start(&self) -> Vec3 {
         match self {
             SegGeom::Line { start, .. } | SegGeom::Arc { start, .. } => *start,
@@ -332,7 +352,7 @@ impl SegGeom {
                 ..
             } => {
                 let r_offset = radius - signed_d * turn;
-                if r_offset <= 1e-6 {
+                if r_offset <= self.segment_tolerance() {
                     return Err(KernelRefusal::input(
                         KernelStage::Classify,
                         "arc_collapse",
@@ -354,7 +374,39 @@ pub(super) fn classify_profile_segments(
     profile: &[NurbsCurve],
     plane_normal: Vec3,
 ) -> Result<Vec<SegGeom>, KernelRefusal> {
-    let tol = 1e-6;
+    classify_at_scale(profile, plane_normal, Scale::new(profile))
+}
+
+/// A tiny drafted arc can validate and still miss its volume. Do
+/// not newly admit sections below the draft builder's minimum chord.
+/// Keep using the finer budget to distinguish arcs from lines.
+pub(super) fn classify_draft_segments(
+    profile: &[NurbsCurve],
+    normal: Vec3,
+) -> Result<Vec<SegGeom>, KernelRefusal> {
+    let mut scale = Scale::new(profile);
+    scale.minimum_chord = scale.minimum_chord.max(Scale::LEGACY.minimum_chord);
+    classify_at_scale(profile, normal, scale)
+}
+
+fn classify_at_scale(profile: &[NurbsCurve], normal: Vec3, scale: Scale) -> Result<Vec<SegGeom>, KernelRefusal> {
+    let result = classify_segments(profile, normal, scale);
+    if scale.mode == Mode::Check {
+        let old = classify_segments(profile, normal, Scale::LEGACY);
+        let kinds = |r: &Result<Vec<SegGeom>, KernelRefusal>| r.as_ref().ok().map(|segments| {
+            segments.iter().map(|seg| if matches!(seg, SegGeom::Line { .. }) { 'L' } else { 'A' }).collect::<String>()
+        });
+        if kinds(&old) != kinds(&result) {
+            eprintln!("rib.segment_scale CHANGE {:?} -> {:?}", kinds(&old), kinds(&result));
+        } else {
+            eprintln!("rib.segment_scale agree");
+        }
+    }
+    result
+}
+
+fn classify_segments(profile: &[NurbsCurve], plane_normal: Vec3, scale: Scale) -> Result<Vec<SegGeom>, KernelRefusal> {
+    let tol = scale.tolerance;
     if profile.is_empty() {
         return Err(KernelRefusal::input(
             KernelStage::Collect,
@@ -372,7 +424,7 @@ pub(super) fn classify_profile_segments(
         let end = curve.evaluate(t1).or_refuse(KernelStage::Classify, "evaluate")?;
         let chord = end.sub(start);
         let chord_len = chord.length();
-        if chord_len <= tol {
+        if chord_len <= scale.minimum_chord {
             return Err(KernelRefusal::input(
                 KernelStage::Collect,
                 "segment_length",
@@ -391,8 +443,15 @@ pub(super) fn classify_profile_segments(
                 break;
             }
         }
-        if is_line {
+        let fitted = if scale.mode != Mode::Off && curve.degree > 1 {
+            let mid = curve.evaluate((t0 + t1) * 0.5).or_refuse(KernelStage::Classify, "evaluate")?;
+            scale.circle(start, mid, end, ex, ey)
+        } else {
+            None
+        };
+        if is_line && scale.straight(fitted) {
             segs.push(SegGeom::Line {
+                tolerance: tol,
                 start,
                 end,
                 dir,
@@ -402,7 +461,8 @@ pub(super) fn classify_profile_segments(
         }
         // Otherwise it must be a circular ARC: fit a circle through start/mid/end.
         let mid = curve.evaluate((t0 + t1) * 0.5).or_refuse(KernelStage::Classify, "evaluate")?;
-        let (center, radius) = circumcircle(start, mid, end, ex, ey, np).ok_or_else(|| {
+        let circle = if scale.mode == Mode::Off { circumcircle(start, mid, end, ex, ey, np) } else { fitted };
+        let (center, radius) = circle.ok_or_else(|| {
             KernelRefusal::unsupported(
                 KernelStage::Classify,
                 "segment_kind",
@@ -427,6 +487,7 @@ pub(super) fn classify_profile_segments(
             (np.scale(-1.0), -1.0)
         };
         segs.push(SegGeom::Arc {
+            tolerance: tol,
             center,
             radius,
             turn,
@@ -460,7 +521,7 @@ pub(super) fn offset_junction(
     }
     let prev_offset = prev.offset_point(prev.end(), signed_d)?;
     let next_offset = next.offset_point(next.start(), signed_d)?;
-    if prev_offset.sub(next_offset).length() <= 1e-6 {
+    if prev_offset.sub(next_offset).length() <= prev.segment_tolerance().min(next.segment_tolerance()) {
         return Ok(prev_offset.add(next_offset).scale(0.5));
     }
     match (prev, next) {
@@ -578,7 +639,7 @@ fn offset_profile_segments(
 /// One LINE or ARC segment's offset rebuilt between its re-joined offset ends:
 /// a line between them, or the concentric arc from one to the other.
 fn rebuild_offset_segment(seg: &SegGeom, off_start: Vec3, off_end: Vec3) -> Result<NurbsCurve, KernelRefusal> {
-    let tol = 1e-6;
+    let tol = seg.segment_tolerance();
     match seg {
         SegGeom::Line { .. } => make_line(off_start, off_end).or_refuse(KernelStage::Fragment, "make_line"),
         SegGeom::Arc {
@@ -649,8 +710,9 @@ pub fn offset_rib_chain(
 ) -> Result<Vec<NurbsCurve>, KernelRefusal> {
     let np = plane_normal.normalized().or_refuse(KernelStage::Fragment, "normalized")?;
     let mut segments = Vec::with_capacity(profile.len());
+    let scale = Scale::new(profile);
     for curve in profile {
-        segments.push(match classify_profile_segments(std::slice::from_ref(curve), np) {
+        segments.push(match classify_at_scale(std::slice::from_ref(curve), np, scale) {
             Ok(mut one) if exact_everywhere(&one[0], curve)? => RibSegment::Exact(one.remove(0)),
             Ok(_) => RibSegment::Free(curve),
             Err(refusal)
@@ -785,6 +847,7 @@ fn mitre_join(
 /// curve that runs back over itself its chord. A degree-1 curve is a
 /// line by construction.
 fn exact_everywhere(seg: &SegGeom, curve: &NurbsCurve) -> Result<bool, KernelRefusal> {
+    let tolerance = if seg.segment_tolerance() == 1e-6 { 1e-5 } else { 10.0 * seg.segment_tolerance() };
     if curve.degree <= 1 {
         return Ok(true);
     }
@@ -797,7 +860,7 @@ fn exact_everywhere(seg: &SegGeom, curve: &NurbsCurve) -> Result<bool, KernelRef
             for point in &curve.control_points {
                 let rel = point.point().or_refuse(KernelStage::Classify, "control_point")?.sub(*start);
                 let along = rel.dot(*dir);
-                if rel.sub(dir.scale(along)).length() > 1e-5 || along < previous {
+                if rel.sub(dir.scale(along)).length() > tolerance || along < previous {
                     return Ok(false);
                 }
                 previous = along;
@@ -816,7 +879,7 @@ fn exact_everywhere(seg: &SegGeom, curve: &NurbsCurve) -> Result<bool, KernelRef
             let point = curve
                 .evaluate(window[0] + (window[1] - window[0]) * k as f64 / 8.0)
                 .or_refuse(KernelStage::Classify, "evaluate")?;
-            if (point.sub(center).length() - radius).abs() > 1e-5 {
+            if (point.sub(center).length() - radius).abs() > tolerance {
                 return Ok(false);
             }
         }
@@ -878,6 +941,7 @@ fn tangent_stand_in(
                 (vertex, vertex.add(tangent))
             };
             Ok(SegGeom::Line {
+                tolerance: 1e-6,
                 start,
                 end,
                 dir: tangent,
@@ -1306,6 +1370,20 @@ pub enum RibExtrusion {
 /// offsets the chain in its plane: lines and arcs exactly, a spline by a
 /// fitted offset, every corner mitred (see `offset_rib_chain`).
 pub fn rib_from_profile(
+    solid: &BrepSolid,
+    profile: &[NurbsCurve],
+    thickness: f64,
+    extrude_dir: Vec3,
+    plane_normal: Option<Vec3>,
+    extrusion: RibExtrusion,
+    names: &RibNames,
+) -> Result<BrepSolid, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, false, |profile| {
+        rib_from_profile_original(solid, profile, thickness, extrude_dir, plane_normal, extrusion, names)
+    })
+}
+
+fn rib_from_profile_original(
     solid: &BrepSolid,
     profile: &[NurbsCurve],
     thickness: f64,
@@ -2211,3 +2289,5 @@ fn restamp_rib_faces(fused: &mut BrepSolid, sources: &FaceSources, feature: &str
         }
     }
 }
+
+

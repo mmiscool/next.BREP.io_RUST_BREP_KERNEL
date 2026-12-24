@@ -230,9 +230,8 @@ impl Translator<'_> {
 
     /// A 130 of a line or an arc in the plane the 130 names: the offset of a
     /// line is the line moved by `d (N × T)` and the offset of an arc the
-    /// concentric arc. OpenCASCADE reads and writes the offset this way (it
-    /// reverses the stated normal both ways, after a real file, CTS22023), so
-    /// files from it and from what it reads agree. Only a uniform distance.
+    /// concentric arc. Real files place the offset this way (CTS22023, whose
+    /// stated normal is reversed). Only a uniform distance.
     pub(super) fn offset_curve(&mut self, entity: &ParsedEntity, transform: &Transform) -> Result<EmittedCurve, String> {
         match self.offset_geometry(entity, transform)? {
             Offset::Line { start, end } => {
@@ -263,8 +262,8 @@ impl Translator<'_> {
     /// The exact curve a 130 of a line or an arc is, in model millimetres.
     /// Fields: BC, FLAG, BDDC, C, TT (taper type), D1, TD1, D2, TD2, VX, VY,
     /// VZ, TT1, TT2; TT1 and TT2 bound the part of the base that is offset.
-    /// The standard states them in the base's IGES parameter, OpenCASCADE in
-    /// its own (arc length on a line), so only the whole base, where the two
+    /// The standard states them in the base's IGES parameter, some writers in
+    /// their own (arc length on a line), so only the whole base, where the two
     /// readings agree, is read; part of a base is refused by name.
     pub(super) fn offset_geometry(&self, entity: &ParsedEntity, transform: &Transform) -> Result<Offset, String> {
         let (base_pointer, flag) = (entity.int(0)?, entity.int(1)?);
@@ -284,11 +283,11 @@ impl Translator<'_> {
                 let local = |i: usize| -> Result<[f64; 3], String> { Ok([base.real(i)?, base.real(i + 1)?, base.real(i + 2)?]) };
                 let (first, last) = (local(0)?, local(3)?);
                 let length = ((last[0] - first[0]).powi(2) + (last[1] - first[1]).powi(2) + (last[2] - first[2]).powi(2)).sqrt();
-                // The whole line is 0 to 1 by the standard, 0 to its length by OpenCASCADE.
+                // The whole line is 0 to 1 by the standard, 0 to its length in some files.
                 let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * length.max(1.0);
                 if !(near(from, 0.0) && (near(to, 1.0) || near(to, length))) {
                     return Err(format!(
-                        "an offset curve (130) over {from} to {to} of part of a line has no single reading (the standard and OpenCASCADE place it differently)"
+                        "an offset curve (130) over {from} to {to} of part of a line has no single reading (the standard and common writers place it differently)"
                     ));
                 }
                 let a = self.location(&base_transform, first);
@@ -307,14 +306,14 @@ impl Translator<'_> {
                     finish += std::f64::consts::TAU;
                 }
                 let sweep = finish - begin;
-                // OpenCASCADE writes and reads the range as the arc's angles
+                // Real files state the range as the arc's angles
                 // about the IGES x axis; that is the one reading of the whole
                 // arc taken. Any other range is refused by name.
                 let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * std::f64::consts::TAU;
                 let turns = ((from - begin) / std::f64::consts::TAU).round();
                 let whole = near(from - turns * std::f64::consts::TAU, begin) && near(to - from, sweep);
                 if !whole {
-                    return Err(format!("an offset curve (130) over {from} to {to} of part of an arc has no single reading (the standard and OpenCASCADE place it differently)"));
+                    return Err(format!("an offset curve (130) over {from} to {to} of part of an arc has no single reading (the standard and common writers place it differently)"));
                 }
                 let center = self.location(&base_transform, [cx, cy, z]);
                 let start = self.location(&base_transform, [sx, sy, z]);

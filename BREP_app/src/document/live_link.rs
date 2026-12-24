@@ -234,6 +234,7 @@ impl Documents {
             return;
         }
         let id = self.open[index].id();
+        if self.open[index].name().is_some() && self.embedded_link(id).is_some() { return; }
         let key = publish_key(&self.open[index]);
         if self.live.published.get(&id) == Some(&key) {
             return;
@@ -263,6 +264,7 @@ impl Documents {
             return;
         }
         let id = self.open[index].id();
+        if self.open[index].name().is_some() && self.embedded_link(id).is_some() { return; }
         let own = self.open[index].name().map(|name| (self.canon)(name));
         let (copies, mut document) = self.sources_of(index);
         let ecad = ECAD_BLOCKS.iter().any(|key| document.get(*key).is_some_and(|block| !block.is_null()));

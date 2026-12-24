@@ -16,6 +16,8 @@
 //! defers the work and `poll_run` surfaces it a frame (or many) later, so the
 //! `EngineState::pump` caller never changes.
 
+pub use crate::engine_state::weld_clash::{WeldClashReply, WeldClashWork};
+
 /// A completed history run, tagged with the [`generation`](Self::generation) it
 /// was submitted under so the applier can drop stale replies (a newer run that
 /// finished first). The [`output`](Self::output) is the [`SceneRunner`] delta to
@@ -235,14 +237,14 @@ pub struct CamJob {
     pub autoprogram: Option<brep_cam::autoprogram::binding::Binding>,
     /// The setup's operations BEFORE this one, in program order, each with
     /// its current toolpath (`None`: not generated, failed or stale): the
-    /// runner replays them into the stock this operation starts from (lane C7).
+    /// runner replays them into the stock this operation starts from.
     #[serde(default)]
     pub earlier: Vec<(brep_cam::model::Operation, Option<brep_cam::model::Toolpath>)>,
     /// The setups this one continues from (`Stock::FromRest`), oldest first.
     #[serde(default)]
     pub previous_setups: Vec<brep_cam::SetupHistory>,
     /// A multi-axis finish's designated three-axis source, generated and
-    /// current (lane C17): the generator tilts this path.
+    /// current: the generator tilts this path.
     #[serde(default)]
     pub source: Option<brep_cam::program::OperationInput>,
     /// The designated source's definition when it has no current result: the
@@ -365,7 +367,7 @@ fn cam_sim_clear() {
 }
 
 thread_local! {
-    /// Pre-operation stock states of this document session (lane C7): a
+    /// Pre-operation stock states of this document session: a
     /// regenerated operation replays only from the longest unchanged prefix.
     static PRE_OP_STOCK: std::cell::RefCell<brep_cam::PreOpStockCache> = std::cell::RefCell::new(brep_cam::PreOpStockCache::new(16));
 }
@@ -584,7 +586,7 @@ fn cam_generate_reply(job: CamJob, post: &mut dyn FnMut(Reply) -> bool) -> CamRe
         }
         let resolved_planar = match &automatic_geometry { Some(brep_cam::autoprogram::OperationGeometry::Planar(p)) => Some((&effective_operation.id, p)), _ => None };
         let holes = match &automatic_geometry { Some(brep_cam::autoprogram::OperationGeometry::Holes(h)) => h.as_slice(), _ => holes.as_slice() };
-        // Lane C7: the stock as it stands before this operation (the setup's
+        // The stock as it stands before this operation (the setup's
         // earlier operations replayed; a FromRest setup carried from the one it
         // continues from). Unavailable: a named warning on the operation, and the
         // linkers keep above the conservative material top. Never the raw stock.
@@ -915,6 +917,15 @@ pub trait HistoryRunner {
     fn poll_mesh_import_phase(&mut self) -> Option<MeshImportPhaseReply> {
         None
     }
+    /// Run a weld clash step using the worker's resident solids.
+    fn submit_weld_clash(&mut self, _work: WeldClashWork) -> bool {
+        false
+    }
+
+    fn poll_weld_clash(&mut self) -> Option<WeldClashReply> {
+        None
+    }
+
     /// Submit a region refit; `false` when this runner cannot run one (the
     /// caller then fits on its own thread — a region is small).
     fn submit_region_fit(&mut self, _job: RegionFitJob) -> bool {
@@ -1394,6 +1405,7 @@ pub enum Command {
     Query(MeasureQuery),
     MeshImport(MeshImportRequest),
     RegionFit(RegionFitJob),
+    WeldClash(WeldClashWork),
     ApplyRegionChoices(ApplyRegionChoicesJob),
     StepProbe(StepProbeRequest),
     Topology(TopologyRequest),
@@ -1419,6 +1431,7 @@ pub enum Reply {
     /// A phase of an interactive mesh import, posted before its `MeshImport`.
     MeshImportPhase(MeshImportPhaseReply),
     RegionFit(RegionFitReply),
+    WeldClash(WeldClashReply),
     ApplyRegionChoices(ApplyRegionChoicesReply),
     StepProbe(StepProbeReply),
     Topology(TopologyReply),
@@ -1777,6 +1790,7 @@ pub fn process_command(
             progress(Reply::MeshImportPhase(phase))
         }))),
         Command::RegionFit(job) => Some(Reply::RegionFit(region_fit_reply(job))),
+        Command::WeldClash(work) => Some(Reply::WeldClash(crate::engine_state::weld_clash::run_weld_clash(work))),
         Command::ApplyRegionChoices(job) => Some(Reply::ApplyRegionChoices(apply_region_choices_reply(job))),
         Command::StepProbe(request) => Some(Reply::StepProbe(probe_step(request))),
         Command::Topology(request) => Some(Reply::Topology(topology_reply(request))),
@@ -1851,6 +1865,7 @@ pub struct ThreadRunner {
     mesh_import_buf: std::collections::VecDeque<MeshImportReply>,
     mesh_phase_buf: std::collections::VecDeque<MeshImportPhaseReply>,
     region_fit_buf: std::collections::VecDeque<RegionFitReply>,
+    weld_clash_buf: std::collections::VecDeque<WeldClashReply>,
     apply_choices_buf: std::collections::VecDeque<ApplyRegionChoicesReply>,
     step_probe_buf: std::collections::VecDeque<StepProbeReply>,
     topology_buf: std::collections::VecDeque<TopologyReply>,
@@ -1914,6 +1929,7 @@ impl ThreadRunner {
             mesh_import_buf: std::collections::VecDeque::new(),
             mesh_phase_buf: std::collections::VecDeque::new(),
             region_fit_buf: std::collections::VecDeque::new(),
+            weld_clash_buf: std::collections::VecDeque::new(),
             apply_choices_buf: std::collections::VecDeque::new(),
             step_probe_buf: std::collections::VecDeque::new(),
             topology_buf: std::collections::VecDeque::new(),
@@ -1969,6 +1985,7 @@ impl ThreadRunner {
             Reply::MeshImport(reply) => self.mesh_import_buf.push_back(reply),
             Reply::MeshImportPhase(reply) => self.mesh_phase_buf.push_back(reply),
             Reply::RegionFit(reply) => self.region_fit_buf.push_back(reply),
+            Reply::WeldClash(reply) => self.weld_clash_buf.push_back(reply),
             Reply::ApplyRegionChoices(reply) => self.apply_choices_buf.push_back(reply),
             Reply::StepProbe(reply) => self.step_probe_buf.push_back(reply),
             Reply::Topology(reply) => self.topology_buf.push_back(reply),
@@ -2306,6 +2323,15 @@ impl HistoryRunner for ThreadRunner {
         }
     }
 
+    fn submit_weld_clash(&mut self, work: WeldClashWork) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(Command::WeldClash(work)).is_ok())
+    }
+
+    fn poll_weld_clash(&mut self) -> Option<WeldClashReply> {
+        self.drain();
+        self.weld_clash_buf.pop_front()
+    }
+
     fn poll_region_fit(&mut self) -> Option<RegionFitReply> {
         self.drain();
         self.region_fit_buf.pop_front()
@@ -2466,6 +2492,7 @@ impl HistoryRunner for ThreadRunner {
         self.mesh_import_buf.clear();
         self.mesh_phase_buf.clear();
         self.region_fit_buf.clear();
+        self.weld_clash_buf.clear();
         self.apply_choices_buf.clear();
         self.step_probe_buf.clear();
         self.topology_buf.clear();

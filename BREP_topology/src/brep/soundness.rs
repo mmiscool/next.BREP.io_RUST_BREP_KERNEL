@@ -139,8 +139,6 @@ pub mod nurbs_certificate;
 
 #[path = "soundness/census.rs"]
 pub mod census;
-#[path = "soundness/pair_certificate.rs"]
-pub mod pair_certificate;
 #[path = "soundness/pair_memo.rs"]
 pub mod pair_memo;
 #[path = "soundness/fold_memo.rs"]
@@ -155,10 +153,15 @@ pub mod concentric_balls;
 pub mod disjoint_balls;
 #[path = "soundness/coaxial_revolution.rs"]
 pub mod coaxial_revolution;
+#[path = "soundness/shells_apart.rs"]
+pub mod shells_apart;
 #[path = "soundness/tube_grid.rs"]
 pub mod tube_grid;
 #[path = "soundness/resolve.rs"]
 pub mod resolve;
+#[path = "soundness/scan_chord.rs"]
+#[doc(hidden)]
+pub mod scan_chord;
 pub use resolve::{CrossingUndecidedCause, UndecidedCrossing};
 #[path = "soundness/blend_patch.rs"]
 pub mod blend_patch;
@@ -580,8 +583,7 @@ macro_rules! pierce_trace {
 /// integrator's `mass.profile` read) prints one `soundness.profile` line per
 /// scan with its stage split — tessellation, weld, BVH build, the pair sweep,
 /// the fold pass — and the counts behind them, so a scan's cost can be named
-/// per stage rather than as one `timing.soundness_ms` ("Rules every slice
-/// follows", measure before changing).
+/// per stage rather than as one `timing.soundness_ms`.
 fn scan_profile_enabled() -> bool {
     crate::profile::profile_enabled()
 }
@@ -691,37 +693,9 @@ pub struct FaceFold {
     pub normal_angle: f64,
 }
 
-/// Separating support of one omitted distinct-face pair. Bounds are signed
-/// coordinates on the named world axis; no adjacency inference is involved.
-#[derive(Clone, Debug, Serialize)]
-pub struct CertifiedFacePair {
-    pub faces: [u64; 2],
-    pub rule: &'static str,
-    pub axis: usize,
-    pub bounds: [[f64; 2]; 2],
-}
-
-/// Explicit scope of an opt-in analytic pair scan. Original counters describe
-/// only examined pairs. Same-face fold work is retained in this first row.
-#[derive(Clone, Debug, Serialize)]
-pub struct CertificateScope {
-    pub examined_face_pairs: usize,
-    pub certified_face_pairs: usize,
-    pub omitted_faces: usize,
-    pub skipped_candidate_pairs: usize,
-    pub retained_fold_faces: usize,
-    pub faces_in_uncertified_pairs: usize,
-    pub triangles_in_uncertified_pairs: usize,
-    pub retained_triangles: usize,
-}
-
 /// Outcome of [`solid_self_intersections`].
 #[derive(Clone, Debug, Serialize)]
 pub struct SelfIntersectionReport {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub certified_pairs: Vec<CertifiedFacePair>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub skipped_by_certificate: Option<CertificateScope>,
     /// The whole-body proof that stood in for the scan, when one did: the
     /// counters below then read zero because no mesh was built, and this names
     /// why, so a caller can still tell a proved-clean body from a scan that
@@ -885,22 +859,24 @@ pub fn solid_self_intersections(
     solid: &BrepSolid,
     options: SelfIntersectionOptions,
 ) -> Result<SelfIntersectionReport, String> {
+    // `BREP_VALIDATE_TWIN_LOOPS` (default on; `topology/twin_loops.rs` owns the knowledge): a face
+    // whose two loops run over the same edges reversed has no area; refuse it here, where the scan
+    // would otherwise tessellate it (zero-area triangles cross nothing, so the scan would pass it).
+    // Callers that recover from such intermediate faces (the offset shell's twin-loop recovery)
+    // read the same switch.
+    if crate::topology::twin_loops::enabled() {
+        if let Some(twin) = crate::twin_loop_faces(solid).first() {
+            return Err(format!(
+                "face {} has no area: loops {} and {} run over the same edges in opposite senses",
+                twin.face_id, twin.first_loop, twin.second_loop
+            ));
+        }
+    }
     let started = scan_profile_enabled().then(Instant::now);
     // First, because it declines in microseconds where the NURBS certificate
     // validates the whole body. Every certificate returns this same empty
     // report, so the order changes only what a scan costs.
     if analytic_body::enabled() && analytic_body::certifies(solid, options) {
-        if analytic_body::carriers_apart_check_due() {
-            let full = solid_self_intersections_full(solid, options)?;
-            let faces = solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>();
-            // an undecided candidate is a refusal the certificate would skip
-            if full.is_flagged() || full.undecided > 0 || full.fold_undecided > 0 || full.truncated {
-                eprintln!("soundness.carriers_apart DISAGREES: the full scan flags a body the certificate passed: {:?} (undecided {}, fold undecided {}, truncated {})", full.summary(), full.undecided, full.fold_undecided, full.truncated);
-            } else {
-                eprintln!("soundness.carriers_apart AGREES faces={faces}");
-            }
-            return Ok(full);
-        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces={} certificate=analytic_plane_cylinder triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0, solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
         }
@@ -910,17 +886,6 @@ pub fn solid_self_intersections(
         });
     }
     if coaxial_revolution::certifies(solid, options) {
-        if coaxial_revolution::check_mode() {
-            let full = solid_self_intersections_full(solid, options)?;
-            // an undecided candidate is a refusal the certificate would skip
-            if full.is_flagged() || full.undecided > 0 || full.fold_undecided > 0 || full.truncated {
-                eprintln!("soundness.coaxial_revolution DISAGREES: the full scan flags a body the certificate passed: {:?} (undecided {}, fold undecided {}, truncated {})", full.summary(), full.undecided, full.fold_undecided, full.truncated);
-            } else {
-                // one line per body certified and agreed, so a check run shows it fired
-                eprintln!("soundness.coaxial_revolution AGREES faces={}", solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
-            }
-            return Ok(full);
-        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces={} certificate=coaxial_revolution triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0, solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
         }
@@ -939,17 +904,6 @@ pub fn solid_self_intersections(
         });
     }
     if blend_patch::enabled() && blend_patch::certifies(solid, options) {
-        if analytic_body::carriers_apart_check_due() {
-            let full = solid_self_intersections_full(solid, options)?;
-            let faces = solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>();
-            // an undecided candidate is a refusal the certificate would skip
-            if full.is_flagged() || full.undecided > 0 || full.fold_undecided > 0 || full.truncated {
-                eprintln!("soundness.carriers_apart DISAGREES: the full scan flags a body the certificate passed: {:?} (undecided {}, fold undecided {}, truncated {})", full.summary(), full.undecided, full.fold_undecided, full.truncated);
-            } else {
-                eprintln!("soundness.carriers_apart AGREES faces={faces}");
-            }
-            return Ok(full);
-        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces={} certificate=analytic_blend triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0, solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
         }
@@ -958,22 +912,7 @@ pub fn solid_self_intersections(
             ..empty_intersection_report(options)
         });
     }
-    if let Some(certificate) = torus_face::certifies(solid) {
-        if certificate == torus_face::Certificate::ChartSeam && torus_face::chart_check_mode() {
-            let full = solid_self_intersections_uncached(solid, options, false, false);
-            match &full {
-                Ok(report) => {
-                    let agrees = !report.is_flagged() && !report.truncated && report.triangles > 0
-                        && report.undecided == 0 && report.fold_undecided == 0;
-                    eprintln!("soundness.torus_chart_check status={} triangles={} crossings={} folds={} undecided={} fold_undecided={} truncated={}",
-                        if agrees { "agrees" } else { "disagrees" }, report.triangles,
-                        report.confirmed.len(), report.folds.len(), report.undecided,
-                        report.fold_undecided, report.truncated);
-                }
-                Err(_) => eprintln!("soundness.torus_chart_check status=scan_error"),
-            }
-            return full;
-        }
+    if torus_face::certifies(solid).is_some() {
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces=1 certificate=exact_torus_face triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0);
         }
@@ -983,13 +922,6 @@ pub fn solid_self_intersections(
         });
     }
     if concentric_balls::enabled() && concentric_balls::certifies(solid, options) {
-        if concentric_balls::check_mode() {
-            let full = solid_self_intersections_full(solid, options)?;
-            if full.is_flagged() {
-                eprintln!("soundness.concentric_balls DISAGREES: the full scan flags a body the certificate passed: {:?}", full.summary());
-            }
-            return Ok(full);
-        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces={} certificate=concentric_balls triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0, solid.shells[0].faces.len());
         }
@@ -999,13 +931,6 @@ pub fn solid_self_intersections(
         });
     }
     if disjoint_balls::certifies(solid, options) {
-        if disjoint_balls::check_mode() {
-            let full = solid_self_intersections_full(solid, options)?;
-            if full.is_flagged() {
-                eprintln!("soundness.disjoint_balls DISAGREES: the full scan flags a body the certificate passed: {:?}", full.summary());
-            }
-            return Ok(full);
-        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces={} certificate=disjoint_balls triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0, solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
         }
@@ -1026,7 +951,14 @@ pub fn solid_self_intersections(
         }
         return Ok(empty_intersection_report(options));
     }
-    solid_self_intersections_full(solid, options)
+    if let Some(report) = shells_apart::read(solid, options, |rest| scan_chord::scan(rest, options, solid_self_intersections_full)) {
+        if let Some(started) = started {
+            profile_line!("soundness.profile ms={:.2} faces={} certificate=shells_apart triangles={} confirmed={} folds={}", started.elapsed().as_secs_f64()*1000.0, solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>(), report.triangles, report.confirmed.len(), report.folds.len());
+        }
+        return Ok(report);
+    }
+    // The general scan at the local chord (`BREP_SOUNDNESS_CHORD_LOCAL`, default off).
+    scan_chord::scan(solid, options, solid_self_intersections_full)
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -1038,8 +970,6 @@ pub const MAX_LISTED_UNDECIDED: usize = 16;
 
 pub fn empty_intersection_report(options: SelfIntersectionOptions) -> SelfIntersectionReport {
     SelfIntersectionReport {
-        certified_pairs: Vec::new(),
-        skipped_by_certificate: None,
         certificate: None,
         triangles: 0,
         candidate_pairs: 0,
@@ -1069,7 +999,7 @@ fn resolve_pending(
     best: &mut HashMap<(u64, u64), FaceCrossing>,
     report: &mut SelfIntersectionReport,
 ) {
-    let mut attempt = resolve::resolve_switch() && best.is_empty();
+    let mut attempt = best.is_empty();
     let curves: HashMap<u64, &NurbsCurve> = solid.edges.iter().map(|edge| (edge.id, &edge.curve)).collect();
     let ends: HashMap<u64, [u64; 2]> = solid.edges.iter().map(|edge| (edge.id, [edge.start_vertex_id, edge.end_vertex_id])).collect();
     let points: HashMap<u64, Vec3> = solid.vertices.iter().map(|vertex| (vertex.id, vertex.point)).collect();
@@ -1134,24 +1064,15 @@ pub fn solid_self_intersections_with_census(
     options: SelfIntersectionOptions,
     collect_census: bool,
 ) -> Result<SelfIntersectionReport, String> {
-    solid_self_intersections_with_pair_certificates(solid, options, collect_census, pair_certificate::enabled())
-}
-
-pub fn solid_self_intersections_with_pair_certificates(
-    solid: &BrepSolid,
-    options: SelfIntersectionOptions,
-    collect_census: bool,
-    certify_pairs: bool,
-) -> Result<SelfIntersectionReport, String> {
     if crate::watertight_tessellation::scan_mesh::spline_check()
         && crate::watertight_tessellation::scan_mesh::spline_force().is_none()
     {
-        return spline_check_scan(solid, options, collect_census, certify_pairs);
+        return spline_check_scan(solid, options, collect_census);
     }
     if crate::watertight_tessellation::scan_mesh::apex_force().is_none()
         && crate::watertight_tessellation::scan_mesh::apex_exempt_mode() == crate::env_read::Mode::Check
     {
-        return apex_check_scan(solid, options, collect_census, certify_pairs);
+        return apex_check_scan(solid, options, collect_census);
     }
     // A forced apex run (`apex_check_scan`, tests) is never served from or
     // stored in the memo: its key does not carry the force.
@@ -1160,13 +1081,13 @@ pub fn solid_self_intersections_with_pair_certificates(
     {
         None
     } else {
-        network_acceptance_memo::scan_key(solid, options, certify_pairs)
+        network_acceptance_memo::scan_key(solid, options)
     };
     if let Some(report) = key.and_then(network_acceptance_memo::lookup) {
         return Ok(report);
     }
     if key.is_some() { network_acceptance_memo::note_read(); }
-    let report = solid_self_intersections_uncached(solid, options, collect_census, certify_pairs)?;
+    let report = solid_self_intersections_uncached(solid, options, collect_census)?;
     if let Some(key) = key {
         if !report.is_flagged() && !report.truncated && report.undecided == 0 && report.fold_undecided == 0 {
             network_acceptance_memo::store(key, report.clone());
@@ -1187,18 +1108,17 @@ fn spline_check_scan(
     solid: &BrepSolid,
     options: SelfIntersectionOptions,
     collect_census: bool,
-    certify_pairs: bool,
 ) -> Result<SelfIntersectionReport, String> {
     use crate::watertight_tessellation::scan_mesh::{peek_counts, SplineForceScope};
     let off = {
         let _force = SplineForceScope::set(Some(false));
-        solid_self_intersections_uncached(solid, options, collect_census, certify_pairs)?
+        solid_self_intersections_uncached(solid, options, collect_census)?
     };
     // A delta of the global counters (approximate when other threads scan).
     let before = peek_counts();
     let on = {
         let _force = SplineForceScope::set(Some(true));
-        solid_self_intersections_uncached(solid, options, collect_census, certify_pairs)
+        solid_self_intersections_uncached(solid, options, collect_census)
     };
     let after = peek_counts();
     let (bounded, fallback) = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
@@ -1232,17 +1152,16 @@ fn apex_check_scan(
     solid: &BrepSolid,
     options: SelfIntersectionOptions,
     collect_census: bool,
-    certify_pairs: bool,
 ) -> Result<SelfIntersectionReport, String> {
     use crate::watertight_tessellation::scan_mesh::{peek_counts, ApexForceScope};
     let off = {
         let _force = ApexForceScope::set(Some(false));
-        solid_self_intersections_uncached(solid, options, collect_census, certify_pairs)?
+        solid_self_intersections_uncached(solid, options, collect_census)?
     };
     let before = peek_counts();
     let on = {
         let _force = ApexForceScope::set(Some(true));
-        solid_self_intersections_uncached(solid, options, collect_census, certify_pairs)
+        solid_self_intersections_uncached(solid, options, collect_census)
     };
     let after = peek_counts();
     let (bounded, fallback) = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
@@ -1295,7 +1214,6 @@ fn solid_self_intersections_uncached(
     solid: &BrepSolid,
     options: SelfIntersectionOptions,
     collect_census: bool,
-    certify_pairs: bool,
 ) -> Result<SelfIntersectionReport, String> {
     let mut report = empty_intersection_report(options);
     if !(options.chord_tolerance > 0.0) || !options.chord_tolerance.is_finite() {
@@ -1310,7 +1228,7 @@ fn solid_self_intersections_uncached(
     // the latter runs a coherent-orientation pass and a mesh validation that
     // can fail on exactly the broken solids this detector exists to inspect,
     // and winding is irrelevant to a crossing test.
-    // `BREP_SOUNDNESS_SCAN_MESH` (default on): analytic faces take the
+    // Analytic faces take the
     // scan's bounded refinement (every triangle within the chord of its
     // carrier by a closed-form bound) instead of the display refinement.
     let (mesh, face_keys) = {
@@ -1320,7 +1238,7 @@ fn solid_self_intersections_uncached(
         )?
     };
     let tessellate_ms = stage_ms(profile);
-    if profile.is_some() && crate::watertight_tessellation::scan_mesh_switch() {
+    if profile.is_some() {
         let (bounded, fallbacks) = crate::watertight_tessellation::take_scan_mesh_counts();
         profile_line!("soundness.scan_mesh bounded_faces={bounded} fallback_faces={fallbacks} tessellate_ms={tessellate_ms:.2}");
     }
@@ -1329,10 +1247,15 @@ fn solid_self_intersections_uncached(
     if triangle_count == 0 {
         return Ok(report);
     }
-    if triangle_count > options.max_triangles {
+    // The caller's cap, or the face-scaled budget (`BREP_SOUNDNESS_TRIANGLE_BUDGET`).
+    let face_total: usize = solid.shells.iter().map(|shell| shell.faces.len()).sum();
+    let cap = scan_chord::triangle_cap(options.max_triangles, face_total);
+    if scan_chord::over_cap(triangle_count, cap, face_total, scan_profile_enabled()) {
         report.truncated = true;
         return Ok(report);
     }
+    let budgeted = cap != options.max_triangles;
+    let mut pair_tests: u64 = 0;
 
     // Faces in the tessellator's sequential order, so a triangle's `face_ids`
     // entry indexes straight into this.
@@ -1376,11 +1299,6 @@ fn solid_self_intersections_uncached(
         boxes.push(Aabb::from_points(points));
         corners.push(points);
     }
-    let mut certificates = (certify_pairs
-        && faces.len() <= 256
-        && options.straddle_band.is_finite() && options.straddle_band > 0.
-        && options.min_crossing_length.is_finite() && options.min_crossing_length > 0.
-    ).then(|| pair_certificate::Plan::new(solid, &faces, &corners, &mesh.face_ids));
     let bvh = Bvh::build(&boxes);
     let bvh_ms = stage_ms(bvh_started);
     // The face-pair memo (`pair_memo.rs`): a pair of fragments the sweep
@@ -1390,7 +1308,7 @@ fn solid_self_intersections_uncached(
     // the faces' (a stride other than 1 never reaches here).
     // A check mode's forced run (`spline_check_scan`) reads every pair
     // itself, so the two runs it compares stay independent.
-    let pair_memo = pair_memo::enabled() && !collect_census && face_keys.len() == faces.len()
+    let pair_memo = !collect_census && face_keys.len() == faces.len()
         && crate::watertight_tessellation::scan_mesh::spline_force().is_none()
         && crate::watertight_tessellation::scan_mesh::apex_force().is_none();
     let pair_options = pair_memo::options_key(options.chord_tolerance, options.weld, options.min_crossing_length);
@@ -1417,6 +1335,15 @@ fn solid_self_intersections_uncached(
         hits.clear();
         // every pair once: only the triangles after this one are asked for
         bvh.overlapping_after(boxes[first], 0.0, first, &mut hits);
+        // A mesh only the budget admits stops (truncated, as over the cap) past the work
+        // bound; a mesh within the legacy cap never reads it.
+        pair_tests += hits.len() as u64;
+        if scan_chord::over_work(budgeted, triangle_count, pair_tests) {
+            let mut stopped = empty_intersection_report(options);
+            stopped.triangles = triangle_count;
+            stopped.truncated = true;
+            return Ok(stopped);
+        }
         for second in hits.iter().copied() {
             if second <= first {
                 continue;
@@ -1429,12 +1356,6 @@ fn solid_self_intersections_uncached(
             });
             if shares_vertex {
                 continue;
-            }
-            if let Some(plan) = &mut certificates {
-                if plan.skips(mesh.face_ids[first], mesh.face_ids[second]) {
-                    plan.scope.skipped_candidate_pairs += 1;
-                    continue;
-                }
             }
             report.candidate_pairs += 1;
             if let Some(census) = &mut census { census.pair(first, second, true); }
@@ -1696,17 +1617,6 @@ fn solid_self_intersections_uncached(
             report.folds.len(),
         );
     }
-    if let Some(plan) = certificates {
-        if !plan.proofs.is_empty() {
-            if profile.is_some() {
-                let mut rules = std::collections::BTreeMap::new();
-                for proof in &plan.proofs { *rules.entry(proof.rule).or_insert(0usize) += 1; }
-                profile_line!("soundness.certificates {}", serde_json::json!({"rules": rules, "skipped_by_certificate": plan.scope}));
-            }
-            report.certified_pairs = plan.proofs;
-            report.skipped_by_certificate = Some(plan.scope);
-        }
-    }
     if let Some(census) = census { census.emit(&boxes); }
     Ok(report)
 }
@@ -1879,34 +1789,6 @@ pub fn boundary_identified(
     straddles(a.y, b.y, domain_v[0], domain_v[1]) && isocurves_agree(false)
 }
 
-/// Is this same-face mesh crossing a genuine 3D FOLD?
-///
-/// The face-versus-face straddle test cannot be asked here: both triangles lie
-/// on one carrier, so every corner of both is at distance zero from the
-/// surface it would be measured against. The question asked instead is the
-/// parameter one, and it is the definition of a fold — the surface carries two
-/// DISTINCT trimmed parameters to ONE point in space:
-///
-/// 1. **Enumerate the branches.** Every grid node within one cell's reach of
-///    the crossing point is a seed ([`FoldGrid`] says why this is an
-///    enumeration and not a search).
-/// 2. **Refine each**, through the Newton that does NOT re-seed globally, and
-///    keep the feet that actually reach the point within the mesh's own chord
-///    band. Two seeds on ONE branch refine to one foot and are merged, which
-///    is what chord error on a tightly curved face produces — so a face that
-///    does not fold ends this step with a single foot and is rejected.
-/// 3. **Both feet inside the trim.** An untrimmed carrier may fold wherever it
-///    likes; only a fold the FACE carries is its defect.
-/// 4. **The feet are TRANSVERSAL.** Distinct parameters carried to one point
-///    with ONE tangent plane is a degenerate parameterization — a sphere's
-///    pole, a seam — and not a fold.
-///
-/// The widest-separated qualifying pair is reported, with every margin it
-/// cleared.
-fn fold_pole_exempt_enabled() -> bool {
-    switch!("BREP_FOLD_POLE_EXEMPT", true)
-}
-
 /// The face's POLES: the 3D point of every boundary coedge whose pcurve spans
 /// parameter length but whose image on the surface stays within `band` of one
 /// point (sampled at 17 points along the pcurve).
@@ -1938,6 +1820,30 @@ fn trim_poles(face: &crate::topology::FaceRecord, band: f64) -> Vec<Vec3> {
     poles
 }
 
+/// Is this same-face mesh crossing a genuine 3D FOLD?
+///
+/// The face-versus-face straddle test cannot be asked here: both triangles lie
+/// on one carrier, so every corner of both is at distance zero from the
+/// surface it would be measured against. The question asked instead is the
+/// parameter one, and it is the definition of a fold — the surface carries two
+/// DISTINCT trimmed parameters to ONE point in space:
+///
+/// 1. **Enumerate the branches.** Every grid node within one cell's reach of
+///    the crossing point is a seed ([`FoldGrid`] says why this is an
+///    enumeration and not a search).
+/// 2. **Refine each**, through the Newton that does NOT re-seed globally, and
+///    keep the feet that actually reach the point within the mesh's own chord
+///    band. Two seeds on ONE branch refine to one foot and are merged, which
+///    is what chord error on a tightly curved face produces — so a face that
+///    does not fold ends this step with a single foot and is rejected.
+/// 3. **Both feet inside the trim.** An untrimmed carrier may fold wherever it
+///    likes; only a fold the FACE carries is its defect.
+/// 4. **The feet are TRANSVERSAL.** Distinct parameters carried to one point
+///    with ONE tangent plane is a degenerate parameterization — a sphere's
+///    pole, a seam — and not a fold.
+///
+/// The widest-separated qualifying pair is reported, with every margin it
+/// cleared.
 pub fn confirm_fold(
     face: &crate::topology::FaceRecord,
     grid: &FoldGrid,
@@ -2085,14 +1991,14 @@ pub fn confirm_fold(
         return FoldVerdict::Rejected;
     }
 
-    // POLE OF THE TRIM (`BREP_FOLD_POLE_EXEMPT`, default on; `=0` restores): where a boundary coedge spans
+    // POLE OF THE TRIM: where a boundary coedge spans
     // the parameter plane but its image is one point (a cone's apex the carve trims a carrier
     // at), feet on either side of it are close in 3D because the surface converges there,
     // not because it folds; under a mesh whose chord band reaches across the pole they read
     // as one point (a cone r 3 h 4 shrunk by 0.99..1.05: feet 8.7e-3 apart in a 7e-3 band,
     // normals 92.6 degrees apart near the apex). A pair whose feet both lie within the band
     // of such a pole is not a fold.
-    let poles = if fold_pole_exempt_enabled() { trim_poles(face, coincidence) } else { Vec::new() };
+    let poles = trim_poles(face, coincidence);
     let near_pole = |foot: &crate::projection::SurfaceProjection| {
         poles.iter().any(|pole| foot.point.sub(*pole).length() <= 2.0 * coincidence)
     };
@@ -2431,7 +2337,7 @@ pub enum CrossingConfirmation {
     Pierce,
     /// Neither of those decided it; the carriers did (`resolve.rs`): a point
     /// both faces own on their common curve, crossed transversally, straddled
-    /// past the band both ways. Added 2026-10-16 (lane K2).
+    /// past the band both ways. Added 2026-10-16.
     Resolved,
 }
 
@@ -3546,19 +3452,15 @@ fn period_shift(point: Vec2, target: Vec2, period: [Option<f64>; 2]) -> Vec2 {
 /// itself. Deciding it per SAMPLE (which is what `validate()`'s uv-wire
 /// warning does) takes any genuine chord longer than half a period the short
 /// way round instead.
-/// `BREP_LOOP_SCAN_POINT_PCURVE` (default on; `=0` restores; `check` scans
-/// both ways and stops unless the crossings and unreadable loops agree): a
+/// A
 /// pcurve that is one point (every control point within 1e-12 of the first) is lifted
 /// as that one point, not as `trim_sample_count` copies of it (see
 /// [`is_one_point`]); a loop is scanned and counted on its full-density
-/// chord count either way. A short edge
+/// chord count. A short edge
 /// normal to its plane projects to a point, and its reconciled pcurve kept
 /// some 2000 spans: 8160 coincident samples, whose zero-length chords all
 /// overlap, so the sweep offered 33 million pairs from one coedge (a 92-face
 /// import's scan, 7.7 s). The loop's polygon loses only the copies.
-fn point_pcurves_once_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_LOOP_SCAN_POINT_PCURVE", true)
-}
 
 /// Whether every control point of `curve` is the first one to within 1e-12 of
 /// its size: a pcurve whose every point lies that close to one point (the
@@ -3571,7 +3473,7 @@ fn is_one_point(curve: &NurbsCurve) -> bool {
     curve.control_points.iter().all(|p| p.point().is_ok_and(|q| (q.x - first.x).abs() <= band && (q.y - first.y).abs() <= band))
 }
 
-fn lift_loop(loop_record: &LoopRecord, period: [Option<f64>; 2], point_once: bool) -> Result<Chain, String> {
+fn lift_loop(loop_record: &LoopRecord, period: [Option<f64>; 2]) -> Result<Chain, String> {
     let mut points: Vec<Vec2> = Vec::new();
     let mut owner: Vec<usize> = Vec::new();
     let mut previous_end: Option<Vec2> = None;
@@ -3592,7 +3494,7 @@ fn lift_loop(loop_record: &LoopRecord, period: [Option<f64>; 2], point_once: boo
         };
         let full = crate::classification::trim_sample_count(curve);
         dense += full;
-        let samples = if point_once && is_one_point(curve) { 1 } else { full };
+        let samples = if is_one_point(curve) { 1 } else { full };
         for sample in 0..samples {
             let parameter = start + (end - start) * sample as f64 / samples as f64;
             points.push(at(parameter)?.add(shift));
@@ -3637,24 +3539,6 @@ fn lift_loop(loop_record: &LoopRecord, period: [Option<f64>; 2], point_once: boo
 /// cross. Nothing in the kernel's build path calls this; the blend acceptance
 /// and the case gate are its callers.
 pub fn loop_self_crossings(solid: &BrepSolid) -> LoopCrossingReport {
-    match point_pcurves_once_mode() {
-        crate::env_read::Mode::Off => loop_self_crossings_lifted(solid, false),
-        crate::env_read::Mode::On => loop_self_crossings_lifted(solid, true),
-        crate::env_read::Mode::Check => {
-            let (once, every) = (loop_self_crossings_lifted(solid, true), loop_self_crossings_lifted(solid, false));
-            assert_eq!(
-                (format!("{:?}", once.crossings), &once.unreadable, once.loops),
-                (format!("{:?}", every.crossings), &every.unreadable, every.loops),
-                "BREP_LOOP_SCAN_POINT_PCURVE=check: lifting point pcurves once changed the scan"
-            );
-            once
-        }
-    }
-}
-
-/// [`loop_self_crossings`], each point pcurve lifted once (`point_once`) or at
-/// the classifier's full density.
-fn loop_self_crossings_lifted(solid: &BrepSolid, point_once: bool) -> LoopCrossingReport {
     let mut report = LoopCrossingReport {
         loops: 0,
         chords: 0,
@@ -3691,7 +3575,7 @@ fn loop_self_crossings_lifted(solid: &BrepSolid, point_once: bool) -> LoopCrossi
         // domain is as likely to be [0, 1] as [0, 2π].
         let weld = UV_WELD_FRACTION * (span_u.abs() + span_v.abs()).max(1.0);
         for loop_record in &face.loops {
-            let chain = match lift_loop(loop_record, period, point_once) {
+            let chain = match lift_loop(loop_record, period) {
                 Ok(chain) => chain,
                 Err(message) => {
                     report.unreadable.push(format!(
@@ -3948,7 +3832,7 @@ pub fn loop_nesting_faults(solid: &BrepSolid, faces: &[u64]) -> Vec<LoopNestingF
         let span_u = domain_u[1] - domain_u[0];
         let span_v = domain_v[1] - domain_v[0];
         let period = [closed_u.then_some(span_u), closed_v.then_some(span_v)];
-        let Ok(chains) = face.loops.iter().map(|record| lift_loop(record, period, true)).collect::<Result<Vec<Chain>, String>>() else { continue };
+        let Ok(chains) = face.loops.iter().map(|record| lift_loop(record, period)).collect::<Result<Vec<Chain>, String>>() else { continue };
         let floor = 1e-9 * (span_u.abs() + span_v.abs()).max(1.0);
         if chains.iter().any(|chain| chain.points.len() < 4 || chain.wind.x.abs() > floor || chain.wind.y.abs() > floor) {
             continue;
@@ -4792,7 +4676,7 @@ where
 /// The memo key of one curve's closure reading: a tag for the reader, the
 /// curve, the carrier it is read through (if any), the span ends, the
 /// reference and the evaluation switches `at` consults.
-fn vector_area_key(tag: u8, curve: &NurbsCurve, surface: Option<&NurbsSurface>, span: [f64; 2], reference: Vec3, switches: [bool; 2]) -> [u64; 2] {
+fn vector_area_key(tag: u8, curve: &NurbsCurve, surface: Option<&NurbsSurface>, span: [f64; 2], reference: Vec3) -> [u64; 2] {
     let mut lane = crate::mass_properties::TwoLane::new();
     lane.u64(tag as u64);
     crate::mass_properties::hash_curve(&mut lane, curve);
@@ -4805,8 +4689,6 @@ fn vector_area_key(tag: u8, curve: &NurbsCurve, surface: Option<&NurbsSurface>, 
     lane.f64(reference.x);
     lane.f64(reference.y);
     lane.f64(reference.z);
-    lane.bool(switches[0]);
-    lane.bool(switches[1]);
     lane.finish()
 }
 
@@ -4997,8 +4879,6 @@ pub fn shell_vector_areas_with_budget(solid: &BrepSolid, span_budget: usize) -> 
 /// which budget the reader can raise (the environment's for the public
 /// entry, the caller's for an explicit one).
 fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) -> VectorAreaReport {
-    let extension_partials = crate::switch!("BREP_MASS_EXTENSION_PARTIALS", true);
-    let trim_basis = crate::switch!("BREP_MASS_TRIM_BASIS", true);
     let mut report = VectorAreaReport {
         shells: Vec::new(),
         unreadable: Vec::new(),
@@ -5142,9 +5022,7 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
             let mut face_length = 0.0;
             let mut face_gap = 0.0;
             let mut failed = false;
-            let prepared_trim = if trim_basis {
-                crate::surface::PreparedTrimPartials::new(&face.surface).ok().flatten()
-            } else { None };
+            let prepared_trim = crate::surface::PreparedTrimPartials::new(&face.surface).ok().flatten();
             for loop_record in &face.loops {
                 // A loop is walked as a CLOSED curve: each coedge's own
                 // integral, plus the straight chord from where the previous
@@ -5173,10 +5051,8 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
                         let (uv, duv) = coedge.pcurve.deriv1(parameter)?;
                         let (point, su, sv) = if let Some(prepared) = &prepared_trim {
                             prepared.deriv1(uv.x,uv.y)?
-                        } else if extension_partials {
-                            face.surface.deriv1_extended_trim(uv.x,uv.y)?
                         } else {
-                            face.surface.deriv1_extended(uv.x,uv.y)?
+                            face.surface.deriv1_extended_trim(uv.x,uv.y)?
                         };
                         Ok((point, su.scale(duv.x).add(sv.scale(duv.y))))
                     };
@@ -5206,7 +5082,7 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
                                 false,
                             )?;
                         }
-                        let key = vector_area_key(0, &coedge.pcurve, Some(&face.surface), domain, reference, [trim_basis, extension_partials]);
+                        let key = vector_area_key(0, &coedge.pcurve, Some(&face.surface), domain, reference);
                         let value = vector_area_of_keyed(
                             &on_trim,
                             &breaks,
@@ -5258,7 +5134,7 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
                             (record.t1, record.t0)
                         };
                         let term = vector_area_breaks(&record.curve, lo, hi).and_then(|breaks| {
-                            let key = vector_area_key(1, &record.curve, None, [lo, hi], reference, [false, false]);
+                            let key = vector_area_key(1, &record.curve, None, [lo, hi], reference);
                             let value = vector_area_of_keyed(
                                 &on_edge,
                                 &breaks,
@@ -5410,7 +5286,6 @@ pub mod network_acceptance_memo {
     pub fn policy() -> Option<[u64; 2]> {
         if !enabled() { return None; }
         let mut hash = TwoLane::new();
-        hash.f64(crate::classification::lane_switches());
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut variables: Vec<_> = std::env::vars_os().filter(|(name, _)| name.as_encoded_bytes().starts_with(b"BREP_")).collect();
@@ -5426,7 +5301,7 @@ pub mod network_acceptance_memo {
         Some(hash.finish())
     }
 
-    pub fn scan_key(body: &BrepSolid, options: SelfIntersectionOptions, certify_pairs: bool) -> Option<[u64; 2]> {
+    pub fn scan_key(body: &BrepSolid, options: SelfIntersectionOptions) -> Option<[u64; 2]> {
         let policy = policy()?;
         let (a, b) = body.validate_memo_key()?;
         let mut hash = TwoLane::new();
@@ -5436,7 +5311,7 @@ pub mod network_acceptance_memo {
         hash.f64(options.min_crossing_length);
         hash.f64(options.weld);
         hash.usize(options.max_triangles);
-        hash.bool(certify_pairs);
+        if super::scan_chord::budget_on() { hash.bool(true); }
         Some(hash.finish())
     }
 

@@ -172,7 +172,7 @@ impl Engine {
                             } else {
                                 atoms.push(DofResidual::Perpendicular(anchor, handle, p0, anchor));
                             }
-                        } else if let Some((joint, far)) = self.tangent_joint_row(p0, p1, p2, p3, &c.raw) {
+                        } else if let Some((joint, far)) = self.tangent_joint_row(p0, p1, p2, p3) {
                             // The line ENDS on the arc (a fillet, or a joint
                             // drawn end to end), so the joint is on the circle
                             // already and tangency is the radius square to
@@ -864,7 +864,7 @@ pub(super) const POLISH_MAX_FREE_COORDS: usize = 1200;
 const RELAXED_MOTION_SLACK: f64 = 25.0;
 
 impl Engine {
-    /// `BREP_SKETCH_TANGENT_JOINT_CHECK=1` reports each joint. The row of a
+    /// The row of a
     /// line–circle `⌒` whose line ENDS on the circle, as `(joint, far)` — the
     /// line's endpoint on the circle and its other end — or `None` for the
     /// plain distance-to-line row.
@@ -878,20 +878,11 @@ impl Engine {
     /// corner (two tangents and a radius) read two freedoms too many and two
     /// redundant rows. With the joint on the circle, tangency is the radius
     /// square to the line there, one independent row.
-    fn tangent_joint_row(&self, a: usize, b: usize, center: usize, boundary: usize, raw: &Map<String, Value>) -> Option<(usize, usize)> {
-        let check = brep_geometry::switch!("BREP_SKETCH_TANGENT_JOINT_CHECK", false);
+    fn tangent_joint_row(&self, a: usize, b: usize, center: usize, boundary: usize) -> Option<(usize, usize)> {
         if !self.is_line_pair(a, b) {
             return None;
         }
-        let joint = self.tangent_joint(a, b, center, boundary)?;
-        if check {
-            eprintln!(
-                "BREP_SKETCH_TANGENT_JOINT_CHECK: tangent {} meets its circle at point {}: perpendicular row",
-                raw.get("id").map(|id| id.to_string()).unwrap_or_default(),
-                self.points[joint.0].id,
-            );
-        }
-        Some(joint)
+        self.tangent_joint(a, b, center, boundary)
     }
 
     /// `(joint, far)` when one end of the line `a`–`b` lies on the circle
@@ -1359,7 +1350,7 @@ pub(super) fn rank_and_nullspace(mut a: Vec<Vec<f64>>, m: usize, n: usize) -> (u
 }
 
 impl Engine {
-    /// The polish behind `BREP_SKETCH_NEAREST_SOLUTION` (see the solve): polish
+    /// The nearest-solution polish (see the solve): polish
     /// from where relaxation stopped; when relaxation left a row unmet
     /// (`relaxation_unmet`), the polish does not meet every row, or the result
     /// collapses an arc that is open in `stored` (the caller's coordinates), polish
@@ -1369,7 +1360,7 @@ impl Engine {
     /// stands, as before. Returns what [`Engine::newton_polish`] returned for the
     /// kept one.
     ///
-    /// With `walk` (`BREP_SKETCH_CONTINUATION`, and the solve did not already
+    /// With `walk` (the continuation, and the solve did not already
     /// walk), the continuation from `stored` is a third candidate, ranked first
     /// (see the comment where it runs).
     pub(super) fn polish_nearest_of_relaxed_and(&mut self, stored: &[(f64, f64)], relaxation_unmet: bool, walk: bool) -> bool {

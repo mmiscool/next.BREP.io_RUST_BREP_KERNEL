@@ -18,7 +18,6 @@ pub(super) struct Solver {
 
 impl Solver {
     pub(super) fn new(surfaces: [&NurbsSurface; 2]) -> Option<Self> {
-        if !switch!("BREP_TORUS_PLANE_STATION", true) { return None; }
         for torus in 0..2 {
             let crate::AnalyticSurface::Torus { frame, major_radius, minor_radius } = surfaces[torus].analytic()? else { continue; };
             let crate::AnalyticSurface::Plane { origin, u_dir, v_dir, u_domain, v_domain } = surfaces[1-torus].analytic()? else { continue; };

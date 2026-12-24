@@ -1,7 +1,7 @@
 //! What the 2.5D operations share: the resolved planar input, depth levels,
 //! pass assembly from exact loops/chains, the no-gouge certificate of every
 //! constant-Z chord against the full protected mesh, and the hand-over to
-//! the linker (lane C4's `link::connect`), filter and arc fitter.
+//! the linker (`link::connect`), filter and arc fitter.
 //!
 //! A pass is certified in two parts. Above the cut the push cutter's
 //! horizontal sweep (`push::PushContext::segment`) at `z + tolerance` must
@@ -113,7 +113,7 @@ pub struct OpContext<'a> {
     /// Top of the material the operation removes, recorded by `top_of_cut`
     /// (the highest of the operation's, the setup's and the stock's tops):
     /// the linker keeps rapids and partial retracts above the stock this
-    /// operation has not cut yet (lane C4's `LinkOptions::material_top`).
+    /// operation has not cut yet (`LinkOptions::material_top`).
     pub material_top: std::cell::Cell<Option<f64>>,
 }
 

@@ -534,19 +534,6 @@ pub fn restricted_carrier(face: &FaceRecord) -> Option<MarchWindow> {
     Some(MarchWindow { surface, lifted })
 }
 
-/// `BREP_SINGULAR_CENTRE_NOT_PLANAR` (default off; `=check` prints each case
-/// it would change): whether a planarity test whose carrier has no normal at
-/// its domain centre reads the carrier as not planar instead of failing.
-/// Shared by [`face_bounds`] and the face merge's planar support; the pair
-/// classifier's planar support reads the same switch.
-pub(crate) fn singular_centre_not_planar(what: impl FnOnce() -> String, error: &str) -> bool {
-    let on = crate::switch!("BREP_SINGULAR_CENTRE_NOT_PLANAR", false);
-    if !on && env_read!("BREP_SINGULAR_CENTRE_NOT_PLANAR").as_deref() == Some("check") {
-        eprintln!("SINGULAR_CENTRE_NOT_PLANAR: {}: no normal at the carrier's domain centre ({error}); the switch reads it as not planar", what());
-    }
-    on
-}
-
 pub(super) fn face_bounds(
     face: &FaceRecord,
     restricted: Option<&NurbsSurface>,
@@ -566,21 +553,14 @@ pub(super) fn face_bounds(
         .surface
         .evaluate((u0 + u1) / 2.0, (v0 + v1) / 2.0)
         .or_refuse(KernelStage::Intersect, "csg.imprint.support")?;
-    // The normal only decides whether the carrier is a plane, and a plane has
-    // one everywhere. A carrier with none at its domain centre (a cusp, pinch
-    // or fold line through it, which can lie outside the face) is curved:
-    // `BREP_SINGULAR_CENTRE_NOT_PLANAR` (default off; `check` reports each
-    // face) gives it the curved bound instead of refusing the Boolean.
-    let normal = match face.surface.normal((u0 + u1) / 2.0, (v0 + v1) / 2.0) {
-        Ok(normal) => Some(normal),
-        Err(error) => {
-            if singular_centre_not_planar(|| format!("face_bounds: face {} of operand {operand}", face.id), &error) {
-                None
-            } else {
-                return Err(error).or_refuse(KernelStage::Intersect, "csg.imprint.support");
-            }
-        }
-    };
+    // The normal only decides whether the carrier is a plane. A carrier with
+    // none at its domain centre (a cusp, pinch or fold line through it) refuses
+    // here; the Boolean's window retry recovers such cuts.
+    let normal = Some(
+        face.surface
+            .normal((u0 + u1) / 2.0, (v0 + v1) / 2.0)
+            .or_refuse(KernelStage::Intersect, "csg.imprint.support")?,
+    );
     let surface_controls = face
         .surface
         .control_points
@@ -840,17 +820,12 @@ pub(super) fn parameter_tolerance(
     parameter: f64,
     tolerance: f64,
 ) -> Result<f64, KernelRefusal> {
-    #[allow(deprecated)]
-    let tangent = if crate::curve::small_curve_derivatives_enabled() {
-        curve.derivatives_small(parameter, 1).or_refuse(KernelStage::Intersect, "derivatives")?[1].length()
-    } else {
-        curve
-            .derivatives(parameter, 1)
-            .or_refuse(KernelStage::Intersect, "derivatives")?[1]
-            .length()
-    };
+    let tangent = curve.derivatives_small(parameter, 1).or_refuse(KernelStage::Intersect, "derivatives")?[1].length();
     Ok(tolerance / tangent.max(1e-12))
 }
+
+/// Numerical floor for rewriting an end control point.
+pub(super) const SNAP_END_FLOOR: f64 = 1e-12;
 
 pub(super) fn snap_curve_ends(
     curve: &NurbsCurve,
@@ -867,15 +842,15 @@ pub(super) fn snap_curve_ends(
     let cap = 5e-3 * (1.0 + p0.length());
     let d0 = p0.sub(start).length();
     let d1 = p1.sub(end).length();
-    if (d0 <= 1e-12 && d1 <= 1e-12) || d0 > cap || d1 > cap {
+    if (d0 <= SNAP_END_FLOOR && d1 <= SNAP_END_FLOOR) || d0 > cap || d1 > cap {
         return Ok(curve.clone());
     }
     let mut controls = curve.control_points.clone();
-    if d0 > 1e-12 {
+    if d0 > SNAP_END_FLOOR {
         controls[0] = Vec4::from_point(start, controls[0].w);
     }
     let last = controls.len() - 1;
-    if d1 > 1e-12 {
+    if d1 > SNAP_END_FLOOR {
         controls[last] = Vec4::from_point(end, controls[last].w);
     }
     NurbsCurve::new(curve.degree, curve.knots.clone(), controls)
@@ -929,90 +904,6 @@ pub fn curve_lies_on_surface(
 /// helper then answers `None`, which is the pre-snap behaviour.
 const HUG_PIECE_CAP: usize = 64;
 
-/// [`HUG_PIECE_CAP`], or four times it under [`near_end_snap_enabled`]: each
-/// certified piece lies within `limit` of ONE foot, so it is at most about
-/// `2 * limit` long, and 64 pieces close a window of about `64 * limit` while
-/// [`hug_could_reach`] admits endpoints `256 * limit` away. A coplanar floor's
-/// offset edge touching a disk's rim at its end hit the rim 1.3e-3 (130 floors)
-/// before the vertex, inside the reach and outside the 64-piece certificate.
-fn hug_piece_cap() -> usize {
-    if near_end_snap_enabled() {
-        4 * HUG_PIECE_CAP
-    } else {
-        HUG_PIECE_CAP
-    }
-}
-
-/// `BREP_IMPRINT_NEAR_END_SNAP` (default off): the tangent-hit endpoint snap
-/// ([`tangent_hit_endpoint`]) is offered to every curve-edge hit, not only one
-/// the finder flags tangential, and its certificate may use
-/// [`hug_piece_cap`]'s wider budget. Two curves that touch at a vertex cross at
-/// a milliradian a millimetre from it, above the tangential flag, and the
-/// finder's hit lands in the tangency band: a coplanar floor's offset edge
-/// touching a disk's rim at the sweep's end vertex split 1.3e-3 before the
-/// vertex, and the sliver piece left open loops. The snap still takes the
-/// endpoint only when the whole span from the hit to it is certified within
-/// the overlap floor of the other curve, where no distinct topology fits.
-pub(super) fn boundary_touch_enabled() -> bool {
-    crate::switch!("BREP_IMPRINT_BOUNDARY_TOUCH", false)
-}
-
-/// Whether `curved` meets the plane of the flat `flat` only along one of its
-/// own boundary iso-curves: every control point of `flat` lies on one plane,
-/// every control point of `curved` lies on one side of it, and those of
-/// `curved` on the plane (within ten tolerances) all sit in one boundary row
-/// or column while every other stands clear of it, and no control stands on
-/// the other side by more than round-off (a boundary row a band below the
-/// plane under rows above it crosses the plane, and is marched). With positive weights a
-/// point of `curved` off that boundary mixes in controls strictly off the
-/// plane, so it is off the plane too: the two surfaces share only that
-/// boundary curve (a bull-nose tool's wall meeting its own top cap's plane
-/// along the rim, the floor's plane along its foot).
-pub(super) fn touches_plane_only_on_boundary(curved: &NurbsSurface, flat: &NurbsSurface, tolerance: f64) -> bool {
-    let band = tolerance.max(1e-12) * 10.0;
-    let point = |c: &Vec4| (c.w > 0.0 && c.w.is_finite()).then(|| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w));
-    let flat_points: Option<Vec<Vec3>> = flat.control_points.iter().flatten().map(point).collect();
-    let Some(flat_points) = flat_points else { return false };
-    let (Ok([u0, u1]), Ok([v0, v1])) = (flat.domain_u(), flat.domain_v()) else { return false };
-    let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
-    let (Ok(origin), Ok(normal)) = (flat.evaluate(um, vm), flat.normal(um, vm)) else { return false };
-    if flat_points.iter().any(|p| p.sub(origin).dot(normal).abs() > band) {
-        return false;
-    }
-    let rows = curved.control_points.len();
-    let columns = curved.control_points.first().map_or(0, |row| row.len());
-    if rows < 2 || columns < 2 || curved.control_points.iter().any(|row| row.len() != columns) {
-        return false;
-    }
-    let mut readings: Vec<(usize, usize, f64)> = Vec::new();
-    let mut scale = 1.0f64;
-    for (i, row) in curved.control_points.iter().enumerate() {
-        for (j, control) in row.iter().enumerate() {
-            let Some(p) = point(control) else { return false };
-            scale = scale.max(p.length());
-            readings.push((i, j, p.sub(origin).dot(normal)));
-        }
-    }
-    // The side every control clear of the band stands on; one standing on the
-    // other, by more than round-off, makes the surface cross the plane.
-    let side = readings.iter().find(|(_, _, d)| d.abs() > band).map(|(_, _, d)| d.signum());
-    let Some(side) = side else { return false };
-    let round_off = 1e-12 * scale;
-    if readings.iter().any(|(_, _, d)| side * d < -round_off) {
-        return false;
-    }
-    let on: Vec<(usize, usize)> = readings.iter().filter(|(_, _, d)| d.abs() <= band).map(|(i, j, _)| (*i, *j)).collect();
-    if on.is_empty() {
-        return false;
-    }
-    // One boundary line holds every control on the plane.
-    [Some(0usize), Some(rows - 1)].iter().any(|row| on.iter().all(|(i, _)| Some(*i) == *row))
-        || [Some(0usize), Some(columns - 1)].iter().any(|column| on.iter().all(|(_, j)| Some(*j) == *column))
-}
-
-pub(super) fn near_end_snap_enabled() -> bool {
-    crate::switch!("BREP_IMPRINT_NEAR_END_SNAP", false)
-}
 
 /// Whether every control point of `curve` is finite with a finite, positive
 /// weight: the premise of the convex-hull certificate and of every evaluation
@@ -1098,67 +989,6 @@ fn span_hull_within(
     }
     Ok(span_hull_within(along, lo, mid, other, other_low, other_high, limit, budget)?
         && span_hull_within(along, mid, hi, other, other_low, other_high, limit, budget)?)
-}
-
-/// Whether every point of `along` over `[lo, hi]` lies within `limit` of
-/// `surface`, certified over the whole window as [`span_hull_within`] is for a
-/// curve: each piece's control points within `limit` of ONE point of the
-/// surface (the foot of the piece's midpoint) puts the whole piece there, by
-/// the convex hull and the convexity of the distance to a point; a piece that
-/// fails is bisected, up to `budget` pieces in all.
-pub(super) fn span_hull_within_surface(
-    along: &NurbsCurve,
-    lo: f64,
-    hi: f64,
-    surface: &NurbsSurface,
-    limit: f64,
-    budget: &mut usize,
-) -> Result<bool, KernelRefusal> {
-    if *budget == 0 || !(lo < hi) || !lo.is_finite() || !hi.is_finite() || !controls_are_finite(along) {
-        return Ok(false);
-    }
-    *budget -= 1;
-    let [d0, d1] = along.domain().or_refuse(KernelStage::Intersect, "domain")?;
-    let mut piece = along.clone();
-    if lo > d0 {
-        piece = match piece.split(lo) {
-            Ok((_, right)) => right,
-            Err(_) => return Ok(false),
-        };
-    }
-    if hi < d1 {
-        piece = match piece.split(hi) {
-            Ok((left, _)) => left,
-            Err(_) => return Ok(false),
-        };
-    }
-    let mid = 0.5 * (lo + hi);
-    let midpoint = along.evaluate(mid).or_refuse(KernelStage::Intersect, "evaluate")?;
-    let foot = project_point_to_surface(surface, midpoint).or_refuse(KernelStage::Intersect, "project_point_to_surface")?.point;
-    if !controls_are_finite(&piece) || !(foot.x.is_finite() && foot.y.is_finite() && foot.z.is_finite()) {
-        return Ok(false);
-    }
-    let mut worst = 0.0f64;
-    for control in &piece.control_points {
-        let distance = control.point().or_refuse(KernelStage::Intersect, "control point")?.sub(foot).length();
-        if !distance.is_finite() {
-            return Ok(false);
-        }
-        worst = worst.max(distance);
-    }
-    if worst <= limit {
-        return Ok(true);
-    }
-    if !(lo < mid && mid < hi) {
-        return Ok(false);
-    }
-    Ok(span_hull_within_surface(along, lo, mid, surface, limit, budget)?
-        && span_hull_within_surface(along, mid, hi, surface, limit, budget)?)
-}
-
-/// [`hug_piece_cap`] for the imprint's other certificates.
-pub(super) fn hug_budget() -> usize {
-    hug_piece_cap()
 }
 
 /// The endpoint of `along` (live over `[along_low, along_high]`) that a
@@ -1257,7 +1087,7 @@ pub fn tangent_hit_endpoint(
         } else {
             (hit_parameter, end_parameter)
         };
-        let mut budget = hug_piece_cap();
+        let mut budget = HUG_PIECE_CAP;
         if span_hull_within(along, lo, hi, other, other_low, other_high, limit, &mut budget)? {
             reached.push((end_parameter, u));
         }
@@ -1283,7 +1113,7 @@ fn hug_could_reach(along: &NurbsCurve, hit_point: Vec3, end_parameter: f64, limi
     let end_point = along.evaluate(end_parameter).or_refuse(KernelStage::Intersect, "evaluate")?;
     let distance = end_point.sub(hit_point).length();
     // A non-finite distance is left to the certificate, which refuses it itself.
-    Ok(!(distance > 4.0 * limit * hug_piece_cap() as f64))
+    Ok(!(distance > 4.0 * limit * HUG_PIECE_CAP as f64))
 }
 
 /// The spans of an operand edge's `curve` that lie on the other operand's
@@ -1366,33 +1196,16 @@ pub(super) fn curve_spans_after_whole_miss_ref(
         return Ok(Vec::new());
     }
     let split_clock = profile_enabled().then(Instant::now);
-    let check = span_hull_cull_check();
-    let beyond = curve_beyond_surface(curve, &face.surface, tolerance);
-    let spans = if beyond && !check {
+    let spans = if curve_beyond_surface(curve, &face.surface, tolerance) {
         Ok(Vec::new())
     } else {
-        let full = curve_spans_after_whole_miss_impl(curve, face, face_edges, tolerance);
-        if check {
-            let found = match &full { Ok(spans) => spans.len().to_string(), Err(_) => "refused".into() };
-            // One write per line: worker processes share the stream.
-            let line = format!("LIES_ON_SPAN_HULL_CULL beyond={beyond} full={found} disagree={} applied=true\n",
-                beyond && !matches!(&full, Ok(spans) if spans.is_empty()));
-            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-        }
-        if beyond { Ok(Vec::new()) } else { full }
+        curve_spans_after_whole_miss_impl(curve, face, face_edges, tolerance)
     };
     if let Some(started) = split_clock {
         let elapsed = started.elapsed();
         imprint_split_add(|split| { split.lies_span += elapsed; split.lies_span_calls += 1; });
     }
     spans
-}
-
-/// `BREP_LIES_ON_SPAN_HULL_CULL_CHECK=1`: the span search also runs where the
-/// cull holds, and one `LIES_ON_SPAN_HULL_CULL` line per search says what it
-/// found; the answer is the cull's.
-fn span_hull_cull_check() -> bool {
-    crate::switch!("BREP_LIES_ON_SPAN_HULL_CULL_CHECK", false)
 }
 
 /// SPAN HULL CULL: whether no
@@ -1428,13 +1241,6 @@ thread_local! {
         std::cell::RefCell::new(HashMap::default());
 }
 
-/// `BREP_SPAN_CROSSING_MEMO_CHECK=1`: every served reading is also computed
-/// afresh and compared; a `SPAN_CROSSING_MEMO disagree` line is printed for
-/// any difference, and the fresh reading is the one used.
-fn span_crossing_memo_check() -> bool {
-    crate::switch!("BREP_SPAN_CROSSING_MEMO_CHECK", false)
-}
-
 
 /// Drop every memoised span crossing (`clear_reading_memos`).
 pub fn clear_span_crossing_memo() {
@@ -1459,14 +1265,7 @@ fn span_crossings(curve: &NurbsCurve, edge_curve: &NurbsCurve, tolerance: f64) -
     lane.u64(tolerance.to_bits());
     let key = lane.finish();
     if let Some(served) = SPAN_CROSSING_MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
-        if !span_crossing_memo_check() {
-            return Ok(served);
-        }
-        let fresh = intersect_curves(curve, edge_curve, tolerance);
-        let same = matches!(&fresh, Ok(hits) if format!("{hits:?}") == format!("{served:?}"));
-        let line = format!("SPAN_CROSSING_MEMO served={} disagree={}\n", served.len(), !same);
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-        return fresh;
+        return Ok(served);
     }
     let hits = intersect_curves(curve, edge_curve, tolerance)?;
     SPAN_CROSSING_MEMO.with(|memo| {
@@ -1890,12 +1689,6 @@ fn planar_linear_iso_direction_section(
     planar_linear_iso_direction_section_with(plane, ruled, tolerance, linear_v, gate, false)
 }
 
-/// `BREP_FEATURE_SCALE_PLANAR_ISO` (default on, `=0` off): see UNBOUNDED PLANE in
-/// [`planar_linear_iso_direction_section_with`].
-fn feature_scale_planar_iso_enabled() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_PLANAR_ISO", true)
-}
-
 /// Whether `curve` meets the BOUNDED patch of `plane` over a span: at least
 /// two of 33 even samples lie within the band of it. A curve that only
 /// touches the patch at a point (a corner, an edge it crosses) has at most
@@ -2040,7 +1833,7 @@ fn planar_linear_iso_direction_section_with(
             return Ok(IsoAnswer::Declined(IsoOutcome::Pole));
         }
     }
-    // UNBOUNDED PLANE (`BREP_FEATURE_SCALE_PLANAR_ISO`, default on, `=0` off): the
+    // UNBOUNDED PLANE: the
     // patch reading projects onto the plane's BOUNDED carrier, so an iso line
     // longer than that patch reads off it at its ends however exactly it lies
     // in the plane (brep-bench tangent/wedge-a-millionth-steep: the half-space
@@ -2056,8 +1849,7 @@ fn planar_linear_iso_direction_section_with(
     // line to run through the bounded patch over a span (see
     // `runs_through_patch`).
     let on_plane = curve_lies_on_surface(&curve, plane, tolerance)?
-        || (feature_scale_planar_iso_enabled()
-            && curve.control_points.iter().all(|control| {
+        || (curve.control_points.iter().all(|control| {
                 control.point().is_ok_and(|point| signed_distance(point).abs() <= tolerance.max(1e-7))
             })
             && runs_through_patch(&curve, plane, tolerance)?);
@@ -2233,11 +2025,11 @@ pub(super) struct IsoSection {
     /// determined), which leaves the fit lane to say so as it always has.
     pub(super) pcurves: Option<[NurbsCurve; 2]>,
     /// The section's own lane hands its pcurves over whatever
-    /// `BREP_EXACT_ISO_PCURVES` says ([`plane_cone_section_mode`]).
+    /// `BREP_EXACT_ISO_PCURVES` says ([`plane_cone_section`]).
     pub(super) own_lane: bool,
 }
 
-/// `BREP_IMPRINT_PLANE_POINT_SKIP` (lane X row 5): two exact parallelogram
+/// The point-contact skip: two exact parallelogram
 /// carriers on clearly non-parallel planes whose contact is ONE point. Each
 /// parallelogram is cut by the other's plane (a corner within `band` of that
 /// plane counts as on it, so a near-touching edge is contact, never a miss);
@@ -2338,37 +2130,7 @@ pub(super) fn planar_iso_section(
     if let Some(section) = plane_cone_section(first, second, tolerance)? {
         return Ok(Some(section));
     }
-    if plane_pair_section_switch() {
-        return plane_pair_section(first, second, tolerance);
-    }
-    Ok(None)
-}
-
-/// PLANE PAIR SECTION (`BREP_PLANE_PAIR_SECTION`, default on, `=0` off). Two affine
-/// planar patches that cross meet in a straight line. The iso readings above
-/// take that line only where it is an iso-line of one patch (an axis-aligned
-/// box against another); any other crossing went to the marcher, which for two
-/// planes a small angle apart traces a curve that stays within the band of
-/// both planes but wanders along them: a cube against a copy turned 0.1 deg
-/// about a skew axis gave a cubic section whose middle stood 0.62 off the
-/// chord of its ends, 1.2e-3 off its own face, and a solid whose measure was
-/// 2.3e-5 out though its vertices were exact.
-///
-/// The line is computed from the first patch's origin, `p = o1 + c (d x n1) /
-/// |d|^2` with `d = n1 x n2` and `c` the second plane's offset from `o1`, so
-/// no term cancels as the planes approach parallel; it is clipped to both
-/// patches' parameter squares, and its pcurves are the straight images of the
-/// segment in each patch's own parameters, on the curve's parameter. A pair
-/// crossing at under 1e-5 rad, a segment that does not run through the
-/// interior of both patches, or one no longer than the tolerance, is left to
-/// the paths below.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn plane_pair_section_enabled() -> bool {
-    plane_pair_section_switch()
-}
-
-fn plane_pair_section_switch() -> bool {
-    crate::switch!("BREP_PLANE_PAIR_SECTION", true)
+    plane_pair_section(first, second, tolerance)
 }
 
 /// An affine patch `S(u, v) = o + a (u - u0) / (u1 - u0) + b (v - v0) / (v1 - v0)`.
@@ -2496,6 +2258,42 @@ pub(crate) fn with_operand_wedge_pair<T>(wedge: bool, action: impl FnOnce() -> T
     result
 }
 
+pub(crate) fn plane_section_floor(registered_wedge: bool) -> f64 {
+    if registered_wedge { 1e-8 } else { 1e-5 }
+}
+
+/// Use the same patches and strict angular cutoff as plane_pair_section.
+/// Below it a march can reject every seed as tangent, so dropping an
+/// existing boundary exchange can leave the two faces without a cut.
+pub(super) fn section_angle_supported(
+    first: &NurbsSurface,
+    second: &NurbsSurface,
+    registered_wedge: bool,
+) -> bool {
+    let (Some(one), Some(two)) = (AffinePatch::read(first), AffinePatch::read(second)) else {
+        return false;
+    };
+    one.normal.cross(two.normal).length() > plane_section_floor(registered_wedge)
+}
+
+/// PLANE PAIR SECTION. Two affine
+/// planar patches that cross meet in a straight line. The iso readings above
+/// take that line only where it is an iso-line of one patch (an axis-aligned
+/// box against another); any other crossing went to the marcher, which for two
+/// planes a small angle apart traces a curve that stays within the band of
+/// both planes but wanders along them: a cube against a copy turned 0.1 deg
+/// about a skew axis gave a cubic section whose middle stood 0.62 off the
+/// chord of its ends, 1.2e-3 off its own face, and a solid whose measure was
+/// 2.3e-5 out though its vertices were exact.
+///
+/// The line is computed from the first patch's origin, `p = o1 + c (d x n1) /
+/// |d|^2` with `d = n1 x n2` and `c` the second plane's offset from `o1`, so
+/// no term cancels as the planes approach parallel; it is clipped to both
+/// patches' parameter squares, and its pcurves are the straight images of the
+/// segment in each patch's own parameters, on the curve's parameter. A pair
+/// crossing at under 1e-5 rad, a segment that does not run through the
+/// interior of both patches, or one no longer than the tolerance, is left to
+/// the paths below.
 fn plane_pair_section(first: &NurbsSurface, second: &NurbsSurface, tolerance: f64) -> Result<Option<IsoSection>, KernelRefusal> {
     let (Some(one), Some(two)) = (AffinePatch::read(first), AffinePatch::read(second)) else {
         return Ok(None);
@@ -2505,7 +2303,7 @@ fn plane_pair_section(first: &NurbsSurface, second: &NurbsSurface, tolerance: f6
     // Planes crossing at under 1e-5 rad stay with the feature-scale planar
     // iso and grazing-crossing lanes, which own that regime (brep-bench
     // tangent/wedge-a-millionth-steep crosses at 1e-6) and the parallel band.
-    // OPERAND WEDGES (`BREP_FEATURE_SCALE_OPERAND_WEDGES`): the line is taken
+    // OPERAND WEDGES: the line is taken
     // down to 1e-8 rad. A box against a copy of itself turned 3.6e-6 to
     // 9.2e-6 rad about a skew axis through its centre crosses every one of its
     // six faces' partners inside the face; the lanes below found no branch for
@@ -2516,7 +2314,7 @@ fn plane_pair_section(first: &NurbsSurface, second: &NurbsSurface, tolerance: f6
     // Only a pair FeatureScale registered as such a wedge takes the lower
     // floor: other tilted pairs (revolve side planes, a tiny-angle sweep,
     // coplanar tool walls) keep the lanes they were built on.
-    let floor = if OPERAND_WEDGE_PAIR.with(std::cell::Cell::get) { 1e-8 } else { 1e-5 };
+    let floor = plane_section_floor(OPERAND_WEDGE_PAIR.with(std::cell::Cell::get));
     if sine <= floor {
         return Ok(None);
     }
@@ -2589,7 +2387,10 @@ fn iso_line_pcurve(curve: &NurbsCurve, fixed: f64, along_u: bool) -> Result<Nurb
     NurbsCurve::new(degree, curve.knots.clone(), controls)
 }
 
-#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
+pub(super) fn coplanar_band(tolerance: f64) -> f64 {
+    (tolerance * 10.0).max(COINCIDENCE_DISTANCE_FLOOR)
+}
+
 fn coplanar_pair(
     first: &NurbsSurface,
     second: &NurbsSurface,
@@ -2624,12 +2425,11 @@ fn coplanar_pair(
         .cross(b[0][1])
         .normalized()
         .or_refuse(KernelStage::Intersect, "normalized")?;
-    let band = (tolerance * 10.0).max(COINCIDENCE_DISTANCE_FLOOR);
+    let band = coplanar_band(tolerance);
     // Planes 4.5e-5 rad apart pass the angular gate; a pair that crosses
     // inside the patches is two planes however near the origins stand
     // (`crate::pair_classification::planar_patches_straddle`).
     if normal_a.dot(normal_b).abs() >= 1.0 - 1e-9
-        && crate::pair_classification::plane_pair_straddle_enabled()
         && crate::pair_classification::planar_patches_straddle(
             first, a[0][0], normal_a, second, b[0][0], normal_b, band,
         )
@@ -2702,38 +2502,6 @@ pub(super) fn cosurface_pair(
     Ok(true)
 }
 
-/// PLANE x CONE-RULED SECTION (`BREP_PLANE_CONE_SECTION`, default on; `0` leaves
-/// such pairs to the marcher; `check` builds it, compares it with the marcher's
-/// curves and keeps the marcher's).
-/// A ruled carrier of degree 1 in v whose far row is its near row scaled from
-/// one apex, `B = P + lambda (A - P)` with equal weights (a straight bevel
-/// gear's flank, a cone over any curve), meets a plane along the central
-/// projection of its near row `A(u)` from `P`: the point of the ruling
-/// `A(u) -> P` where `n . X = c` is `(f_A P - f_P A) / (f_A - f_P)` with
-/// `f_X = n . X - c`. That is linear in `A`'s homogeneous controls, so the
-/// section is exactly the B-spline on `A`'s own knots with controls
-/// `Q_i = (f_A,i P - f_P A_i ; f_A,i - f_P w_i)`, the same degree as the
-/// flank, with no marching or projection. Its pcurve on the plane is the
-/// affine image of the same controls; on the ruled carrier it is
-/// `(u, v0 + (v1 - v0) s(u))` with `s = f_A / ((1 - lambda)(f_A - f_P))`, built
-/// span by span (one degree up, for the `u` factor) and joined at the knots.
-///
-/// It answers only where every control proves the plane crosses every ruling
-/// strictly inside its segment (`0 < s < 1` over the whole `u` domain) with the
-/// apex off the plane's side of every row point (one sign of weight), and
-/// where the curve runs through the bounded plane patch; anything else goes
-/// to the paths below as before.
-pub(super) fn plane_cone_section_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_PLANE_CONE_SECTION", true)
-}
-
-thread_local! {
-    /// Check mode: sections compared with the marcher, and those that
-    /// disagreed (a marched point farther than ten tolerances from the exact
-    /// curve, or a branch count other than one).
-    pub static PLANE_CONE_CHECKED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
-}
-
 /// The apex `P` and ratio `lambda` of a ruled carrier whose far row is its near
 /// row scaled towards one point (equal weights) to within a thousandth of
 /// `tolerance` at every row, or `None`. The bar is absolute: a row off the cone
@@ -2778,7 +2546,7 @@ fn cone_rows(ruled: &NurbsSurface, tolerance: f64) -> Option<(Vec3, f64)> {
 
 /// The exact section of an affine `plane` patch with a cone-ruled carrier and
 /// its two pcurves, `[on_plane, on_ruled]`, or `None` (see
-/// [`plane_cone_section_mode`]).
+/// [`plane_cone_section`]).
 fn plane_cone_section_of(plane: &NurbsSurface, ruled: &NurbsSurface, tolerance: f64) -> Result<Option<[NurbsCurve; 3]>, KernelRefusal> {
     let Some(patch) = AffinePatch::read(plane) else { return Ok(None) };
     let Some((apex, lambda)) = cone_rows(ruled, tolerance) else { return Ok(None) };
@@ -2885,91 +2653,35 @@ fn plane_cone_section_of(plane: &NurbsSurface, ruled: &NurbsSurface, tolerance: 
     Ok(Some([curve, on_plane, on_ruled]))
 }
 
+/// PLANE x CONE-RULED SECTION.
+/// A ruled carrier of degree 1 in v whose far row is its near row scaled from
+/// one apex, `B = P + lambda (A - P)` with equal weights (a straight bevel
+/// gear's flank, a cone over any curve), meets a plane along the central
+/// projection of its near row `A(u)` from `P`: the point of the ruling
+/// `A(u) -> P` where `n . X = c` is `(f_A P - f_P A) / (f_A - f_P)` with
+/// `f_X = n . X - c`. That is linear in `A`'s homogeneous controls, so the
+/// section is exactly the B-spline on `A`'s own knots with controls
+/// `Q_i = (f_A,i P - f_P A_i ; f_A,i - f_P w_i)`, the same degree as the
+/// flank, with no marching or projection. Its pcurve on the plane is the
+/// affine image of the same controls; on the ruled carrier it is
+/// `(u, v0 + (v1 - v0) s(u))` with `s = f_A / ((1 - lambda)(f_A - f_P))`, built
+/// span by span (one degree up, for the `u` factor) and joined at the knots.
+///
+/// It answers only where every control proves the plane crosses every ruling
+/// strictly inside its segment (`0 < s < 1` over the whole `u` domain) with the
+/// apex off the plane's side of every row point (one sign of weight), and
+/// where the curve runs through the bounded plane patch; anything else goes
+/// to the paths below as before.
+///
 /// [`plane_cone_section_of`] in either order of the pair, pcurves on `first`
-/// and `second` in that order. In check mode the section is compared with the
-/// marcher's ([`crate::intersect_surfaces`]) and `None` is returned, so the
-/// pair goes the way it always has.
+/// and `second` in that order.
 fn plane_cone_section(first: &NurbsSurface, second: &NurbsSurface, tolerance: f64) -> Result<Option<IsoSection>, KernelRefusal> {
-    let mode = plane_cone_section_mode();
-    if mode == crate::env_read::Mode::Off {
-        return Ok(None);
-    }
     for (plane, ruled, plane_first) in [(first, second, true), (second, first, false)] {
         let Some([curve, on_plane, on_ruled]) = plane_cone_section_of(plane, ruled, tolerance)? else { continue };
-        if mode == crate::env_read::Mode::Check {
-            plane_cone_check(first, second, &curve, tolerance)?;
-            return Ok(None);
-        }
         let pcurves = if plane_first { [on_plane, on_ruled] } else { [on_ruled, on_plane] };
         return Ok(Some(IsoSection { curve, pcurves: Some(pcurves), own_lane: true }));
     }
     Ok(None)
-}
-
-/// Check mode: every marched point within ten tolerances of the exact curve,
-/// and every sample of the exact curve inside the plane's bounded patch
-/// within a hundredth of the curve's extent of a marched chord, so no part of
-/// the section the marcher found is missed and none it missed is added. The
-/// marcher clips at the bounded patch, so a closed section the patch's edge
-/// cuts comes back as several open branches of the one exact curve.
-fn plane_cone_check(first: &NurbsSurface, second: &NurbsSurface, exact: &NurbsCurve, tolerance: f64) -> Result<(), KernelRefusal> {
-    let options = crate::SurfaceIntersectionOptions { tolerance, ..Default::default() };
-    let marched = crate::intersect_surfaces(first, second, &options).or_refuse(KernelStage::Intersect, "intersect_surfaces")?;
-    let bar = 10.0 * tolerance;
-    let mut worst = 0.0f64;
-    for branch in &marched {
-        for point in &branch.points {
-            let foot = crate::project_point_to_curve(exact, *point).or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
-            worst = worst.max(foot.distance);
-        }
-    }
-    let plane = [first, second].into_iter().find_map(AffinePatch::read);
-    let points: Vec<Vec3> = exact.control_points.iter().filter_map(|c| c.point().ok()).collect();
-    let (mut low, mut high) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
-    for p in &points {
-        low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z));
-        high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z));
-    }
-    let extent = high.sub(low).length();
-    let chord = |point: Vec3, a: Vec3, b: Vec3| {
-        let d = b.sub(a);
-        let t = if d.dot(d) > 0.0 { (point.sub(a).dot(d) / d.dot(d)).clamp(0.0, 1.0) } else { 0.0 };
-        point.sub(a.add(d.scale(t))).length()
-    };
-    let [t0, t1] = exact.domain().or_refuse(KernelStage::Intersect, "domain")?;
-    let mut uncovered = 0usize;
-    for i in 0..=64 {
-        let point = exact.evaluate(t0 + (t1 - t0) * i as f64 / 64.0).or_refuse(KernelStage::Intersect, "evaluate")?;
-        let inside = plane.as_ref().is_some_and(|patch| {
-            let (s, t) = patch.square(point);
-            (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t)
-        });
-        if !inside {
-            continue;
-        }
-        let near = marched.iter().any(|branch| {
-            branch.points.windows(2).any(|segment| chord(point, segment[0], segment[1]) <= 1e-2 * extent)
-                || branch.points.iter().any(|p| p.sub(point).length() <= 1e-2 * extent)
-        });
-        uncovered += usize::from(!near);
-    }
-    let agrees = !marched.is_empty() && worst <= bar && uncovered == 0;
-    PLANE_CONE_CHECKED.with(|cell| {
-        let (checked, disagreed) = cell.get();
-        cell.set((checked + 1, disagreed + u64::from(!agrees)));
-    });
-    if !agrees {
-        let [t0, t1] = exact.domain().unwrap_or([0.0, 0.0]);
-        let ends = |t: f64| exact.evaluate(t).map(|p| format!("({:.6},{:.6},{:.6})", p.x, p.y, p.z)).unwrap_or_default();
-        let branches: Vec<String> = marched.iter().map(|b| {
-            let (first, last) = (b.points.first().copied().unwrap_or_default(), b.points.last().copied().unwrap_or_default());
-            format!("[{} pts closed {} ({:.6},{:.6},{:.6})..({:.6},{:.6},{:.6})]", b.points.len(), b.closed, first.x, first.y, first.z, last.x, last.y, last.z)
-        }).collect();
-        eprintln!("PLANE-CONE CHECK DISAGREE [{}] uncovered {uncovered} branches {} worst {worst:.3e} bar {bar:.3e} exact {}..{} marched {}", std::thread::current().name().unwrap_or("?"), marched.len(), ends(t0), ends(t1), branches.join(" "));
-    } else if crate::debug_flag!("BREP_PLANE_CONE_SECTION_TRACE") {
-        eprintln!("PLANE-CONE CHECK agree worst {worst:.3e} points {}", marched.iter().map(|b| b.points.len()).sum::<usize>());
-    }
-    Ok(())
 }
 
 

@@ -31,7 +31,7 @@ const SAG_SIZING_FRACTION: f64 = 0.9;
 const MIN_REFINE_FACTOR: f64 = 1.1;
 
 pub(super) fn sparse_rectangle_mode() -> Mode {
-    crate::mode_switch!("BREP_TESS_SPARSE_RECTANGLE", false)
+    crate::mode_switch!("BREP_TESS_SPARSE_RECTANGLE", true)
 }
 
 pub(super) fn sparse_rectangle_eligible(face: &FaceRecord) -> bool {
@@ -771,7 +771,7 @@ pub(super) fn tessellate_rectangle_with_uv(
     if !supported_carrier(face) {
         return Ok(false);
     }
-    // The soundness scan with `BREP_SCAN_MESH_SPLINE`: a polynomial spline
+    // The soundness scan: a polynomial spline
     // face takes the interior triangulation with the sound spline bound
     // (`scan_mesh::SplineBound`). The grid's long strips along a crest made
     // the crossing sweep's candidate pairs explode.

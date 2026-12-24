@@ -1,5 +1,4 @@
-//! A partly selected apex, built by splitting the body at a plane
-//! (`BREP_FILLET_APEX_SPLIT`, default on; `=0` off).
+//! A partly selected apex, built by splitting the body at a plane.
 //!
 //! A cube sewn by four fill
 //! surfaces to an upturned square pyramid. With Follow tangent on, each cube
@@ -39,10 +38,6 @@
 use crate::analytic_surface::AnalyticSurface;
 use crate::{BooleanOperation, BooleanOptions, BrepSolid, FaceRecord, Vec3};
 use std::cell::Cell;
-
-fn apex_split_on() -> bool {
-    switch!(live "BREP_FILLET_APEX_SPLIT", true)
-}
 
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -201,7 +196,7 @@ pub(super) fn round_over(
     radius: f64,
     name: Option<&str>,
 ) -> Option<BrepSolid> {
-    if !apex_split_on() || ACTIVE.with(Cell::get) {
+    if ACTIVE.with(Cell::get) {
         return None;
     }
     let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();

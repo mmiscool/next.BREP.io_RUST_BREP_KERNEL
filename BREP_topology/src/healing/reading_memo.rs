@@ -179,7 +179,7 @@ pub fn memoized_sign_terms(key: [u64; 2], read: impl FnOnce() -> Option<[f64; 4]
 }
 
 /// The exact sign terms the memo already holds for `key`, without reading
-/// (the sliver-bound certificate, `BREP_SIGN_SLIVER_BOUND`): `Some(None)` is a
+/// (the sliver-bound certificate): `Some(None)` is a
 /// held failure. A hit is retained for the fold as [`memoized_sign_terms`]
 /// retains it.
 pub fn peek_sign_terms(key: [u64; 2]) -> Option<Option<[f64; 4]>> {

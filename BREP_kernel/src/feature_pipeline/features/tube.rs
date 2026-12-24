@@ -192,6 +192,12 @@ use std::collections::{HashMap, HashSet};
 #[path = "tube_rect.rs"]
 mod rect;
 
+#[path = "tube_graph.rs"]
+mod graph;
+
+#[path = "tube_edge.rs"]
+mod edge;
+
 /// Segment / dedup tolerance.
 const EPS: f64 = 1e-8;
 
@@ -326,10 +332,11 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // A CLOSED edge is a ring of its own (see "Closed edges"): it is kept out of
     // the graph, where its one node would read as a degree-2 junction.
     let curves = resolve_path_edges(ctx)?;
+    let band = edge::path_resolution(&curves);
     let mut segments: Vec<Segment> = Vec::with_capacity(curves.len());
     let mut rings: Vec<NurbsCurve> = Vec::new();
     for curve in &curves {
-        match classify_edge(curve, radius)? {
+        match classify_edge(curve, radius, band)? {
             PathEdge::Open(segment) => segments.push(segment),
             PathEdge::Ring(curve) => rings.push(curve),
         }
@@ -2277,12 +2284,13 @@ pub(super) fn resolve_path_picks(ctx: &FeatureContext) -> Result<(Vec<NurbsCurve
 /// S-spline has its midpoint exactly ON the chord, and answering "straight" for
 /// one would build its chord as a cylinder — a silent geometry drop, and a
 /// different face count than the sweep lane emits. Every station must lie within
-/// `1e-6` of the chord, relative to the chord length.
+/// the original sample tolerance. On the relative path, a positive-weight
+/// control hull must also stay strictly within the path resolution.
 ///
 /// A curved edge is additionally checked for FOLD-OVER: see
 /// [`refuse_fold_over`]. A CLOSED edge — no chord, but a sampled length — is a
 /// [`PathEdge::Ring`], fold-checked the same way; a zero-length edge errors.
-fn classify_edge(curve: &NurbsCurve, radius: f64) -> Result<PathEdge, String> {
+fn classify_edge(curve: &NurbsCurve, radius: f64, band: Option<f64>) -> Result<PathEdge, String> {
     let [t0, t1] = curve.domain()?;
     let start = curve.evaluate(t0)?;
     let end = curve.evaluate(t1)?;
@@ -2323,7 +2331,7 @@ fn classify_edge(curve: &NurbsCurve, radius: f64) -> Result<PathEdge, String> {
             break;
         }
     }
-    if straight {
+    if straight && band.is_none_or(|r| edge::within_chord(curve, start, end, r)) {
         return Ok(PathEdge::Open(Segment { start, end, curve: None }));
     }
     refuse_fold_over(curve, radius)?;
@@ -2392,17 +2400,23 @@ const CURVATURE_SAMPLES: usize = 128;
 /// Merge segment endpoints within a scale-relative tolerance into shared NODES,
 /// returning the node positions and each edge's `(node_a, node_b)`.
 fn build_graph(segments: &[Segment]) -> (Vec<Vec3>, Vec<(usize, usize)>) {
-    let scale = segments
-        .iter()
-        .flat_map(|segment| [segment.start, segment.end])
-        .map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs()))
-        .fold(0.0_f64, f64::max)
-        .max(1.0);
-    let tolerance = scale * 1e-6;
+    let bounded = crate::switch!("BREP_TUBE_NODE_BAND", true);
+    let tolerance = if bounded {
+        graph::node_band(segments)
+    } else {
+        let scale = segments
+            .iter()
+            .flat_map(|segment| [segment.start, segment.end])
+            .map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs()))
+            .fold(0.0_f64, f64::max)
+            .max(1.0);
+        scale * 1e-6
+    };
     let mut nodes: Vec<Vec3> = Vec::new();
     let node_index = |point: Vec3, nodes: &mut Vec<Vec3>| -> usize {
         for (index, &node) in nodes.iter().enumerate() {
-            if node.sub(point).length() <= tolerance {
+            let gap = node.sub(point).length();
+            if gap <= tolerance && (!bounded || graph::isolated(node, point, gap, segments)) {
                 return index;
             }
         }

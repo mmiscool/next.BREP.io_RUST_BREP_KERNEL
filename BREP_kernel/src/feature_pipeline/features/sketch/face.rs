@@ -289,10 +289,11 @@ pub(super) fn completed_record(ctx: &FeatureContext, map: &FaceMap) -> Result<Op
 /// a sketch on a face publishes curves ON the face. 33 samples per curve are
 /// classified against the face's trims; a sample on the boundary counts as
 /// on the face.
-pub(super) fn check_on_face(
+pub(super) fn check_on_face<'a>(
     face: crate::feature_pipeline::FaceRef,
     name: Option<&str>,
-    curves: &[NurbsCurve],
+    band: Option<&super::face_band::Band<'_>>,
+    curves: impl IntoIterator<Item = (&'a NurbsCurve, &'a Segment, bool)>,
 ) -> Result<(), String> {
     crate::with_registered_solid_str(face.handle, |solid| {
         let record = solid
@@ -301,16 +302,21 @@ pub(super) fn check_on_face(
             .flat_map(|shell| &shell.faces)
             .find(|candidate| candidate.id == face.face_id)
             .ok_or_else(|| format!("face {} not found on solid", face.face_id))?;
-        for curve in curves {
+        for (curve, segment, reversed) in curves {
             let [a, b] = curve.domain()?;
             for k in 0..=32 {
-                let point = curve.evaluate(a + (b - a) * k as f64 / 32.0)?;
+                let t = k as f64 / 32.0;
+                let point = curve.evaluate(a + (b - a) * t)?;
                 let foot = crate::project_point_to_surface(&record.surface, point)?;
                 let (at, du, dv) = record.surface.deriv1(foot.u, foot.v)?;
                 // A point past the end of a bounded carrier projects onto its
                 // edge, where the trims read "on the boundary": its distance
                 // from that foot is what says it left.
-                let beyond = at.sub(point).length() > 1e-6 * at.length().max(1.0);
+                let gap = at.sub(point).length();
+                let beyond = gap > 1e-6 * at.length().max(1.0)
+                    || band.is_some_and(|check| {
+                        check.past_end(&record.surface, gap, segment, if reversed { 1. - t } else { t })
+                    });
                 let band = crate::tolerance::surface_uv_tolerance(1e-6, du.length(), dv.length());
                 let class = crate::classification::parameter_point_in_face(
                     record,
@@ -346,7 +352,7 @@ pub(super) fn tolerance(map: &FaceMap) -> f64 {
 }
 
 /// A point of `segment` in the chart at `t ∈ [0, 1]`, `a → b`.
-fn chart_point(segment: &Segment, t: f64) -> [f64; 2] {
+pub(super) fn chart_point(segment: &Segment, t: f64) -> [f64; 2] {
     match &segment.kind {
         SegKind::Line => [segment.a[0] + (segment.b[0] - segment.a[0]) * t, segment.a[1] + (segment.b[1] - segment.a[1]) * t],
         SegKind::Arc { center, radius, start_angle, sweep } => {
@@ -369,6 +375,7 @@ fn chart_point(segment: &Segment, t: f64) -> [f64; 2] {
             let start = if *upper { PI } else { 0.0 };
             ellipse_point(*center, *major, *minor, start + PI * t)
         }
+        SegKind::EllipseArc { center, major, minor, start, sweep } => ellipse_point(*center, *major, *minor, start + sweep * t),
     }
 }
 

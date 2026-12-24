@@ -106,7 +106,7 @@ pub struct ContextBarPanel {
     shown_component_targets: Vec<String>,
     /// The tallest the card may draw, in points, set by the shell each frame:
     /// down to the ViewCube's top, so a long rail scrolls instead of covering
-    /// the cube (lane U audit item 2: at 1280x800 a face selection's 22 rows
+    /// the cube (at 1280x800 a face selection's 22 rows
     /// hid it). `None` = unbounded.
     pub max_height: Option<f32>,
 }
@@ -1013,6 +1013,11 @@ fn offer_fields(engine: Option<&EngineState>, ty: &str, kinds: &[&str]) -> Vec<O
             let FieldKind::Reference { filter, multiple } = &field.kind else {
                 return None;
             };
+            // A selection is the profile. The faces to end on are picked in the form, once the
+            // extrude ends on faces.
+            if ty == "E" && field.path == ["upToFaces"] {
+                return None;
+            }
             let mut filter = filter.clone();
             // Auto-seed a weld's seam as before; a mating face on another part
             // is not an owner constraint. Optional scopes are added in the form.

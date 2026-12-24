@@ -365,15 +365,6 @@ impl Drop for FaceRegionScope<'_> {
     }
 }
 
-/// Runs `read` with no [`FaceRegionScope`] open (every region read afresh),
-/// then restores the scope that was open. For the check modes that compare a
-/// scoped reading with a fresh one.
-pub(super) fn without_face_region_scope<R>(read: impl FnOnce() -> R) -> R {
-    let held = FACE_REGIONS.with(|cell| cell.borrow_mut().take());
-    let result = read();
-    FACE_REGIONS.with(|cell| *cell.borrow_mut() = held);
-    result
-}
 
 /// [`carrier_region`], served from the open [`FaceRegionScope`] when `face`
 /// is one of its faces.
@@ -849,7 +840,6 @@ pub(super) fn motion_clear(
     // that needs them: a sweep whose every face is vertex-incident never
     // builds them, exactly as before the hoist.
     let mut prepared: Option<SweptEdge> = None;
-    let check = motion_clear_edge_index_check();
     // The vertex-incidence test finds each coedge's edge in a map from id to
     // the first edge of that id, built once per call, instead of scanning the
     // edge list for every coedge of every face. The map holds what `find`
@@ -864,24 +854,9 @@ pub(super) fn motion_clear(
             .iter()
             .any(|v| *v == old.start_vertex_id || *v == old.end_vertex_id)
     };
-    let (mut faces_read, mut disagree) = (0usize, 0usize);
     for face in faces {
-        let scanned = || {
-            face.loops
-                .iter()
-                .flat_map(|l| &l.coedges)
-                .any(|c| edges.iter().find(|e| e.id == c.edge_id).is_some_and(|e| touches(e)))
-        };
-        let looked_up =
-            || face.loops.iter().flat_map(|l| &l.coedges).any(|c| by_id.get(&c.edge_id).is_some_and(|e| touches(e)));
-        let vertex_incident = if check {
-            let (scan, look) = (scanned(), looked_up());
-            faces_read += 1;
-            disagree += usize::from(scan != look);
-            look
-        } else {
-            looked_up()
-        };
+        let vertex_incident =
+            face.loops.iter().flat_map(|l| &l.coedges).any(|c| by_id.get(&c.edge_id).is_some_and(|e| touches(e)));
         // Existing shared-vertex contacts cannot be excluded by disjoint hulls.
         // Carrier residual and assembler soundness checks cover those faces.
         if vertex_incident {
@@ -899,7 +874,6 @@ pub(super) fn motion_clear(
                             Ok::<(bool, usize, &str), String>((false, 0, reason))
                         );
                     }
-                    motion_clear_edge_index_report(check, faces_read, disagree);
                     return false;
                 }
             }
@@ -921,27 +895,10 @@ pub(super) fn motion_clear(
                     old.id, face.id
                 );
             }
-            motion_clear_edge_index_report(check, faces_read, disagree);
             return false;
         }
     }
-    motion_clear_edge_index_report(check, faces_read, disagree);
     true
-}
-
-/// `BREP_MOTION_CLEAR_EDGE_INDEX_CHECK=1`: both readings (the edge-list scan
-/// and the id map) for every face, and one `MOTION_CLEAR_EDGE_INDEX` line per
-/// call with the faces read and how many disagreed; the answer is the map's.
-fn motion_clear_edge_index_check() -> bool {
-    crate::switch!("BREP_MOTION_CLEAR_EDGE_INDEX_CHECK", false)
-}
-
-fn motion_clear_edge_index_report(check: bool, faces: usize, disagree: usize) {
-    if check {
-        // One write per line: worker processes share the stream.
-        let line = format!("MOTION_CLEAR_EDGE_INDEX faces={faces} disagree={disagree} applied=true\n");
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    }
 }
 
 /// Whole-domain rational derivative bound, translated to a nearby origin to

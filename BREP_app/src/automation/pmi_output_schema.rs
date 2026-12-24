@@ -54,7 +54,7 @@ pub(super) fn pmi_state_schema() -> Value {
         variant("angular",json!({"vertex":v3,"dirA":v3,"dirB":v3,"axis":v3,"degrees":number}), &["vertex","dirA","dirB","axis","degrees"]),
         variant("leader",json!({"targets":array(v3.clone()),"dot":boolean,"balloon":boolean,"anchor":reference("BalloonAnchor")}), &["targets","dot"]),
         variant("note",json!({"position":v3}), &["position"]),
-        variant("hole",json!({"anchor":v3,"normal":v3}), &["anchor","normal"]),
+        variant("hole",json!({"anchor":v3,"normal":v3,"radius":number,"depth":number}), &["anchor","normal","radius"]),
         variant("hide",json!({"solids":strings}), &["solids"]),
         variant("explode",json!({"solids":strings,"translate":v3,"rotateDeg":v3,"scale":v3,"center":v3,"trace":boolean}), &["solids","translate","rotateDeg","scale","center","trace"]),
         variant("datum",json!({"anchor":v3,"normal":v3,"letter":text}), &["anchor","normal","letter"]),

@@ -1,5 +1,4 @@
-//! A selection whose corner ball lands past the end of an extruded arc
-//! (`BREP_FILLET_ARC_CARRIER`, default on; `=0` restores the ordinary ladder).
+//! A selection whose corner ball lands past the end of an extruded arc.
 //!
 //! nist-ctc-05 (bench lane, 2026-12-02): a rib extruded from a section with a
 //! crown arc of radius 8 meets a hub. The round of the crown/hub curve and the
@@ -30,11 +29,6 @@
 //! ladder is not asked again. So the extruded body builds, or refuses, what
 //! the same body made from primitives does.
 use super::*;
-
-/// `BREP_FILLET_ARC_CARRIER` (default on).
-pub(super) fn on() -> bool {
-    crate::switch!("BREP_FILLET_ARC_CARRIER", true)
-}
 
 thread_local! {
     // Set while the group is rebuilt on the widened body, so it does not ask again.

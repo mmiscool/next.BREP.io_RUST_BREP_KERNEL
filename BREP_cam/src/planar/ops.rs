@@ -115,7 +115,7 @@ pub fn boolean(a: &Region, b: &Region, op: BoolOp, tol: &Tolerance) -> Result<Re
         // crossing count of ALL its input segments, the piece's own source
         // included. The probe distance is half the distance to the nearest
         // curve of another source, at most the arrangement's slack: a probe
-        // never crosses a neighbour, however close (lane C6's capsule unions:
+        // never crosses a neighbour, however close (the capsule unions:
         // a 6.75e-3 line tangent to another operand's arc within 1.9e-6 was
         // counted as that operand's boundary by a 4e-6 probe), and probing
         // the source rather than the piece makes a piece tilted by vertex
@@ -123,7 +123,7 @@ pub fn boolean(a: &Region, b: &Region, op: BoolOp, tol: &Tolerance) -> Result<Re
         // group excluded and its contribution added; from a probe the ray can
         // cross the source beside the piece — the sibling of a nearly
         // horizontal piece — and excluding the source lost that crossing:
-        // lane C20's C19-08 swept union.)
+        // The C19-08 swept union.)
         let source = &inputs[rep.source].seg;
         let (q, u) = source.nearest(m);
         let normal = source.tangent_at(u).perp();
@@ -405,7 +405,7 @@ impl Rows {
 /// can therefore miss the distance by a few epsilons, while a piece inside a
 /// neighbouring capsule misses it by a geometric amount. Below the slack the
 /// two cannot be told apart, so the slack is the smallest tolerance that
-/// keeps every true piece (lane C6's reproducers offset-fine-boundary.json
+/// keeps every true piece (the reproducers offset-fine-boundary.json
 /// and offset-equal-radius.json lost whole loops under a 1e-9 rule).
 fn keep_tolerance(d: f64, tol: &Tolerance) -> f64 {
     strict_tolerance(d).max(SLACK_EPS * tol.point_eps.max(tol.distance_eps))
@@ -588,10 +588,10 @@ fn stitch(pieces: Vec<Kept>, vertices: &[Point2], tol: &Tolerance) -> Result<Vec
     // Unbalanced vertices within a stub length of each other: one lacking a
     // continuation and one with a continuation to spare are the same point
     // kept apart by rounding without a stub piece between them (two operands'
-    // co-circular arcs ending 1.07e-6 apart, just past the merge epsilon:
-    // lane C6's slot). Identify each such pair, nearest first; a balanced
-    // arrangement has no unbalanced vertex, so a result that stitched before
-    // is unchanged.
+    // co-circular arcs ending 1.07e-6 apart, just past the merge epsilon: The
+    // slot). Identify each such pair, nearest first; a balanced arrangement
+    // has no unbalanced vertex, so a result that stitched before is
+    // unchanged.
     {
         let mut net = vec![0i64; nv];
         for p in &pieces {

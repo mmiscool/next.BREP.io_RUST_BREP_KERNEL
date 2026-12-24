@@ -21,7 +21,7 @@ pub mod widgets;
 mod editor_core;
 
 /// `n` and its noun, singular for exactly one: "1 pad", "2 pads", "0 pads".
-/// The panels' counts read "1 pads" and "1 graphics" (lane U audit item 8).
+/// The panels' counts read "1 pads" and "1 graphics".
 pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -30,6 +30,7 @@ mod erc_panel;
 mod footprint_editor;
 mod grips;
 mod hierarchical_sheet;
+mod notes;
 mod pin_functions;
 mod symbol_editor;
 pub use actions::{Action, ActionGroup, actions};
@@ -114,6 +115,16 @@ fn zoomed_text(ctx: &egui::Context, text: String, mut font: FontId, color: Color
 
 /// `galley` placed by `align` about `anchor` as it would be unturned, then
 /// turned `degrees` counter-clockwise as seen about `anchor`.
+/// One axis of an anchor: its start, its end, else its middle.
+fn job_align(start: bool, end: bool) -> egui::Align {
+    if start {
+        egui::Align::Min
+    } else if end {
+        egui::Align::Max
+    } else {
+        egui::Align::Center
+    }
+}
 pub(crate) fn turned_text(
     painter: &egui::Painter,
     anchor: Pos2,
@@ -122,7 +133,9 @@ pub(crate) fn turned_text(
     color: Color32,
     degrees: i32,
 ) {
-    let min = align.anchor_size(anchor, galley.size()).min;
+    // A galley laid out centred or right-aligned starts left of its own
+    // origin (its rows run from -width or -width/2): place its box, not its origin.
+    let min = align.anchor_size(anchor, galley.size()).min - galley.rect.min.to_vec2();
     // egui turns clockwise; the model's angles are counter-clockwise.
     let angle = -(degrees as f32).to_radians();
     let pos = anchor + egui::emath::Rot2::from_angle(angle) * (min - anchor);
@@ -182,6 +195,10 @@ pub enum Tool {
     /// input pin whose net takes the symbol's name, so every symbol of one name is
     /// one net, as in KiCad.
     Power,
+    /// Places a text note on the sheet: drawing only, it joins no net.
+    Text,
+    /// Draws a line note through the points clicked: drawing only, it joins no net.
+    Line,
 }
 /// The power symbols the Power tool offers by name; any other name may be typed.
 pub const POWER_NETS: [&str; 4] = ["GND", "VCC", "+3V3", "+5V"];
@@ -247,6 +264,8 @@ pub enum Selection {
     Wire(Uuid),
     Label(Uuid),
     Junction(Point),
+    /// A note on the page: text, a line or an image.
+    Note(Uuid),
 }
 
 /// Private payload type prevents collisions with the embedding host's drag data.
@@ -332,9 +351,12 @@ pub struct Editor {
     /// editor arms placement of the new occurrence when the host offers it
     /// ([`Editor::arm_pending_duplicate`]).
     pub duplicate_requests: Vec<String>,
-    /// The part key and rotation a duplicate is waiting on, until the host
-    /// offers an occurrence of it that is not on the sheet.
-    pending_duplicate: Option<(String, u8)>,
+    /// The part key, rotation and mirror a duplicate is waiting on, until the
+    /// host offers an occurrence of it that is not on the sheet.
+    pending_duplicate: Option<(String, u8, bool)>,
+    /// Whether the part being placed goes down mirrored: a duplicate of a
+    /// mirrored part is placed as its source stands.
+    placing_mirror: bool,
     /// The library panel's widgets as last drawn, keyed for automation (`parts:add`,
     /// `parts:search`, `parts:card:<reference, else name>`), for the host to take each frame. Empty
     /// when the panel was not drawn, so a hidden panel publishes nothing stale.
@@ -405,6 +427,14 @@ pub struct Editor {
     placing: Option<Symbol>,
     rotation: u8,
     wire_start: Option<Point>,
+    /// What the Text tool's next note says, and its character size in micrometres.
+    pub text_note_text: String,
+    pub text_note_height: i32,
+    /// The points of the line note the Line tool is drawing, not yet on the sheet.
+    line_points: Vec<Point>,
+    /// Set when the Text tool places a note, for the host's field to take the
+    /// keyboard back: see [`Editor::take_text_note_placed`].
+    text_note_placed: bool,
     vertical_first: bool,
     pan: Vec2,
     zoom: f32,
@@ -419,6 +449,7 @@ pub struct Editor {
     board_view: board_view::BoardView,
     /// The Connectivity panel's electrical rule check ([`erc_panel`]).
     erc: erc_panel::ErcView,
+    schematic_images: BTreeMap<Uuid, Option<egui::TextureHandle>>,
     /// The pass the sheet was last drawn in, for the Inspector's rects.
     canvas_pass: u64,
     /// A part the palette just put down: the Inspector's Value field takes the
@@ -436,6 +467,7 @@ impl Default for Editor {
         Self {
             document: Document::default(),
             hierarchy: Default::default(),
+            schematic_images: BTreeMap::new(),
             history: History::default(),
             parts: vec![],
             parts_hint: "No parts to place.".into(),
@@ -444,6 +476,7 @@ impl Default for Editor {
             add_part_requested: false,
             duplicate_requests: vec![],
             pending_duplicate: None,
+            placing_mirror: false,
             library_hits: vec![],
             labels_from_host: None,
             placing_part: None,
@@ -472,6 +505,10 @@ impl Default for Editor {
             placing: None,
             rotation: 0,
             wire_start: None,
+            text_note_text: "Text".into(),
+            text_note_height: notes::DEFAULT_TEXT_HEIGHT,
+            line_points: vec![],
+            text_note_placed: false,
             vertical_first: false,
             pan: Vec2::ZERO,
             zoom: 0.012,
@@ -494,6 +531,7 @@ impl Default for Editor {
 impl Editor {
     pub fn replace_document(&mut self, document: Document) {
         self.reset_schematic_page(&document);
+        self.schematic_images.clear();
         self.document = document;
         self.history = History::default();
         self.select_only(None);
@@ -503,6 +541,7 @@ impl Editor {
         self.net_flag_edit = None;
         self.context_terminal = None;
         self.wire_start = None;
+        self.line_points.clear();
         self.notice = None;
         self.note = None;
         self.followed_parts = None;
@@ -525,6 +564,7 @@ impl Editor {
         self.cancel();
         self.reset_board_gestures();
         self.reset_schematic_page(&document);
+        self.schematic_images.clear();
         self.document = document;
         self.history = History::default();
         self.select_only(None);
@@ -619,6 +659,28 @@ impl Editor {
     }
     /// Apply one undoable edit. Returns false when the edit was refused because it would
     /// break a wiring diagram's rules; the document is then unchanged.
+    /// A part's bill-of-materials, fitting and position-file settings, as KiCad
+    /// names them: each tick is one undo step.
+    fn fitting_rows(&mut self, ui: &mut egui::Ui, id: Uuid, fitting: brep_ecad_core::Fitting) {
+        let mut next = fitting;
+        for (key, label, flag) in [
+            ("exclude_from_bom", "Exclude from bill of materials", &mut next.exclude_from_bom),
+            ("do_not_populate", "Do not populate", &mut next.do_not_populate),
+            (
+                "exclude_from_position_files",
+                "Exclude from position files",
+                &mut next.exclude_from_position_files,
+            ),
+        ] {
+            let check = ui.checkbox(flag, label);
+            self.properties_hits.mark(key, &check);
+        }
+        if next != fitting {
+            self.transaction(|d| {
+                d.set_fitting(id, next);
+            });
+        }
+    }
     fn transaction(&mut self, f: impl FnOnce(&mut Document)) -> bool {
         self.transaction_as(None, f)
     }
@@ -898,6 +960,7 @@ impl Editor {
         self.placing_part = Some(part);
         self.tool = Tool::Place;
         self.rotation = 0;
+        self.placing_mirror = false;
     }
     /// Place the part being placed — the assembly occurrence it is — or `symbol`
     /// for a power symbol. An occurrence is placed once: the tool is put down after
@@ -907,6 +970,7 @@ impl Editor {
         let part = self.placing_part.clone();
         // An assembly occurrence is placed ONCE: the tool is put down after it.
         let labelled = part.is_some();
+        let mirror = self.placing_mirror;
         let mut placed = Ok(None);
         if !self.transaction(|d| {
             placed = match part {
@@ -933,6 +997,14 @@ impl Editor {
                 // A symbol with no part behind it is a net flag, or nothing a sheet
                 // takes: a copy of a legacy free symbol is refused here.
                 None => d.place_power_symbol(symbol, at, rotation).map(Some),
+            };
+            // A duplicate of a mirrored part goes down mirrored, in the same step.
+            if mirror
+                && let Ok(Some(id)) = placed
+                && let Some(c) = d.components.iter_mut().find(|c| c.id == id)
+            {
+                c.mirror = true;
+                d.refresh_version();
             }
         }) {
             return None;
@@ -969,12 +1041,15 @@ impl Editor {
             && matches!(
                 tool,
                 Tool::Wire | Tool::Junction | Tool::Label | Tool::NoConnect | Tool::PowerFlag | Tool::Power
+                    // A wiring diagram holds no notes: `validate` refuses them.
+                    | Tool::Text | Tool::Line
             )
         {
             return;
         }
         self.tool = tool;
         self.wire_start = None;
+        self.line_points.clear();
         if tool != Tool::Place {
             self.placing_part = None;
         }
@@ -1025,6 +1100,7 @@ impl Editor {
             self.document = before;
         }
         self.wire_start = None;
+        self.line_points.clear();
         self.tool = Tool::Select;
         self.cancel_board();
     }
@@ -1089,6 +1165,8 @@ impl Editor {
                     ui.add(egui::TextEdit::singleline(&mut self.power_net_text).desired_width(80.));
                     ui.label("Click a pin, wire or grid point to place. Every symbol of one name is one net.");
                 }
+                Tool::Text => self.text_tool_card(ui),
+                Tool::Line => self.line_tool_card(ui),
                 Tool::Select if wiring => {
                     ui.label("Drag from pin to pin to connect; each pin takes one connection. Drag devices or wire segments to adjust. Right-drag pans.");
                     ui.label("Stock part for new connections:");
@@ -1393,6 +1471,18 @@ impl Editor {
                 if ui.button("Rotate 90°").clicked() {
                     self.rotate();
                 }
+                if ui.button("Mirror").clicked() {
+                    self.mirror();
+                }
+                let mut mirrored = c.mirror;
+                let check = ui.checkbox(&mut mirrored, "Mirrored");
+                self.properties_hits.mark("mirrored", &check);
+                if check.changed() {
+                    self.transaction(|d| d.mirror_component(id));
+                }
+                if c.symbol.power_net.is_none() {
+                    self.fitting_rows(ui, id, c.fitting);
+                }
                 if ui.button("Duplicate").clicked() {
                     self.duplicate();
                 }
@@ -1497,8 +1587,13 @@ impl Editor {
                 if ui.button("Rotate 90°").clicked() {
                     self.rotate();
                 }
+                if ui.button("Mirror").clicked() {
+                    self.mirror();
+                }
                 ui.small("Drag the body to move. Drag from the tip to draw a wire.");
             }
+        } else if let Some(Selection::Note(id)) = self.selected {
+            self.note_inspector(ui, id);
         } else {
             ui.label("Select a device or connection to edit it.");
             if !self.wiring() {
@@ -1639,6 +1734,28 @@ impl Editor {
                     l.rotation = (l.rotation + 1) % 4;
                 }
             });
+        } else if let Some(Selection::Note(id)) = self.selected {
+            self.turn_note(id, Spin::Turn(1));
+        }
+    }
+    /// X: mirror the selection left to right, one undo step; wires follow. One
+    /// part mirrors about its own place, a label points the other way, and
+    /// several items mirror about the middle of their extent.
+    fn mirror(&mut self) {
+        if self.selected_count() > 1 {
+            self.mirror_group();
+        } else if let Some(Selection::Component(id)) = self.selected {
+            self.transaction(|d| d.mirror_component(id));
+        } else if let Some(Selection::Note(id)) = self.selected {
+            self.turn_note(id, Spin::Mirror);
+        } else if let Some(Selection::Label(id)) = self.selected {
+            self.transaction(|d| {
+                if let Some((at, rotation)) =
+                    d.labels.iter().find(|l| l.id == id).map(|l| (l.at, Spin::Mirror.label(l.rotation)))
+                {
+                    d.transform_label(id, at, rotation);
+                }
+            });
         }
     }
     /// Move component `id` to `at` and turn it by `turn` more quarter turns,
@@ -1661,17 +1778,21 @@ impl Editor {
     /// Place another of the selected component. For a component placed from a part
     /// that is the next one of that part the host offers that is not on the sheet yet.
     fn duplicate(&mut self) {
+        if let Some(Selection::Note(id)) = self.selected {
+            return self.duplicate_note(id);
+        }
         let Some(Selection::Component(id)) = self.selected else {
             return;
         };
         let Some(c) = self.document.components.iter().find(|c| c.id == id) else {
             return;
         };
-        let rotation = c.rotation;
+        let (rotation, mirror) = (c.rotation, c.mirror);
         let Some(source) = &c.part else {
             self.placing = Some(c.symbol.clone());
             self.set_tool(Tool::Place);
             self.rotation = rotation;
+            self.placing_mirror = mirror;
             return;
         };
         let on_sheet = |r: &String| self.document.components.iter().any(|c| &c.reference == r);
@@ -1684,6 +1805,7 @@ impl Editor {
             Some(part) => {
                 self.begin_placing_part(part);
                 self.rotation = rotation;
+                self.placing_mirror = mirror;
             }
             // Every occurrence of the part is on the sheet, so another footprint
             // means another component: ask the host to add one to the assembly.
@@ -1691,7 +1813,7 @@ impl Editor {
             None => {
                 let key = source.key.clone();
                 self.note = Some(format!("Adding another {} to the assembly\u{2026}", c.value));
-                self.pending_duplicate = Some((key.clone(), rotation));
+                self.pending_duplicate = Some((key.clone(), rotation, mirror));
                 self.duplicate_requests.push(key);
             }
         }
@@ -1700,7 +1822,7 @@ impl Editor {
     /// host offers one of that part that is not on the sheet yet. Called by the host
     /// after it refreshes [`Editor::parts`]; returns whether placement was armed.
     pub fn arm_pending_duplicate(&mut self) -> bool {
-        let Some((key, rotation)) = self.pending_duplicate.clone() else {
+        let Some((key, rotation, mirror)) = self.pending_duplicate.clone() else {
             return false;
         };
         let on_sheet = |r: &String| self.document.components.iter().any(|c| &c.reference == r);
@@ -1735,6 +1857,7 @@ impl Editor {
         }
         self.begin_placing_part(part);
         self.rotation = rotation;
+        self.placing_mirror = mirror;
         true
     }
     /// Forget a duplicate the host could not answer (a part it cannot add another
@@ -1797,6 +1920,7 @@ impl Editor {
             .chain(d.wires.iter().map(|w| Selection::Wire(w.id)))
             .chain(d.labels.iter().filter(|l| !self.names_power_symbol(l)).map(|l| Selection::Label(l.id)))
             .chain(d.junctions.iter().map(|p| Selection::Junction(*p)))
+            .chain(d.notes.iter().map(|n| Selection::Note(n.id())))
             .collect()
     }
     /// The points an item covers on the sheet: a part's origin, gates and pin
@@ -1810,6 +1934,7 @@ impl Editor {
             Selection::Wire(id) => d.wires.iter().find(|w| w.id == id).map(|w| w.points()).unwrap_or_default(),
             Selection::Label(id) => d.labels.iter().find(|l| l.id == id).map(|l| vec![l.at]).unwrap_or_default(),
             Selection::Junction(p) => vec![p],
+            Selection::Note(id) => d.notes.iter().find(|n| n.id() == id).map(|n| n.points()).unwrap_or_default(),
         }
     }
     /// Apply a box drawn over `area` (screen): left to right takes the items
@@ -1849,6 +1974,11 @@ impl Editor {
     /// moved part and the other held, by that end (it follows, as it does for
     /// one part); the flags on moved pins; selected free labels and junctions.
     fn transform_group(d: &mut Document, items: &[Selection], map: impl Fn(Point) -> Point, turn: u8) {
+        Self::transform_group_as(d, items, map, Spin::Turn(turn));
+    }
+    /// [`Self::transform_group`], turning each item by `spin`: a quarter turn
+    /// count, or a mirror left to right (`map` then reflects the places).
+    fn transform_group_as(d: &mut Document, items: &[Selection], map: impl Fn(Point) -> Point, spin: Spin) {
         let moved: Vec<Uuid> = items.iter().filter_map(|i| match i { Selection::Component(id) => Some(*id), _ => None }).collect();
         // Where the moved parts' pins are before the move: a wire end left
         // unbound on one is on that pin, as a part's own move reads it.
@@ -1856,10 +1986,11 @@ impl Editor {
             .flat_map(|c| c.symbol.pins.iter().map(|p| c.pin_at(p)).collect::<Vec<_>>()).collect();
         for c in d.components.iter_mut().filter(|c| moved.contains(&c.id)) {
             c.at = map(c.at);
-            c.rotation = (c.rotation + turn) % 4;
+            c.rotation = spin.part(c.rotation);
+            c.mirror ^= spin == Spin::Mirror;
             for g in &mut c.gates {
                 g.at = map(g.at);
-                g.rotation = (g.rotation + turn) % 4;
+                g.rotation = spin.part(g.rotation);
             }
         }
         for w in &mut d.wires {
@@ -1892,20 +2023,25 @@ impl Editor {
         for l in &mut d.labels {
             if l.terminal.as_ref().is_some_and(|t| moved.contains(&t.component)) {
                 l.at = map(l.at);
-                l.rotation = (l.rotation + turn) % 4;
+                l.rotation = spin.label(l.rotation);
             }
         }
         for item in items {
             match *item {
                 Selection::Label(id) => {
                     let free = d.labels.iter().find(|l| l.id == id).filter(|l| l.terminal.as_ref().is_none_or(|t| !moved.contains(&t.component)));
-                    if let Some((at, rotation)) = free.map(|l| (map(l.at), (l.rotation + turn) % 4)) {
+                    if let Some((at, rotation)) = free.map(|l| (map(l.at), spin.label(l.rotation))) {
                         d.transform_label(id, at, rotation);
                     }
                 }
                 Selection::Junction(p) => {
                     if d.junctions.remove(&p) {
                         d.junctions.insert(map(p));
+                    }
+                }
+                Selection::Note(id) => {
+                    if let Some(note) = d.notes.iter_mut().find(|n| n.id() == id) {
+                        notes::transform(note, &map, spin);
                     }
                 }
                 Selection::Component(_) | Selection::Wire(_) => {}
@@ -1927,6 +2063,23 @@ impl Editor {
         self.transaction(|d| Self::transform_group(d, &items, turned, 1));
         self.set_selection(selection);
     }
+    /// X with several items selected: mirror them left to right about the
+    /// grid point nearest the middle of their extent, one undo step.
+    fn mirror_group(&mut self) {
+        let items = self.selected_items();
+        let points: Vec<Point> = items.iter().flat_map(|i| self.item_points(*i)).collect();
+        let (Some(x0), Some(x1)) = (points.iter().map(|p| p.x).min(), points.iter().map(|p| p.x).max()) else {
+            return;
+        };
+        let about = Point::new(((i64::from(x0) + i64::from(x1)) / 2) as i32, 0).snapped().x;
+        let reflected = |p: Point| Point::new(2 * about - p.x, p.y);
+        let selection = self.selected_items();
+        self.transaction(|d| {
+            Self::transform_group_as(d, &items, reflected, Spin::Mirror);
+            d.refresh_version();
+        });
+        self.set_selection(selection);
+    }
     fn delete(&mut self) {
         if self.selected_count() > 1 {
             let items = self.selected_items();
@@ -1940,8 +2093,12 @@ impl Editor {
                         Selection::Junction(p) => {
                             d.junctions.remove(&p);
                         }
+                        Selection::Note(id) => d.notes.retain(|n| n.id() != id),
                     }
                 }
+                // The last note gone takes the document back to the version
+                // its other content needs.
+                d.refresh_version();
             });
             return;
         }
@@ -1953,6 +2110,10 @@ impl Editor {
                 Selection::Label(id) => d.labels.retain(|l| l.id != id),
                 Selection::Junction(p) => {
                     d.junctions.remove(&p);
+                }
+                Selection::Note(id) => {
+                    d.notes.retain(|n| n.id() != id);
+                    d.refresh_version();
                 }
             });
         }
@@ -1973,6 +2134,7 @@ impl Editor {
             .collect();
         points.extend(self.document.wires.iter().flat_map(|w| w.points()));
         points.extend(self.document.labels.iter().map(|l| l.at));
+        points.extend(self.document.notes.iter().flat_map(|n| n.points()));
         points.extend(self.repeated_sheet_bounds());
         if points.is_empty() {
             self.pan = Vec2::ZERO;
@@ -2062,7 +2224,10 @@ impl Editor {
                 return Some(Selection::Component(c.id));
             }
         }
-        self.hit_segment(p, rect).map(|(id, _)| Selection::Wire(id))
+        // Notes are drawn under everything else, so they are picked last.
+        self.hit_segment(p, rect)
+            .map(|(id, _)| Selection::Wire(id))
+            .or_else(|| self.hit_note(p, rect, ctx))
     }
     fn hit_target(&self, p: Pos2, rect: Rect) -> Option<ConnectionTarget> {
         if let Some(t) = self.hit_terminal(p, rect) {
@@ -2464,7 +2629,8 @@ impl Editor {
     /// with, so the centre of each rect is a point the editor answers for that
     /// thing. On the sheet: `component:<reference>` (its bounds),
     /// `pin:<reference>.<pin>` (the pin's tip), `wire:<index>` (the middle of its
-    /// longest segment), `label:<index>`, `junction:<index>`, and the Connectivity
+    /// longest segment), `label:<index>`, `junction:<index>`, `note:<index>` (a
+    /// text's anchor, a line's longest segment, an image's centre), and the Connectivity
     /// panel's check, while it is drawn: `inspector:erc:run`, `inspector:erc:row:<i>`
     /// and `inspector:erc:fix:<i>`. On the board:
     /// `part:<reference>` (its courtyard), `pad:<reference>.<number>` (one pad as
@@ -2516,6 +2682,7 @@ impl Editor {
         for (i, j) in document.junctions.iter().enumerate() {
             out.push((format!("junction:{i}"), Rect::from_center_size(self.screen(*j, canvas), Vec2::splat(8.))));
         }
+        out.extend(self.note_hits(document, canvas));
         // The markers, by the pin they mark, where each is drawn.
         for (prefix, marks) in [("no_connect", &document.no_connects), ("power_flag", &document.power_flags)] {
             for t in marks {
@@ -2536,6 +2703,7 @@ impl Editor {
         // as a change to `parts` and never as an edit here. Gated; see
         // [`Editor::follow_parts`].
         self.follow_parts();
+        self.poll_stale_check(ui.ctx());
         if self.view == View::Board {
             return self.show_board(ui);
         }
@@ -2607,12 +2775,20 @@ impl Editor {
         }
         response.context_menu(|ui| {
             menu_ui(ui);
-            if matches!(
+            if (matches!(
                 self.selected,
                 Some(Selection::Component(_) | Selection::Label(_))
-            ) && ui.button("Rotate 90°").clicked()
+            ) || self.note_turns()) && ui.button("Rotate 90°").clicked()
             {
                 self.rotate();
+                ui.close();
+            }
+            if (self.selected_count() > 1
+                || matches!(self.selected, Some(Selection::Component(_) | Selection::Label(_)))
+                || self.note_turns())
+                && ui.button("Mirror").clicked()
+            {
+                self.mirror();
                 ui.close();
             }
             if self.selected.is_some() && ui.button("Delete").clicked() {
@@ -2696,6 +2872,11 @@ impl Editor {
                             self.drag = Some((self.document.clone(), self.world(p, rect), l.at));
                         }
                     }
+                    Some(Selection::Note(id)) => {
+                        if let Some(at) = self.document.notes.iter().find(|n| n.id() == id).and_then(|n| n.points().first().copied()) {
+                            self.drag = Some((self.document.clone(), self.world(p, rect), at));
+                        }
+                    }
                     Some(Selection::Wire(id)) => {
                         if let Some((_, index)) = self.hit_segment(p, rect) {
                             self.selected_segment = index;
@@ -2738,6 +2919,18 @@ impl Editor {
                 .find(|l| l.id == id)
                 .map_or(0, |l| l.rotation);
             self.document.transform_label(id, target, rotation);
+        }
+        if let (Some((before, start, _)), Some(p), Some(Selection::Note(id))) =
+            (&self.drag, pointer, self.selected)
+        {
+            // By a whole number of grid steps: a note read off the grid stays
+            // where it was against its neighbours.
+            let q = self.world(p, rect);
+            let delta = Point::new(q.x - start.x, q.y - start.y).snapped();
+            self.document = before.clone();
+            if let Some(note) = self.document.notes.iter_mut().find(|n| n.id() == id) {
+                note.offset(delta);
+            }
         }
         if let (Some((before, start)), Some(p)) = (&self.group_drag, pointer) {
             let q = self.world(p, rect);
@@ -2841,6 +3034,9 @@ impl Editor {
                             }
                         });
                     }
+                    if let Some(Selection::Note(id)) = self.selected {
+                        self.move_note_to(id, q);
+                    }
                     self.set_tool(Tool::Select);
                 }
                 Tool::Place => {
@@ -2870,6 +3066,8 @@ impl Editor {
                     }
                 },
                 Tool::Power => self.place_power_symbol(q),
+                Tool::Text => self.place_text_note(q),
+                Tool::Line => self.add_line_point(q),
                 Tool::Label => {
                     let name = self.label_text.trim().to_owned();
                     if name.is_empty() {
@@ -2935,7 +3133,10 @@ impl Editor {
             }
             x += spacing;
         }
+        self.paint_schematic_images(&painter, rect);
         self.paint_sheet_symbols(ui, &painter, rect);
+        self.paint_notes(&painter, rect);
+        self.paint_note_selection(&painter, rect, &members);
         for w in &self.document.wires {
             let color = if members.contains(&Selection::Wire(w.id)) {
                 ACCENT
@@ -3032,12 +3233,25 @@ impl Editor {
         for p in &self.document.junctions {
             painter.circle_filled(self.screen(*p, rect), 4., ACCENT);
         }
+        let sheet_pins = self.sheet_pin_shapes();
         for l in &self.document.labels {
             if self.names_power_symbol(l) {
                 continue;
             }
             let tip = self.screen(l.at, rect);
-            if l.flag || l.terminal.is_some() {
+            if let Some(shape) = sheet_pins.get(&l.id) {
+                let stroke = match members.contains(&Selection::Label(l.id)) {
+                    true => 2.5,
+                    false => 1.5,
+                };
+                painter.add(egui::Shape::closed_line(
+                    sheet_pin_mark(tip, l.rotation, shape).to_vec(),
+                    Stroke::new(stroke, ACCENT),
+                ));
+                let galley = painter.layout_no_wrap(l.name.clone(), FontId::monospace(13.), ACCENT);
+                let (origin, angle) = sheet_pin_name_origin(tip, galley.size(), l.rotation);
+                painter.add(egui::epaint::TextShape::new(origin, galley, ACCENT).with_angle(angle));
+            } else if l.flag || l.terminal.is_some() {
                 let (galley, outline, text_origin) =
                     net_flag_layout(ui.ctx(), &l.name, tip, self.zoom / 0.012, l.rotation);
                 let width = if members.contains(&Selection::Label(l.id)) {
@@ -3061,8 +3275,15 @@ impl Editor {
                     let pin = c.symbol.pins.iter().find(|p| p.number == t.pin)?;
                     Some(self.screen(c.pin_end(pin), rect))
                 });
-                let (align, offset) = label_placement(tip, end);
-                painter.text(tip + offset, align, &l.name, FontId::monospace(13.), ACCENT);
+                let galley = painter.layout_no_wrap(l.name.clone(), FontId::monospace(13.), ACCENT);
+                let (origin, angle) = match l.rotation {
+                    0 => {
+                        let (align, offset) = label_placement(tip, end);
+                        (align.anchor_size(tip + offset, galley.size()).min, 0.)
+                    }
+                    rotation => plain_label_origin(tip, galley.size(), rotation),
+                };
+                painter.add(egui::epaint::TextShape::new(origin, galley, ACCENT).with_angle(angle));
             }
         }
         self.paint_erc(&painter, rect);
@@ -3087,6 +3308,8 @@ impl Editor {
                 symbol: symbol.clone(),
                 at,
                 rotation: 0,
+                mirror: false,
+                fitting: Default::default(),
                 part: None,
                 pads: None,
                 gates: vec![],
@@ -3154,6 +3377,8 @@ impl Editor {
                     symbol: s.clone(),
                     at: q,
                     rotation: self.rotation,
+                    mirror: self.placing_mirror,
+                    fitting: Default::default(),
                     part: None,
                     pads: None,
                     gates: vec![],
@@ -3175,6 +3400,7 @@ impl Editor {
                     Stroke::new(2., ACCENT),
                 ));
             }
+            self.paint_note_preview(&painter, rect, q);
             if self.tool == Tool::Label {
                 painter.text(
                     at,
@@ -3193,6 +3419,8 @@ impl Editor {
                     symbol: power_symbol(name),
                     at: q,
                     rotation: 0,
+                    mirror: false,
+                    fitting: Default::default(),
                     part: None,
                     pads: None,
                     gates: vec![],
@@ -3209,10 +3437,15 @@ impl Editor {
                 self.zoom / 0.012 * 100.
             );
         }
+        let title = if self.document.generated_sheet {
+            format!("{}   ·   sheet drawn from the board, not a KiCad schematic", self.document.title)
+        } else {
+            self.document.title.clone()
+        };
         painter.text(
             rect.left_top() + Vec2::new(20., 18.),
             Align2::LEFT_TOP,
-            &self.document.title,
+            title,
             FontId::proportional(14.),
             Color32::from_rgb(119, 137, 158),
         );
@@ -3327,6 +3560,95 @@ impl Editor {
             });
         } else if open && !cancel {
             self.net_flag_edit = Some(edit);
+        }
+    }
+    /// The page's notes, under its wires and parts: text as set, at its
+    /// height on the sheet (never smaller than can be read), and lines in
+    /// their own width and pattern.
+    fn paint_schematic_images(&mut self, painter: &egui::Painter, rect: Rect) {
+        use brep_ecad_core::note::Note;
+        let ctx = painter.ctx();
+        let max_side = ctx.input(|input| input.max_texture_side) as u32;
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
+        for note in &self.document.notes {
+            let Note::Image(image) = note else { continue };
+            let Some([width, height]) = image.size_um() else { continue };
+            let size = Vec2::new(width as f32, height as f32) * self.zoom;
+            let bounds = Rect::from_center_size(self.screen(image.at, rect), size);
+            if !painter.clip_rect().intersects(bounds) {
+                continue;
+            }
+            let texture = self.schematic_images.entry(image.id).or_insert_with(|| {
+                let pixels = image.data.raster(max_side).ok()?;
+                let rgba = egui::ColorImage::from_rgba_unmultiplied(
+                    [pixels.width() as usize, pixels.height() as usize],
+                    pixels.as_raw(),
+                );
+                Some(ctx.load_texture(format!("schematic-image:{}", image.id), rgba, egui::TextureOptions::LINEAR))
+            });
+            if let Some(texture) = texture {
+                painter.image(texture.id(), bounds, uv, Color32::WHITE);
+            }
+        }
+    }
+
+    fn paint_notes(&self, painter: &egui::Painter, rect: Rect) {
+        use brep_ecad_core::note::{LineStyle, Note};
+        let colour = |c: &Option<brep_ecad_core::note::Colour>| {
+            c.map_or(INK, |c| {
+                Color32::from_rgba_unmultiplied(c.red, c.green, c.blue, (u32::from(c.alpha) * 255 / 1000) as u8)
+            })
+        };
+        for note in &self.document.notes {
+            match note {
+                Note::Text(text) => {
+                    let ink = colour(&text.colour);
+                    // One layout for the drawing and the pick: see [`notes::text_galley`].
+                    let galley = || notes::text_galley(painter.ctx(), text, self.zoom, ink);
+                    let align = notes::text_align(text);
+                    let at = self.screen(text.at, rect);
+                    turned_text(painter, at, align, galley(), ink, text.angle);
+                    if text.bold {
+                        // egui has one weight: a bold note is drawn twice, a hair apart.
+                        let nudge = if text.angle == 90 { Vec2::new(0., -0.8) } else { Vec2::new(0.8, 0.) };
+                        turned_text(painter, at + nudge, align, galley(), ink, text.angle);
+                    }
+                }
+                Note::Line(line) => {
+                    let ink = colour(&line.colour);
+                    let width = if line.width == 0 { 1.2 } else { (line.width as f32 * self.zoom).max(1.) };
+                    let stroke = Stroke::new(width, ink);
+                    let points: Vec<Pos2> = line.points.iter().map(|p| self.screen(*p, rect)).collect();
+                    let (dash, gap) = (6. * width.max(1.), 3. * width.max(1.));
+                    let dot = width.max(1.);
+                    match line.style {
+                        LineStyle::Default | LineStyle::Solid => {
+                            painter.add(egui::Shape::line(points, stroke));
+                        }
+                        LineStyle::Dash => {
+                            painter.extend(egui::Shape::dashed_line(&points, stroke, dash, gap));
+                        }
+                        LineStyle::Dot => {
+                            painter.extend(egui::Shape::dashed_line(&points, stroke, dot, gap));
+                        }
+                        LineStyle::DashDot => painter.extend(egui::Shape::dashed_line_with_offset(
+                            &points,
+                            stroke,
+                            &[dash, dot],
+                            &[gap, gap],
+                            0.,
+                        )),
+                        LineStyle::DashDotDot => painter.extend(egui::Shape::dashed_line_with_offset(
+                            &points,
+                            stroke,
+                            &[dash, dot, dot],
+                            &[gap, gap, gap],
+                            0.,
+                        )),
+                    }
+                }
+                Note::Image(_) => {}
+            }
         }
     }
     fn paint_component(&self, painter: &egui::Painter, c: &Component, rect: Rect, color: Color32) {
@@ -3509,6 +3831,59 @@ pub(crate) fn name_room(body: Rect, a: Pos2, b: Pos2, leads: &[(Pos2, Pos2)]) ->
             && ((*ob - b) - inward * (*ob - b).dot(inward)).length() < 1.
     });
     if facing { room / 2. } else { room }
+}
+/// Where a plain net label's name is drawn when the label is turned
+/// (`rotation` 1 to 3, quarter turns clockwise): the top-left corner of the
+/// text and its angle. As KiCad draws a local label, the name starts at the
+/// anchor and reads away from it in the label's direction, on the side its
+/// letters' tops face: turned half round (KiCad's 180) it reads leftward and
+/// ends at the anchor; turned a quarter it reads down (KiCad's 270) or up
+/// (KiCad's 90) beside the wire.
+pub(crate) fn plain_label_origin(tip: Pos2, size: Vec2, rotation: u8) -> (Pos2, f32) {
+    use std::f32::consts::FRAC_PI_2;
+    match rotation % 4 {
+        1 => (tip + Vec2::new(size.y + 3., 5.), FRAC_PI_2),
+        2 => (tip + Vec2::new(-5. - size.x, -3. - size.y), 0.),
+        3 => (tip + Vec2::new(-size.y - 3., -5.), 3. * FRAC_PI_2),
+        _ => (tip + Vec2::new(5., -5. - size.y), 0.),
+    }
+}
+/// How far a sheet pin's shape mark reaches into the sheet, in screen points.
+const SHEET_PIN_MARK: f32 = 10.;
+/// Where a sheet pin's name is drawn: inside the sheet, beyond the pin's shape
+/// mark, centred on the pin, as KiCad draws it. `rotation` is the side of the
+/// sheet the pin points out of: 0 right, 1 down, 2 left, 3 up (KiCad's 0, 270,
+/// 180 and 90). A pin on the top or bottom edge reads upward.
+pub(crate) fn sheet_pin_name_origin(tip: Pos2, size: Vec2, rotation: u8) -> (Pos2, f32) {
+    use std::f32::consts::FRAC_PI_2;
+    let gap = SHEET_PIN_MARK + 3.;
+    match rotation % 4 {
+        1 => (tip + Vec2::new(-size.y / 2., -gap), 3. * FRAC_PI_2),
+        2 => (tip + Vec2::new(gap, -size.y / 2.), 0.),
+        3 => (tip + Vec2::new(-size.y / 2., gap + size.x), 3. * FRAC_PI_2),
+        _ => (tip + Vec2::new(-gap - size.x, -size.y / 2.), 0.),
+    }
+}
+/// A sheet pin's shape mark, drawn inside the sheet from the pin on its edge:
+/// an input points in, an output points out, a bidirectional or tri-state pin
+/// is a diamond and a passive one a square.
+pub(crate) fn sheet_pin_mark(tip: Pos2, rotation: u8, shape: &brep_ecad_core::hierarchy::PortShape) -> [Pos2; 5] {
+    use brep_ecad_core::hierarchy::PortShape;
+    let inward = match rotation % 4 {
+        1 => Vec2::new(0., -1.),
+        2 => Vec2::new(1., 0.),
+        3 => Vec2::new(0., 1.),
+        _ => Vec2::new(-1., 0.),
+    };
+    let side = inward.rot90() * (SHEET_PIN_MARK * 0.4);
+    let (near, far) = (tip, tip + inward * SHEET_PIN_MARK);
+    let middle = tip + inward * (SHEET_PIN_MARK / 2.);
+    match shape {
+        PortShape::Input => [near + side, far, far, near - side, near + side],
+        PortShape::Output => [far + side, near, near, far - side, far + side],
+        PortShape::Bidirectional | PortShape::TriState => [near, middle + side, far, far, middle - side],
+        PortShape::Passive => [near + side, far + side, far - side, near - side, near + side],
+    }
 }
 /// Where a free net label's name goes, when the label sits on a pin whose lead
 /// runs from `tip` to `end`: on the far side of the tip from the body, so it
@@ -3745,5 +4120,29 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let t = ((p - a).dot(ab) / ab.length_sq().max(0.001)).clamp(0., 1.);
     p.distance(a + ab * t)
 }
+
+/// How a group edit turns each item: some quarter turns, or a mirror left to
+/// right ([`Component::mirror`]), which runs a part's turn the other way and
+/// points a label the other way along its axis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spin {
+    Turn(u8),
+    Mirror,
+}
+impl Spin {
+    fn part(self, rotation: u8) -> u8 {
+        match self {
+            Spin::Turn(turn) => (rotation + turn) % 4,
+            Spin::Mirror => (4 - rotation % 4) % 4,
+        }
+    }
+    fn label(self, rotation: u8) -> u8 {
+        match self {
+            Spin::Turn(turn) => (rotation + turn) % 4,
+            Spin::Mirror => (6 - rotation % 4) % 4,
+        }
+    }
+}
+
 
 

@@ -199,6 +199,30 @@ pub fn on_open(store: &dyn ModelStore, assembly: &str, document: &mut Value, wri
     pass.report
 }
 
+/// Stamp `new` on the components of `owner`'s sheets (its `diagram` and `pcb`
+/// blocks) placed from library entry `name` that carry its `old` signature:
+/// the entry is the same part signed again, now that it has a file. A
+/// component of the same part already stamped with another signature (one
+/// placed before the part last changed) keeps it and stays out of date, and a
+/// component placed through a sub-assembly (an occurrence chain, `ACOMP9:ACOMP1`)
+/// belongs to that sub-assembly's entry, not this one, as `update_components`
+/// judges them.
+fn restamp(owner: &mut Value, name: &str, old: &str, new: &str) {
+    for block in [brep_render::history::DIAGRAM, brep_render::history::PCB] {
+        let Some(components) = owner.get_mut(block).and_then(|sheet| sheet.get_mut("components")).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in components.iter_mut().filter_map(|component| component.get_mut("part")) {
+            let ours = part.get("key").and_then(Value::as_str) == Some(name)
+                && !part.get("instance").and_then(Value::as_str).is_some_and(|chain| chain.contains(':'))
+                && part.get("signature").and_then(Value::as_str) == Some(old);
+            if ours {
+                part["signature"] = Value::String(new.to_owned());
+            }
+        }
+    }
+}
+
 /// What [`Pass::linked`] found for a linked part.
 enum Linked {
     /// The cache stays (the same part, a kept edit, a file that cannot be read).
@@ -223,6 +247,10 @@ impl Pass<'_> {
             names.push(name.clone());
             let chain = names.join("/");
             let key = entry["sourceKey"].as_str().unwrap_or("").to_string();
+            let signed = entry.get("sourceSignature").and_then(Value::as_str).map(str::to_owned);
+            // Whether the part went in through the library refresh, which
+            // brings the placed components along itself.
+            let mut refreshed = false;
             let mut found = if key.is_empty() { Linked::NoFile } else { Linked::Keep };
             if !key.is_empty() && !key.starts_with('@') {
                 found = self.linked(entry, &chain, &key);
@@ -233,6 +261,7 @@ impl Pass<'_> {
                 // sheet's placed components and the harness follow it there.
                 Linked::Take(mut file) => {
                     self.walk(&mut file, names);
+                    refreshed = true;
                     match crate::panels::parts_library::refresh_library_entry_value(owner, &name, file) {
                         Ok(notes) => self.report.notes.extend(notes.into_iter().map(|note| format!("{chain}: {note}"))),
                         Err(error) => {
@@ -252,6 +281,7 @@ impl Pass<'_> {
                         if let Some(file) = self.embedded(entry, &chain, names.last().map(String::as_str).unwrap_or("part")) {
                             let linked = owner["partsLibrary"][&name].get("sourceKey").is_some();
                             let signature = owner["partsLibrary"][&name].get("sourceSignature").cloned();
+                            refreshed = true;
                             match crate::panels::parts_library::refresh_library_entry_value(owner, &name, file) {
                                 Ok(notes) => self.report.notes.extend(notes.into_iter().map(|note| format!("{chain}: {note}"))),
                                 Err(error) => {
@@ -271,6 +301,17 @@ impl Pass<'_> {
                             }
                         }
                     }
+                }
+            }
+            // The same part given a file, or its missing file written back: the
+            // entry is signed with the file now, so the components placed from
+            // it are stamped to match. Left at the old signature, every one of
+            // them read as out of date against its own unchanged part (a
+            // 740-part KiCad import, all 740 on every open).
+            let resigned = owner["partsLibrary"][&name].get("sourceSignature").and_then(Value::as_str).map(str::to_owned);
+            if let (false, Some(old), Some(new)) = (refreshed, signed, resigned) {
+                if new != old {
+                    restamp(owner, &name, &old, &new);
                 }
             }
             names.pop();

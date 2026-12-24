@@ -37,7 +37,7 @@
 //! # Generate
 //!
 //! The button calls [`crate::family_table::generate_family`] with the document as
-//! it stands. Generate is Lane A's. This pane only shows the returned
+//! it stands. This pane only shows the returned
 //! [`GenerateReport`]: a status column per row (written / skipped / failed,
 //! with the reason on hover) and the failures listed in full below the table.
 

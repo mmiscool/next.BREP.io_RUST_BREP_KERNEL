@@ -132,7 +132,7 @@ pub fn feature_short_name(feature_type: &str) -> String {
 }
 
 /// The icon character for a feature type, if one exists. Every kernel
-/// feature type has a FreeCAD-inspired monoline glyph in the font's Private-Use
+/// feature type has a monoline glyph in the font's Private-Use
 /// block U+E030-E059 (edited as `BREP_app/assets/glyphs/*.svg`, which are also
 /// the source of the inline SVG icon catalog — see `BREP_app/src/icons.rs`;
 /// `every_feature_type_has_catalogued_artwork` there checks each of these
@@ -153,6 +153,9 @@ pub fn feature_icon(kind: &str) -> Option<char> {
         "P.S" | "SPHERE" => 0xE035,
         "P.T" | "TORUS" => 0xE036,
         "P.PY" | "PYRAMID" => 0xE037,
+        "P.PH" => 0xE130,
+        "HULL" => 0xE131,
+        "MINKOWSKI" => 0xE132,
         "NS" | "NURBS SOLID" | "NURBSSOLID" => 0xE05F,
         "IMPORT3D" => 0xE038,
         "S" | "SKETCH" => 0xE039,

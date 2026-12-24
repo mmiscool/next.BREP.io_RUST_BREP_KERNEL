@@ -244,10 +244,10 @@ pub fn signed_area(pcurves: &[NurbsCurve]) -> Result<f64, KernelRefusal> {
 /// not lie on the surface.
 pub fn face_from_surface_trimmed(surface: &NurbsSurface, loops: &[Vec<NurbsCurve>]) -> Result<BrepSolid, KernelRefusal> {
     let today = trimmed_sheet(surface, loops, false);
-    let (on, check) = (trim_layer_on(), trim_layer_check());
+    let check = trim_layer_check();
     // only a face the validation refuses is retried: an open loop or a curve off the surface is refused as before
     let invalid = matches!(&today, Err(refusal) if refusal.stage == KernelStage::Validate);
-    if !(on || check) || !invalid {
+    if !trim_layer_on() || !invalid {
         if check {
             eprintln!("TRIM_LAYER check: the global images {}; the layered route is not asked", if today.is_ok() { "build the face" } else { "are refused before validation" });
         }
@@ -262,20 +262,21 @@ pub fn face_from_surface_trimmed(surface: &NurbsSurface, loops: &[Vec<NurbsCurve
         }
     }
     match layered {
-        Ok(sheet) if on => Ok(sheet),
+        Ok(sheet) => Ok(sheet),
         _ => today,
     }
 }
 
-/// `BREP_TRIM_LAYER` (default on; `=0` restores the global images alone): [`face_from_surface_trimmed`] retries a
+/// [`face_from_surface_trimmed`] retries a
 /// face its trims' global images do not make with each loop's images on ONE
 /// layer of the surface ([`layered_images`]): a patch that folds back over the
 /// face, or runs on to a second layer close beside it, gives a trim point two
 /// nearby preimages, and the global nearest point may take the wrong one for
 /// some samples. A face the global images make is theirs unchanged; where the
-/// layered route also fails, the global refusal stands word for word.
+/// layered route also fails, the global refusal stands word for word. Tests
+/// can hold the global images alone (test-only key `test:trim_layer`).
 fn trim_layer_on() -> bool {
-    crate::switch!("BREP_TRIM_LAYER", true)
+    true
 }
 
 /// `BREP_TRIM_LAYER_CHECK`: say, for every trimmed face, which route makes it
@@ -615,30 +616,80 @@ pub fn sheet_from_sheets(sheets: &[BrepSolid], tolerance: f64) -> Result<BrepSol
     accept(sheet, "joined_sheet")
 }
 
-/// The solid `sheets` bound: their faces joined along the edges that coincide
-/// within `tolerance` (the kernel's sewing, [`crate::sew_solid`], which pairs
-/// edges by where they lie and needs no agreement between the sheets'
-/// normals), then turned outward.
-///
-/// One closed face is a solid by itself (a ball's or a ring's face from
-/// [`face_from_surface`]). Refuses sheets that leave an edge open after
-/// sewing, saying how many, and a joined body the kernel's validation rejects.
-pub fn solid_from_sheets(sheets: &[BrepSolid], tolerance: f64) -> Result<BrepSolid, KernelRefusal> {
-    let joined = joined_sheets(sheets, tolerance)?;
-    let (mut solid, report) = sew_solid(&joined, tolerance)?;
-    // a pole's degenerate edge bounds its one face by nature; every other edge must bound two
+/// `BREP_SEW_SPLIT_AT_CORNERS`: open edges split where another sheet's corner
+/// lies on them, then sewn again (off by default).
+fn split_at_corners_on() -> bool {
+    crate::switch!("BREP_SEW_SPLIT_AT_CORNERS", false)
+}
+
+/// How many times the faces of `solid` use each of its edges.
+fn edge_uses(solid: &BrepSolid) -> std::collections::HashMap<u64, usize> {
     let mut uses = std::collections::HashMap::<u64, usize>::new();
     for coedge in solid.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| &face.loops).flat_map(|record| &record.coedges) {
         *uses.entry(coedge.edge_id).or_default() += 1;
     }
-    let open = solid.edges.iter().filter(|edge| !edge.degenerate && uses.get(&edge.id).copied().unwrap_or(0) < 2).count();
-    if open > 0 {
-        return Err(refuse(
-            KernelStage::Sew,
-            "sheets_open",
-            format!("the sheets do not close: {open} edge(s) bound one face only after sewing ({} sewn)", report.edges_sewn),
-        ));
+    uses
+}
+
+/// The edges of `solid` that bound one face only. A pole's degenerate edge
+/// bounds its one face by nature; every other edge of a solid must bound two.
+fn open_edges(solid: &BrepSolid) -> Vec<&EdgeRecord> {
+    let uses = edge_uses(solid);
+    solid.edges.iter().filter(|edge| !edge.degenerate && uses.get(&edge.id).copied().unwrap_or(0) < 2).collect()
+}
+
+/// `sewn`, a body its sewing left open, closed where its sheets meet edge to
+/// part of an edge (staggered seams): sewing pairs whole edges, so each open
+/// edge is split at every end of another open edge that lies inside it, to
+/// `tolerance`, and the pieces are sewn. A corner that comes that near an edge
+/// at two places splits it at the nearest. `None` where no open edge has such a
+/// corner on it, or where what comes of it is no solid: an edge still open or
+/// bounding three faces, counts that describe no closed surface, no volume.
+fn sewn_at_corners(sewn: &BrepSolid, tolerance: f64) -> Option<BrepSolid> {
+    let open = open_edges(sewn);
+    let points: std::collections::HashMap<u64, Vec3> = sewn.vertices.iter().map(|vertex| (vertex.id, vertex.point)).collect();
+    let mut corners: Vec<Vec3> = Vec::new();
+    for edge in &open {
+        for id in [edge.start_vertex_id, edge.end_vertex_id] {
+            let point = *points.get(&id)?;
+            if !corners.iter().any(|corner| corner.sub(point).length() <= tolerance) {
+                corners.push(point);
+            }
+        }
     }
+    let mut splits = crate::ImprintResultRecord::default();
+    for edge in &open {
+        let ends = [*points.get(&edge.start_vertex_id)?, *points.get(&edge.end_vertex_id)?];
+        let mut cuts = Vec::new();
+        for corner in &corners {
+            if ends.iter().any(|end| end.sub(*corner).length() <= tolerance) {
+                continue;
+            }
+            let foot = crate::project_point_to_curve(&edge.curve, *corner).ok()?;
+            if foot.distance <= tolerance && foot.u > edge.t0 && foot.u < edge.t1 {
+                cuts.push(foot.u);
+            }
+        }
+        if !cuts.is_empty() {
+            splits.edge_splits.push(crate::EdgeSplitRecord::new(0, edge.id, cuts));
+        }
+    }
+    if splits.edge_splits.is_empty() {
+        return None;
+    }
+    let (closed, _) = sew_solid(&crate::apply_edge_splits(sewn, 0, &splits).ok()?, tolerance).ok()?;
+    let uses = edge_uses(&closed);
+    if closed.edges.iter().any(|edge| !edge.degenerate && uses.get(&edge.id) != Some(&2)) {
+        return None;
+    }
+    let solid = turned_outward(closed).ok()?;
+    let measured = crate::solid_mass_properties(&solid).ok()?;
+    (measured.volume > tolerance * measured.surface_area).then_some(solid)
+}
+
+/// The solid the closed shells of `solid` bound, facing out: refused where the
+/// counts describe no closed surface or the kernel's validation rejects it.
+fn turned_outward(mut solid: BrepSolid) -> Result<BrepSolid, KernelRefusal> {
     solid.kind = BodyKind::Solid;
     // V − E + F − H = 2·(shells) − 2g, poles' degenerate edges not counted
     let live = solid.edges.iter().filter(|edge| !edge.degenerate).count() as i64;
@@ -661,5 +712,30 @@ pub fn solid_from_sheets(sheets: &[BrepSolid], tolerance: f64) -> Result<BrepSol
         return Err(refuse(KernelStage::Validate, "sheets_invalid", format!("the joined faces are not a valid solid: {issue:?}")));
     }
     Ok(solid)
+}
+
+/// The solid `sheets` bound: their faces joined along the edges that coincide
+/// within `tolerance` (the kernel's sewing, [`crate::sew_solid`], which pairs
+/// edges by where they lie and needs no agreement between the sheets'
+/// normals), then turned outward.
+///
+/// One closed face is a solid by itself (a ball's or a ring's face from
+/// [`face_from_surface`]). Refuses sheets that leave an edge open after
+/// sewing, saying how many, and a joined body the kernel's validation rejects.
+pub fn solid_from_sheets(sheets: &[BrepSolid], tolerance: f64) -> Result<BrepSolid, KernelRefusal> {
+    let joined = joined_sheets(sheets, tolerance)?;
+    let (solid, report) = sew_solid(&joined, tolerance)?;
+    let open = open_edges(&solid).len();
+    if open > 0 {
+        if let Some(closed) = split_at_corners_on().then(|| sewn_at_corners(&solid, tolerance)).flatten() {
+            return Ok(closed);
+        }
+        return Err(refuse(
+            KernelStage::Sew,
+            "sheets_open",
+            format!("the sheets do not close: {open} edge(s) bound one face only after sewing ({} sewn)", report.edges_sewn),
+        ));
+    }
+    turned_outward(solid)
 }
 

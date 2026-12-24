@@ -1,4 +1,4 @@
-//! Exact 2D relief shapes at the bend centres (NX "Bend Centers"), built from
+//! Exact 2D relief shapes at the bend centres ("Bend centers"), built from
 //! line segments and circular arcs, clipped by half-planes and moved rigidly
 //! between the flat-pattern frames of the parent, the bands and the walls.
 //! Every shape here is convex, which keeps the clipper simple and exact.

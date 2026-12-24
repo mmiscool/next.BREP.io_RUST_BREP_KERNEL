@@ -276,6 +276,19 @@ Apache-2.0 OR MIT), `jiff`, `jiff-core` and `jiff-static` (Unlicense OR MIT)
 and `zlib-rs` (Zlib). The PLM script engine's ICU4X line added `utf_types`
 (Apache-2.0 OR MIT). One `AND` expression, nothing in the wasm bundle.
 
+KiCad's embedded 3D models (2026-12-17, `BREP_ecad_core`'s
+`kicad::project::models::decode`, native and wasm) added `ruzstd` 0.9.1 (MIT,
+Copyright (c) 2019 Moritz Borcherding), a zstd decoder, with its default features
+off and only `std` on, so its optional `twox-hash` and `fastrand` are not
+resolved: it adds no other package. KiCad keeps an embedded model
+zstd-compressed inside the board file. No `AND` expression. It is linked into
+the wasm bundle too, and its MIT licence text ships with each binary release.
+
+The 0.41.0 resolution (2026-12-23, wasm only, through `uuid` 1.30) added
+`uuid-rng-internal` (Apache-2.0 OR MIT, the same terms as `uuid`, from the same
+authors). The app's own lock file keeps an earlier `uuid` without it. No `AND`
+expression.
+
 To regenerate the inventory after a dependency change:
 
 ```sh

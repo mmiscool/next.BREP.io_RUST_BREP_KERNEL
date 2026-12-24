@@ -331,10 +331,16 @@ pub fn present(geometry: &PmiGeometry, label: [f64; 3], text: &str, style: &Layo
                 }
             }
         }
-        PmiGeometry::Hole { anchor, .. } => {
-            let anchor = v3(*anchor);
-            out.polylines.push(vec![a3(label), a3(anchor)]);
-            out.arrows.push(arrowhead(anchor, anchor.sub(label), style));
+        PmiGeometry::Hole { anchor, normal, radius, depth } => {
+            let normal = v3(*normal);
+            let mut center = v3(*anchor);
+            if *depth > 0.0 && normal.dot(view) > 0.0 {
+                center = center.sub(normal.scale(*depth));
+            }
+            // On the rim toward the label, as a radial dimension's arrow is.
+            let tip = center.add(perpendicular_in_plane(normal, label.sub(center)).scale(*radius));
+            out.polylines.push(vec![a3(label), a3(tip)]);
+            out.arrows.push(arrowhead(tip, tip.sub(label), style));
         }
         PmiGeometry::Explode {
             center,

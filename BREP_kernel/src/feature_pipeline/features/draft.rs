@@ -115,26 +115,7 @@ fn neutral_plane(ctx: &FeatureContext, result: &mut FeatureResult) -> Result<(Ve
     }
 }
 
-/// Whether face `face_id` of `solid` is flat: its normal the same, sense and
-/// all, over a 5 × 5 grid of its parameter domain (a sample with no normal,
-/// at a collapsed corner, is passed over).
-fn face_is_flat(solid: &BrepSolid, face_id: u64) -> bool {
-    let Some(face) = solid.shells.iter().flat_map(|s| s.faces.iter()).find(|f| f.id == face_id) else {
-        return false;
-    };
-    let (Ok([u0, u1]), Ok([v0, v1])) = (face.surface.domain_u(), face.surface.domain_v()) else {
-        return false;
-    };
-    let Ok(centre) = face.surface.normal(0.5 * (u0 + u1), 0.5 * (v0 + v1)) else {
-        return false;
-    };
-    (0..5).all(|i| {
-        (0..5).all(|j| {
-            let (u, v) = (u0 + (u1 - u0) * i as f64 / 4.0, v0 + (v1 - v0) * j as f64 / 4.0);
-            face.surface.normal(u, v).map_or(true, |normal| normal.dot(centre) >= 1.0 - 1e-9)
-        })
-    })
-}
+use super::face_flatness::face_is_flat;
 
 /// Every face id of `solid`.
 fn face_ids(solid: &BrepSolid) -> Vec<u64> {

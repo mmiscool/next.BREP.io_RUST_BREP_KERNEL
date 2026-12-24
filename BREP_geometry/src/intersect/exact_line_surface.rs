@@ -1,4 +1,4 @@
-//! The point classifier's exact ray lane (lane B row 1, 2026-10-17): the
+//! The point classifier's exact ray lane: the
 //! real roots of a STRAIGHT segment against an ANALYTIC carrier, read in
 //! closed form and handed to [`crate::curve_surface_intersection::intersect_curve_surface_from_seeds`]
 //! as its Newton seeds.
@@ -78,7 +78,7 @@ pub fn exact_line_surface_seeds(
     Some(seeds)
 }
 
-/// Lane O row 16 (2026-10-28): the closed-form Newton seeds of a NURBS curve
+/// The closed-form Newton seeds of a NURBS curve
 /// of degree at most three against an affine PLANE carrier. The weighted
 /// signed distance f(t) = n·(w·C(t)) − (n·origin)·w(t) is a plain polynomial
 /// of the curve's degree on each knot span (the homogeneous numerator is
@@ -251,7 +251,7 @@ fn power_coefficients(values: &[f64]) -> Vec<f64> {
     in_x
 }
 
-/// Lane O row 27 (2026-10-30): the closed-form Newton seeds of a NURBS curve
+/// The closed-form Newton seeds of a NURBS curve
 /// of degree two, a rational arc included, against a QUADRIC carrier
 /// (a sphere, a cylinder or a cone; `quadric_of`). Row 16's reading one degree
 /// up: the quadric's equation in the curve's homogeneous point, F(w·C, w), is
@@ -276,7 +276,7 @@ pub fn exact_curve_quadric_seeds(
     curve_quadric_seeds(curve, quadric_of(surface.analytic()?)?, tolerance)
 }
 
-/// Lane O row 40: [`exact_curve_quadric_seeds`] against the sphere of `center`
+/// [`exact_curve_quadric_seeds`] against the sphere of `center`
 /// and `radius`, which a curve lying in a circle's plane crosses exactly where
 /// it crosses that circle.
 pub fn exact_curve_sphere_seeds(curve: &NurbsCurve, center: Vec3, radius: f64, tolerance: f64) -> Option<Vec<f64>> {
@@ -350,8 +350,8 @@ fn curve_quadric_seeds(curve: &NurbsCurve, quadric: Quadric<'_>, tolerance: f64)
         // A graze: the curve touches the carrier within the caller's
         // tolerance without the reading crossing zero (a near-double root
         // whose discriminant fell below zero), which the general search
-        // reports and the roots alone miss (lane O row 40 census, records 6
-        // and 7). Like row 28's line-conic seeds, the span's stationary
+        // reports and the roots alone miss (measured on census records 6
+        // and 7). Like the line-conic seeds, the span's stationary
         // points and its ends are seeded when the curve point lies within a
         // hundred tolerances of the carrier. A stationary point the solver
         // declines (a repeated one) leaves this span to its roots.
@@ -383,7 +383,7 @@ fn curve_quadric_seeds(curve: &NurbsCurve, quadric: Quadric<'_>, tolerance: f64)
     Some(seeds)
 }
 
-/// Lane O row 28 (2026-10-30): the closed-form Newton seeds, as parameters of
+/// The closed-form Newton seeds, as parameters of
 /// `conic` (a planar curve of degree two, a rational arc included), of its
 /// crossings with the straight segment `p0 → p1`. A point of the line lies in
 /// the plane through the line that contains the conic plane's normal n, whose

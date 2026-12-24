@@ -1,4 +1,4 @@
-//! `BREP_SWEEP_TUBE_BOOLEAN` (on unless =0): the boolean of two swept rings
+//! The boolean of two swept rings
 //! (two `Tube`s), cut by each other's exact membership rather than by
 //! surface/surface intersection.
 //!
@@ -24,17 +24,6 @@ use crate::{BooleanOperation, BrepSolid, KernelRefusal, KernelStage, Vec3};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
-
-/// The switch, on unless =0.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn tube_boolean_on() -> bool {
-    tube_boolean_on_switch()
-}
-
-pub(crate) fn tube_boolean_on_switch() -> bool {
-    crate::switch!("BREP_SWEEP_TUBE_BOOLEAN", true)
-}
-
 
 fn refuse(what: &'static str, message: String) -> KernelRefusal {
     KernelRefusal::unsupported(KernelStage::Classify, what, format!("tube boolean: {message}"))
@@ -89,9 +78,6 @@ fn recorded(solid: &BrepSolid) -> Option<(Tube, bool)> {
 
 /// The dedicated route: `None` unless both operands are recorded tubes.
 fn route(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> Option<Result<BrepSolid, KernelRefusal>> {
-    if !tube_boolean_on_switch() {
-        return None;
-    }
     let ((a, first_by_tube), (b, second_by_tube)) = (recorded(first)?, recorded(second)?);
     // Two pieces of one motion (a sweep's halves joined) share whole stretches
     // of poses: the general boolean joins them.
@@ -1194,34 +1180,11 @@ struct SectionVertex {
 /// by sign changes on samples spaced at most `spacing` apart (bisected to
 /// the parameter's rounding), and where an edge passes through a node.
 fn edge_crossings(operand: u8, solid: &BrepSolid, other: Member, nodes: &[Vec3], vertices: &mut Vec<SectionVertex>) -> Result<(), String> {
-    let mode = edge_lipschitz_mode();
     for edge in &solid.edges {
         if edge.degenerate {
             continue;
         }
-        match mode {
-            crate::env_read::Mode::Off => {
-                edge_roots(operand, edge, other, nodes, false, vertices)?;
-            }
-            crate::env_read::Mode::On => {
-                edge_roots(operand, edge, other, nodes, true, vertices)?;
-            }
-            crate::env_read::Mode::Check => {
-                // Both readings; the full one decides.
-                let mut cleared = Vec::new();
-                let reads = edge_roots(operand, edge, other, nodes, true, &mut cleared)?;
-                let before = vertices.len();
-                let all = edge_roots(operand, edge, other, nodes, false, vertices)?;
-                let full = &vertices[before..];
-                let same = full.len() == cleared.len()
-                    && full.iter().zip(&cleared).all(|(a, b)| {
-                        [a.point.x, a.point.y, a.point.z].map(f64::to_bits) == [b.point.x, b.point.y, b.point.z].map(f64::to_bits)
-                            && a.on_edges.len() == b.on_edges.len()
-                            && a.on_edges.iter().zip(&b.on_edges).all(|(x, y)| x.0 == y.0 && x.1 == y.1 && x.2.to_bits() == y.2.to_bits())
-                    });
-                eprintln!("tubebool.edge_lipschitz{} operand={operand} edge={} roots={} reads={reads}/{all}", if same { "" } else { " DISAGREE" }, edge.id, full.len());
-            }
-        }
+        edge_roots(operand, edge, other, nodes, vertices)?;
     }
     Ok(())
 }
@@ -1231,21 +1194,6 @@ fn edge_crossings(operand: u8, solid: &BrepSolid, other: Member, nodes: &[Vec3],
 /// the depth's own error (the motion's least distance is certified to 1e-9
 /// of the size).
 const EDGE_LIPSCHITZ_MARGIN: f64 = 1e-3;
-
-/// `BREP_TUBE_EDGE_LIPSCHITZ` (default on since 0.37.0, `=0` off; `1` on, `check` reads every edge
-/// both ways, the full reading deciding, and prints one
-/// `tubebool.edge_lipschitz` line per edge, `DISAGREE` where the roots
-/// differ in any bit): [`edge_roots`] reads the depth only where a sample is
-/// not already settled. The depth is 1-Lipschitz and the edge no faster than
-/// its derivative's controls, so a read clears every later sample the edge
-/// cannot reach the crossing by: the spans between them hold no root and
-/// give nothing (no sign change, no zero), and they are left out; every
-/// other span is read and searched exactly as before, so the roots and their
-/// order are the same. On the bench's crossed tumbling tori every sample
-/// was a full read over the motion: 1.2 s of the 2.9 s sections (one core).
-fn edge_lipschitz_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_TUBE_EDGE_LIPSCHITZ", true)
-}
 
 /// A bound on the curve's speed |C'(t)| over its domain: the largest of its
 /// derivative's control points (C' lies in their convex hull). None for a
@@ -1275,10 +1223,16 @@ fn curve_speed_bound(curve: &crate::NurbsCurve) -> Option<f64> {
     speed.is_finite().then_some(speed)
 }
 
-/// [`edge_crossings`] on one edge; with `settle`, the depth is read only at
-/// the samples [`edge_lipschitz_mode`] describes. The count of depth reads
-/// on the samples.
-fn edge_roots(operand: u8, edge: &crate::topology::EdgeRecord, other: Member, nodes: &[Vec3], settle: bool, vertices: &mut Vec<SectionVertex>) -> Result<usize, String> {
+/// [`edge_crossings`] on one edge. The depth is read only where a sample is
+/// not already settled: the depth is 1-Lipschitz and the edge no faster than
+/// its derivative's controls, so a read clears every later sample the edge
+/// cannot reach the crossing by. The spans between them hold no root and
+/// give nothing (no sign change, no zero), and they are left out; every
+/// other span is read and searched as a full reading would, so the roots and
+/// their order are the same. On the bench's crossed tumbling tori every
+/// sample was a full read over the motion before: 1.2 s of the 2.9 s
+/// sections (one core).
+fn edge_roots(operand: u8, edge: &crate::topology::EdgeRecord, other: Member, nodes: &[Vec3], vertices: &mut Vec<SectionVertex>) -> Result<(), String> {
     let size = other.size();
     let spacing = 2e-2 * size;
     let r = other.tube.minor;
@@ -1291,9 +1245,9 @@ fn edge_roots(operand: u8, edge: &crate::topology::EdgeRecord, other: Member, no
         let params: Vec<f64> = (0..=count).map(|k| edge.t0 + (edge.t1 - edge.t0) * k as f64 / count as f64).collect();
         let points: Vec<Vec3> = params.iter().map(|&s| at(s)).collect::<Result<_, _>>()?;
         let depth = |p: Vec3| other.at(p).0 - r;
-        // cleared[k]: span k (samples k, k + 1) holds no root (only with `settle`).
+        // cleared[k]: span k (samples k, k + 1) holds no root.
         let mut cleared = vec![false; count];
-        let speed = if settle { curve_speed_bound(&edge.curve) } else { None };
+        let speed = curve_speed_bound(&edge.curve);
         let values: Vec<f64> = match speed {
             None => points.iter().map(|&p| depth(p)).collect(),
             Some(speed) => {
@@ -1319,7 +1273,6 @@ fn edge_roots(operand: u8, edge: &crate::topology::EdgeRecord, other: Member, no
                 values
             }
         };
-        let reads = values.iter().filter(|v| !v.is_nan()).count();
         let mut add = |point: Vec3, s: f64| {
             vertices.push(SectionVertex { point, on_edges: vec![(operand, edge.id, s)] });
         };
@@ -1399,7 +1352,7 @@ fn edge_roots(operand: u8, edge: &crate::topology::EdgeRecord, other: Member, no
                 vertices.push(SectionVertex { point: at(s)?, on_edges: vec![(operand, edge.id, s)] });
             }
         }
-        Ok(reads)
+        Ok(())
     }
 }
 
@@ -1563,19 +1516,8 @@ fn segment_middle(members: [Member; 2], points: &[CrossPoint], k: usize) -> Vec3
     .unwrap_or(middle_guess)
 }
 
-/// `BREP_TUBE_WALK_MIDDLES_ONCE` (default on since 0.37.0, `=0` off; `1` on, `check` polishes each
-/// operand's middles afresh as before and prints one
-/// `tubebool.walk_middles_once` line per arc, `DISAGREE` where a middle
-/// differs in any bit): `sections` polishes each segment middle of an arc
-/// once, for both operands' face walks, instead of once per operand (the
-/// polish reads only the two members and the arc). On the bench's crossed
-/// tumbling tori the middles took 0.55 s of the 1.1 s walk (one core).
-fn walk_middles_once_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_TUBE_WALK_MIDDLES_ONCE", true)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn walk_faces(members: [Member; 2], solid: &BrepSolid, grids: &[FaceGrid], operand: u8, points: &[CrossPoint], closed: bool, size: f64, given_middles: Option<&[Vec3]>) -> Result<Walked, String> {
+fn walk_faces(members: [Member; 2], solid: &BrepSolid, grids: &[FaceGrid], operand: u8, points: &[CrossPoint], closed: bool, size: f64, middles_given: &[Vec3]) -> Result<Walked, String> {
     let other = members[1 - operand as usize];
     let within = 1e-5 * size;
     let n = points.len();
@@ -1601,10 +1543,7 @@ fn walk_faces(members: [Member; 2], solid: &BrepSolid, grids: &[FaceGrid], opera
     let mut current: Option<(u64, [f64; 2])> = None;
     let mut middles: Vec<(Vec3, u64)> = Vec::with_capacity(segments);
     for k in 0..segments {
-        let middle = match given_middles {
-            Some(middles) => middles[k],
-            None => segment_middle(members, points, k),
-        };
+        let middle = middles_given[k];
         let found = holding(current, middle).ok_or_else(|| format!(
             "the crossing at ({:.6}, {:.6}, {:.6}) lies on no face of operand {operand}", middle.x, middle.y, middle.z
         ))?;
@@ -1889,21 +1828,13 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
             cuts[arc_index].push(((n - 1) as f64, node_vertex[last_node]));
         }
         let mut arc_faces: [Vec<u64>; 2] = [vec![0; n - 1], vec![0; n - 1]];
-        let middles_once = walk_middles_once_mode();
-        let middles = (middles_once != crate::env_read::Mode::Off).then(|| segment_middles(members, &arc.points));
-        if let (crate::env_read::Mode::Check, Some(once)) = (middles_once, &middles) {
-            for operand in 0..2u8 {
-                let afresh = segment_middles(members, &arc.points);
-                let differ = once.iter().zip(&afresh).filter(|(a, b)| [a.x, a.y, a.z].map(f64::to_bits) != [b.x, b.y, b.z].map(f64::to_bits)).count();
-                eprintln!("tubebool.walk_middles_once{} arc={arc_index} operand={operand} middles={} differ={differ}", if differ == 0 { "" } else { " DISAGREE" }, once.len());
-            }
-        }
-        let given = match middles_once {
-            crate::env_read::Mode::On => middles.as_deref(),
-            _ => None,
-        };
+        // Each segment middle is polished once, for both operands' face walks
+        // (the polish reads only the two members and the arc); on the bench's
+        // crossed tumbling tori the middles took 0.55 s of the 1.1 s walk
+        // (one core) when each operand polished its own.
+        let middles = segment_middles(members, &arc.points);
         for operand in 0..2usize {
-            let walked = walk_faces(members, solids[operand], &grids[operand], operand as u8, &arc.points, arc.closed, size, given)?;
+            let walked = walk_faces(members, solids[operand], &grids[operand], operand as u8, &arc.points, arc.closed, size, &middles)?;
             for (segment, face) in walked.faces.iter().enumerate() {
                 arc_faces[operand][segment] = *face;
             }

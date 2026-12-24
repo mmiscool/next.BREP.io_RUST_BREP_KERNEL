@@ -1,8 +1,9 @@
-//! CPU mesh renderer and silhouette comparison.
+//! CPU mesh renderer and silhouette comparison — the native replacement for
+//! a headless three.js renderer driven through Playwright.
 //!
 //! Renders a triangle mesh `{positions, indices}` to a PNG with a fixed
 //! isometric, Z-up camera, and measures the two shape statistics the
-//! step-validation gallery is built on:
+//! import comparison gallery is built on:
 //!
 //! * **silhouette IoU** — how much two engines' foreground pixels agree, and
 //! * **inside-out fraction** — how much of each render is back-facing (red).
@@ -46,6 +47,7 @@ use image::{ImageBuffer, Rgba, RgbaImage};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
+// Constants of the browser renderer this replaces
 // ---------------------------------------------------------------------------
 
 /// A pixel counts as opaque (foreground) when its alpha exceeds this.

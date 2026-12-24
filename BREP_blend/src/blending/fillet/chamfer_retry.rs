@@ -10,6 +10,19 @@ mod chamfer_round_stop;
 mod chamfer_sphere_stop;
 #[path = "chamfer_disk.rs"]
 mod chamfer_disk;
+#[path = "chamfer_whole_rim.rs"]
+mod chamfer_whole_rim;
+
+/// The chamfer of a flat face's whole rim in place of `built`, the one-by-one
+/// chamfer, where that took something else than the chamfer takes
+/// (`chamfer_whole_rim.rs`).
+pub(super) fn whole_rim_instead(solid: &BrepSolid, points: &[Vec3], names: Option<&[String]>, distances: [f64; 2], name: Option<&str>, built: &BrepSolid) -> Option<BrepSolid> {
+    whole_rim_on().then(|| chamfer_whole_rim::instead(solid, points, names, distances, name, built)).flatten()
+}
+
+fn whole_rim_on() -> bool {
+    crate::switch!("BREP_CHAMFER_WHOLE_RIM", false)
+}
 
 pub(super) struct Retries {
     track: bool,
@@ -17,6 +30,7 @@ pub(super) struct Retries {
     round: bool,
     sphere: bool,
     disk: bool,
+    whole_rim: bool,
 }
 
 impl Retries {
@@ -26,7 +40,8 @@ impl Retries {
         let round = crate::switch!("BREP_CHAMFER_ROUND_STOP", true);
         let sphere = crate::switch!("BREP_CHAMFER_SPHERE_STOP", true);
         let disk = crate::switch!("BREP_CHAMFER_SPHERE_DISK", true);
-        (track || turned || round || sphere || disk).then_some(Self { track, turned, round, sphere, disk })
+        let whole_rim = whole_rim_on();
+        (track || turned || round || sphere || disk || whole_rim).then_some(Self { track, turned, round, sphere, disk, whole_rim })
     }
 
     pub(super) fn build(
@@ -78,8 +93,10 @@ impl Retries {
             }
         }
         if self.sphere && names.is_none() {
-            return chamfer_sphere_stop::retry(solid, points, distances, name);
+            if let Some(body) = chamfer_sphere_stop::retry(solid, points, distances, name) {
+                return Some(body);
+            }
         }
-        None
+        self.whole_rim.then(|| chamfer_whole_rim::retry(solid, points, names, distances, name)).flatten()
     }
 }

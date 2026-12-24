@@ -1,4 +1,4 @@
-//! 3D pocket clearing (lane C6 row 4): the classic contour-parallel roughing
+//! 3D pocket clearing: the classic contour-parallel roughing
 //! of a part from its stock, level by level. Every level's tool-centre
 //! feasible set (stock slice grown by the stepover, minus the part shadow
 //! grown by the radius and allowances) is eroded by the stepover until it

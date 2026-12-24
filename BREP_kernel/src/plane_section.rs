@@ -11,6 +11,8 @@
 
 #[path = "plane_section_annulus.rs"]
 mod annulus;
+#[path = "plane_section_cap_area.rs"]
+mod cap_area;
 #[path = "plane_section_crescent.rs"]
 mod crescent;
 #[path = "plane_section_curves.rs"]
@@ -19,8 +21,6 @@ mod face_curves;
 mod lens;
 #[path = "plane_section_level.rs"]
 mod level;
-#[path = "plane_section_torus_rod.rs"]
-mod torus_rod;
 
 use crate::{face_area, shell_vector_areas, solid_piece_by_plane, BrepSolid, FaceRecord, KernelRefusal, KernelStage, NurbsCurve, Vec3};
 
@@ -99,6 +99,19 @@ const COVERS: [f64; 4] = [1.2, 1.5, 2.0, 3.0];
 /// ([`lumps_part`]); a cut that declines at every box, or a solid on both
 /// sides with no face on the plane otherwise, is refused, never read as a miss.
 fn caps(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Result<Cut, KernelRefusal> {
+    caps_touching(solid, origin, normal, Touching::EitherSide)
+}
+
+/// Which solids touching the plane from one side are cut in the faces they
+/// hold on it.
+#[derive(Clone, Copy, PartialEq)]
+enum Touching {
+    EitherSide,
+    /// Only a solid on the plane's -normal side.
+    Behind,
+}
+
+fn caps_touching(solid: &BrepSolid, origin: Vec3, normal: Vec3, touching: Touching) -> Result<Cut, KernelRefusal> {
     let unit = normal
         .normalized()
         .map_err(|_| KernelRefusal::input(KernelStage::Collect, "section_normal", "section: the plane normal has no direction"))?;
@@ -112,7 +125,9 @@ fn caps(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Result<Cut, KernelRefu
         high = high.max(height);
     }
     let cut = cut_by(solid, origin, unit, low, high)?;
-    if matches!(cut, Cut::Miss) && plane_in_a_face_enabled() {
+    // Behind the plane, the heights read against the normal are negative.
+    let behind = high < -low;
+    if matches!(cut, Cut::Miss) && plane_in_a_face_enabled() && (touching == Touching::EitherSide || behind) {
         if let Some(faces) = faces_on_a_touching_plane(solid, origin, unit, low, high) {
             return Ok(Cut::Caps(solid.clone(), faces));
         }
@@ -392,6 +407,42 @@ pub fn solid_section(
     Ok(pieces)
 }
 
+/// The cut of `solid` by the plane through `origin` square to `normal`, as
+/// the faces the split leaves on the plane: for each, its loops (the outer
+/// one first), each the edges in order as `(curve, t0, t1, forward)`, the
+/// edge's own curve trimmed to `t0 ..= t1` and run backward when not
+/// `forward`. A solid that only touches the plane is cut in the faces it
+/// holds on it when it lies behind the plane (on its -normal side), and
+/// missed when it lies in front. Empty when the plane misses the solid.
+pub(crate) fn solid_section_loops(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Result<Vec<Vec<Vec<(NurbsCurve, f64, f64, bool)>>>, KernelRefusal> {
+    let (below, faces) = match caps_touching(solid, origin, normal, Touching::Behind)? {
+        Cut::Miss => return Ok(Vec::new()),
+        Cut::Caps(below, faces) => (below, faces),
+        Cut::Curves(_) | Cut::SubBand(_) => {
+            return Err(KernelRefusal::internal(KernelStage::Fragment, "section_split", "section: the split left no face on the plane to hold the cut's curves"))
+        }
+    };
+    let all: Vec<&FaceRecord> = below.shells.iter().flat_map(|shell| &shell.faces).collect();
+    let mut regions = Vec::with_capacity(faces.len());
+    for index in faces {
+        let mut loops = Vec::new();
+        for loop_record in &all[index].loops {
+            let mut edges = Vec::new();
+            for coedge in &loop_record.coedges {
+                let edge = below.edges.iter().find(|edge| edge.id == coedge.edge_id).ok_or_else(|| {
+                    KernelRefusal::internal(KernelStage::Collect, "section_edge", format!("section: edge {} is missing", coedge.edge_id))
+                })?;
+                if !edge.degenerate {
+                    edges.push((edge.curve.clone(), edge.t0, edge.t1, coedge.forward));
+                }
+            }
+            loops.push(edges);
+        }
+        regions.push(loops);
+    }
+    Ok(regions)
+}
+
 /// The area of the cut of `solid` by the plane through `origin` square to
 /// `normal`: the area of the faces the split leaves on that plane. Zero when
 /// the plane misses the solid.
@@ -401,7 +452,7 @@ pub fn solid_section_area(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Resu
             return Ok(area);
         }
     }
-    let annulus_mode = crate::mode_switch!("BREP_SECTION_ANNULUS_AREA", false);
+    let annulus_mode = crate::mode_switch!("BREP_SECTION_ANNULUS_AREA", true);
     if annulus_mode != crate::env_read::Mode::Off {
         if let Some(section) = normal.normalized().ok().and_then(|unit| annulus::section(solid, origin, unit)) {
             match annulus_mode {
@@ -429,54 +480,47 @@ pub fn solid_section_area(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Resu
             return Ok(area);
         }
     }
+    let lens_mode = lens::mode();
+    if lens_mode != crate::env_read::Mode::Off {
+        if let Some(section) = lens::source(solid, origin, normal) {
+            if lens_mode == crate::env_read::Mode::On {
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("section.source_lens accepted");
+                }
+                return Ok(section.area);
+            }
+            eprintln!("section.source_lens check area={} independent={:?}", section.area, section.independent_area());
+        }
+    }
     let (below, faces) = match caps(solid, origin, normal)? {
         Cut::Miss => return Ok(0.0),
         Cut::Caps(below, faces) => (below, faces),
         Cut::SubBand(area) | Cut::Curves(area) => return Ok(area),
     };
-    let torus_rod_mode = crate::mode_switch!("BREP_SECTION_COAXIAL_TORUS_ROD_AREA", false);
-    if torus_rod_mode != crate::env_read::Mode::Off {
-        if let [first, second] = faces.as_slice() {
-            if let Some(section) = torus_rod::section(solid, origin, normal, &below, &[*first, *second]) {
-                match torus_rod_mode {
-                    crate::env_read::Mode::On => {
-                        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
-                            eprintln!("section.torus_rod accepted");
-                        }
-                        return Ok(section.area);
-                    }
-                    crate::env_read::Mode::Check => {
-                        let independent = section.independent_area();
-                        let bound = 1e-10_f64.max(1e-7 * section.area);
-                        let agrees = independent.is_some_and(|area| (area - section.area).abs() <= bound);
-                        eprintln!("section.torus_rod check area={} independent={independent:?} agrees={agrees}", section.area);
-                    }
-                    crate::env_read::Mode::Off => {}
-                }
-            }
-        }
-    }
-    if crate::switch!("BREP_SECTION_DISTINCT_PIERCES", false) {
+    let repair = if crate::switch!("BREP_SECTION_DISTINCT_PIERCES", true) {
         use brep_boolean::split::{repair_section_area_cap, SectionAreaCapRepair};
-        let repaired = match repair_section_area_cap(solid, origin, normal, &below, &faces) {
-            Some(SectionAreaCapRepair::Caps(piece, caps)) => area_of_caps(&piece, &caps).ok().map(|area| (area, "caps")),
-            Some(SectionAreaCapRepair::ReadFaceCurves) if face_curves::face_curves_enabled() => {
-                normal.normalized().ok().and_then(|unit| face_curves::face_curve_area(solid, origin, unit))
-                    .map(|area| (area, "curves"))
+        match repair_section_area_cap(solid, origin, normal, &below, &faces) {
+            Some(SectionAreaCapRepair::Caps(piece, caps)) => {
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("section.distinct_pierces repaired caps");
+                }
+                Some((piece, caps))
             }
-            _ => None,
-        };
-        if let Some((area, route)) = repaired.filter(|(area, _)| area.is_finite() && *area > 0.0) {
-            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
-                eprintln!("section.distinct_pierces accepted {route}");
+            Some(SectionAreaCapRepair::ReadFaceCurves) => {
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("section.distinct_pierces curves");
+                }
+                return cap_area::read_curves(solid, origin, normal);
             }
-            return Ok(area);
+            None => None,
         }
-    }
-    let lens_mode = crate::mode_switch!("BREP_SECTION_CYLINDER_LENS_AREA", false);
+    } else {
+        None
+    };
     if lens_mode != crate::env_read::Mode::Off {
-        if let [cap] = faces.as_slice() {
-            if let Some(section) = lens::section(solid, origin, normal, &below, *cap) {
+        let (piece, caps) = repair.as_ref().map(|(b, f)| (b, f)).unwrap_or((&below, &faces));
+        if let [cap] = caps.as_slice() {
+            if let Some(section) = lens::section(solid, origin, normal, piece, *cap) {
                 match lens_mode {
                     crate::env_read::Mode::On => {
                         if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
@@ -495,7 +539,17 @@ pub fn solid_section_area(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Resu
             }
         }
     }
-    area_of_caps(&below, &faces)
+    // A replacement cap proves both pierces survived, but its fitted
+    // edges can still distort the integral even when their ends agree.
+    // Without an ellipse certificate read the original faces instead.
+    if repair.is_some() {
+        return cap_area::read_curves(solid, origin, normal);
+    }
+    let area = area_of_caps(&below, &faces)?;
+    if cap_area::enabled() {
+        return cap_area::check_area(solid, origin, normal, &below, &faces, area);
+    }
+    Ok(area)
 }
 
 fn area_of_caps(solid: &BrepSolid, faces: &[usize]) -> Result<f64, KernelRefusal> {

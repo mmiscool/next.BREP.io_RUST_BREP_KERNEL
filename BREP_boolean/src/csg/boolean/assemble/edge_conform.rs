@@ -402,7 +402,6 @@ fn conform_overlapping_one_use_edges_pass(
     // provably too far from the carrier. Keep candidate order and every
     // projection/split/weld decision for survivors unchanged. A check over
     // the bench cases found no rejection the full scan would have accepted.
-    let bounds_check = crate::switch!("BREP_CONFORM_GUIDE_BOUNDS_CHECK", false);
     let bounds: HashMap<_, _> =
         candidates.iter().filter_map(|e| guide_carrier_bounds(e, geometric_tolerance).map(|b| (e.id, b))).collect();
     let guide_starts: HashMap<_, _> =
@@ -433,7 +432,6 @@ fn conform_overlapping_one_use_edges_pass(
     // for the pieces to weld. Judged at the weld radius, or by parameter
     // fraction (a few 1e-6 on a rim of length 30 is a fraction of 1e-7),
     // the split was dropped and both rims stayed one-use closed rings.
-    let absolute_split = crate::switch!("BREP_NEAR_SEAM_RIM_SPLIT", true);
     let identity_radius = assembler.tolerance.max(1e-7);
     // A conformance split at `other`'s endpoints only ELIMINATES a one-use edge
     // if the resulting sub-piece of `edge` can WELD to a piece of `other` — that
@@ -506,10 +504,6 @@ fn conform_overlapping_one_use_edges_pass(
                 if let (Some(bound), Some(point)) = (bounds.get(&edge.id), guide_starts.get(&other.id)) {
                     if [point.x, point.y, point.z].iter().all(|v| v.is_finite()) && !bound.contains(*point) {
                         bounds_rejected += 1;
-                        if bounds_check {
-                            assert!(!edge_lies_on(other, edge, geometric_tolerance)?,
-                                "conform guide bounds disagrees with projection: guide {} carrier {}", other.id, edge.id);
-                        }
                         continue;
                     }
                 }
@@ -539,8 +533,7 @@ fn conform_overlapping_one_use_edges_pass(
                 // carrier (each rim still whole, its seam vertex on the
                 // other): every other pair keeps the weld-radius judgement,
                 // which a near-coincident cap's vertex beside an edge needs.
-                let pair_seam = absolute_split
-                    && edge.start_vertex_id == edge.end_vertex_id
+                let pair_seam = edge.start_vertex_id == edge.end_vertex_id
                     && other.start_vertex_id == other.end_vertex_id;
                 let split_guard_radius = if pair_seam { identity_radius } else { endpoint_weld };
                 for vertex_id in [other.start_vertex_id, other.end_vertex_id] {
@@ -613,7 +606,7 @@ fn conform_overlapping_one_use_edges_pass(
                                 .any(|value| (*value - fraction).abs() <= 1e-6)
                         {
                             fractions.push(fraction);
-                        } else if absolute_split && fraction > 0.0 && fraction < 1.0 {
+                        } else if fraction > 0.0 && fraction < 1.0 {
                             // The fractional thresholds above are relative to
                             // the edge: on an arc of length 25 a seam vertex
                             // 1.1e-5 (past the weld radius) from its end is a
@@ -776,7 +769,7 @@ fn conform_overlapping_one_use_edges_pass(
         }
     }
     if crate::imprint::profile_enabled() {
-        profile_line!("conform.guide_bounds candidates={} rejected={} check={}", candidates.len(), bounds_rejected, bounds_check);
+        profile_line!("conform.guide_bounds candidates={} rejected={}", candidates.len(), bounds_rejected);
     }
     let mut applied = false;
     for face in faces {

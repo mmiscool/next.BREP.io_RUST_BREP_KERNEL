@@ -190,6 +190,10 @@ pub struct StepAssemblyOutline {
 /// same structural grounds `read_step_assembly` gives it (no edges, every edge
 /// refused, no reached product lists a body); `Err` for text that is not Part 21.
 pub fn read_step_assembly_outline(text: &str) -> Result<Option<StepAssemblyOutline>, String> {
+    super::args::boundary(|| read_step_assembly_outline_inner(text))
+}
+
+fn read_step_assembly_outline_inner(text: &str) -> Result<Option<StepAssemblyOutline>, String> {
     if !text.contains("ISO-10303-21") {
         return Err("step_import: not an ISO-10303-21 Part 21 file".into());
     }
@@ -244,6 +248,10 @@ pub fn read_step_assembly_outline(text: &str) -> Result<Option<StepAssemblyOutli
 /// `Err` only for a file that is not Part 21 or does not parse — a broken
 /// *assembly* degrades, it does not fail.
 pub fn read_step_assembly(text: &str) -> Result<Option<StepAssembly>, String> {
+    super::args::boundary(|| read_step_assembly_inner(text))
+}
+
+fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> {
     if !text.contains("ISO-10303-21") {
         return Err("step_import: not an ISO-10303-21 Part 21 file".into());
     }

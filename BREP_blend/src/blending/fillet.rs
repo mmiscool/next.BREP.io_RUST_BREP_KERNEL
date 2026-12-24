@@ -66,6 +66,8 @@ mod torus_chart;
 mod cone_sphere_chart;
 #[path = "fillet/conic_sphere_chart.rs"]
 mod conic_sphere_chart;
+#[path = "fillet/foot_kept.rs"]
+mod foot_kept;
 #[path = "fillet/ridden_rim.rs"]
 mod ridden_rim;
 #[path = "fillet/partial_ride.rs"]
@@ -84,6 +86,12 @@ mod plate_arc_limit;
 mod parallel_walls;
 #[path = "fillet/chamfer_extent.rs"]
 mod chamfer_extent;
+#[path = "fillet/chamfer_corners.rs"]
+mod chamfer_corners;
+#[path = "fillet/open_end.rs"]
+mod open_end;
+#[doc(hidden)]
+pub use chamfer_corners::enabled as chamfer_corner_group;
 #[path = "fillet/self_touch.rs"]
 mod self_touch;
 pub use self_touch::SELF_TOUCHING_EDGE_WHAT;
@@ -100,6 +108,8 @@ pub mod edges;
 mod wider_crease;
 #[path = "fillet/convex_core.rs"]
 mod convex_core;
+#[path = "fillet/convex_core_reduced.rs"]
+mod convex_core_reduced;
 #[path = "fillet/drafted_prism.rs"]
 mod drafted_prism;
 #[path = "fillet/setback_g2.rs"]
@@ -113,6 +123,12 @@ pub mod tool;
 mod wedge_void;
 #[path = "fillet/pivot_chain.rs"]
 mod pivot_chain;
+#[path = "fillet/end_pads.rs"]
+mod end_pads;
+#[path = "fillet/opposite_corner.rs"]
+mod opposite_corner;
+#[path = "fillet/end_wall.rs"]
+mod end_wall;
 #[path = "fillet/outline_extend.rs"]
 mod outline_extend;
 #[path = "fillet/vanishing.rs"]
@@ -131,7 +147,7 @@ mod apex_split;
 mod periodic_reseam;
 #[path = "fillet/consumed_edge_trim.rs"]
 mod consumed_edge_trim;
-pub use periodic_reseam::{wrap_reseam_on, wrapped_round_reseamed};
+pub use periodic_reseam::wrapped_round_reseamed;
 #[path = "fillet/pinned_ball.rs"]
 mod pinned_ball;
 #[path = "fillet/spine_first.rs"]
@@ -163,3 +179,4 @@ use tool::{
     CUTTER_SCAFFOLD_NAME,
 };
 pub use edges::fillet_edges_variable_stops;
+

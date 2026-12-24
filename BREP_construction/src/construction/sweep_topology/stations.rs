@@ -173,21 +173,21 @@ impl SweepStationReport {
     }
 }
 
-/// Whether refinement is switched off — by the environment
-/// (`BREP_SWEEP_STATION_REFINEMENT=0`, mirroring `BREP_SWEEP_BEND_GUARD`, the
-/// switch a probe or a whole-module run pulls) or by this thread's stub.
+/// Always, except where a test stubs refinement out on its thread (the
+/// test-only key `test:station_refinement`, which no environment variable
+/// reads; [`with_refinement_stubbed`]).
 pub(super) fn refinement_enabled() -> bool {
-    switch!(live "BREP_SWEEP_STATION_REFINEMENT", true)
+    true
 }
 
 /// Whether the station lane BREAKS its wall columns at the joints where the
-/// path's curvature jumps (`BREP_SWEEP_JOINT_BREAKS`, default on; `=0`
-/// restores one interpolant per column): each run
+/// path's curvature jumps (always, except where a test holds one interpolant
+/// per column through the test-only key `test:joint_breaks`): each run
 /// of stations between two such joints is interpolated on its own and the
 /// runs meet C0 there ([`crate::loft_topology::interpolate_column_broken`]),
 /// so the refinement no longer has to cluster stations at every joint.
 pub(super) fn joint_breaks_enabled() -> bool {
-    switch!(live "BREP_SWEEP_JOINT_BREAKS", true)
+    true
 }
 
 /// The loft's v-interpolant, broken at `breaks` when the run is broken

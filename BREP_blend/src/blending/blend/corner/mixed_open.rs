@@ -1,4 +1,4 @@
-//! The OPEN mixed corner (lane L, 2026-10-14): a SELECTED convex rim A
+//! The OPEN mixed corner: a SELECTED convex rim A
 //! (wall A ∩ cap), the SELECTED concave vertical Q (wall A ∩ wall B) and the
 //! UNSELECTED convex rim B (wall B ∩ cap) at one vertex, orthogonal planar
 //! walls, one radius — the keyway floor corners of the 2026-10-13 sprocket

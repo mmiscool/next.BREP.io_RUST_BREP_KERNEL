@@ -1,6 +1,8 @@
 //! Offline pose and sequence review for fitted fillets. No controller output.
 pub mod sequence;
 pub mod layers;
+pub mod machine;
+pub mod transfer;
 use crate::model::{Point3 as P, RigidTransform};
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +48,8 @@ pub struct Angles {
     pub reverse: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Pose {
     pub root: P,
     pub centroid: P,

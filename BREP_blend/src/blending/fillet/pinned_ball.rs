@@ -26,15 +26,10 @@
 //! with `n` normal to both axes, its other end on a selected edge between
 //! two planes `r` from `P` running along `n` (the third wall's axis), and a
 //! body that validates. Anything else keeps the refusal it came with.
-//! `BREP_FILLET_PINNED_BALL=0` turns the lane off.
 
 use super::*;
 use crate::topology::{CoedgeRecord, LoopRecord};
 use crate::{AnalyticSurface, NurbsSurface};
-
-pub(super) fn pinned_ball_on() -> bool {
-    crate::switch!("BREP_FILLET_PINNED_BALL", true)
-}
 
 /// One selected seam whose ball is pinned.
 struct Pinned {
@@ -162,7 +157,7 @@ pub(super) fn pinned_ball_corners(
     radius: f64,
     build: &dyn Fn(&BrepSolid, &[Vec3], Option<&[String]>) -> Result<BrepSolid, KernelRefusal>,
 ) -> Option<Result<BrepSolid, KernelRefusal>> {
-    if !pinned_ball_on() || edge_points.len() < 2 || !(radius > 0.0) {
+    if edge_points.len() < 2 || !(radius > 0.0) {
         return None;
     }
     let ids: Vec<u64> = edge_points.iter().map(|point| super::edges::resolve_edge_by_point(solid, *point).ok()).collect::<Option<_>>()?;

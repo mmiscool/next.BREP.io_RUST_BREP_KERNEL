@@ -49,6 +49,10 @@ use brep_plm::api;
 use brep_plm::db::Db;
 use brep_plm::security::{CookieSecurity, ServerConfig};
 
+#[cfg(not(target_family = "wasm"))]
+#[global_allocator]
+static NATIVE_ALLOCATOR: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
 const DEFAULT_BIND: &str = "127.0.0.1:8088";
 const DEFAULT_DATA: &str = "./plm-data";
 

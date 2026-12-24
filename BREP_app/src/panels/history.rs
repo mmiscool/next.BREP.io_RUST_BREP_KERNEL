@@ -522,10 +522,11 @@ impl HistoryPanel {
             // A DRAFT's angle arcs stand on the pull and neutral point its
             // build resolves, so a draft opened before it has built (a new one
             // from the context bar) has no dimensions on open: arm them on the
-            // first frame they exist. Nothing else arms a draft (it has no
-            // transform), so this never undoes a toggle.
+            // first frame they exist. So has an EXTRUDE that ends on faces,
+            // until it is given a distance. Nothing else arms either (they
+            // have no transform), so this never undoes a toggle.
             if state.gizmo_mode() == "none"
-                && state.history.index_of(id).and_then(|index| state.history.feature_type(index)).as_deref() == Some("DRAFT")
+                && state.history.index_of(id).and_then(|index| state.history.feature_type(index)).as_deref().is_some_and(|kind| matches!(kind, "DRAFT" | "E"))
                 && state.feature_dimension_annotations_json(id) != "[]"
             {
                 state.arm_dimension(id);

@@ -1,6 +1,6 @@
 [package]
 name = "BREP_plm"
-version = "0.33.0"
+version = "0.34.0"
 edition = "2021"
 # The floor the rest of the family builds on, and the compiler
 # rust-toolchain.toml pins. Nothing here needs more.
@@ -66,10 +66,9 @@ path = "src/main.rs"
 # crate keeps its own build profile and lockfile.
 
 [features]
-# Standalone server allocator. App tests embed the library with defaults off
-# because rusty_h264-common already installs the app's global allocator.
-default = ["native-rusty-alloc"]
-native-rusty-alloc = ["brep-kernel/native-rusty-alloc"]
+# Compatibility with earlier builds that named the server allocator feature.
+# The executable now selects its allocator in main.rs.
+native-rusty-alloc = []
 
 [dependencies]
 # The HTTP surface. 0.7 is what the registry already holds for this repo, and
@@ -108,8 +107,8 @@ brep-script-core = { package = "BREP_script_core", version = "0.2.1", path = "..
 # Scripts' synchronous `http.request`. Sync on purpose: a Boa host function
 # cannot await, and every call carries its own timeout.
 ureq = "2"
-brep-kernel = { package = "BREP_kernel", version = "0.40.0", path = "../BREP_kernel" }
-brep-ecad-core = { package = "BREP_ecad_core", version = "0.10.0", path = "../BREP_ecad_core" }
+brep-kernel = { package = "BREP_kernel", version = "0.41.0", path = "../BREP_kernel" }
+brep-ecad-core = { package = "BREP_ecad_core", version = "0.11.0", path = "../BREP_ecad_core" }
 brep-instructions = { package = "BREP_instructions", version = "0.4.1", path = "../BREP_instructions" }
 # Optional native TLS (`--tls-cert` / `--tls-key`). rustls and ring are
 # already in the tree through ureq; ring, not aws-lc, so no cmake. Plain
@@ -136,6 +135,9 @@ tower = { version = "0.5", features = ["util"] }
 # Server-side CAD sessions (src/cad_sessions.rs): the child's nice level and,
 # on Linux, its parent-death signal. Already in the tree through tokio.
 libc = "0.2"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rusty_alloc-api = "=2.2.6"
 
 # PBKDF2 is deliberately expensive, and in an unoptimized debug build it is
 # ten times more so: every sign-in in the test suites paid for it. The hashing

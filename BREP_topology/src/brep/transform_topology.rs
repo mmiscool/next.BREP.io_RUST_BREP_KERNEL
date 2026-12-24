@@ -1,3 +1,12 @@
+#[path = "transform_singular.rs"]
+mod transform_singular;
+
+/// Whether `BREP_AFFINE_RELATIVE_SINGULAR` is on, for features that require it (such as
+/// BREP_BOOLEAN_PARALLEL_CLIP, which inverts similarities that today's absolute bound refuses).
+#[doc(hidden)]
+pub fn affine_relative_singular_enabled() -> bool {
+    transform_singular::enabled()
+}
 pub use crate::topology::BrepSolid;
 pub use crate::{NurbsCurve, NurbsSurface, Vec3, Vec4};
 
@@ -45,7 +54,9 @@ impl AffineTransform {
         {
             return Err("AffineTransform: projective matrices are unsupported".into());
         }
-        if (Self { elements }).determinant3().abs() <= 1e-14 {
+        let det = (Self { elements }).determinant3();
+        let singular = if transform_singular::enabled() { transform_singular::singular(&elements, det) } else { det.abs() <= 1e-14 };
+        if singular {
             return Err("AffineTransform: singular matrix".into());
         }
         Ok(Self { elements })
@@ -168,11 +179,7 @@ pub fn transform_brep(
     if !precise {
         placement_resolves_the_part(solid, &result, transform)?;
     }
-    let mode = carry_verdict_mode();
-    let carried = precise
-        && mode != crate::env_read::Mode::Off
-        && carries_clean_verdict(solid, transform, reverse_orientation);
-    if carried && mode == crate::env_read::Mode::On {
+    if precise && carries_clean_verdict(solid, transform, reverse_orientation) {
         CARRIED_VERDICTS.with(|count| count.set(count.get() + 1));
         if crate::profile::profile_enabled() {
             profile_line!("transform.verdict carried=1");
@@ -180,15 +187,6 @@ pub fn transform_brep(
         return Ok(result);
     }
     let issues = result.validate();
-    if mode == crate::env_read::Mode::Check && crate::profile::profile_enabled() {
-        // What carrying would have answered, against the copy's own verdict.
-        profile_line!(
-            "transform.verdict check carried={} issues={} disagree={}",
-            u8::from(carried),
-            issues.len(),
-            u8::from(carried && !issues.is_empty())
-        );
-    }
     if issues.is_empty() {
         Ok(result)
     } else {
@@ -348,9 +346,7 @@ fn placement_resolves_the_part(
 /// verdict comes from the content-keyed validate memo: the first placement of
 /// a part validates the part once, each further placement of the same
 /// content reads the memo. A source with issues is never carried; its copy is
-/// validated as before. `BREP_TRANSFORM_CARRY_VERDICT`: on by default (`0`
-/// validates every copy, as before), `check` validates every copy anyway and
-/// prints (`BREP_PROFILE`) whether carrying would have disagreed.
+/// validated as before.
 fn carries_clean_verdict(
     solid: &BrepSolid,
     transform: AffineTransform,
@@ -366,10 +362,6 @@ thread_local! {
     static CARRIED_VERDICTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-
-fn carry_verdict_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_TRANSFORM_CARRY_VERDICT", true)
-}
 
 /// Reflect an exact BREP across the plane through `plane_point` with unit
 /// normal `n = plane_normal.normalized()`. The reflection is the affine map

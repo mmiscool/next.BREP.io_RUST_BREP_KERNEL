@@ -779,7 +779,7 @@ fn inside(inner: &BrepSolid, outer: &BrepSolid) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The 514 shells no 186 uses, in file order. An OCC-written file carries a
+/// The 514 shells no 186 uses, in file order. Some writers' files carry a
 /// STEP SHELL_BASED_SURFACE_MODEL this way.
 fn free_shells(file: &IgesFile) -> Result<Vec<i64>, String> {
     let mut used_shells: rustc_hash::FxHashSet<i64> = Default::default();

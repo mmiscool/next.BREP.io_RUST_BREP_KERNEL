@@ -69,12 +69,26 @@ impl EngineState {
         self.groove_fills.iter().find(|g|g.id==name)
     }
 
+    pub fn double_groove_fill(&self, name: &str) -> Option<&brep_kernel::feature_pipeline::DoubleGrooveFill> {
+        if self.run_pending() { return None; }
+        self.double_groove_fills.iter().find(|g| g.opening.id == name || g.opposite.id == name)
+    }
+
+    pub fn circumferential_groove(&self, name: &str) -> Option<&brep_kernel::feature_pipeline::CircumferentialGroove> {
+        if self.run_pending() { return None; }
+        self.circumferential_grooves.iter().find(|groove| groove.id == name)
+    }
+
     pub fn weld_path_limit(&self,name:&str) -> Option<&str> {
         self.weld_path_limits.get(name).or_else(||self.weld_path_limits.get(name.rsplit_once(":Bead")?.0)).map(String::as_str)
     }
 
     pub fn fitted_fillet_runs(&self) -> &[brep_kernel::feature_pipeline::FilletRun] {
         if self.run_pending() { &[] } else { &self.fillet_runs }
+    }
+
+    pub fn fitted_tack_runs(&self) -> &[brep_kernel::feature_pipeline::FilletRun] {
+        if self.run_pending() { &[] } else { &self.tack_runs }
     }
 
     pub fn fitted_fillets(&self) -> &[brep_kernel::feature_pipeline::FilletJoint] {
@@ -122,6 +136,17 @@ impl EngineState {
         } else {
             Value::String(names.first().cloned().unwrap_or_default())
         };
+        let weld_path = match path {
+            [paths, setup, weld] if paths == "weldPaths" && weld == "weld" => block
+                .get_mut(paths.as_str())
+                .and_then(|paths| paths.get_mut(setup.as_str()))
+                .and_then(Value::as_object_mut),
+            _ => None,
+        };
+        if let Some(record) = weld_path.filter(|r| r.get("weld") != Some(&value)) {
+            record.remove("grooveOpening");
+            record.remove("sourceFingerprint");
+        }
         set_cam_json_at(&mut block, path, value)?;
         self.history.set_cam_block(Some(block), None);
         // A pick is a discrete change (it ends with Finish): the next edit of
@@ -172,7 +197,7 @@ pub struct CamGeneration {
     /// Rebuilds an operation's job from the document as it stands, at the
     /// moment it is submitted (the application's `job_for`): the job then
     /// carries the results of the operations generated before it in the same
-    /// queue (lane C7 pre-operation stock) and any edit made while it waited.
+    /// queue (the pre-operation stock) and any edit made while it waited.
     /// `None`: the job is submitted as queued.
     pub job_builder: Option<CamJobBuilder>,
 }

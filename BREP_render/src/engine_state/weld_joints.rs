@@ -2,7 +2,7 @@
 use super::EngineState;
 use brep_kernel::feature_pipeline::weldment::View;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,12 +23,18 @@ pub struct WeldJointReference {
     pub kind: Option<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeldJointParticipant {
     pub solid: String,
     pub occurrence_path: Option<String>,
     pub present: bool,
+}
+
+fn bead_volume(handles: &HashMap<String, u32>, bead: &str) -> Option<f64> {
+    handles.get(bead).and_then(|&handle| brep_kernel::mass_measures_handle_native(handle).ok())
+        .map(|properties| properties.volume.abs())
+        .filter(|volume| volume.is_finite() && *volume > 0.0)
 }
 
 #[derive(Debug, Serialize)]
@@ -51,6 +57,23 @@ fn weld_callout_target(annotation: &brep_kernel::PmiAnnotation) -> Option<&str> 
         .as_str()
         .map(str::trim)
         .filter(|id| !id.is_empty())
+}
+
+pub(super) fn weld_occurrence_path(owner: &crate::pipeline::ComponentSnapshot, solid: &str) -> Option<String> {
+    let member = solid.strip_prefix(&owner.id)?.strip_prefix(':')?;
+    let nested = owner
+        .nested_poses
+        .keys()
+        .filter(|path| {
+            member
+                .strip_prefix(path.as_str())
+                .is_some_and(|tail| tail.starts_with(':'))
+        })
+        .max_by_key(|path| path.len());
+    Some(match nested {
+        Some(path) => format!("{}:{path}", owner.id),
+        None => owner.id.clone(),
+    })
 }
 
 impl EngineState {
@@ -154,16 +177,73 @@ impl EngineState {
         kinds
     }
 
+    /// Measure every resident bead of each weld in mm³. A missing bead measurement makes the weld total unavailable.
+    pub fn measure_weld_deposits(
+        &self, welds: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> BTreeMap<String, Result<f64, String>> {
+        let joints: BTreeMap<_, _> = self.weld_joint_rows().into_iter()
+            .map(|joint| (joint.id, joint.bodies)).collect();
+        let handles = self.resident_solid_handles();
+        welds.into_iter().map(|weld| {
+            let weld = weld.as_ref();
+            let volume = (|| {
+                let bodies = joints.get(weld).filter(|bodies| !bodies.is_empty())
+                    .ok_or_else(|| format!("{weld}: missing modeled deposited bead bodies"))?;
+                let mut total = 0.0;
+                for body in bodies {
+                    let volume = bead_volume(&handles, body)
+                        .ok_or_else(|| format!("{weld}: deposited volume unavailable for bead {body}"))?;
+                    total += volume;
+                }
+                total.is_finite().then_some(total)
+                    .ok_or_else(|| format!("{weld}: deposited volume is outside the supported range"))
+            })();
+            (weld.to_owned(), volume)
+        }).collect()
+    }
+
+    /// Measure one independently verified double-groove deposit per row.
+    pub fn measure_groove_opening_deposits<'a>(
+        &self, rows: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> BTreeMap<String, Result<f64, String>> {
+        let mut rows = rows.into_iter().peekable();
+        if rows.peek().is_none() {
+            return BTreeMap::new();
+        }
+        let handles = self.resident_solid_handles();
+        rows.map(|(feature, bead)| {
+            let volume = self.double_groove_fill(feature)
+                .filter(|pair| pair.opening.id == feature && (pair.opening.id == bead || pair.opposite.id == bead))
+                .and_then(|_| bead_volume(&handles, bead))
+                .ok_or_else(|| format!("{feature}: deposited volume unavailable for bead {bead}"));
+            (bead.to_owned(), volume)
+        }).collect()
+    }
+
+    /// Solved joint rows in model order, with named references and bead bodies.
     pub fn weld_joint_rows(&self) -> Vec<WeldJointRow> {
+        self.project_weld_joint_rows(true)
+    }
+
+    /// The clash planner needs ownership and participants, with no scene-wide
+    /// face, edge or drawing-callout index.
+    pub(super) fn weld_clash_joints(&self) -> Vec<WeldJointRow> {
+        self.project_weld_joint_rows(false)
+    }
+
+    fn project_weld_joint_rows(&self, details: bool) -> Vec<WeldJointRow> {
         let view = self.weldment_state().view;
         let pending = self.run_pending();
         // Final resident solid names from the applied run. A joint review
         // reads the same generation as the viewport without replaying history.
         let solids = &self.provenance;
         let custom_fillers = self.custom_weld_fillers();
-        let kinds = self.weld_reference_kinds();
+        let kinds = details.then(|| self.weld_reference_kinds()).unwrap_or_default();
+        let names: BTreeSet<&str> = solids.keys().map(String::as_str).collect();
+        let owners = self.weld_occurrence_owners();
         let mut callouts = BTreeMap::<String, Vec<WeldJointCallout>>::new();
-        for view in &self.pmi_state_shared().views {
+        let pmi = details.then(|| self.pmi_state_shared());
+        for view in pmi.as_ref().into_iter().flat_map(|state| &state.views) {
             for annotation in &view.annotations {
                 if annotation.kind == "weldCallout" && !annotation.id().is_empty() {
                     if let Some(id) = weld_callout_target(annotation) {
@@ -198,11 +278,10 @@ impl EngineState {
                         .into_iter()
                         .collect::<Vec<_>>()
                 } else {
-                    solids
-                        .keys()
-                        .filter(|name| weld_owns_body(id, name))
-                        .cloned()
-                        .collect::<Vec<_>>()
+                    let prefix = format!("{id}:Bead");
+                    names.get(id).into_iter().copied().chain(
+                        names.range(prefix.as_str()..).copied().take_while(|name| name.starts_with(&prefix)),
+                    ).map(str::to_owned).collect::<Vec<_>>()
                 };
                 bodies.sort();
                 let status = filler
@@ -233,23 +312,25 @@ impl EngineState {
                             .iter()
                             .map(|name| WeldJointParticipant {
                                 solid: name.clone(),
-                                occurrence_path: self.weld_occurrence_path(name),
+                                occurrence_path: owners.get(name.as_str()).and_then(|owner| weld_occurrence_path(owner, name)),
                                 present: solids.contains_key(name),
                             })
                             .collect();
                     }
-                    let joints = self
-                        .fillet_joints
-                        .iter()
-                        .chain(self.fillet_runs.iter().map(|run| &run.joint));
-                    solved_faces = joints
-                        .filter(|joint| joint.id == id)
-                        .flat_map(|joint| joint.faces.iter())
-                        .filter(|name| kinds.get(name.as_str()) == Some(&"FACE"))
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
+                    if details {
+                        let joints = self
+                            .fillet_joints
+                            .iter()
+                            .chain(self.fillet_runs.iter().map(|run| &run.joint));
+                        solved_faces = joints
+                            .filter(|joint| joint.id == id)
+                            .flat_map(|joint| joint.faces.iter())
+                            .filter(|name| kinds.get(name.as_str()) == Some(&"FACE"))
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                    }
                 } else {
                     bodies.clear();
                 }
@@ -267,25 +348,10 @@ impl EngineState {
             .collect()
     }
 
-    fn weld_occurrence_path(&self, solid: &str) -> Option<String> {
-        let owner = self
-            .assembly_components
-            .iter()
-            .find(|component| component.solids.iter().any(|name| name == solid))?;
-        let member = solid.strip_prefix(&owner.id)?.strip_prefix(':')?;
-        let nested = owner
-            .nested_poses
-            .keys()
-            .filter(|path| {
-                member
-                    .strip_prefix(path.as_str())
-                    .is_some_and(|tail| tail.starts_with(':'))
-            })
-            .max_by_key(|path| path.len());
-        Some(match nested {
-            Some(path) => format!("{}:{path}", owner.id),
-            None => owner.id.clone(),
-        })
+    pub(super) fn weld_occurrence_owners(&self) -> BTreeMap<&str, &crate::pipeline::ComponentSnapshot> {
+        self.assembly_components.iter().rev()
+            .flat_map(|component| component.solids.iter().map(move |solid| (solid.as_str(), component)))
+            .collect()
     }
 
     /// The projected weld callouts of a placement and the current welds they name.
@@ -299,6 +365,13 @@ impl EngineState {
         let Some(placed) = drawing.views.iter().find(|view| view.id == placement) else {
             return Vec::new();
         };
+        self.welds_on_projected_view(placed)
+    }
+
+    pub(super) fn welds_on_projected_view(&self, placed: &crate::sheets::project::ViewDrawing) -> Vec<(String, String)> {
+        if self.run_pending() {
+            return Vec::new();
+        }
         let pmi = self.pmi_state_shared();
         let Some(view) = pmi.find_view(&placed.view) else {
             return Vec::new();

@@ -211,4 +211,3 @@ fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
 
 pub mod text;
 
-

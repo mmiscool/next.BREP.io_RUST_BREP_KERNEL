@@ -259,7 +259,7 @@ pub struct HybridConversionReport {
     pub segmentation_unsupported_regions: usize,
 }
 
-/// Lane V row 1: why the mixed builder demoted a recognised analytic region.
+/// Why the mixed builder demoted a recognised analytic region.
 /// The edge causes come from the boundary check before any surface is built
 /// (`local_regions`); the others are the build stage whose localized failure
 /// forced the demotion and a retry.
@@ -398,7 +398,7 @@ pub struct ComponentConversionReport {
     pub analytic_used_repaired_mesh: bool,
     /// Mixed analytic/faceted accounting for this body.
     pub hybrid_rebuild: Option<HybridConversionReport>,
-    /// Lane V row 1: why each region the mixed builder demoted was demoted;
+    /// Why each region the mixed builder demoted was demoted;
     /// their triangles sum to `hybrid_rebuild.demoted_triangles`.
     #[serde(default)]
     pub hybrid_demotions: Vec<HybridDemotion>,
@@ -473,7 +473,7 @@ pub struct StlConversionReport {
     /// several bodies this sums every body that took that backend.
     #[serde(default)]
     pub hybrid_rebuild: Option<HybridConversionReport>,
-    /// Lane V row 1: every body's demotion records, in document order.
+    /// Every body's demotion records, in document order.
     #[serde(default)]
     pub hybrid_demotions: Vec<HybridDemotion>,
     /// One record per body, in document order — the authoritative per-body
@@ -502,7 +502,7 @@ pub struct StlConversionReport {
     /// Counted RANSAC recognition work, summed over every body.
     #[serde(default)]
     pub recognition_work: RecognitionWorkReport,
-    /// Row 11's local scan on whole carriers (lane J row 13), summed.
+    /// Row 11's local scan on whole carriers, summed.
     #[serde(default)]
     pub whole_carrier_scan: WholeCarrierScanReport,
     /// Useful chronological terminal messages.
@@ -517,11 +517,11 @@ pub struct RecognitionWorkReport {
     /// Regions accepted by generic extraction.
     pub rounds: usize,
     /// Connected components accepted whole on the segmentation's own carrier
-    /// after their own whole fit was refused (lane J row 12).
+    /// after their own whole fit was refused.
     pub seeded_components: usize,
 }
 
-/// Lane J row 13: verdicts of row 11's local residual scan on the carriers
+/// Verdicts of row 11's local residual scan on the carriers
 /// of a whole primitive (RANSAC's direct builders and the segmentation's
 /// whole sphere or torus). An abstention is not a pass: the residuals were
 /// not independent noise (or too few to tell), so the scan could not decide
@@ -966,7 +966,9 @@ fn convert_component(
     let mut recognition_work = RecognitionWorkReport::default();
     let (recognition, completed_plane_regions, completed_degenerate_triangles) = if recognition_gate.is_ok() {
         let candidates = match &segmentation {
-            Ok(segmentation) if segment_carrier_enabled() => segmentation_candidates(mesh, segmentation),
+            // Promoted ON 2026-10-16: recognition takes the
+            // segmentation's carriers as candidates.
+            Ok(segmentation) => segmentation_candidates(mesh, segmentation),
             _ => Vec::new(),
         };
         let (mut recognition, work) =
@@ -1044,12 +1046,12 @@ fn convert_component(
     } else {
         None
     };
-    // Lane J row 12: a component accepted on the segmentation's carrier is a
-    // noisy one (its own refit missed the tolerance the noise set), and the
-    // direct capped builders place their caps at the EXTREME vertex heights
-    // along the axis, which jitter biases outward. Such a body takes the
-    // rebuild lanes below, as it did when generic extraction shredded it;
-    // recognition only got cheaper.
+    // A component accepted on the segmentation's carrier is a noisy one (its
+    // own refit missed the tolerance the noise set), and the direct capped
+    // builders place their caps at the EXTREME vertex heights along the axis,
+    // which jitter biases outward. Such a body takes the rebuild lanes below,
+    // as it did when generic extraction shredded it; recognition only got
+    // cheaper.
     let mut whole_carrier_scan = WholeCarrierScanReport::default();
     let primitive = if analytic_coverage
         && closed_for_analytics
@@ -1167,7 +1169,7 @@ fn convert_component(
         let analytic_attempt = match kernel_attempt {
             Ok(solid) => {
                 let stitched = repaired.as_ref().is_some_and(|repaired| repaired.stitched_edges > 0);
-                let strips = if stitched && tjunction_strip_hybrid_enabled() {
+                let strips = if stitched {
                     hybrid_over_kernel_strips(&solid, source_positions, source_indices, options)
                 } else {
                     None
@@ -1200,117 +1202,121 @@ fn convert_component(
                 } else {
                     Err("mixed analytic/faceted rebuild requires a closed two-manifold".to_owned())
                 };
-                // An opt-in round trip of the rebuilt solid alone: a solid
-                // its own STEP cannot import takes the faceted fallback.
+                // A round trip of the rebuilt solid alone (promoted ON
+                // 2026-10-31, owner): a solid its own STEP cannot import takes
+                // the faceted fallback instead of failing the whole conversion.
+                // Nine of the census's ten lost rows are countersinks whose
+                // rebuilt solid the STEP import refuses ("pcurve fit refused":
+                // a trim misses its stations by up to 5e-2 out of sample), and
+                // the tenth (kernel_pointed_cone_s10_d0.05_jitter-1.0) imports
+                // with an edge used four times.
                 let hybrid_attempt = hybrid_attempt.and_then(|output| {
-                    if hybrid_roundtrip_fallback_enabled() {
-                        if let Err(error) = solid_round_trips(&output.solid) {
-                            // Promotion 16's chip_rung_groups first: the
-                            // rebuild without it.
-                            let chips = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_16(
-                                source_positions,
-                                source_indices,
-                                &segmentation_options(source_positions, options),
-                            );
-                            if let Ok(Some(chips)) = chips {
-                                if solid_round_trips(&chips.solid).is_ok() {
-                                    return Ok(chips);
-                                }
+                    if let Err(error) = solid_round_trips(&output.solid) {
+                        // Promotion 16's chip_rung_groups first: the
+                        // rebuild without it.
+                        let chips = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_16(
+                            source_positions,
+                            source_indices,
+                            &segmentation_options(source_positions, options),
+                        );
+                        if let Ok(Some(chips)) = chips {
+                            if solid_round_trips(&chips.solid).is_ok() {
+                                return Ok(chips);
                             }
-                            // Then promotion 15's switch: the rebuild
-                            // without it (and promotion 16's).
-                            let crossing = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_15(
-                                source_positions,
-                                source_indices,
-                                &segmentation_options(source_positions, options),
-                            );
-                            if let Ok(Some(crossing)) = crossing {
-                                if solid_round_trips(&crossing.solid).is_ok() {
-                                    return Ok(crossing);
-                                }
-                            }
-                            // Then promotion 14's switch: the rebuild
-                            // without it (and promotion 15's).
-                            let joined = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_14(
-                                source_positions,
-                                source_indices,
-                                &segmentation_options(source_positions, options),
-                            );
-                            if let Ok(Some(joined)) = joined {
-                                if solid_round_trips(&joined.solid).is_ok() {
-                                    return Ok(joined);
-                                }
-                            }
-                            // Then promotion 13's switches: the rebuild
-                            // without them (and promotion 14's).
-                            let latest = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_13(
-                                source_positions,
-                                source_indices,
-                                &segmentation_options(source_positions, options),
-                            );
-                            if let Ok(Some(latest)) = latest {
-                                if solid_round_trips(&latest.solid).is_ok() {
-                                    return Ok(latest);
-                                }
-                            }
-                            // Then promotion 12's switch: the rebuild
-                            // without it (and promotion 13's).
-                            let newest = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_12(
-                                source_positions,
-                                source_indices,
-                                &segmentation_options(source_positions, options),
-                            );
-                            if let Ok(Some(newest)) = newest {
-                                if solid_round_trips(&newest.solid).is_ok() {
-                                    return Ok(newest);
-                                }
-                            }
-                            // Then promotion 11's switches: the rebuild
-                            // without them (and promotion 12's).
-                            let first = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_11(
-                                source_positions,
-                                source_indices,
-                                &segmentation_options(source_positions, options),
-                            );
-                            if let Ok(Some(first)) = first {
-                                if solid_round_trips(&first.solid).is_ok() {
-                                    return Ok(first);
-                                }
-                            }
-                            // Promotion 9's switches can move a line onto a
-                            // ring vertex past the import's bar (census record
-                            // occt_frustum_s10_d0.05_jitter-0.1); the rebuild
-                            // without them is tried before the facets.
-                            let second = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_9(
-                                source_positions,
-                                source_indices,
-                                &segmentation_options(source_positions, options),
-                            );
-                            if let Ok(Some(second)) = second {
-                                if solid_round_trips(&second.solid).is_ok() {
-                                    return Ok(second);
-                                }
-                            }
-                            // Then without promotion 10's switches, keeping
-                            // promotion 9's, and then without either (each
-                            // without promotion 11's too).
-                            for with_promotion_9 in [true, false] {
-                                let further = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_10(
-                                    source_positions,
-                                    source_indices,
-                                    &segmentation_options(source_positions, options),
-                                    with_promotion_9,
-                                );
-                                if let Ok(Some(further)) = further {
-                                    if solid_round_trips(&further.solid).is_ok() {
-                                        return Ok(further);
-                                    }
-                                }
-                            }
-                            return Err(format!(
-                                "{kernel_error}; the mixed rebuild's solid failed its STEP round trip: {error}"
-                            ));
                         }
+                        // Then promotion 15's switch: the rebuild
+                        // without it (and promotion 16's).
+                        let crossing = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_15(
+                            source_positions,
+                            source_indices,
+                            &segmentation_options(source_positions, options),
+                        );
+                        if let Ok(Some(crossing)) = crossing {
+                            if solid_round_trips(&crossing.solid).is_ok() {
+                                return Ok(crossing);
+                            }
+                        }
+                        // Then promotion 14's switch: the rebuild
+                        // without it (and promotion 15's).
+                        let joined = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_14(
+                            source_positions,
+                            source_indices,
+                            &segmentation_options(source_positions, options),
+                        );
+                        if let Ok(Some(joined)) = joined {
+                            if solid_round_trips(&joined.solid).is_ok() {
+                                return Ok(joined);
+                            }
+                        }
+                        // Then promotion 13's switches: the rebuild
+                        // without them (and promotion 14's).
+                        let latest = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_13(
+                            source_positions,
+                            source_indices,
+                            &segmentation_options(source_positions, options),
+                        );
+                        if let Ok(Some(latest)) = latest {
+                            if solid_round_trips(&latest.solid).is_ok() {
+                                return Ok(latest);
+                            }
+                        }
+                        // Then promotion 12's switch: the rebuild
+                        // without it (and promotion 13's).
+                        let newest = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_12(
+                            source_positions,
+                            source_indices,
+                            &segmentation_options(source_positions, options),
+                        );
+                        if let Ok(Some(newest)) = newest {
+                            if solid_round_trips(&newest.solid).is_ok() {
+                                return Ok(newest);
+                            }
+                        }
+                        // Then promotion 11's switches: the rebuild
+                        // without them (and promotion 12's).
+                        let first = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_11(
+                            source_positions,
+                            source_indices,
+                            &segmentation_options(source_positions, options),
+                        );
+                        if let Ok(Some(first)) = first {
+                            if solid_round_trips(&first.solid).is_ok() {
+                                return Ok(first);
+                            }
+                        }
+                        // Promotion 9's switches can move a line onto a
+                        // ring vertex past the import's bar (census record
+                        // mesher_frustum_s10_d0.05_jitter-0.1); the rebuild
+                        // without them is tried before the facets.
+                        let second = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_9(
+                            source_positions,
+                            source_indices,
+                            &segmentation_options(source_positions, options),
+                        );
+                        if let Ok(Some(second)) = second {
+                            if solid_round_trips(&second.solid).is_ok() {
+                                return Ok(second);
+                            }
+                        }
+                        // Then without promotion 10's switches, keeping
+                        // promotion 9's, and then without either (each
+                        // without promotion 11's too).
+                        for with_promotion_9 in [true, false] {
+                            let further = crate::hybrid_region_brep::hybrid_plane_cylinder_brep_before_promotion_10(
+                                source_positions,
+                                source_indices,
+                                &segmentation_options(source_positions, options),
+                                with_promotion_9,
+                            );
+                            if let Ok(Some(further)) = further {
+                                if solid_round_trips(&further.solid).is_ok() {
+                                    return Ok(further);
+                                }
+                            }
+                        }
+                        return Err(format!(
+                            "{kernel_error}; the mixed rebuild's solid failed its STEP round trip: {error}"
+                        ));
                     }
                     Ok(output)
                 });
@@ -2506,25 +2512,8 @@ pub(crate) fn segmentation_options(positions: &[f64], options: &StlConversionOpt
     }
 }
 
-/// The kernel segmentation that decides whether RANSAC recognition and the
-/// kernel region rebuilder can pay for themselves.
-/// Lane J row 12, promoted ON 2026-10-16: BREP_RECOG_SEGMENT_CARRIER=0
-/// restores recognition without the segmentation's carriers.
-/// Promoted ON 2026-10-31 (owner; BREP_HYBRID_ROUNDTRIP_FALLBACK=0 restores
-/// the old path): the mixed
-/// rebuild's solid is exported and imported alone before it is taken, and a
-/// solid that fails takes the faceted fallback instead of failing the whole
-/// conversion. Nine of the census's ten lost rows are countersinks whose
-/// rebuilt solid the STEP import refuses ("pcurve fit refused": a trim
-/// misses its stations by up to 5e-2 out of sample), and the tenth
-/// (kernel_pointed_cone_s10_d0.05_jitter-1.0) imports with an edge used
-/// four times.
-fn hybrid_roundtrip_fallback_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_HYBRID_ROUNDTRIP_FALLBACK", true)
-}
-
-/// [`hybrid_roundtrip_fallback_enabled`]: the solid's own STEP imports
-/// and every imported solid validates.
+/// The mixed rebuild's round trip: the solid's own STEP imports and every
+/// imported solid validates.
 fn solid_round_trips(solid: &brep_kernel::BrepSolid) -> Result<(), String> {
     let text = export_step(std::slice::from_ref(solid), "round-trip", "millimeter", "2026-01-01T00:00:00Z")
         .map_err(|error| format!("export: {error}"))?;
@@ -2542,16 +2531,11 @@ fn solid_round_trips(solid: &brep_kernel::BrepSolid) -> Result<(), String> {
 /// the diagonal of the column at 90-100.5 degrees split at its midpoint,
 /// 8.3e-3 inside the r = 2 wall; a cylinder, a strip of area 1.83 and two
 /// caps, volume error 1.6e-4). The hybrid rebuild reads that vertex as a
-/// chord vertex and draws the whole wall. Under this switch a kernel rebuild
-/// of a mesh whose repair stitched T-junctions is compared with the hybrid
-/// one ([`hybrid_over_kernel_strips`]). Promoted ON 2026-11-08 (promotion
-/// 15); BREP_TJUNCTION_STRIP_HYBRID=0 restores the old path.
-fn tjunction_strip_hybrid_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_TJUNCTION_STRIP_HYBRID", true)
-}
-
-/// [`tjunction_strip_hybrid_enabled`]: the hybrid rebuild of the same mesh,
-/// taken over the kernel's `kernel` solid only when it keeps no faceted face,
+/// chord vertex and draws the whole wall. A kernel rebuild of a mesh whose
+/// repair stitched T-junctions is compared with the hybrid one (promoted ON
+/// 2026-11-08, promotion 15).
+///
+/// The hybrid rebuild of the same mesh, taken over the kernel's `kernel` solid only when it keeps no faceted face,
 /// has fewer faces, encloses a volume within 1% of the kernel's, and its own
 /// STEP imports and validates.
 fn hybrid_over_kernel_strips(
@@ -2577,11 +2561,7 @@ fn hybrid_over_kernel_strips(
     Some(output)
 }
 
-fn segment_carrier_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_RECOG_SEGMENT_CARRIER", true)
-}
-
-/// Lane J row 12: the recognition tolerance is raised to the segmentation's
+/// The recognition tolerance is raised to the segmentation's
 /// own measured maximum vertex deviation, measured against the
 /// SEGMENTATION's carrier. RANSAC's least-squares refit of the same kind on
 /// the same component is a different model, and its maximum lands just above
@@ -2636,7 +2616,7 @@ fn segmentation_candidates(mesh: &Mesh, segmentation: &MeshSegmentation) -> Vec<
         .collect()
 }
 
-/// Lane J row 13: the direct analytic builders take RANSAC's own regions as
+/// The direct analytic builders take RANSAC's own regions as
 /// they stand. Once the recognition tolerance has been raised to the
 /// segmentation's measured deviation, the distance gate those regions passed
 /// is the tolerance the noise set, so a small flat on a torus tube (h =
@@ -2656,9 +2636,6 @@ fn whole_fits_pass_the_local_scan(
     requested: f64,
     tally: &mut WholeCarrierScanReport,
 ) -> bool {
-    if !crate::hybrid_whole_freeform::whole_carrier_scan_enabled() {
-        return true;
-    }
     let mut passes = true;
     for region in regions.iter().filter(|region| region.metrics.max_error > requested) {
         let surface = &region.surface;
@@ -2731,6 +2708,8 @@ fn carrier_surface(carrier: &RegionCarrier) -> Option<(AnalyticSurface, usize)> 
     })
 }
 
+/// The kernel segmentation that decides whether RANSAC recognition and the
+/// kernel region rebuilder can pay for themselves.
 fn gate_segmentation(
     positions: &[f64],
     indices: Option<&[u32]>,

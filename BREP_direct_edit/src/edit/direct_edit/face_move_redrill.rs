@@ -37,7 +37,7 @@
 //! The tool's end caps lie beyond the healed body's bounds by construction,
 //! so no face of the result lies on them.
 //!
-//! A BLIND bore (`BREP_REDRILL_BLIND_BORES`, default on; `=0` restores): a hole whose wall
+//! A BLIND bore: a hole whose wall
 //! ends on one flat FLOOR — an unselected plane square to the axis, bounded
 //! only by the wall — has its extent fixed at one end by that floor and at the
 //! other by the body. So the wall and the floor are healed shut together, and
@@ -142,12 +142,6 @@ fn through_tool(carrier: &Carrier, body: &BrepSolid) -> Result<BrepSolid, Kernel
 fn subtract(body: &BrepSolid, tool: &BrepSolid, label: &str) -> Result<BrepSolid, KernelRefusal> {
     boolean_operation(body, tool, BooleanOperation::Subtract, &BooleanOptions::default())
         .map_err(|error| error.with_message(|message| format!("{OP}: the {label} refused — {message}")))
-}
-
-/// `BREP_REDRILL_BLIND_BORES` (default on; `=0` restores): the re-drill also takes a blind
-/// bore, its floor's plane fixed (see the module comment).
-fn blind_bores_enabled() -> bool {
-    switch!(live "BREP_REDRILL_BLIND_BORES", true)
 }
 
 /// A blind bore's floor: the one unselected face that is a plane square to the
@@ -292,45 +286,6 @@ fn blind_tool(carrier: &Carrier, up: Vec3, floor_offset: f64, body: &BrepSolid) 
         .map_err(|error| declined("tool", format!("the blind cylinder does not build: {error}")))
 }
 
-/// `BREP_REDRILL_DRILL_POINTS` (default on; `=0` restores): a blind bore may end on a drill
-/// point — a coaxial cone from its radius to an apex — instead of a flat floor
-/// (`point_floor`, `point_tool`); needs `BREP_REDRILL_BLIND_BORES` too.
-fn drill_points_enabled() -> bool {
-    switch!(live "BREP_REDRILL_DRILL_POINTS", true)
-}
-
-/// `BREP_REDRILL_STEPPED_HOLES` (default on; `=0` restores): a hole whose walls are several
-/// coaxial cylinders and cones with flat steps between them (a counterbore, a
-/// countersink), every face of it selected, is re-drilled as a stack of pieces
-/// (`redrill_stepped_hole`).
-fn stepped_holes_enabled() -> bool {
-    switch!(live "BREP_REDRILL_STEPPED_HOLES", true)
-}
-
-/// `BREP_REDRILL_TURNED_STEPPED` (default on; `=0` restores): a THROUGH stepped hole may also
-/// be turned (the whole stack carried rigidly, its run-ons along the turned
-/// axis); a blind one still declines a turn.
-fn turned_stepped_enabled() -> bool {
-    switch!(live "BREP_REDRILL_TURNED_STEPPED", true)
-}
-
-/// `BREP_REDRILL_CARRIED_FLOORS` (default on; `=0` restores): a hole whose floor (a flat cap
-/// or a drill point) is SELECTED with its walls is carried whole — floor
-/// included — by any rigid motion, along its axis and turned alike.
-fn carried_floors_enabled() -> bool {
-    switch!(live "BREP_REDRILL_CARRIED_FLOORS", true)
-}
-
-/// `BREP_REDRILL_UNSELECTED_STEPS` (default on; `=0` restores): a stepped hole
-/// whose walls are selected but whose flat STEP between two of them is not (a
-/// counterbore's shoulder, when only the two walls were picked) heals that step
-/// with the walls — it is bounded by them alone and the re-drilled stack
-/// rebuilds it — and names the re-drilled step after it; off, the heal leaves
-/// the step and the road declines `bore_does_not_heal`.
-fn unselected_steps_enabled() -> bool {
-    switch!(live "BREP_REDRILL_UNSELECTED_STEPS", true)
-}
-
 /// One piece of a stepped hole's stack: axial stations `lo < hi` along the
 /// hole's axis and the radius at each.
 #[derive(Clone, Copy, Debug)]
@@ -366,6 +321,15 @@ impl Piece {
 /// the body. Checks as the bore's: the IDENTITY (healed less the unmoved stack
 /// is the input, volume and area), material removed, one removed piece, the
 /// same bodies. Names come back by matching each carried selected surface.
+///
+/// A THROUGH stepped hole may also be turned (the whole stack carried rigidly,
+/// its run-ons along the turned axis); a blind one still declines a turn. A
+/// hole whose floor (a flat cap or a drill point) is SELECTED with its walls is
+/// carried whole — floor included — by any rigid motion, along its axis and
+/// turned alike. A flat STEP between two selected walls that is not itself
+/// selected (a counterbore's shoulder, when only the two walls were picked) is
+/// healed with the walls — it is bounded by them alone and the re-drilled stack
+/// rebuilds it — and the re-drilled step is named after it.
 fn redrill_stepped_hole(
     solid: &BrepSolid,
     face_ids: &[u64],
@@ -376,9 +340,6 @@ fn redrill_stepped_hole(
 ) -> Result<BrepSolid, KernelRefusal> {
     const OP_STEP: &str = "transformFace(stepped hole)";
     let decline = |what: &str, message: String| KernelRefusal::unsupported(KernelStage::Classify, what, format!("{OP_STEP}: {message}"));
-    if turn.is_some() && !turned_stepped_enabled() {
-        return Err(decline("turned_stepped_hole", "only a translation re-drills a stepped hole".into()));
-    }
     // The rigid motion: turn first, then translate (identity turn for a pure
     // translation).
     let rotation = match turn {
@@ -463,14 +424,8 @@ fn redrill_stepped_hole(
     let (bottom, top) = (pieces[0], pieces[pieces.len() - 1]);
 
     // A flat floor or a drill point may close one end.
-    // Each closing form only under its own switch, so `=0` restores the old
-    // refusal on this road too.
-    let floor = if blind_bores_enabled() {
-        blind_floor(solid, face_ids, &Carrier { origin, axis, radius: bottom.r_lo }, tolerance)?
-    } else {
-        None
-    };
-    let point = if floor.is_none() && blind_bores_enabled() && drill_points_enabled() {
+    let floor = blind_floor(solid, face_ids, &Carrier { origin, axis, radius: bottom.r_lo }, tolerance)?;
+    let point = if floor.is_none() {
         let low = point_floor(solid, face_ids, &Carrier { origin, axis, radius: bottom.r_lo }, tolerance)?;
         let high = point_floor(solid, face_ids, &Carrier { origin, axis, radius: top.r_hi }, tolerance)?;
         match (low, high) {
@@ -500,26 +455,23 @@ fn redrill_stepped_hole(
             }
         }
         // No unselected floor or point: an end may still be closed by a
-        // SELECTED one (`BREP_REDRILL_CARRIED_FLOORS`), which the motion
+        // SELECTED one, which the motion
         // carries with the walls — a flat cap square to the axis at that end
         // bounded by the walls, or the stack narrowing to a point there.
         (None, None) => {
-            let (bottom_closed, top_closed) = if carried_floors_enabled() {
-                let wall_edges: HashSet<u64> = revolutions
-                    .iter()
-                    .flat_map(|(face, ..)| face.loops.iter().flat_map(|lp| lp.coedges.iter().map(|coedge| coedge.edge_id)))
-                    .collect();
-                let cap_at = |s_end: f64| {
-                    selected.iter().any(|face| {
-                        !matches!(face.surface.analytic(), Some(AnalyticSurface::RuledRevolution { .. }))
-                            && plane_of_surface(&face.surface, band, OP_STEP).is_ok_and(|plane| (station(plane.origin) - s_end).abs() <= band)
-                            && face.loops.iter().flat_map(|lp| &lp.coedges).all(|coedge| wall_edges.contains(&coedge.edge_id))
-                    })
-                };
-                (cap_at(bottom.lo) || bottom.is_point_low(), cap_at(top.hi) || top.is_point_high())
-            } else {
-                (false, false)
+            let wall_edges: HashSet<u64> = revolutions
+                .iter()
+                .flat_map(|(face, ..)| face.loops.iter().flat_map(|lp| lp.coedges.iter().map(|coedge| coedge.edge_id)))
+                .collect();
+            let cap_at = |s_end: f64| {
+                selected.iter().any(|face| {
+                    !matches!(face.surface.analytic(), Some(AnalyticSurface::RuledRevolution { .. }))
+                        && plane_of_surface(&face.surface, band, OP_STEP).is_ok_and(|plane| (station(plane.origin) - s_end).abs() <= band)
+                        && face.loops.iter().flat_map(|lp| &lp.coedges).all(|coedge| wall_edges.contains(&coedge.edge_id))
+                })
             };
+            let (bottom_closed, top_closed) =
+                (cap_at(bottom.lo) || bottom.is_point_low(), cap_at(top.hi) || top.is_point_high());
             (!bottom_closed, !top_closed)
         }
     };
@@ -542,35 +494,31 @@ fn redrill_stepped_hole(
     // when only its walls were picked): a flat square to the axis whose every
     // edge is an edge of a selected wall. The stack rebuilds it, so it is
     // healed with the walls and takes its name back on the re-drilled step.
-    let steps: Vec<&FaceRecord> = if unselected_steps_enabled() {
-        let wall_edges: HashSet<u64> = revolutions
-            .iter()
-            .flat_map(|(face, ..)| face.loops.iter().flat_map(|lp| lp.coedges.iter().map(|coedge| coedge.edge_id)))
-            .collect();
-        let inner = |s: f64| pieces.windows(2).any(|pair| (pair[0].hi - s).abs() <= band && (pair[1].lo - s).abs() <= band);
-        solid
-            .shells
-            .iter()
-            .flat_map(|shell| &shell.faces)
-            .filter(|face| !face_ids.contains(&face.id))
-            // Every edge a wall's — or the step's OWN seam (a flat annulus
-            // stored as a revolved radial line runs one radial edge twice).
-            .filter(|face| {
-                let uses = |edge_id: u64| face.loops.iter().flat_map(|lp| &lp.coedges).filter(|coedge| coedge.edge_id == edge_id).count();
-                face.loops
-                    .iter()
-                    .flat_map(|lp| &lp.coedges)
-                    .all(|coedge| wall_edges.contains(&coedge.edge_id) || uses(coedge.edge_id) == 2)
-                    && face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| wall_edges.contains(&coedge.edge_id))
-            })
-            .filter(|face| {
-                plane_of_surface(&face.surface, band, OP_STEP)
-                    .is_ok_and(|plane| plane.normal.cross(axis).length() <= 1e-9 && inner(station(plane.origin)))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let wall_edges: HashSet<u64> = revolutions
+        .iter()
+        .flat_map(|(face, ..)| face.loops.iter().flat_map(|lp| lp.coedges.iter().map(|coedge| coedge.edge_id)))
+        .collect();
+    let inner = |s: f64| pieces.windows(2).any(|pair| (pair[0].hi - s).abs() <= band && (pair[1].lo - s).abs() <= band);
+    let steps: Vec<&FaceRecord> = solid
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .filter(|face| !face_ids.contains(&face.id))
+        // Every edge a wall's — or the step's OWN seam (a flat annulus
+        // stored as a revolved radial line runs one radial edge twice).
+        .filter(|face| {
+            let uses = |edge_id: u64| face.loops.iter().flat_map(|lp| &lp.coedges).filter(|coedge| coedge.edge_id == edge_id).count();
+            face.loops
+                .iter()
+                .flat_map(|lp| &lp.coedges)
+                .all(|coedge| wall_edges.contains(&coedge.edge_id) || uses(coedge.edge_id) == 2)
+                && face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| wall_edges.contains(&coedge.edge_id))
+        })
+        .filter(|face| {
+            plane_of_surface(&face.surface, band, OP_STEP)
+                .is_ok_and(|plane| plane.normal.cross(axis).length() <= 1e-9 && inner(station(plane.origin)))
+        })
+        .collect();
     let mut heal_ids: Vec<u64> = face_ids.to_vec();
     heal_ids.extend(floor.map(|(face, ..)| face.id));
     heal_ids.extend(point.map(|(face, ..)| face.id));
@@ -598,13 +546,13 @@ fn redrill_stepped_hole(
         for piece in &pieces {
             let solid = if piece.straight {
                 make_cylinder_brep(at(piece.lo), axis, piece.r_lo, piece.hi - piece.lo)
-            } else if carried_floors_enabled() && piece.is_point_low() {
+            } else if piece.is_point_low() {
                 // A point at the low end: built from its wide end.
                 crate::make_cone_brep(at(piece.hi), axis.scale(-1.0), piece.r_hi, 0.0, piece.hi - piece.lo)
             } else {
                 // An apex at the high end is exactly zero (its roundoff can
                 // read a hair below).
-                let high = if carried_floors_enabled() && piece.is_point_high() { 0.0 } else { piece.r_hi };
+                let high = if piece.is_point_high() { 0.0 } else { piece.r_hi };
                 crate::make_cone_brep(at(piece.lo), axis, piece.r_lo, high, piece.hi - piece.lo)
             };
             solids.push(solid.map_err(|error| decline("tool", format!("a piece does not build: {error}")))?);
@@ -804,14 +752,6 @@ fn redrill_stepped_hole(
     Ok(drilled)
 }
 
-/// `BREP_REDRILL_PRISMATIC_HOLES` (default on; `=0` restores): a hole whose walls are flat
-/// faces and cylinders all parallel to one direction — an obround slot, a
-/// keyhole — every wall selected, is re-drilled as its own volume stretched
-/// along that direction past the body (`redrill_prismatic_hole`).
-fn prismatic_holes_enabled() -> bool {
-    switch!(live "BREP_REDRILL_PRISMATIC_HOLES", true)
-}
-
 /// The row-major affine transform of the rigid motion (turn, then translate).
 fn rigid_transform(turn: Option<(Vec3, Vec3, f64)>, translation: Vec3) -> Result<AffineTransform, KernelRefusal> {
     let (columns, origin) = match turn {
@@ -864,11 +804,7 @@ fn redrill_prismatic_hole(
     }
     // An unselected flat floor square to the direction may close one end; it
     // stays, so only a motion square to the direction is taken then.
-    let floor = if blind_bores_enabled() {
-        blind_floor(solid, face_ids, &Carrier { origin: first.origin, axis: direction, radius: first.radius }, tolerance)?
-    } else {
-        None
-    };
+    let floor = blind_floor(solid, face_ids, &Carrier { origin: first.origin, axis: direction, radius: first.radius }, tolerance)?;
     if floor.is_some() && (turn.is_some() || translation.dot(direction).abs() > band) {
         return Err(decline(
             "blind_prism_along_axis",
@@ -1104,23 +1040,6 @@ fn redrill_prismatic_hole(
     Ok(drilled)
 }
 
-/// `BREP_REDRILL_CARRIED_BOSS_TOPS` (default on; `=0` restores): a boss whose top is selected
-/// with its wall is carried by any rigid motion (turns included), its top with
-/// it, the base plane it stands on fixed (`remake_moved_boss`).
-fn carried_boss_tops_enabled() -> bool {
-    switch!(live "BREP_REDRILL_CARRIED_BOSS_TOPS", true)
-}
-
-/// `BREP_REDRILL_BOSSES` (default on; `=0` restores): a cylindrical BOSS's wall — a wall
-/// bounding material, with a flat top and standing on one plane, both square
-/// to its axis — carried by a translation is re-made as the body with the boss
-/// healed away, united with the moved cylinder between the same two planes
-/// (`remake_moved_boss`); with its top selected too, any rigid motion
-/// (`BREP_REDRILL_CARRIED_BOSS_TOPS`).
-fn bosses_enabled() -> bool {
-    switch!(live "BREP_REDRILL_BOSSES", true)
-}
-
 /// The cylinder on `carrier` between the planes `n̂·x = low` and `n̂·x = high`
 /// (`n̂` along the carrier's axis, `low < high`).
 fn slab_tool(carrier: &Carrier, up: Vec3, low: f64, high: f64) -> Result<BrepSolid, KernelRefusal> {
@@ -1138,8 +1057,8 @@ fn slab_tool(carrier: &Carrier, up: Vec3, low: f64, high: f64) -> Result<BrepSol
 /// healed away, united with the moved carrier between the boss's base plane
 /// (the one plane every other edge of the wall lies on, square to the axis —
 /// the face it stands on) and its top's plane, neither of which the
-/// translation moves. With its TOP selected too (`selected_top`,
-/// `BREP_REDRILL_CARRIED_BOSS_TOPS`, default on) the top is carried with the
+/// translation moves. With its TOP selected too (`selected_top`)
+/// the top is carried with the
 /// wall by any rigid motion, turns included, and only the base plane stays:
 /// the tool is the carried cylinder from the carried top down, clipped to the
 /// material side of the base plane (`boss_turned_flat` when the turn lays the
@@ -1174,7 +1093,7 @@ fn remake_moved_boss(
         ));
     }
     // The top: unselected (it stays on its plane), or SELECTED with the wall
-    // (`BREP_REDRILL_CARRIED_BOSS_TOPS`: it is carried by the motion, turns
+    // (it is carried by the motion, turns
     // included, while the base plane the boss stands on stays).
     let (top, up, top_offset) = match selected_top {
         Some(face) => {
@@ -1394,301 +1313,6 @@ fn remake_moved_boss(
     Ok(remade)
 }
 
-/// `BREP_REDRILL_PRISMATIC_BOSSES` (default off): a boss whose walls are flat
-/// faces and cylinders all parallel to one direction — an obround or keyhole
-/// boss — every wall and its flat top selected, is carried by any rigid motion
-/// while the plane it stands on stays (`remake_prismatic_boss`).
-fn prismatic_bosses_enabled() -> bool {
-    switch!(live "BREP_REDRILL_PRISMATIC_BOSSES", false)
-}
-
-/// A PRISMATIC boss carried by a rigid motion with its top. Its walls and top
-/// heal away; the boss's own volume (the input less the healed body) must be
-/// one prism along the walls, standing on the base plane (the one plane every
-/// other face across a wall edge lies on, facing the top's way) and capped by
-/// the top, with every wall on a selected face. Stretched down from its top
-/// past where the motion carries it, carried, and clipped to the material side
-/// of the base plane, it is united back: the identity (the healed body united
-/// with the unmoved tool is the input, volume, area and bodies), material
-/// added and one body are checked as on the round boss's road, and names come
-/// back by each carried selected surface, the top by its carried plane and a
-/// foot over open space as `{wall}_foot`.
-#[allow(clippy::too_many_arguments)]
-fn remake_prismatic_boss(
-    solid: &BrepSolid,
-    face_ids: &[u64],
-    selected: &[&FaceRecord],
-    direction: Vec3,
-    turn: Option<(Vec3, Vec3, f64)>,
-    translation: Vec3,
-    tolerance: f64,
-) -> Result<BrepSolid, KernelRefusal> {
-    const OP_PBOSS: &str = "transformFace(prismatic boss)";
-    let decline = |what: &str, message: String| KernelRefusal::unsupported(KernelStage::Classify, what, format!("{OP_PBOSS}: {message}"));
-    let band = tolerance * 1e3;
-    let oriented = |face: &FaceRecord| -> Option<(Vec3, f64)> {
-        let plane = plane_of_surface(&face.surface, band, OP_PBOSS).ok()?;
-        let normal = if face.same_sense { plane.normal } else { plane.normal.scale(-1.0) };
-        Some((normal, normal.dot(plane.origin)))
-    };
-    // The walls (along the direction, bounding material) and the one top.
-    let mut tops: Vec<&FaceRecord> = Vec::new();
-    for face in selected {
-        if let Some(carrier) = cylinder_carrier(face, band) {
-            if carrier.axis.cross(direction).length() > 1e-9 {
-                return Err(decline("not_prismatic", format!("curved wall {} is not along the boss's direction", face.id)));
-            }
-            if bounds_a_hole(face, &carrier) != Some(false) {
-                return Err(decline("not_a_boss", format!("face {} does not bound the boss's material", face.id)));
-            }
-            continue;
-        }
-        let (normal, _) = oriented(face).ok_or_else(|| decline("not_prismatic", format!("face {} is neither a plane nor a cylinder", face.id)))?;
-        if normal.dot(direction).abs() <= 1e-9 {
-            continue;
-        }
-        if normal.cross(direction).length() > 1e-9 {
-            return Err(decline("not_prismatic", format!("face {} is neither along the walls nor square to them", face.id)));
-        }
-        tops.push(face);
-    }
-    let [top] = tops.as_slice() else {
-        return Err(decline("not_a_boss", format!("{} faces square to the walls are selected, not the one top", tops.len())));
-    };
-    let (up, top_offset) = oriented(top).expect("read above");
-    let walls: Vec<&FaceRecord> = selected.iter().copied().filter(|face| face.id != top.id).collect();
-    let wall_edges: HashSet<u64> = walls.iter().flat_map(|wall| wall.loops.iter().flat_map(|lp| lp.coedges.iter().map(|coedge| coedge.edge_id))).collect();
-    if !top.loops.iter().flat_map(|lp| &lp.coedges).all(|coedge| wall_edges.contains(&coedge.edge_id)) {
-        return Err(decline("not_a_boss", "the selected top is not bounded by the boss's walls alone".into()));
-    }
-    // The base: every unselected face across a wall edge, one plane facing up.
-    let mut base: Option<f64> = None;
-    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
-        if face_ids.contains(&face.id) || !face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| wall_edges.contains(&coedge.edge_id)) {
-            continue;
-        }
-        let (normal, offset) = oriented(face).ok_or_else(|| decline("not_a_boss", format!("the boss stands on face {}, which is not a plane", face.id)))?;
-        if normal.sub(up).length() > 1e-9 {
-            return Err(decline("not_a_boss", format!("face {} the boss stands on is not square to its walls, facing the top's way", face.id)));
-        }
-        if base.is_some_and(|known| (known - offset).abs() > band) {
-            return Err(decline("not_a_boss", "the boss stands on faces at more than one height".into()));
-        }
-        base = Some(offset);
-    }
-    let Some(base_offset) = base else {
-        return Err(decline("not_a_boss", "the boss's walls stand on no face".into()));
-    };
-    if top_offset <= base_offset + band {
-        return Err(decline("not_a_boss", "the boss's top is not above the face it stands on".into()));
-    }
-    let healed = crate::delete_faces_and_heal(solid, face_ids).map_err(|error| decline("not_a_boss", format!("the boss does not heal away — {error}")))?;
-    let operate = |a: &BrepSolid, b: &BrepSolid, operation: BooleanOperation, label: &str| {
-        boolean_operation(a, b, operation, &BooleanOptions::default())
-            .map_err(|error| error.with_message(|message| format!("{OP_PBOSS}: the {label} refused — {message}")))
-    };
-    // The boss's own volume: one prism between the base and the top, every
-    // wall on a selected face (a wall the healing made would be carried too).
-    let mut boss = operate(solid, &healed, BooleanOperation::Subtract, "boss volume")?;
-    if outer_shells(&boss)? != 1 {
-        return Err(decline("not_prismatic", "the boss's volume is not one piece".into()));
-    }
-    for face in boss.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()) {
-        face.name = None;
-    }
-    for edge in &mut boss.edges {
-        edge.name = None;
-    }
-    for face in boss.shells.iter().flat_map(|shell| &shell.faces) {
-        if let Some(carrier) = cylinder_carrier(face, band) {
-            if carrier.axis.cross(direction).length() > 1e-9
-                || !walls.iter().any(|wall| cylinder_carrier(wall, band).is_some_and(|own| own.same_line_and_radius(&carrier, band)))
-            {
-                return Err(decline("not_prismatic", "a curved wall of the boss's volume is not a selected wall".into()));
-            }
-            continue;
-        }
-        let (normal, offset) = oriented(face).ok_or_else(|| decline("not_prismatic", format!("boss face {} is neither a wall nor a cap", face.id)))?;
-        if normal.dot(up).abs() <= 1e-9 {
-            let on_a_wall = walls.iter().any(|wall| {
-                cylinder_carrier(wall, band).is_none() && oriented(wall).is_some_and(|(own, own_offset)| own.sub(normal).length() <= 1e-9 && (own_offset - offset).abs() <= band)
-            });
-            if !on_a_wall {
-                return Err(decline("not_prismatic", "a flat wall of the boss's volume is not a selected wall".into()));
-            }
-            continue;
-        }
-        let level = up.dot(normal) * offset;
-        if normal.cross(up).length() > 1e-9 || ((level - base_offset).abs() > band && (level - top_offset).abs() > band) {
-            return Err(decline("not_prismatic", "a cap of the boss's volume is neither its base nor its top".into()));
-        }
-    }
-    let motion = rigid_transform(turn, translation)?;
-    let m = motion.elements;
-    let map_dir = |v: Vec3| Vec3::new(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[4] * v.x + m[5] * v.y + m[6] * v.z, m[8] * v.x + m[9] * v.y + m[10] * v.z);
-    let map_point = |p: Vec3| map_dir(p).add(Vec3::new(m[3], m[7], m[11]));
-    let carried_up = map_dir(up).normalized().unwrap_or(up);
-    let cosine = carried_up.dot(up);
-    if cosine <= 1e-3 {
-        return Err(decline(
-            "boss_turned_flat",
-            "the turn lays the boss's walls (nearly) along the plane it stands on, or past it into the body".into(),
-        ));
-    }
-    // Stretched down from the top so that, carried, every point of its foot is
-    // past the base plane: the carried top's height over the plane and the
-    // boss's width, along the carried walls' slope, and a margin.
-    let boss_bounds = crate::recentre::solid_bounds(&boss);
-    let centre = boss_bounds.minimum.add(boss_bounds.maximum).scale(0.5);
-    let width = boss_bounds.maximum.sub(boss_bounds.minimum).length();
-    let body_bounds = crate::recentre::solid_bounds(&healed);
-    let margin = 0.1 * body_bounds.maximum.sub(body_bounds.minimum).length() + 1.0;
-    let top_centre = centre.add(up.scale(top_offset - up.dot(centre)));
-    let carried_height = up.dot(map_point(top_centre)) - base_offset;
-    let reach = (carried_height.max(0.0) + width) / cosine + width + margin;
-    let (lo, hi) = (base_offset, top_offset);
-    let k = (hi + reach - lo) / (hi - lo);
-    let shift = up.scale(hi * (1.0 - k));
-    let d = up;
-    let stretch = AffineTransform::new([
-        1.0 + (k - 1.0) * d.x * d.x, (k - 1.0) * d.x * d.y, (k - 1.0) * d.x * d.z, shift.x,
-        (k - 1.0) * d.y * d.x, 1.0 + (k - 1.0) * d.y * d.y, (k - 1.0) * d.y * d.z, shift.y,
-        (k - 1.0) * d.z * d.x, (k - 1.0) * d.z * d.y, 1.0 + (k - 1.0) * d.z * d.z, shift.z,
-        0.0, 0.0, 0.0, 1.0,
-    ])
-    .map_err(|error| decline("tool", format!("the stretch is not a transform: {error}")))?;
-    let column = crate::transform_brep(&boss, stretch, false).map_err(|error| decline("tool", format!("the stretched boss does not build: {error}")))?;
-    // The column clipped to the material side of the base plane by a slab
-    // standing on it under the column's top, wide and tall enough to hold it.
-    let clipped = |column: &BrepSolid, cap: Vec3, label: &str| -> Result<BrepSolid, KernelRefusal> {
-        let height = up.dot(cap) - base_offset;
-        let span = reach + 2.0 * width + 1.0;
-        let foot = cap.sub(up.scale(height));
-        let slab = make_cylinder_brep(foot, up, span, height.max(0.0) + span)
-            .map_err(|error| decline("tool", format!("the base slab does not build: {error}")))?;
-        operate(column, &slab, BooleanOperation::Intersect, label)
-    };
-    let tool_home = clipped(&column, top_centre, "unmoved clip")?;
-    let input_volume = volume(solid, "input body")?;
-    let area = |body: &BrepSolid, label: &str| {
-        crate::solid_mass_properties(body)
-            .map(|properties| properties.surface_area)
-            .map_err(|error| decline("volume", format!("the {label} has no area: {error}")))
-    };
-    // The identity: the healed body united with the unmoved clipped column is
-    // the input. It is weak by construction (the boss is `solid - healed`, and
-    // the column was built from that boss's own walls), so it catches a column
-    // or clip that does not rebuild the boss, not a wrong boss reading; the
-    // face check above (every boss face a selected wall or a cap) is what
-    // proves the reading.
-    let identity = operate(&healed, &tool_home, BooleanOperation::Union, "identity union")?;
-    if (volume(&identity, "identity union")? - input_volume).abs() > VOLUME_TOLERANCE * input_volume
-        || (area(&identity, "identity union")? - area(solid, "input body")?).abs() > VOLUME_TOLERANCE * area(solid, "input body")?
-        || outer_shells(&identity)? != outer_shells(solid)?
-    {
-        return Err(decline("not_a_boss", "the healed body united with the unmoved boss is not the input".into()));
-    }
-    let carried = crate::transform_brep(&column, motion.clone(), false).map_err(|error| decline("tool", format!("the carried boss does not build: {error}")))?;
-    let tool = clipped(&carried, map_point(top_centre), "carried clip")?;
-    let remade = operate(&healed, &tool, BooleanOperation::Union, "boss union")?;
-    let boss_volume = volume(&boss, "boss volume")?;
-    if volume(&remade, "re-made body")? - volume(&healed, "healed body")? <= 1e-6 * boss_volume {
-        return Err(decline("boss_absorbed", "the moved boss lies inside the body: it adds no material".into()));
-    }
-    let (bodies, before) = (outer_shells(&remade)?, outer_shells(&healed)?);
-    if bodies != before {
-        return Err(decline("boss_leaves_body", format!("the moved boss no longer meets the body: the union is {bodies} bodies, not {before}")));
-    }
-    // Names: each carried selected surface first (the walls and the top), a
-    // piece of a split wall taking a name not yet used before a suffix; then
-    // the healed body's planes; then a foot over open space.
-    let mut remade = remade;
-    let mut taken: HashSet<String> = remade.shells.iter().flat_map(|shell| &shell.faces).filter_map(|face| face.name.clone()).collect();
-    for shell in &mut remade.shells {
-        for other in &mut shell.faces {
-            if other.name.is_some() {
-                continue;
-            }
-            let matches = |source: &&&FaceRecord| match (cylinder_carrier(source, band), cylinder_carrier(other, band)) {
-                (Some(a), Some(b)) => {
-                    let moved = Carrier { origin: map_point(a.origin), axis: map_dir(a.axis).normalized().unwrap_or(a.axis), radius: a.radius };
-                    moved.same_line_and_radius(&b, band)
-                }
-                (None, None) => match (oriented(source), oriented(other)) {
-                    (Some((na, oa)), Some((nb, ob))) => {
-                        let carried_normal = map_dir(na).normalized().unwrap_or(na);
-                        let on_source = na.scale(oa);
-                        carried_normal.sub(nb).length() <= 1e-9 && (carried_normal.dot(map_point(on_source)) - ob).abs() <= band
-                    }
-                    _ => false,
-                },
-                _ => false,
-            };
-            let found = selected
-                .iter()
-                .filter(matches)
-                .find(|source| source.name.as_ref().is_some_and(|name| !taken.contains(name)))
-                .or_else(|| selected.iter().find(matches));
-            let Some(name) = found.and_then(|source| source.name.clone()) else { continue };
-            let fresh = std::iter::once(name.clone())
-                .chain((1..).map(|index| format!("{name}_{index}")))
-                .find(|candidate| !taken.contains(candidate))
-                .expect("an unused suffix exists");
-            taken.insert(fresh.clone());
-            other.name = Some(fresh);
-        }
-    }
-    let first = walls
-        .iter()
-        .find_map(|wall| cylinder_carrier(wall, band))
-        .map(|carrier| Carrier { origin: map_point(carrier.origin), axis: map_dir(carrier.axis).normalized().unwrap_or(carrier.axis), radius: carrier.radius })
-        .unwrap_or(Carrier { origin: map_point(top_centre), axis: carried_up, radius: 0.0 });
-    let mut remade = restamp(remade, &healed, Vec::new(), &first, None, tolerance);
-    // A foot is only a face under the carried boss: every corner inside the
-    // carried tool's box, so an unnamed face of the body elsewhere on the base
-    // plane keeps its (absent) name.
-    let (low, high) = tool.vertices.iter().fold(
-        ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
-        |(low, high), vertex| {
-            let p = [vertex.point.x, vertex.point.y, vertex.point.z];
-            (std::array::from_fn(|i| low[i].min(p[i])), std::array::from_fn(|i| high[i].max(p[i])))
-        },
-    );
-    let under_the_tool = |body: &BrepSolid, face: &FaceRecord| {
-        let mut corners = face
-            .loops
-            .iter()
-            .flat_map(|lp| &lp.coedges)
-            .filter_map(|coedge| body.edges.iter().find(|edge| edge.id == coedge.edge_id))
-            .flat_map(|edge| [edge.start_vertex_id, edge.end_vertex_id])
-            .filter_map(|id| body.vertices.iter().find(|vertex| vertex.id == id))
-            .peekable();
-        corners.peek().is_some()
-            && corners.all(|vertex| {
-                let p = [vertex.point.x, vertex.point.y, vertex.point.z];
-                (0..3).all(|i| p[i] >= low[i] - band && p[i] <= high[i] + band)
-            })
-    };
-    if let Some(wall) = walls.iter().find_map(|face| face.name.clone()) {
-        let feet: Vec<u64> = remade
-            .shells
-            .iter()
-            .flat_map(|shell| &shell.faces)
-            .filter(|face| face.name.is_none())
-            .filter(|face| oriented(face).is_some_and(|(normal, offset)| normal.add(up).length() <= 1e-9 && (offset + base_offset).abs() <= band))
-            .filter(|face| under_the_tool(&remade, face))
-            .map(|face| face.id)
-            .collect();
-        for (index, id) in feet.iter().enumerate() {
-            if let Some(face) = remade.shells.iter_mut().flat_map(|shell| &mut shell.faces).find(|face| face.id == *id) {
-                face.name = Some(if index == 0 { format!("{wall}_foot") } else { format!("{wall}_foot_{index}") });
-            }
-        }
-    }
-    restore_edge_names(&mut remade, solid, band);
-    Ok(remade)
-}
-
 /// How many of `body`'s shells bound material from outside (a positive signed
 /// volume on their own); a void's shell encloses a negative one.
 fn outer_shells(body: &BrepSolid) -> Result<usize, KernelRefusal> {
@@ -1725,35 +1349,16 @@ pub fn redrill_moved_bore(
     if selected.is_empty() || selected.len() != face_ids.len() {
         return Err(declined("not_a_bore", "the selection is not on the body".into()));
     }
-    // A STEPPED hole (`BREP_REDRILL_STEPPED_HOLES`): several coaxial walls —
+    // A STEPPED hole: several coaxial walls —
     // a counterbore, a countersink — selected together.
     let one_cylinder = cylinder_carrier(selected[0], tolerance * 1e3).is_some_and(|first| {
         selected.iter().all(|face| cylinder_carrier(face, tolerance * 1e3).is_some_and(|own| first.same_line_and_radius(&own, tolerance * 1e3)))
     });
-    // A PRISMATIC boss (`BREP_REDRILL_PRISMATIC_BOSSES`): walls of planes and
-    // cylinders along one direction bounding material, not all on one
-    // cylinder, and a flat top.
-    if !one_cylinder && prismatic_bosses_enabled() {
-        let band = tolerance * 1e3;
-        let cylinders: Vec<Carrier> = selected.iter().filter_map(|face| cylinder_carrier(face, band)).collect();
-        if let Some(first) = cylinders.first() {
-            let direction = first.axis;
-            let material = selected.iter().all(|face| {
-                cylinder_carrier(face, band).is_none_or(|carrier| carrier.axis.cross(direction).length() <= 1e-9 && bounds_a_hole(face, &carrier) == Some(false))
-            });
-            let flat_wall = selected.iter().any(|face| {
-                cylinder_carrier(face, band).is_none() && plane_of_surface(&face.surface, band, OP).is_ok_and(|plane| plane.normal.dot(direction).abs() <= 1e-9)
-            });
-            let several = cylinders.iter().any(|carrier| !carrier.same_line_and_radius(first, band));
-            if material && (flat_wall || several) {
-                return remake_prismatic_boss(solid, face_ids, &selected, direction, turn, translation, tolerance);
-            }
-        }
-    }
-    // A PRISMATIC hole (`BREP_REDRILL_PRISMATIC_HOLES`): flat walls and
-    // cylinder walls all parallel to one direction (an obround slot, a
-    // keyhole), at least one of each.
-    if !one_cylinder && prismatic_holes_enabled() {
+    // A PRISMATIC hole: flat walls and cylinder walls all parallel to one
+    // direction (an obround slot, a keyhole), at least one of each, every wall
+    // selected, re-drilled as its own volume stretched along that direction
+    // past the body (`redrill_prismatic_hole`).
+    if !one_cylinder {
         let cylinders: Vec<Carrier> = selected.iter().filter_map(|face| cylinder_carrier(face, tolerance * 1e3)).collect();
         if let Some(first) = cylinders.first() {
             let direction = first.axis;
@@ -1767,9 +1372,11 @@ pub fn redrill_moved_bore(
             }
         }
     }
-    // A BOSS with its TOP selected too (`BREP_REDRILL_CARRIED_BOSS_TOPS`): the
-    // walls on one cylinder bounding material, and one plane, the top.
-    if !one_cylinder && bosses_enabled() && carried_boss_tops_enabled() {
+    // A BOSS with its TOP selected too: the walls on one cylinder bounding
+    // material, and one plane, the top. It is carried by any rigid motion
+    // (turns included), its top with it, the base plane it stands on fixed
+    // (`remake_moved_boss`).
+    if !one_cylinder {
         let (walls, others): (Vec<&FaceRecord>, Vec<&FaceRecord>) =
             selected.iter().copied().partition(|face| cylinder_carrier(face, tolerance * 1e3).is_some());
         if let ([first, ..], [top]) = (walls.as_slice(), others.as_slice()) {
@@ -1781,21 +1388,19 @@ pub fn redrill_moved_bore(
             }
         }
     }
-    if !one_cylinder && stepped_holes_enabled() {
+    // Several coaxial cylinders and cones with flat steps between them, every
+    // face of it selected, are re-drilled as a stack of pieces.
+    if !one_cylinder {
         return redrill_stepped_hole(solid, face_ids, &selected, turn, translation, tolerance);
     }
     let carrier = cylinder_carrier(selected[0], tolerance * 1e3)
         .ok_or_else(|| declined("not_a_bore", "the selection is not a cylinder wall".into()))?;
-    for face in &selected {
-        let own = cylinder_carrier(face, tolerance * 1e3)
-            .ok_or_else(|| declined("not_a_bore", format!("face {} is not a cylinder", face.id)))?;
-        if !carrier.same_line_and_radius(&own, tolerance * 1e3) {
-            return Err(declined("not_a_bore", "the selected faces are not on one cylinder".into()));
-        }
-    }
     // A BOSS: every selected face on the one carrier (checked above) bounds
-    // material.
-    if bosses_enabled() && selected.iter().all(|face| bounds_a_hole(face, &carrier) == Some(false)) {
+    // material. Such a wall, with a flat top and standing on one plane, both
+    // square to its axis, carried by a translation is re-made as the body with
+    // the boss healed away, united with the moved cylinder between the same
+    // two planes (`remake_moved_boss`).
+    if selected.iter().all(|face| bounds_a_hole(face, &carrier) == Some(false)) {
         return remake_moved_boss(solid, face_ids, &selected, carrier, turn, translation, tolerance, None);
     }
     for face in &selected {
@@ -1806,9 +1411,10 @@ pub fn redrill_moved_bore(
 
     // A BLIND bore: the wall and its floor heal together, and the tool runs
     // from the floor's (fixed) plane out through the mouth.
-    let floor = if blind_bores_enabled() { blind_floor(solid, face_ids, &carrier, tolerance)? } else { None };
-    // A DRILL POINT instead of a flat floor (`BREP_REDRILL_DRILL_POINTS`).
-    let point = if floor.is_none() && blind_bores_enabled() && drill_points_enabled() {
+    let floor = blind_floor(solid, face_ids, &carrier, tolerance)?;
+    // A DRILL POINT instead of a flat floor: a coaxial cone from the bore's
+    // radius to an apex (`point_floor`, `point_tool`).
+    let point = if floor.is_none() {
         point_floor(solid, face_ids, &carrier, tolerance)?
     } else {
         None

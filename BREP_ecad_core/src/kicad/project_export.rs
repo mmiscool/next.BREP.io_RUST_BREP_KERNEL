@@ -1,7 +1,9 @@
 //! The checked, in-memory tree for an editable KiCad project.
 
 use super::project_net_classes;
-use crate::board::{CopperRef, DesignRules, Footprint, Placement, ViaKind};
+use crate::board::{
+    CopperRef, CustomConstraint, DesignRules, Footprint, Placement, RuleCondition, RuleLayers, ViaKind, layer_name,
+};
 use crate::hierarchy::repeated::{ChildInstance, RepeatedHierarchy};
 use crate::hierarchy::{ChildSheet, Hierarchy, SheetSymbol};
 use crate::{Component, Document, DocumentKind, Point, Uuid};
@@ -9,6 +11,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod pcb;
+mod images;
 mod profile;
 mod schematic;
 
@@ -110,6 +113,8 @@ impl<'a> From<&'a ChildInstance> for Sheet<'a> {
 struct Definition<'a> {
     component: &'a Component,
     footprint: &'a Footprint,
+    /// The board's embedded file data, for the footprint's `embedded` files.
+    embedded: &'a [crate::board::EmbeddedFile],
     for_bottom: bool,
     name: String,
 }
@@ -174,6 +179,17 @@ pub fn write_edition(
     if let Some(child) = child_schematic {
         files.insert(project.child_file(), child);
     }
+    // A sheet BREP drew from a board is not the user's schematic: written
+    // beside their board, KiCad and they would take it for one, and it could
+    // stand in for theirs. The board and project go back alone.
+    if document.generated_sheet {
+        files.remove(&format!("{stem}.kicad_sch"));
+        files.remove(&format!("{LIBRARY}.kicad_sym"));
+        files.remove("sym-lib-table");
+    }
+    if !document.board.rules.custom.is_empty() || !document.board.rules.unenforced.is_empty() {
+        files.insert(format!("{stem}.kicad_dru"), write_custom_rules(document));
+    }
     for definition in &project.definitions {
         files.insert(
             format!("{LIBRARY}.pretty/{}.kicad_mod", definition.name),
@@ -236,6 +252,10 @@ impl<'a> Project<'a> {
         } else if let Some(repeated) = repeated {
             schematic::check_repeated(document, repeated)?;
             Some(&repeated.imported_net_names)
+        } else if document.generated_sheet {
+            // No schematic is written: each label names the board's own net,
+            // which the board file keeps as it was read.
+            None
         } else {
             for label in &document.labels {
                 let name = label.name.strip_prefix('/').unwrap_or(&label.name);
@@ -305,6 +325,7 @@ impl<'a> Project<'a> {
             .map(|placement| (placement.component, placement))
             .collect();
         let mut occurrences = BTreeSet::new();
+        let mut checked_files = BTreeSet::new();
         let mut definitions: Vec<Definition<'_>> = Vec::new();
         let mut names = BTreeSet::new();
         let mut parts = Vec::new();
@@ -351,11 +372,27 @@ impl<'a> Project<'a> {
                 .ok_or_else(|| format!("{} has no board placement", component.reference))?;
             schematic::check_part(component)?;
             pcb::check_part(component, placement)?;
+            for file in &placement.footprint.embedded {
+                let store = &document.board.embedded_files;
+                let Ok(at) = store.binary_search_by(|d| d.checksum.cmp(&file.checksum)) else {
+                    return Err(format!(
+                        "{}: the embedded file '{}' has no data on this board",
+                        component.reference, file.name
+                    ));
+                };
+                if checked_files.insert(at) {
+                    super::project::models::check_for_kicad(&store[at]).map_err(|error| {
+                        format!("{}: the embedded file '{}' {error}", component.reference, file.name)
+                    })?;
+                }
+            }
             let footprint = &placement.footprint;
             let definition = definitions
                 .iter()
                 .position(|d| {
                     d.component.symbol == component.symbol
+                        && d.component.gates.iter().map(|gate| gate.pivot)
+                            .eq(component.gates.iter().map(|gate| gate.pivot))
                         && d.footprint == footprint
                         && d.for_bottom == placement.bottom
                 })
@@ -364,6 +401,7 @@ impl<'a> Project<'a> {
                     definitions.push(Definition {
                         component,
                         footprint,
+                        embedded: &document.board.embedded_files,
                         for_bottom: placement.bottom,
                         name: definition_name(component, &mut names),
                     });
@@ -527,8 +565,56 @@ fn write_settings(stem: &str, rules: &DesignRules, edition: Edition) -> String {
     if edition == Edition::Ten && !rules.net_classes.is_empty() {
         settings["net_settings"]["meta"]["version"] = json!(5);
     }
+    for (key, value) in [
+        ("min_track_width", rules.min_track_width),
+        ("min_via_diameter", rules.min_via_diameter),
+        ("min_through_hole_diameter", rules.min_through_hole_diameter),
+    ] {
+        if let Some(value) = value {
+            settings["board"]["design_settings"]["rules"][key] = json!(mm(value));
+        }
+    }
     project_net_classes::write_settings(&mut settings, rules);
     format!("{settings:#}\n")
+}
+
+fn write_custom_rules(document: &Document) -> String {
+    use std::fmt::Write;
+    let mut out = String::from("(version 1)\n");
+    let rules = &document.board.rules;
+    for (index, rule) in rules.custom.iter().enumerate() {
+        for kept in rules.unenforced.iter().filter(|kept| kept.after == index) {
+            writeln!(out, "{}", kept.text).unwrap();
+        }
+        let constraint = match rule.constraint {
+            CustomConstraint::TrackWidth => "track_width",
+            CustomConstraint::ViaDiameter => "via_diameter",
+            CustomConstraint::Clearance => "clearance",
+        };
+        let expression = match &rule.condition {
+            RuleCondition::Track => "A.Type == 'Track'".to_owned(),
+            RuleCondition::TrackEnclosedBy { area } => format!("A.Type == 'Track' && A.enclosedByArea('{area}')"),
+            RuleCondition::ThroughViaHoleAtMost { diameter } => {
+                format!("A.Type == 'Via' && A.Via_Type == 'Through' && A.Hole <= {}mm", mm(*diameter))
+            }
+            RuleCondition::Expression { text, .. } => text.clone(),
+        };
+        writeln!(out, "(rule {}", quoted(&rule.name)).unwrap();
+        if let Some(layer) = rule.layer {
+            writeln!(out, "  (layer {})", quoted(&layer_name(layer, document.board.layer_count))).unwrap();
+        }
+        match rule.layers {
+            Some(RuleLayers::Outer) => writeln!(out, "  (layer outer)").unwrap(),
+            Some(RuleLayers::Inner) => writeln!(out, "  (layer inner)").unwrap(),
+            None => {}
+        }
+        writeln!(out, "  (condition {})", quoted(&expression)).unwrap();
+        writeln!(out, "  (constraint {constraint} (min {}mm)))", mm(rule.minimum)).unwrap();
+    }
+    for kept in rules.unenforced.iter().filter(|kept| kept.after == rules.custom.len()) {
+        writeln!(out, "{}", kept.text).unwrap();
+    }
+    out
 }
 
 fn library_table(kind: &str, path: &str) -> String {
@@ -578,6 +664,10 @@ struct Ids {
 impl Ids {
     fn new(document: &Document) -> Self {
         let mut native: BTreeSet<_> = document.components.iter().map(|part| part.id).collect();
+        native.extend(document.board.zones.iter().filter(|zone| {
+            document.board.explicit_zone_priorities(zone.layer)
+        }).map(|zone| zone.id));
+        native.extend(document.board.rule_areas.iter().map(|area| area.id));
         if let Some(hierarchy) = &document.hierarchy {
             native.extend([hierarchy.root, hierarchy.child.id]);
             native.extend(

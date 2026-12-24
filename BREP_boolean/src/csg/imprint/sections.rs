@@ -1,16 +1,25 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
 use super::*;
 
+pub(crate) fn section_barrier_enabled() -> bool {
+    crate::switch!("BREP_BOOLEAN_SECTION_BARRIER", true)
+}
+
+pub(crate) fn pole(edge: &EdgeRecord) -> bool {
+    edge.degenerate && edge.start_vertex_id == edge.end_vertex_id
+}
+
+/// How far a marched tangential contact may stand from the exact shared boundary.
+pub(super) fn tangential_band(tolerance: f64, scale: f64) -> f64 {
+    (tolerance.max(1e-7) * merge_scale(scale)).sqrt().max(assembler_weld(tolerance))
+}
+
 /// A marched intersection branch that runs along existing boundary edges of
 /// BOTH faces cannot bound any new fragment — the boundary is already there.
 /// Worse, the fitted polyline wiggles within tolerance of the true curve and
 /// its crossings spray micro edge-splits over the very edges it follows
 /// (glue unions march the touching pair in one operand order and produced
 /// thousands of noise splits). Skip such branches entirely.
-fn shared_boundary_midpoints_enabled() -> bool {
-    crate::switch!("BREP_SHARED_BOUNDARY_MIDPOINTS", false)
-}
-
 pub(super) fn branch_follows_shared_boundary(
     points: &[Vec3],
     first: TaggedFace<'_>,
@@ -19,34 +28,14 @@ pub(super) fn branch_follows_shared_boundary(
     operand_faces: [&[TaggedFace<'_>]; 2],
     tolerance: f64,
     scale: f64,
+    features: &crate::feature_scale::FeatureScale,
 ) -> Result<bool, KernelRefusal> {
     let Some(last) = points.last() else {
         return Ok(false);
     };
     let weld_limit = assembler_weld(tolerance);
     let step = (points.len() / 16).max(1);
-    // `BREP_SHARED_BOUNDARY_MIDPOINTS` (default off): a point of the section
-    // between each two sampled stations is read too. A 2.6e-3 section between two rims
-    // marched in three stations, two on one rim and one on the other, read as
-    // following those rims at every station and was dropped; its middle stands
-    // 1.3e-3 off both.
-    let mut samples: Vec<Vec3> = points.iter().step_by(step).copied().chain(std::iter::once(*last)).collect();
-    if shared_boundary_midpoints_enabled() {
-        // Each chord midpoint is carried onto the section itself (projected onto
-        // the two carriers in turn), so it lies where the section does: on a
-        // boundary the section rides it reads on that boundary however curved
-        // the boundary is between stations, and on a section between two rims it
-        // reads off both.
-        let stations = samples.clone();
-        for pair in stations.windows(2) {
-            let mut point = pair[0].add(pair[1]).scale(0.5);
-            for _ in 0..8 {
-                point = project_point_to_surface(&first.face.surface, point).or_refuse(KernelStage::Intersect, "project_point_to_surface")?.point;
-                point = project_point_to_surface(&second.face.surface, point).or_refuse(KernelStage::Intersect, "project_point_to_surface")?.point;
-            }
-            samples.push(point);
-        }
-    }
+    let samples: Vec<Vec3> = points.iter().step_by(step).copied().chain(std::iter::once(*last)).collect();
     for face in [first, second] {
         let face_edges = face_edges(face, edges)?;
         for point in samples.iter() {
@@ -81,9 +70,7 @@ pub(super) fn branch_follows_shared_boundary(
                 _ => true,
             };
             let limit = if tangential {
-                (tolerance.max(1e-7) * merge_scale(scale))
-                    .sqrt()
-                    .max(weld_limit)
+                tangential_band(tolerance, scale)
             } else {
                 weld_limit
             };
@@ -113,7 +100,7 @@ pub(super) fn branch_follows_shared_boundary(
                         face.face.id, best, limit, point.x, point.y, point.z
                     );
                 }
-                return branch_rides_edge_on_other_face(&samples, first, second, edges, operand_faces, tolerance, weld_limit);
+                return branch_rides_edge_on_other_face(&samples, first, second, edges, operand_faces, tolerance, weld_limit, features);
             }
         }
     }
@@ -148,6 +135,7 @@ fn branch_rides_edge_on_other_face(
     operand_faces: [&[TaggedFace<'_>]; 2],
     tolerance: f64,
     weld_limit: f64,
+    features: &crate::feature_scale::FeatureScale,
 ) -> Result<bool, KernelRefusal> {
     for (own, other) in [(first, second), (second, first)] {
         let mut riding = Vec::new();
@@ -168,7 +156,10 @@ fn branch_rides_edge_on_other_face(
                 }
                 let classified = crate::classify_surface_pair(&neighbour.face.surface, &other.face.surface, tolerance, super::PAIR_ANGULAR_TOLERANCE)
                     .is_ok_and(|reading| reading.relation == SurfacePairRelation::Cosurface);
-                if classified || super::support::cosurface_pair(&neighbour.face.surface, &other.face.surface, tolerance)? {
+                if super::plane_identity::same_surface(
+                    neighbour.face, other.face, (neighbour.operand, other.operand), classified, tolerance,
+                    || super::plane_identity::registered_wedge(*neighbour, other, features),
+                )? {
                     coincident_neighbour = true;
                     break;
                 }
@@ -217,8 +208,7 @@ fn branch_rides_edge_on_other_face(
     Ok(false)
 }
 
-/// `BREP_MARCH_RIDES_EXCHANGED_SPAN` (default on, `=0` restores; `check`
-/// reports each piece it would leave out and mints it): a piece of a marched run that lies along
+/// A piece of a marched run that lies along
 /// a piece the pair's lies-on exchange has already minted is that piece again,
 /// and is not minted. The run is still processed, so its junctions and edge
 /// splits stand as before; only the duplicate piece is left out (dropping the
@@ -232,16 +222,6 @@ fn branch_rides_edge_on_other_face(
 /// tooth flank on a sleeve's cylinder (part-insert-m5's knurl band), whose rim
 /// helix the lies-on exchange already gave, came back as three runs and its
 /// middle one was minted with a free end and left the union with open loops.
-pub(super) fn exchanged_span_mode() -> crate::env_read::Mode {
-    if crate::env_read!("BREP_MARCH_RIDES_EXCHANGED_SPAN").as_deref() == Some("check") {
-        crate::env_read::Mode::Check
-    } else if crate::switch!("BREP_MARCH_RIDES_EXCHANGED_SPAN", true) {
-        crate::env_read::Mode::On
-    } else {
-        crate::env_read::Mode::Off
-    }
-}
-
 /// Whether the piece `curve` over `[t0, t1]` lies along one of `spans` (each
 /// a minted piece: its curve and the range of it the piece covers) within
 /// `limit` at nine points from end to end; the largest distance when it does.
@@ -475,6 +455,12 @@ pub fn take_overlap_hull_skips() -> u64 {
 /// True when at least three of five interior samples of `curve` lie on the
 /// trimmed span of `edge` — a (near-)coincident overlap rather than a
 /// transversal crossing.
+///
+/// OVERLAP SETTLE: it answers as soon as its count is
+/// settled: three of its five samples on the edge, or too few samples left to
+/// reach three. The samples it no longer reads could not change the count's
+/// verdict; only a sample that would have refused (an unreadable projection)
+/// differs, the settled answer being given instead.
 pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: f64) -> Result<bool, KernelRefusal> {
     let [c0, c1] = curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     let low = edge.t0.min(edge.t1);
@@ -495,7 +481,6 @@ pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: 
     let segment = straight_segment(&edge.curve);
     let [k0, k1] = edge.curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     let mut on = 0;
-    let check = overlap_settle_check();
     // The answer once three samples are on, or once too few remain to reach
     // three; `None` while it is open.
     let mut settled: Option<bool> = None;
@@ -510,9 +495,7 @@ pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: 
             }
         }
         if let Some(answer) = settled {
-            if !check {
-                return Ok(answer);
-            }
+            return Ok(answer);
         }
         let point = curve.evaluate(c0 + (c1 - c0) * fraction).or_refuse(KernelStage::Intersect, "evaluate")?;
         if let Some(segment) = &segment {
@@ -538,27 +521,7 @@ pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: 
             on += 1;
         }
     }
-    if check {
-        if let Some(answer) = settled {
-            // One write per line: worker processes share the stream.
-            let line = format!("OVERLAP_SETTLE settled={answer} full={} disagree={} applied=true\n", on >= 3, answer != (on >= 3));
-            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-        }
-    }
     Ok(on >= 3)
-}
-
-/// OVERLAP SETTLE: [`curve_overlaps_edge`] answers as soon as its count is
-/// settled: three of its five samples on the edge, or too few samples left to
-/// reach three. The samples it no longer reads could not change the count's
-/// verdict; only a sample that would have refused (an unreadable projection)
-/// differs, the settled answer being given instead.
-///
-/// `BREP_IMPRINT_OVERLAP_SETTLE_CHECK=1`: read all five samples as before and
-/// print `OVERLAP_SETTLE settled= full= disagree= applied=` for every call
-/// whose count settled early.
-fn overlap_settle_check() -> bool {
-    crate::switch!("BREP_IMPRINT_OVERLAP_SETTLE_CHECK", false)
 }
 
 /// Worst distance from any sample of `a` to the curve `b` (a one-sided Hausdorff
@@ -695,42 +658,20 @@ fn ring_carrier_floor(
 }
 
 
-/// `BREP_SHARED_SECTION_STRADDLE` (2026-11-07): the
-/// two-sided common block only counts a second support face as already
-/// carrying the section when ITS boundary copy lies on the owning face's copy
-/// — no farther from it than the section itself is (floored at the weld
-/// radius). Two copies that STRADDLE the section are two distinct 1-cells:
-/// the reported shelled box's inward offsets of a bore torus fillet and a
-/// side-edge cylinder fillet meet at an angle, so each carrier's inherited
-/// trim sits 2.0e-2 off the true section, on opposite sides, 4.1e-2 apart —
-/// inside the 1e-3·extent reuse band, but no weld can fuse them, and dropping
-/// the cut from both left six one-use edges (non-integral genus). The
-/// straddling face now keeps its cut (whose pcurve rebuild then fails the
-/// carrier floor, so the true section cuts both carriers). On by default;
-/// `0`/`off` restores the unconditional two-sided drop.
-fn shared_section_straddle_enabled() -> bool {
-    switch!("BREP_SHARED_SECTION_STRADDLE", true)
-}
+// SHARED-SECTION STRADDLE (2026-11-07): the
+// two-sided common block only counts a second support face as already
+// carrying the section when ITS boundary copy lies on the owning face's copy
+// — no farther from it than the section itself is (floored at the weld
+// radius). Two copies that STRADDLE the section are two distinct 1-cells:
+// the reported shelled box's inward offsets of a bore torus fillet and a
+// side-edge cylinder fillet meet at an angle, so each carrier's inherited
+// trim sits 2.0e-2 off the true section, on opposite sides, 4.1e-2 apart —
+// inside the 1e-3·extent reuse band, but no weld can fuse them, and dropping
+// the cut from both left six one-use edges (non-integral genus). The
+// straddling face now keeps its cut (whose pcurve rebuild then fails the
+// carrier floor, so the true section cuts both carriers).
 
-/// SHARED-SECTION IDENTITY FIRST (`BREP_SHARED_SECTION_IDENTITY_FIRST`,
-/// default on, `=0` off): a section that retraces one of its support faces'
-/// boundary edges within the weld gate IS that edge, so it is never swapped
-/// for another boundary edge it merely grazes. A cylinder of radius 0.5 less
-/// a coaxial one of radius 0.49999 between the same end planes: the inner
-/// rim's arcs on the outer cylinder's ends lie 9e-8 from the inner
-/// cylinder's own rim and 1.0e-5 from the outer rim, just past the gate, and
-/// one arc was swapped for the outer rim's: the tube came back valid, its
-/// end rings a quarter short (22% of its volume).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn shared_section_identity_first_enabled() -> bool {
-    shared_section_identity_first_switch()
-}
-
-fn shared_section_identity_first_switch() -> bool {
-    crate::switch!("BREP_SHARED_SECTION_IDENTITY_FIRST", true)
-}
-
-/// B2 (OCCT `BOPDS_CommonBlock` / `IsExistingPaveBlock`): a SSI section piece
+/// Shared-edge reuse: a SSI section piece
 /// whose supporting curve coincides ALONG ITS WHOLE SPAN with a SUB-ARC of an
 /// EXISTING boundary edge of one of its support faces is not a new 1-cell — it
 /// IS that boundary. `apply_edge_splits` will mint that sub-arc as its own edge
@@ -740,7 +681,7 @@ fn shared_section_identity_first_switch() -> bool {
 /// one-use pair), we REPLACE the section's geometry with the sub-arc itself and
 /// drop the now-redundant cut from the owning face. The section on the KEPT
 /// (other) face then welds to the split sub-arc by identical geometry — one
-/// shared edge, no duplicate — exactly OCCT's "reuse the existing pave block".
+/// shared edge, no duplicate.
 ///
 /// The decision is IDENTITY-grounded, never a bare proximity grab (per the B1
 /// falsification): BOTH section endpoints must project ONTO the boundary edge's
@@ -924,10 +865,16 @@ pub(super) fn reuse_boundary_section_edges(
         // to cut all of them.
         let mut redundant: Vec<FaceKey> = Vec::new();
         // Each redundant face's closest boundary sub-arc, for the straddle
-        // check below (`BREP_SHARED_SECTION_STRADDLE`).
+        // check below (SHARED-SECTION STRADDLE).
         let mut redundant_arcs: Vec<(FaceKey, NurbsCurve, f64)> = Vec::new();
         // A boundary edge the section retraces within the weld gate: the
-        // section IS that edge (see `shared_section_identity_first_enabled`).
+        // section IS that edge, so it is never swapped for another boundary
+        // edge it merely grazes. A cylinder of radius 0.5 less a coaxial one
+        // of radius 0.49999 between the same end planes: the inner rim's arcs
+        // on the outer cylinder's ends lie 9e-8 from the inner cylinder's own
+        // rim and 1.0e-5 from the outer rim, just past the gate, and one arc
+        // was swapped for the outer rim's: the tube came back valid, its end
+        // rings a quarter short (22% of its volume).
         let mut identical_to: Option<(FaceKey, u64)> = None;
         for face_key in &piece.support_faces {
             let Some(edges) = face_edge_lists.get(face_key) else {
@@ -1025,6 +972,23 @@ pub(super) fn reuse_boundary_section_edges(
                 let span_dev = sec_to_arc.max(arc_to_sec);
                 if span_dev <= endpoint_gate {
                     identical_to = Some((*face_key, edge.id));
+                    // A section already on a whole meridian needs no new cut
+                    // on this face. It still separates the two sides during
+                    // selection. Keep its identity even if a coincident
+                    // piece was absorbed on the other support.
+                    if section_barrier_enabled()
+                        && lo - lo_t <= margin && hi_t - hi <= margin
+                        && edge.start_vertex_id != edge.end_vertex_id
+                        && edges.iter().any(|e| pole(e))
+                    {
+                        let key = (face_key.operand, edge.id);
+                        if !result.barrier_edges.contains(&key) {
+                            result.barrier_edges.push(key);
+                            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                eprintln!("section barrier: whole meridian");
+                            }
+                        }
+                    }
                 }
                 if span_dev > endpoint_gate && span_dev <= span_band {
                     if !redundant.contains(face_key) {
@@ -1054,21 +1018,19 @@ pub(super) fn reuse_boundary_section_edges(
             }
         }
         if let (Some(reuse), Some((key, edge_id))) = (&chosen, identical_to) {
-            if shared_section_identity_first_switch() {
-                if debug {
-                    eprintln!(
-                        "shared-section KEEP piece {}: it is edge {}:{edge_id} (within the weld gate), not a graze of edge {}:{}",
-                        piece.id, key.operand, reuse.owning.operand, reuse.edge_id
-                    );
-                }
-                continue;
+            if debug {
+                eprintln!(
+                    "shared-section KEEP piece {}: it is edge {}:{edge_id} (within the weld gate), not a graze of edge {}:{}",
+                    piece.id, key.operand, reuse.owning.operand, reuse.edge_id
+                );
             }
+            continue;
         }
         if let Some(mut reuse) = chosen {
-            // Straddle check (`BREP_SHARED_SECTION_STRADDLE`): another face's
+            // Straddle check (SHARED-SECTION STRADDLE): another face's
             // boundary copy is the SAME 1-cell as the owning copy only when it
             // lies no farther from it than the section does (weld-floored).
-            if shared_section_straddle_enabled() && redundant.len() > 1 {
+            if redundant.len() > 1 {
                 let bar = endpoint_gate.max(best_score);
                 let mut kept = Vec::with_capacity(redundant.len());
                 for key in redundant {
@@ -1744,6 +1706,7 @@ pub(super) fn dissolve_section_origin_vertices(
     solid_b: &BrepSolid,
     charts: &FaceCharts<'_>,
     tolerance: f64,
+    merge_tolerance: f64,
 ) -> Result<usize, KernelRefusal> {
     if brep_geometry::env_read::var("BREP_SECTION_ORIGIN_DISSOLVE").as_deref() == Ok("0") {
         return Ok(0);
@@ -1960,7 +1923,7 @@ pub(super) fn dissolve_section_origin_vertices(
             break;
         };
         // One join per sweep: the indices above are invalidated by the removal.
-        let joined = join_section_pieces(result, a, b, solid_a, solid_b, charts, tolerance)?;
+        let joined = join_section_pieces(result, a, b, solid_a, solid_b, charts, merge_tolerance)?;
         if !joined {
             // Record the refusal so a declined concatenation is visible, and
             // stop rather than spinning on the same pair.
@@ -2011,7 +1974,7 @@ fn join_section_pieces(
     solid_a: &BrepSolid,
     solid_b: &BrepSolid,
     charts: &FaceCharts<'_>,
-    tolerance: f64,
+    merge_tolerance: f64,
 ) -> Result<bool, KernelRefusal> {
     if result.pieces[a].shared_edge.is_some() || result.pieces[b].shared_edge.is_some() {
         return Ok(false); // riding an existing boundary edge: not ours to join
@@ -2044,7 +2007,7 @@ fn join_section_pieces(
         return Ok(false);
     }
     let split = a_span / (a_span + b_span);
-    let weld = assembler_weld(tolerance) * merge_scale(solid_scale(solid_a).max(solid_scale(solid_b)));
+    let weld = assembler_weld(merge_tolerance) * merge_scale(solid_scale(solid_a).max(solid_scale(solid_b)));
     let Some(curve) = crate::concatenate_exact_curve_pieces(
         &result.pieces[a].curve,
         &result.pieces[b].curve,

@@ -317,3 +317,4 @@ fn follow_pattern_seeds_once(
 // Welds and their downstream consumers need the final component placements.
 
 pub(crate) use exports::{context_prepared_components, publish_weld_scene};
+pub(in crate::feature_pipeline) use exports::with_settled_scene;

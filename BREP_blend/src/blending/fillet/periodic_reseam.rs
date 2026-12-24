@@ -10,8 +10,7 @@
 //! not converge, and the whole selection refuses; the same document with the
 //! cylinder turned a quarter about its axis builds at every radius.
 //!
-//! Behind `BREP_FILLET_PERIODIC_RESEAM` (default on; `=0` off), and only for
-//! a selection that refuses on the body as it came, the round is built on a
+//! Only for a selection that refuses on the body as it came, the round is built on a
 //! SCRATCH copy in which the seam of each such face is moved, by rule, to the
 //! full-multiplicity knot line of the face's chart farthest from every end of
 //! the selected edges: the chart is turned by whole spans (exact: the same
@@ -28,11 +27,6 @@ use super::edges::resolve_edge_by_point;
 use crate::topology::{CoedgeRecord, EdgeRecord};
 use crate::{NurbsCurve, NurbsSurface, Vec4};
 
-/// `BREP_FILLET_PERIODIC_RESEAM` (default on; `=0` off).
-pub(super) fn periodic_reseam_on() -> bool {
-    switch!(live "BREP_FILLET_PERIODIC_RESEAM", true)
-}
-
 /// A seam vertex this many radii or nearer to an end of a selected edge is
 /// in the corner's reach (the flush join's ball sits about a radius from the
 /// corner, and its contacts up to a radius further).
@@ -45,9 +39,9 @@ const SAMPLES: usize = 256;
 /// their seams moved out of the corners' reach, or `None` (nothing to move,
 /// or the round on the scratch body refused or did not validate).
 pub(super) fn round_over(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[String]>, radius: f64, name: Option<&str>) -> Option<BrepSolid> {
-    // Asked first already, when that switch is on; or asked already after
-    // the seam-ball stop, and refused ([`round_with_stop`]).
-    if !periodic_reseam_on() || reseam_first_on() || RESEAM_REFUSED.with(|refused| refused.get()) {
+    // Asked already after the seam-ball stop, and refused
+    // ([`round_with_stop`]).
+    if RESEAM_REFUSED.with(|refused| refused.get()) {
         return None;
     }
     let built = reseamed_round(solid, edge_points, edge_names, radius, name);
@@ -72,21 +66,16 @@ fn reseamed_round(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[
             super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true)
         })
     };
-    let outcome = match rescue_stop_mode() {
-        None => round(),
-        Some(mode) => {
-            let (outcome, fired) = crate::blend::network::with_seam_ball_stop(mode, round);
-            if fired {
-                crate::blend::record_count("count.reseam_round_stop.fired", 1);
-            }
-            if mode == crate::blend::network::SeamBallStop::Observe {
-                rescue_census_line(solid, radius, fired, &outcome);
-            } else if fired && debug {
-                eprintln!("periodic reseam: a flush join's seam ball did not converge in the re-seamed round; it stops there");
-            }
-            outcome
-        }
-    };
+    let mode = rescue_stop_mode();
+    let (outcome, fired) = crate::blend::network::with_seam_ball_stop(mode, round);
+    if fired {
+        crate::blend::record_count("count.reseam_round_stop.fired", 1);
+    }
+    if mode == crate::blend::network::SeamBallStop::Observe {
+        rescue_census_line(solid, radius, fired, &outcome);
+    } else if fired && debug {
+        eprintln!("periodic reseam: a flush join's seam ball did not converge in the re-seamed round; it stops there");
+    }
     match outcome {
         Ok(built) => {
             let issues = built.validate();
@@ -108,27 +97,10 @@ fn reseamed_round(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[
     }
 }
 
-/// `BREP_FILLET_WRAP_RESEAM` (2026-12-07, `=0` off): "Wrap
-/// sharp corners" takes the re-seamed round too
-/// ([`wrapped_round_reseamed`]).
-///
-/// On the 2026-12-05 sphere-cylinder report (a cylinder r 5 unioned with a
-/// sphere through its bottom rim, the three concave edges filleted) the
-/// bottom blend's rail meets the rim ever farther from the corner as the
-/// radius grows, and from r about 1.4 it crosses the cylinder's seam vertex
-/// at (0, 0, -5): the canal corner refuses there, the selection is built
-/// without the option, and the note says the corner could not be wrapped.
-/// The same document with the cylinder turned a quarter wraps at r 1.5. A
-/// refused wrap is a note, not a refusal, so the re-seam rescue that answers
-/// a refused round never runs for it.
-pub fn wrap_reseam_on() -> bool {
-    switch!(live "BREP_FILLET_WRAP_RESEAM", true)
-}
-
 /// The selection's round with sharp corners wrapped, built on the scratch
 /// body whose periodic supports have their seams moved out of the corners'
 /// reach ([`reseamed_round`]), and what the wrapping did there; `None` when
-/// [`wrap_reseam_on`] is off, no seam vertex is in the corners' reach, the
+/// no seam vertex is in the corners' reach, the
 /// round refused or did not validate, or a corner it took up was not closed
 /// (the body must carry every closure it counts as built).
 pub fn wrapped_round_reseamed(
@@ -138,7 +110,7 @@ pub fn wrapped_round_reseamed(
     radius: f64,
     name: Option<&str>,
 ) -> Option<(BrepSolid, crate::blend::network::WrapOutcome)> {
-    if !wrap_reseam_on() || !periodic_reseam_on() || !seams_in_reach(solid, edge_points, radius) {
+    if !seams_in_reach(solid, edge_points, radius) {
         return None;
     }
     let (built, outcome) = crate::blend::network::with_wrap_sharp_corners(|| reseamed_round(solid, edge_points, edge_names, radius, name));
@@ -151,8 +123,7 @@ pub fn wrapped_round_reseamed(
     (outcome.candidates > 0 && outcome.failed == 0 && carries).then_some((built, outcome))
 }
 
-/// `BREP_FILLET_RESEAM_ROUND_STOP` (default on since 0.37.0;
-/// `=0` off). The round on the re-seamed scratch body runs with
+/// The round on the re-seamed scratch body runs with
 /// the seam-ball stop armed: its first flush join whose seam ball does not
 /// converge stops it, every later check refuses at once, and no memo keeps
 /// those refusals. Either caller discards that round's refusal (the rescue
@@ -164,20 +135,14 @@ pub fn wrapped_round_reseamed(
 /// a seam ball and then builds through a later check, is what the census
 /// (`BREP_RESEAM_ROUND_STOP_CENSUS=<file>`, observe only: the round runs in
 /// full, one line per round) looks for.
-fn reseam_round_stop_on() -> bool {
-    switch!(live "BREP_FILLET_RESEAM_ROUND_STOP", true)
-}
-
-/// How the re-seamed round runs ([`reseam_round_stop_on`]): `Some(Observe)`
-/// under the census, `Some(Stop)` with the switch, else `None` (as before).
-fn rescue_stop_mode() -> Option<crate::blend::network::SeamBallStop> {
+///
+/// How the re-seamed round runs: `Observe` under the census, else `Stop`.
+fn rescue_stop_mode() -> crate::blend::network::SeamBallStop {
     use crate::blend::network::SeamBallStop;
     if brep_geometry::env_read::var("BREP_RESEAM_ROUND_STOP_CENSUS").is_ok() {
-        Some(SeamBallStop::Observe)
-    } else if reseam_round_stop_on() {
-        Some(SeamBallStop::Stop)
+        SeamBallStop::Observe
     } else {
-        None
+        SeamBallStop::Stop
     }
 }
 
@@ -199,18 +164,14 @@ fn rescue_census_line(solid: &BrepSolid, radius: f64, fired: bool, outcome: &Res
     }
 }
 
-/// `BREP_FILLET_RESEAM_STOP` (default on; `=0` off). The plain round of a
-/// selection with a seam vertex in a corner's reach stops at the first flush
-/// join whose seam ball does not converge (`network::seam_ball_stopped`):
-/// every later step of it, its ladders and its rescues, refuses at once, and
-/// no memo keeps those refusals. The round on the re-seamed body is then
-/// asked; when it refuses, the plain round runs again in full with no stop,
-/// so the answer is today's, the re-seam rescue at its end answered from the
-/// refusal already in hand. A round in which no seam ball fails runs once,
-/// in full, exactly as without the switch.
-pub(super) fn reseam_stop_on() -> bool {
-    switch!(live "BREP_FILLET_RESEAM_STOP", true)
-}
+// The seam-ball stop: the plain round of a selection with a seam vertex in
+// a corner's reach stops at the first flush join whose seam ball does not
+// converge (`network::seam_ball_stopped`): every later step of it, its
+// ladders and its rescues, refuses at once, and no memo keeps those
+// refusals. The round on the re-seamed body is then asked; when it refuses,
+// the plain round runs again in full with no stop, so the answer is the
+// plain round's, the re-seam rescue at its end answered from the refusal
+// already in hand. A round in which no seam ball fails runs once, in full.
 
 thread_local! {
     /// The re-seamed round was asked after the stop and refused: the plain
@@ -231,23 +192,17 @@ pub(super) fn stopped_refusal() -> KernelRefusal {
     )
 }
 
-/// How the seam-ball stop runs for this selection: `Some(Stop)` with
-/// [`reseam_stop_on`], `Some(Observe)` with `BREP_RESEAM_STOP_CENSUS=<file>`
+/// How the seam-ball stop runs for this selection: `Some(Stop)`, or `Some(Observe)` with `BREP_RESEAM_STOP_CENSUS=<file>`
 /// (the census: the plain round runs in full and one line says whether the
 /// stop would have fired and how the round ended), else `None`; and `None`
 /// unless a seam vertex of a closed periodic face is within the corners'
 /// reach (the re-seam's own trigger, before any scratch body is built).
 pub(super) fn stop_mode(solid: &BrepSolid, edge_points: &[Vec3], radius: f64) -> Option<crate::blend::network::SeamBallStop> {
     use crate::blend::network::SeamBallStop;
-    if !periodic_reseam_on() || reseam_first_on() {
-        return None;
-    }
     let mode = if brep_geometry::env_read::var("BREP_RESEAM_STOP_CENSUS").is_ok() {
         SeamBallStop::Observe
-    } else if reseam_stop_on() {
-        SeamBallStop::Stop
     } else {
-        return None;
+        SeamBallStop::Stop
     };
     seams_in_reach(solid, edge_points, radius).then_some(mode)
 }
@@ -345,61 +300,7 @@ pub(super) fn round_with_stop(
     result
 }
 
-/// `BREP_FILLET_PERIODIC_RESEAM_FIRST` (default OFF; `=1` on): when the
-/// trigger holds, the round is tried on the re-seamed body BEFORE the plain
-/// round, which then runs only if that refused. Off, a body that builds
-/// today is never re-seamed.
-pub(super) fn reseam_first_on() -> bool {
-    switch!(live "BREP_FILLET_PERIODIC_RESEAM_FIRST", false)
-}
-
-/// The round on the re-seamed body, asked before the plain round: `Some`
-/// only with [`reseam_first_on`], the trigger holding and a valid body.
-///
-/// `BREP_PERIODIC_RESEAM_CENSUS=<file>` (diagnostic, switch on or off): for
-/// every selection the trigger holds for, the plain round and the re-seamed
-/// round are both built and one line is appended comparing them (outcome,
-/// volume and area, face and edge counts, face and edge names).
-pub(super) fn round_first(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[String]>, radius: f64, name: Option<&str>) -> Option<BrepSolid> {
-    let first = reseam_first_on();
-    let census = brep_geometry::env_read::var("BREP_PERIODIC_RESEAM_CENSUS").ok();
-    if !periodic_reseam_on() || (!first && census.is_none()) {
-        return None;
-    }
-    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
-    let found = {
-        let _timing = crate::blend::BlendTimer::start("timing.periodic_reseam_scan_ms");
-        reseamed_selection(solid, edge_points, edge_names, radius, debug)
-    };
-    let (scratch, points, names, extents) = found?;
-    crate::blend::record_count("count.periodic_reseam.first_trigger", 1);
-    let reseamed = {
-        let _timing = crate::blend::BlendTimer::start("timing.periodic_reseam_round_ms");
-        super::consumed_edge_trim::with_extents(&extents, || {
-            super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true)
-        })
-        .ok()
-            .filter(|built| built.validate().is_empty())
-    };
-    if let Some(path) = census {
-        let plain = super::edges::fillet_edges_on_supports(solid, edge_points, edge_names, radius, false, name, true);
-        let line = census_line(solid, radius, plain.as_ref().ok(), reseamed.as_ref());
-        use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{line}");
-        }
-    }
-    if first {
-        if reseamed.is_some() {
-            crate::blend::record_count("count.periodic_reseam.built", 1);
-        }
-        reseamed
-    } else {
-        None
-    }
-}
-
-/// One census line: how the plain and the re-seamed rounds compare.
+/// The head of a census line: the body and the radius.
 fn census_head(solid: &BrepSolid, radius: f64) -> String {
     let at = solid.vertices.first().map(|vertex| vertex.point).unwrap_or(Vec3::new(0.0, 0.0, 0.0));
     format!(
@@ -410,38 +311,6 @@ fn census_head(solid: &BrepSolid, radius: f64) -> String {
         at.y,
         at.z
     )
-}
-
-fn census_line(solid: &BrepSolid, radius: f64, plain: Option<&BrepSolid>, reseamed: Option<&BrepSolid>) -> String {
-    let head = census_head(solid, radius);
-    let read = |body: &BrepSolid| {
-        let mass = crate::solid_mass_properties(body).ok();
-        let mut faces: Vec<String> = body.shells.iter().flat_map(|shell| &shell.faces).map(|face| face.name.clone().unwrap_or_default()).collect();
-        faces.sort();
-        let mut edges: Vec<String> = body.edges.iter().map(|edge| edge.name.clone().unwrap_or_default()).collect();
-        edges.sort();
-        (mass.map_or(f64::NAN, |m| m.volume), mass.map_or(f64::NAN, |m| m.surface_area), faces, edges)
-    };
-    match (plain, reseamed) {
-        (None, None) => format!("{head}: both refused"),
-        (Some(_), None) => format!("{head}: PLAIN BUILT, RESEAMED REFUSED"),
-        (None, Some(_)) => format!("{head}: plain refused, reseamed built"),
-        (Some(plain), Some(reseamed)) => {
-            let (pv, pa, pf, pe) = read(plain);
-            let (rv, ra, rf, re) = read(reseamed);
-            let same = ((rv - pv) / pv).abs() <= 1e-9 && ((ra - pa) / pa).abs() <= 1e-9 && pf == rf && pe == re;
-            format!(
-                "{head}: both built, {} (volume {pv:.9} / {rv:.9}, area {pa:.9} / {ra:.9}, faces {} / {}, edges {} / {}, face names {}, edge names {})",
-                if same { "SAME" } else { "DIFFERENT" },
-                pf.len(),
-                rf.len(),
-                pe.len(),
-                re.len(),
-                if pf == rf { "equal" } else { "differ" },
-                if pe == re { "equal" } else { "differ" }
-            )
-        }
-    }
 }
 
 /// One selected rim piece kept by its extent: (pick point, stop, other end).

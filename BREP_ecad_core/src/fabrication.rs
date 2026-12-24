@@ -237,7 +237,9 @@ impl Document {
     /// * Layer is `Top` or `Bottom`.
     ///
     /// Rows are in reference order (`R2` before `R10`). Power symbols have no
-    /// part to place and do not appear.
+    /// part to place and do not appear, nor does a part left out of the
+    /// position file ([`crate::Fitting::exclude_from_position_files`]). A part
+    /// not fitted stays, as KiCad's position export keeps it by default.
     pub fn pick_and_place_csv(&self) -> String {
         let origin = Origin::new(&self.board);
         let mut rows: Vec<(&str, String)> = vec![];
@@ -245,6 +247,9 @@ impl Document {
             let Some(component) = self.placed_part(placement) else {
                 continue;
             };
+            if component.fitting.exclude_from_position_files {
+                continue;
+            }
             let (x, y) = origin.point(placement.at);
             let rotation = (4 - u32::from(placement.rotation % 4)) % 4 * 90;
             rows.push((
@@ -278,13 +283,18 @@ impl Document {
     ///
     /// Every component on the schematic is listed, placed on the board or not:
     /// a part not yet on the board still has to be bought. Its footprint is the
-    /// one it would be placed with. Power symbols are not parts and are left out.
+    /// one it would be placed with. Power symbols are not parts and are left out,
+    /// and so is a part left out of the bill of materials
+    /// ([`crate::Fitting::exclude_from_bom`]). When a part is not to be fitted
+    /// ([`crate::Fitting::do_not_populate`]), a fifth column, `DNP`, marks the
+    /// lines of such parts, which are never grouped with fitted ones; a
+    /// document with none writes the four columns alone.
     /// Lines are in the order of their first reference.
     pub fn electronics_bom_csv(&self) -> String {
-        let mut groups: BTreeMap<(String, String), Vec<&str>> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, String, bool), Vec<&str>> = BTreeMap::new();
         // The board's parts: a sheet's parts off the board are on the assembly BOM.
         for component in self.components.iter().filter(|c| self.on_board(c)) {
-            if component.symbol.power_net.is_some() {
+            if component.symbol.power_net.is_some() || component.fitting.exclude_from_bom {
                 continue;
             }
             let footprint = self
@@ -297,21 +307,26 @@ impl Document {
                 .or_else(|| component.symbol.properties.get("Footprint").cloned())
                 .unwrap_or_default();
             groups
-                .entry((component.value.clone(), footprint))
+                .entry((component.value.clone(), footprint, component.fitting.do_not_populate))
                 .or_default()
                 .push(&component.reference);
         }
+        let marked = groups.keys().any(|(_, _, dnp)| *dnp);
         let mut lines: Vec<_> = groups
             .into_iter()
-            .map(|((value, footprint), mut references)| {
+            .map(|((value, footprint, dnp), mut references)| {
                 references.sort_by(|a, b| natural(a).cmp(&natural(b)));
-                (value, footprint, references)
+                (value, footprint, dnp, references)
             })
             .collect();
-        lines.sort_by(|a, b| natural(a.2[0]).cmp(&natural(b.2[0])));
-        let mut out = String::from("Comment,Designator,Footprint,Quantity\n");
-        for (value, footprint, references) in lines {
-            let _ = writeln!(
+        lines.sort_by(|a, b| natural(a.3[0]).cmp(&natural(b.3[0])));
+        let mut out = String::from(if marked {
+            "Comment,Designator,Footprint,Quantity,DNP\n"
+        } else {
+            "Comment,Designator,Footprint,Quantity\n"
+        });
+        for (value, footprint, dnp, references) in lines {
+            let _ = write!(
                 out,
                 "{},{},{},{}",
                 csv_field(&value),
@@ -319,6 +334,11 @@ impl Document {
                 csv_field(&footprint),
                 references.len()
             );
+            out.push_str(match (marked, dnp) {
+                (false, _) => "\n",
+                (true, false) => ",\n",
+                (true, true) => ",DNP\n",
+            });
         }
         out
     }
@@ -486,6 +506,26 @@ fn readme(document: &Document, files: &[FabricationFile], warnings: &[String]) -
             }
         }
         let _ = writeln!(out, "  B.Mask {:.6} mm\n", mm(layers.mask_nm[1]));
+    }
+    let defaults = board.rules.via_protection;
+    if !defaults.is_unspecified() || board.vias.iter().any(|via| !via.protection.is_unspecified()) {
+        let origin = Origin::new(board);
+        let _ = writeln!(out, "Via treatments for the board fabricator (same origin as drills):");
+        for via in board.all_vias() {
+            let treatment = via.protection.with_defaults(defaults);
+            if treatment.is_unspecified() {
+                continue;
+            }
+            let (x, y) = origin.point(via.at);
+            let _ = write!(out, "  Via at {}, {} mm", millimetres(x / 1000), millimetres(y / 1000));
+            for (name, value) in [("fill", treatment.filling), ("cap", treatment.capping)] {
+                if let Some(enabled) = value {
+                    let _ = write!(out, ", {name}: {}", if enabled { "yes" } else { "no" });
+                }
+            }
+            out.push('\n');
+        }
+        out.push('\n');
     }
     for file in files {
         let (_, suffix) = file.name.rsplit_once('-').unwrap_or(("", &file.name));
@@ -882,11 +922,14 @@ fn paste(board: &Board, origin: &Origin, top: bool) -> Gerber {
     let last = board.layer_count - 1;
     let mut gerber = Gerber::default();
     for placement in &board.placements {
+        // Every pad's paste, then the openings that have no copper under them.
+        let apertures = placement.footprint.apertures.iter().map(|aperture| &aperture.pad);
         for pad in placement
             .footprint
             .pads
             .iter()
             .filter(|p| p.drill.is_none() && !p.layers.no_paste)
+            .chain(apertures)
         {
             let (layer, _) = placement.pad_layers(pad, board.layer_count);
             if (top && layer == 0) || (!top && last != 0 && layer == last) {
@@ -918,9 +961,6 @@ fn legend(
         for (width, filled, strokes) in placement.drawing_on(layer) {
             ink(&mut gerber, origin, width, filled, &strokes);
         }
-        if placement.bottom == top {
-            continue;
-        }
         let Some(component) = document
             .components
             .iter()
@@ -928,14 +968,13 @@ fn legend(
         else {
             continue;
         };
-        let (min, max) = placement.courtyard();
-        let anchor = Point::new(
-            ((i64::from(min.x) + i64::from(max.x)) / 2) as i32,
-            min.y - SILK_WIDTH,
-        );
-        for stroke in crate::font::text_strokes(&component.reference, anchor, TEXT_HEIGHT, !top, unsupported) {
-            gerber.select(Aperture::Circle(SILK_WIDTH), None);
-            gerber.stroke(stroke.iter().map(|p| origin.point(*p)));
+        if let Some((on, width, strokes)) = placement.reference_ink(&component.reference, unsupported)
+            && on == layer
+        {
+            for stroke in strokes {
+                gerber.select(Aperture::Circle(width), None);
+                gerber.stroke(stroke.iter().map(|p| origin.point(*p)));
+            }
         }
     }
     gerber

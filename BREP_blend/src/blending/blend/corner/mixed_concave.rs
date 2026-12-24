@@ -804,21 +804,19 @@ pub fn round_concave_chain_corner(
 
     // Replace the little W_a -> sharp corner -> W_b run on the cap with its
     // exact rolling-ball contact arc.
-    let cap_face = result
+    let local = 1.01 * radius + 1e-6;
+    let (cap_face, cap_loop) = result
         .shells
         .iter()
         .flat_map(|shell| &shell.faces)
-        .find(|face| {
-            if !is_planar(face) || face.loops.len() != 1 {
-                return false;
+        .find_map(|face| {
+            if !is_planar(face) {
+                return None;
             }
-            let Ok(projection) = crate::project_point_to_surface(&face.surface, corner) else {
-                return false;
-            };
-            let Ok(normal) = face.surface.normal(projection.u, projection.v) else {
-                return false;
-            };
-            projection.distance < 1e-6 * (1.0 + radius) && normal.dot(nc).abs() > 1.0 - 1e-6
+            let cap_loop = super::rim_loop::at_corner(face, corner, local, point_ends)?;
+            let projection = crate::project_point_to_surface(&face.surface, corner).ok()?;
+            let normal = face.surface.normal(projection.u, projection.v).ok()?;
+            (projection.distance < 1e-6 * (1.0 + radius) && normal.dot(nc).abs() > 1.0 - 1e-6).then_some((face, cap_loop))
         })
         .ok_or_else(|| {
             KernelRefusal::unsupported(
@@ -827,8 +825,7 @@ pub fn round_concave_chain_corner(
                 format!("{ctx}: trimmed cap face not found"),
             )
         })?;
-    let local = 1.01 * radius + 1e-6;
-    let is_corner = cap_face.loops[0]
+    let is_corner = cap_face.loops[cap_loop]
         .coedges
         .iter()
         .map(|co| {
@@ -839,7 +836,7 @@ pub fn round_concave_chain_corner(
         .collect::<Vec<_>>();
     let (rebuilt_cap, fresh_w_arc) = rebuild_mixed_corner_run(
         ctx,
-        cap_face,
+        &FaceRecord { loops: vec![cap_face.loops[cap_loop].clone()], ..cap_face.clone() },
         &is_corner,
         [wav.0, wbv.0],
         corner,
@@ -920,7 +917,7 @@ pub fn round_concave_chain_corner(
     for (si, shell) in result.shells.iter_mut().enumerate() {
         shell.faces.retain(|face| !junk.contains(&face.id));
         if let Some(face) = shell.faces.iter_mut().find(|face| face.id == cap_face_id) {
-            face.loops[0].coedges = rebuilt_cap.clone();
+            face.loops[cap_loop].coedges = rebuilt_cap.clone();
         }
         if si == patch_shell {
             shell.faces.push(patch.clone());

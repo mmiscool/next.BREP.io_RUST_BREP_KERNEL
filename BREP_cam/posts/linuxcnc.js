@@ -93,11 +93,11 @@ post.define({
     w.push(...rotaryWords(a), ...feedWords(a));
     post.writeBlock(w);
   },
-  // Manual NC entries (lane C15): program stop / optional stop, and user text
+  // Manual NC entries: program stop / optional stop, and user text
   // written as a line of its own, byte for byte.
   onStop(s) { post.writeBlock(s.optional ? 'M1' : 'M0'); },
   onPassThrough(t) { post.writeln(t.text); },
-  // Controller probing (lane C14's cycles): G38.2 probe move, which aborts on its own when the probe does not trip; the trigger is read
+  // Controller probing (the cycles): G38.2 probe move, which aborts on its own when the probe does not trip; the trigger is read
   // from #5061-#5063 (active work coordinates, length offset applied: the
   // probe tool's G43 H register must hold its calibrated sphere-bottom length),
   // and after the cycle's last point the work offset register is updated with

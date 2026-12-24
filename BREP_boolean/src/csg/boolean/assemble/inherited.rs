@@ -256,12 +256,19 @@ pub fn separated_faces(solid: &BrepSolid, solids: &HashMap<u8, &BrepSolid>, orig
     }).map(|f| f.id).collect()
 }
 
+#[path = "analytic_bound.rs"]
+mod analytic_bound;
+#[path = "cylinder_bound.rs"]
+mod cylinder_bound;
+#[path = "sphere_bound.rs"]
+mod sphere_bound;
+
 /// The old trim on [0, 1] and its tracking, or, when the tracking is not
 /// memoised and the seeded-foot bound (`pcurve::self_tracking_upper_bound`)
 /// already lies within `offer`, that bound: the caller only asks whether the
 /// tracking is within `offer`, and where the bound stands the full read
 /// succeeds with a tracking no greater, so the answer is the same. The bound
-/// is never memoised.
+/// occupies a separate memo entry from the exact tracking read.
 fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, coedge: &crate::topology::CoedgeRecord, offer: f64) -> Option<(NurbsCurve, f64)> {
     let old = on_unit_domain(&coedge.pcurve)?;
     let key = crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward);
@@ -272,6 +279,18 @@ fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, co
         let mut seeded_read: Option<Option<f64>> = None;
         let bound = crate::reading_memo::memoized(crate::reading_memo::Reading::OldTrackingBound, key, || {
             let probes = use_probes(&[&old], edge, coedge.forward)?;
+            if crate::switch!("BREP_INHERITED_CYLINDER_BOUND", true) && old.control_points.len() >= 32 {
+                if let Some(bound) = cylinder_bound::tracking(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes, offer) {
+                    if crate::imprint::profile_enabled() { profile_line!("assemble.inherited_cylinder_bound probes={}", probes.len()); }
+                    return Some(bound);
+                }
+            }
+            let mode = crate::mode_switch!("BREP_INHERITED_SPHERE_BOUND", true);
+            if mode != crate::env_read::Mode::Off && old.control_points.len() >= 32 {
+                if let Some(bound) = sphere_bound::tracking(mode, &face.surface, &edge_point_at(edge, coedge.forward), &old, &probes, offer) {
+                    return Some(bound);
+                }
+            }
             let (bound, seeded) = crate::pcurve::self_tracking_seeded_reads(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes);
             seeded_read = Some(seeded);
             bound
@@ -390,8 +409,8 @@ pub fn read_pair_gated(
     // The two tracking reads' feet are kept but not hashed unless a candidate
     // read follows (`pcurve::defer_foot_inserts`): most pairs read clean.
     // A pair is offered for refit only when a use misses its edge by more
-    // than the offer margin x the bar (`BREP_INHERITED_REFIT_MARGIN`).
-    let offer = bar * refit_offer_margin();
+    // than the offer margin x the bar ([`REFIT_OFFER_MARGIN`]).
+    let offer = bar * REFIT_OFFER_MARGIN;
     let first_feet = reuse_feet.then(|| crate::pcurve::FootMemoScope::open(&faces[0].surface));
     let first = crate::pcurve::defer_foot_inserts(|| old_tracking(faces[0], edge, coedges[0], offer));
     let second_feet = reuse_feet.then(|| crate::pcurve::FootMemoScope::open(&faces[1].surface));
@@ -456,9 +475,8 @@ pub fn read_pair_gated(
 }
 
 
-/// `BREP_INHERITED_REFIT_MARGIN` (default on, `0` off): a pair whose uses
-/// already track their edge within TWICE the bar is not offered for refit
-/// (off: within the bar). A trim a hair over the bar gains nothing a refit can
+/// A pair whose uses already track their edge within TWICE the bar is not
+/// offered for refit. A trim a hair over the bar gains nothing a refit can
 /// show, and the closed-shell gate that admits the batch reads the whole
 /// body twice: on a CNC raster every cut offered the same ~6-30 such pairs
 /// (tracking 1.0-1.24e-7 against 1e-7) and the gate refused them every time,
@@ -466,9 +484,7 @@ pub fn read_pair_gated(
 /// the pair's own tracking, so it is the same whatever ran before. Twice the
 /// bar stays four orders inside validation's own pcurve acceptance (its floor
 /// is 4e-3, `KernelTolerances::pcurve_acceptance`).
-fn refit_offer_margin() -> f64 {
-    if crate::switch!(live "BREP_INHERITED_REFIT_MARGIN", true) { 2.0 } else { 1.0 }
-}
+const REFIT_OFFER_MARGIN: f64 = 2.0;
 
 fn candidate(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, coedge: &crate::topology::CoedgeRecord, old: &NurbsCurve, bar: f64) -> UseRead {
 
@@ -734,7 +750,7 @@ pub fn challenge_inherited_trims_scoped(
         }
         eligible += 1;
         if separated.is_some_and(|far| edge_uses.iter().all(|u| far.contains(&faces[u.0].id))) {
-            if edge_uses.iter().all(|u| clean_tracking_cached(faces[u.0], edge, &faces[u.0].loops[u.1].coedges[u.2], bar * refit_offer_margin())) {
+            if edge_uses.iter().all(|u| clean_tracking_cached(faces[u.0], edge, &faces[u.0].loops[u.1].coedges[u.2], bar * REFIT_OFFER_MARGIN)) {
                 far_reused += 1;
                 continue;
             }

@@ -1,5 +1,10 @@
 pub use crate::{DiagnosticSeverity, KernelDiagnostics, KernelStage, KnotVector, NurbsCurve, Vec3, Vec4};
 
+#[path = "fit/pivoted_band.rs"]
+mod pivoted_band;
+#[doc(hidden)]
+pub use pivoted_band::solve_collocation_banded_pivoted;
+
 pub fn solve_dense(mut matrix: Vec<Vec<f64>>, mut rhs: Vec<f64>) -> Result<Vec<f64>, String> {
     let count = rhs.len();
     if count == 0 || matrix.len() != count || matrix.iter().any(|row| row.len() != count) {

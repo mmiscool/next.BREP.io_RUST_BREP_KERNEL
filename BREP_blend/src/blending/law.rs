@@ -1,6 +1,5 @@
 //! Composable radius laws over a chain's cumulative arc-length abscissa for
-//! our variable-radius fillet lane — the OCCT `Law_Composite` /
-//! `Law_Constant` / `Law_S` / `Law_Interpol` model, in which the marcher
+//! our variable-radius fillet lane: the marcher
 //! evaluates `ray = Law(t)` at each station so that ONE chain carries
 //! per-edge/per-vertex radii and mixed constant/variable segments joined by
 //! smooth transitions.
@@ -32,17 +31,16 @@ use crate::{KernelRefusal, KernelStage};
 /// One user segment of a composite radius law, spanning `length` of abscissa.
 #[derive(Clone, Debug)]
 pub enum LawSegment {
-    /// Constant radius over `length` (OCCT `Law_Constant`).
+    /// Constant radius over `length`.
     Constant { length: f64, radius: f64 },
-    /// Linear ramp from `start_radius` to `end_radius` over `length`
-    /// (OCCT `Law_Linear`).
+    /// Linear ramp from `start_radius` to `end_radius` over `length`.
     Linear {
         length: f64,
         start_radius: f64,
         end_radius: f64,
     },
-    /// Monotone C1 interpolation through `(abscissa_offset, radius)` points
-    /// (OCCT `Law_Interpol`).  Offsets are measured from the segment start;
+    /// Monotone C1 interpolation through `(abscissa_offset, radius)` points.
+    /// Offsets are measured from the segment start;
     /// the first must be exactly `0.0`, offsets strictly increase, and the
     /// last offset is the segment length.  Interpolation is shape-preserving
     /// (Fritsch–Carlson PCHIP): the law never overshoots the point radii, so
@@ -485,7 +483,7 @@ impl SegmentEval {
 /// carries zero second derivative there (so joints against constant/linear
 /// segments are C2).  With flat sides (`da = db = 0`) it degenerates to the
 /// classic monotone smoothstep `10u³ − 15u⁴ + 6u⁵` scaled between the two
-/// values — the OCCT `Law_S` shape with no overshoot.
+/// values, with no overshoot.
 fn quintic_bridge(a_s: f64, b_s: f64, a: f64, da: f64, b: f64, db: f64) -> Piece {
     let w = b_s - a_s;
     // End conditions in normalized u: q(0)=a, q'(0)=A1, q''(0)=0,

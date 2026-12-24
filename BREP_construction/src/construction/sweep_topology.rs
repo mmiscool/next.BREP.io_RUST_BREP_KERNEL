@@ -61,6 +61,6 @@ pub use draft::extrude_profile_brep_draft;
 
 pub use rib::{rib_from_profile, RibExtrusion, RibNames};
 use rib::{
-    arc_window_subrange, classify_profile_segments, junction_edge_curve, offset_junction,
+    arc_window_subrange, junction_edge_curve, offset_junction,
     ruled_between, SegGeom,
 };

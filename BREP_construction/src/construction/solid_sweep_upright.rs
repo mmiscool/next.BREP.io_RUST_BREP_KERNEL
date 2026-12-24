@@ -24,10 +24,6 @@ use crate::{FrameCurve, OutlinePiece, SolidTool, Vec3};
 
 #[path = "solid_sweep_upright_direct.rs"]
 mod direct;
-// `upright_direct_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use direct::upright_direct_on;
-pub(crate) use direct::upright_direct_on_switch;
 
 /// The envelope the reads hold in, checked by the gate before any arithmetic:
 /// the tool's height within `ENVELOPE` of its widest radius either way, the
@@ -38,25 +34,10 @@ pub(crate) use direct::upright_direct_on_switch;
 /// gate declines (the general sweep answers).
 pub const ENVELOPE: f64 = 1e6;
 
-/// The switch for the upright route in [`crate::sweep_solid_along`] (default
-/// on; `=0` restores the general routes for every upright tool). With the
-/// direct build on ([`upright_direct_on`]) the route answers only a curve that
-/// turns tighter than the tool, which the general routes refuse, and leaves
-/// every other upright sweep to them; with it off, every upright sweep takes
-/// this route as before.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn upright_slot_on() -> bool {
-    upright_slot_on_switch()
-}
-
-pub(crate) fn upright_slot_on_switch() -> bool {
-    crate::switch!("BREP_SWEEP_UPRIGHT_SLOT", true)
-}
-
 /// What an upright solid of revolution passes through carried along a planar
 /// cubic ([`UprightSlot::solid`]), or `None` where the tool and the curve are
-/// not of this class ([`upright_slot`]). Whatever the switch: the call a
-/// caller makes for this class by name.
+/// not of this class ([`upright_slot`]): the call a caller makes for this
+/// class by name.
 pub fn sweep_upright_along(tool: &SolidTool, path: &FrameCurve) -> Option<Result<crate::BrepSolid, crate::KernelRefusal>> {
     upright_slot(tool, path).map(|slot| slot.solid())
 }
@@ -1150,18 +1131,13 @@ impl UprightSlot {
             ));
         }
         let pieces = self.pieces();
-        // A turn tighter than the tool folds its concave wall: with the
-        // switch on, the solid is built face by face (direct, no boolean);
-        // where that build declines, or with it off, the route refuses
-        // rather than guess the folded wall.
+        // A turn tighter than the tool folds its concave wall: the solid is
+        // built face by face (direct, no boolean); where that build declines,
+        // the route refuses rather than guess the folded wall.
         if let Some(&(a, b, _)) = pieces.iter().find(|p| p.2) {
-            let declined = if direct::upright_direct_on_switch() {
-                match self.direct_solid() {
-                    Ok(solid) => return Ok(solid),
-                    Err(e) => format!(" (the direct build declined: {})", e.message),
-                }
-            } else {
-                String::new()
+            let declined = match self.direct_solid() {
+                Ok(solid) => return Ok(solid),
+                Err(e) => format!(" (the direct build declined: {})", e.message),
             };
             return Err(crate::KernelRefusal::unsupported(
                 crate::KernelStage::Collect,

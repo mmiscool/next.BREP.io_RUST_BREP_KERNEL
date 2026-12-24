@@ -59,6 +59,25 @@ pub const TRANSVERSE_SEED_CROSS: f64 = TRANSVERSE_START_CROSS;
 /// before this and 0.13 the least).
 const MARCH_REACH_EXTENTS: f64 = 4.0;
 
+/// The requested ceiling is a resolution constraint. On a small carrier it
+/// can fall below the usual retry floor. Keep the ceiling and allow a
+/// single step size in that case, including on the very first prediction.
+/// A step no larger than the corrector tolerance cannot establish progress.
+pub(crate) fn march_steps(diagonal: f64, options: &SurfaceIntersectionOptions) -> Result<(f64, f64, f64), String> {
+    let initial_step = diagonal / 100.0;
+    let minimum_step = (options.tolerance * 100.0).max(diagonal * 1e-6);
+    let maximum_step = (diagonal / 15.0).min(options.maximum_step.unwrap_or(f64::INFINITY));
+    if crate::switch!("BREP_SSI_ORDERED_STEPS", true) {
+        if !(maximum_step.is_finite() && maximum_step > options.tolerance.max(0.0)) {
+            return Err(format!("surface intersection step ceiling {maximum_step:.3e} cannot resolve tolerance {:.3e}", options.tolerance));
+        }
+        if minimum_step > maximum_step {
+            return Ok((maximum_step, maximum_step, maximum_step));
+        }
+    }
+    Ok((initial_step, minimum_step, maximum_step))
+}
+
 /// Corrector calls a trace may spend: the caller's own budget, or however many
 /// [`MARCH_REACH_EXTENTS`] of curve need at `maximum_step`, whichever is more.
 fn step_budget(maximum_steps: usize, maximum_step: f64, diagonal: f64) -> usize {
@@ -210,7 +229,8 @@ fn refine_point(
     }
 }
 
-/// SSI START SPAN CULL (`BREP_SSI_START_SPAN_CULL`, default on since 0.37.0, `=0` restores the old path): a start-grid
+
+/// SSI START SPAN CULL: a start-grid
 /// point of the first carrier is dropped without projecting it onto the
 /// second when the second's span control boxes
 /// ([`crate::spatial::SurfaceSpanBoxes::beyond`]) place it farther than the
@@ -222,20 +242,7 @@ fn refine_point(
 /// instead. On tumbling-torus-near-orthogonal 8,502 of the grid's 20,402
 /// projections are certified so, every one of them past the gate.
 /// The tangent-contact grid ([`crate::tangent_curve::find_tangent_contact`])
-/// takes the same cull under the same switch.
-pub(crate) fn start_span_cull_enabled() -> bool {
-    crate::switch!("BREP_SSI_START_SPAN_CULL", true)
-}
-
-/// `BREP_SSI_START_SPAN_CULL_CHECK=1`: project every grid point as before and
-/// print one `SSI_START_SPAN_CULL past_gate= disagree= applied=` line for
-/// each one the span boxes certify; `disagree=true` names a certified point
-/// the projection kept inside the gate.
-pub(crate) fn start_span_cull_check() -> bool {
-    crate::switch!("BREP_SSI_START_SPAN_CULL_CHECK", false)
-}
-
-
+/// takes the same cull.
 fn find_start_points(
     first: SurfaceInfo<'_>,
     second: SurfaceInfo<'_>,
@@ -260,8 +267,7 @@ fn find_start_points(
     let gate = first_box.diagonal().min(second_box.diagonal()) * 0.15 + tolerance;
     let expanded_second = second_box.expanded((tolerance * 100.0).max(gate));
     let mut starts = Vec::new();
-    let (cull, check) = (start_span_cull_enabled(), start_span_cull_check());
-    let spans = if cull || check { second.surface.span_boxes() } else { None };
+    let spans = second.surface.span_boxes();
     for i in 0..=nu {
         for j in 0..=nv {
             let ua = first.u0 + (first.u1 - first.u0) * i as f64 / nu as f64;
@@ -270,16 +276,10 @@ fn find_start_points(
             if !expanded_second.contains(point) {
                 continue;
             }
-            let beyond = spans.is_some_and(|spans| spans.beyond(point, gate).is_some());
-            if beyond && cull && !check {
+            if spans.is_some_and(|spans| spans.beyond(point, gate).is_some()) {
                 continue;
             }
             let projection = project_point_to_surface(second.surface, point)?;
-            if beyond {
-                // One write per line: worker processes share the stream.
-                let line = format!("SSI_START_SPAN_CULL past_gate={} disagree={} applied={cull}\n", projection.distance > gate, !(projection.distance > gate));
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-            }
             if projection.distance > gate {
                 continue;
             }
@@ -298,17 +298,6 @@ fn find_start_points(
 struct SpanLeaf {
     bounds: Bounds,
     centre: [f64; 2],
-}
-
-/// The knot-span leaves of a carrier (A4): one per non-empty span pair, each
-/// boxed by the `(p+1)×(q+1)` control points that influence it. A net whose
-/// span structure cannot be read is one leaf, the whole box.
-/// `BREP_SSI_SEPARATION_PREFILTER` (default on, `0` off): the boolean imprint
-/// culls a face pair whose carriers [`hull_sets_proved_apart`] before its
-/// classification and seeding.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn separation_prefilter_enabled() -> bool {
-    crate::switch!(live "BREP_SSI_SEPARATION_PREFILTER", true)
 }
 
 /// One knot span of a carrier: its control sub-net's points (the span lies in
@@ -410,17 +399,6 @@ fn quartered(hull: &SpanHull) -> Option<[SpanHull; 4]> {
     ])
 }
 
-/// `BREP_SSI_SEPARATION_LOCAL_REFINE` (default on, `0` off): the prefilter's
-/// refinement quarters only the spans of its unproved pairs (de Casteljau on
-/// each span's own Bezier net) instead of halving every span of both whole
-/// carriers at each level. Off, a pair of 22 x 11-span lofted faces that touch
-/// along an edge (never provable) paid ~140 ms building ~15 000 span hulls per
-/// carrier by the third level.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn separation_local_refine_enabled() -> bool {
-    crate::switch!(live "BREP_SSI_SEPARATION_LOCAL_REFINE", true)
-}
-
 /// Every knot span's hull of `surface`, or `None` when a weight is not
 /// positive (the convex-hull property needs positive weights).
 fn span_hulls(surface: &NurbsSurface) -> Option<Vec<SpanHull>> {
@@ -501,29 +479,14 @@ fn bezier_form(surface: &NurbsSurface) -> Option<NurbsSurface> {
     if in_v.is_empty() { Some(refined) } else { refined.refine_knots(crate::KnotDirection::V, &in_v).ok() }
 }
 
-/// `surface` (in Bezier form) with a full-multiplicity knot at the middle of
-/// every span, both directions: the same surface on Bezier spans half as
-/// wide, whose hulls hug it four times closer.
-fn halved_spans(surface: &NurbsSurface) -> Option<NurbsSurface> {
-    let middles = |knots: &[f64], degree: usize| -> Vec<f64> {
-        knots
-            .windows(2)
-            .filter(|pair| pair[0] < pair[1])
-            .flat_map(|pair| std::iter::repeat(0.5 * (pair[0] + pair[1])).take(degree))
-            .collect()
-    };
-    let refined = surface.refine_knots(crate::KnotDirection::U, &middles(&surface.knots_u, surface.degree_u)).ok()?;
-    refined.refine_knots(crate::KnotDirection::V, &middles(&refined.knots_v, refined.degree_v)).ok()
-}
-
 /// Whether two carriers are PROVED apart by more than `margin`: every pair of
 /// knot spans, one of each, is separated by its control hulls' boxes or by a
 /// plane square to either span's corner normal or to the line between the
 /// hulls' centroids (a span lies in its control hull, so hulls apart by
 /// `margin` along any direction are surfaces apart). A span pair no direction
-/// separates is read again on both carriers with every span halved (exact
-/// knot insertion), its children only, up to three times while at most 64
-/// pairs remain. `false` when anything cannot be read, the span count is
+/// separates is read again on its spans' quarters (de Casteljau on each
+/// span's own Bezier net), its children only, up to three times while at most
+/// 64 pairs remain. `false` when anything cannot be read, the span count is
 /// large, or a pair is still not proved apart: the march then runs as before.
 ///
 /// Two neighbouring hob cutters (near-parallel lofted flanks a few tenths of
@@ -540,7 +503,6 @@ pub fn carriers_proved_apart(first: &NurbsSurface, second: &NurbsSurface, margin
 /// A carrier in Bezier form with its span hulls, built once per face so a
 /// face tested against many others ([`hull_sets_proved_apart`]) converts once.
 pub struct SpanHullSet {
-    surface: NurbsSurface,
     hulls: Vec<SpanHull>,
 }
 
@@ -550,7 +512,7 @@ impl SpanHullSet {
     pub fn of(surface: &NurbsSurface) -> Option<Self> {
         let surface = bezier_form(surface)?;
         let hulls = span_hulls(&surface)?;
-        Some(Self { surface, hulls })
+        Some(Self { hulls })
     }
 }
 
@@ -596,88 +558,45 @@ pub fn hull_sets_proved_apart(first: &SpanHullSet, second: &SpanHullSet, margin:
             }
         }
     }
-    #[allow(deprecated)]
-    if separation_local_refine_enabled() {
-        // Each level's hulls are the quarters of the previous level's unproved
-        // spans only; a pair's children are its spans' quarters.
-        let mut level_a: Vec<SpanHull> = Vec::new();
-        let mut level_b: Vec<SpanHull> = Vec::new();
-        let mut first_level = true;
-        for _ in 0..LEVELS {
-            if unproved.is_empty() {
-                break;
-            }
-            let (parents_a, parents_b): (&[SpanHull], &[SpanHull]) =
-                if first_level { (a, b) } else { (&level_a, &level_b) };
-            let mut quarters_a: HashMap<usize, usize> = HashMap::new();
-            let mut quarters_b: HashMap<usize, usize> = HashMap::new();
-            let (mut next_a, mut next_b): (Vec<SpanHull>, Vec<SpanHull>) = (Vec::new(), Vec::new());
-            let mut next: Vec<(usize, usize)> = Vec::new();
-            for &(ia, ib) in &unproved {
-                let start_a = match quarters_a.get(&ia) {
-                    Some(&start) => start,
-                    None => {
-                        let Some(children) = quartered(&parents_a[ia]) else { return false };
-                        let start = next_a.len();
-                        next_a.extend(children);
-                        quarters_a.insert(ia, start);
-                        start
-                    }
-                };
-                let start_b = match quarters_b.get(&ib) {
-                    Some(&start) => start,
-                    None => {
-                        let Some(children) = quartered(&parents_b[ib]) else { return false };
-                        let start = next_b.len();
-                        next_b.extend(children);
-                        quarters_b.insert(ib, start);
-                        start
-                    }
-                };
-                for ka in start_a..start_a + 4 {
-                    for kb in start_b..start_b + 4 {
-                        if !apart(&next_a[ka], &next_b[kb]) {
-                            next.push((ka, kb));
-                            if next.len() > REFINE_CAP {
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-            next.sort_unstable();
-            next.dedup();
-            unproved = next;
-            level_a = next_a;
-            level_b = next_b;
-            first_level = false;
-        }
-        if crate::env_read::var_os("BREP_DEBUG_SEPARATION").is_some() {
-            eprintln!("separation (local): unproved after refinement {}", unproved.len());
-        }
-        return unproved.is_empty();
-    }
-    // Each refinement level owns its carriers and hulls; level 0 is the
-    // prepared sets.
-    let within = |child: &[f64; 4], parent: &[f64; 4]| child[0] >= parent[0] && child[1] <= parent[1] && child[2] >= parent[2] && child[3] <= parent[3];
-    let mut levels: Vec<(NurbsSurface, NurbsSurface, Vec<SpanHull>, Vec<SpanHull>)> = Vec::new();
+    // Each level's hulls are the quarters of the previous level's unproved
+    // spans only; a pair's children are its spans' quarters.
+    let mut level_a: Vec<SpanHull> = Vec::new();
+    let mut level_b: Vec<SpanHull> = Vec::new();
+    let mut first_level = true;
     for _ in 0..LEVELS {
         if unproved.is_empty() {
             break;
         }
-        let (surface_a, surface_b, parents_a, parents_b) = match levels.last() {
-            Some((sa, sb, ha, hb)) => (sa, sb, ha.as_slice(), hb.as_slice()),
-            None => (&first.surface, &second.surface, a.as_slice(), b.as_slice()),
-        };
-        let (Some(next_a), Some(next_b)) = (halved_spans(surface_a), halved_spans(surface_b)) else { return false };
-        let (Some(hulls_a), Some(hulls_b)) = (span_hulls(&next_a), span_hulls(&next_b)) else { return false };
+        let (parents_a, parents_b): (&[SpanHull], &[SpanHull]) =
+            if first_level { (a, b) } else { (&level_a, &level_b) };
+        let mut quarters_a: HashMap<usize, usize> = HashMap::new();
+        let mut quarters_b: HashMap<usize, usize> = HashMap::new();
+        let (mut next_a, mut next_b): (Vec<SpanHull>, Vec<SpanHull>) = (Vec::new(), Vec::new());
         let mut next: Vec<(usize, usize)> = Vec::new();
         for &(ia, ib) in &unproved {
-            let children_a: Vec<usize> = (0..hulls_a.len()).filter(|&k| within(&hulls_a[k].range, &parents_a[ia].range)).collect();
-            let children_b: Vec<usize> = (0..hulls_b.len()).filter(|&k| within(&hulls_b[k].range, &parents_b[ib].range)).collect();
-            for &ka in &children_a {
-                for &kb in &children_b {
-                    if !apart(&hulls_a[ka], &hulls_b[kb]) {
+            let start_a = match quarters_a.get(&ia) {
+                Some(&start) => start,
+                None => {
+                    let Some(children) = quartered(&parents_a[ia]) else { return false };
+                    let start = next_a.len();
+                    next_a.extend(children);
+                    quarters_a.insert(ia, start);
+                    start
+                }
+            };
+            let start_b = match quarters_b.get(&ib) {
+                Some(&start) => start,
+                None => {
+                    let Some(children) = quartered(&parents_b[ib]) else { return false };
+                    let start = next_b.len();
+                    next_b.extend(children);
+                    quarters_b.insert(ib, start);
+                    start
+                }
+            };
+            for ka in start_a..start_a + 4 {
+                for kb in start_b..start_b + 4 {
+                    if !apart(&next_a[ka], &next_b[kb]) {
                         next.push((ka, kb));
                         if next.len() > REFINE_CAP {
                             return false;
@@ -689,18 +608,19 @@ pub fn hull_sets_proved_apart(first: &SpanHullSet, second: &SpanHullSet, margin:
         next.sort_unstable();
         next.dedup();
         unproved = next;
-        levels.push((next_a, next_b, hulls_a, hulls_b));
+        level_a = next_a;
+        level_b = next_b;
+        first_level = false;
     }
     if crate::env_read::var_os("BREP_DEBUG_SEPARATION").is_some() {
-        let (a, b) = match levels.last() {
-            Some((_, _, ha, hb)) => (ha.as_slice(), hb.as_slice()),
-            None => (a.as_slice(), b.as_slice()),
-        };
-        eprintln!("separation: spans {}x{} unproved after refinement {}", a.len(), b.len(), unproved.len());
+        eprintln!("separation (local): unproved after refinement {}", unproved.len());
     }
     unproved.is_empty()
 }
 
+/// The knot-span leaves of a carrier (A4): one per non-empty span pair, each
+/// boxed by the `(p+1)×(q+1)` control points that influence it. A net whose
+/// span structure cannot be read is one leaf, the whole box.
 fn span_leaves(info: SurfaceInfo<'_>) -> Result<Vec<SpanLeaf>, String> {
     let surface = info.surface;
     let (p, q) = (surface.degree_u, surface.degree_v);
@@ -1056,7 +976,6 @@ fn splice(backward: Trace, forward: Trace) -> Spliced {
 
 /// Preserve complete tangents for UV reuse without asking the marcher to
 /// measure or change its spans. Deviation remains absent unless measured.
-#[allow(deprecated)]
 fn curve_from(all: Spliced, closed: bool, measured: bool) -> SurfaceIntersectionCurve {
     let complete = all.tangents.len() == all.points.len();
     SurfaceIntersectionCurve {
@@ -1064,7 +983,7 @@ fn curve_from(all: Spliced, closed: bool, measured: bool) -> SurfaceIntersection
         params_a: all.points.iter().map(|point| [point.ua, point.va]).collect(),
         params_b: all.points.iter().map(|point| [point.ub, point.vb]).collect(),
         closed,
-        tangents: (complete && (measured || (crate::carried_uv::carried_uv_enabled() && all.points.len() >= crate::carried_uv::carried_uv_min_stations()))).then_some(all.tangents),
+        tangents: (complete && (measured || all.points.len() >= crate::carried_uv::carried_uv_min_stations())).then_some(all.tangents),
         span_deviation: (complete && measured).then_some(all.deviation),
         tangent: false,
     }
@@ -1151,9 +1070,12 @@ impl ParameterHermite {
     }
 }
 
-/// It is what the emitted span would miss by if the stations were
-/// interpolated with these tangents, measured against the carriers
-/// themselves, which no test on the stations alone can see.
+/// The span test: the cubic Hermite through two stations, chord-scaled, in 3D and in each
+/// parameter plane, sampled at five interior parameters; the deviation is
+/// the largest distance among the 3D Hermite and the two carriers' images
+/// of their parameter Hermites. It is what the emitted span would miss by
+/// if the stations were interpolated with these tangents, measured against
+/// the carriers themselves, which no test on the stations alone can see.
 fn span_deviation(
     first: SurfaceInfo<'_>,
     second: SurfaceInfo<'_>,
@@ -1387,6 +1309,28 @@ fn trace(
     switches: TraceSwitches,
     span_budget: Option<f64>,
 ) -> Result<Trace, String> {
+    crate::relative_floor::with_lifted_opening(initial_step, minimum_step, maximum_step, |initial_step| {
+        trace_retraced(
+            first, second, start, direction, tolerance, initial_step, minimum_step, maximum_step, maximum_steps,
+            switches, span_budget,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_retraced(
+    first: SurfaceInfo<'_>,
+    second: SurfaceInfo<'_>,
+    start: IntersectionPoint,
+    direction: f64,
+    tolerance: f64,
+    initial_step: f64,
+    minimum_step: f64,
+    maximum_step: f64,
+    maximum_steps: usize,
+    switches: TraceSwitches,
+    span_budget: Option<f64>,
+) -> Result<Trace, String> {
     let traced = trace_once(
         first, second, start, direction, tolerance, initial_step, minimum_step, maximum_step, maximum_steps,
         switches, span_budget,
@@ -1457,6 +1401,8 @@ fn trace_once(
             step_size = step_size.min(budget).clamp(minimum_step, maximum_step);
         }
     }
+    // (`BREP_SSI_OPENING_STEP=check`): counts an opening below the minimum step.
+    crate::relative_floor::note_opening(crate::relative_floor::opening_mode(), step_size, minimum_step, maximum_step);
     let mut terminated = false;
     for _ in 0..maximum_steps {
         let mut accepted = None;
@@ -1667,15 +1613,16 @@ pub struct SurfaceIntersectionOptions {
     #[serde(default)]
     pub seed_only: bool,
     pub seed_gate: Option<f64>,
-    /// When set, every accepted span is re-sampled as the cubic Hermite
-    /// through its two stations — chord-scaled tangents, in 3D and in each
-    /// carrier's parameter plane — at five interior parameters, and the
-    /// span's deviation is the largest distance among the 3D Hermite and
-    /// the two carriers' images of their parameter Hermites. A span over
-    /// the budget is rejected and re-stepped at half the step (accepted at
-    /// the minimum step regardless), and the step grows only while the
-    /// deviation stays under an eighth of the budget. The curve then
-    /// reports its station tangents and its largest span deviation.
+    /// Span accuracy budget, read during the march. When set,
+    /// every accepted span is re-sampled as the cubic Hermite through its
+    /// two stations — chord-scaled tangents, in 3D and in each carrier's
+    /// parameter plane — at five interior parameters, and the span's
+    /// deviation is the largest distance among the 3D Hermite and the two
+    /// carriers' images of their parameter Hermites. A span over the budget
+    /// is rejected and re-stepped at half the step (accepted at the minimum
+    /// step regardless), and the step grows only while the deviation stays
+    /// under an eighth of the budget. The curve then reports its station
+    /// tangents and its largest span deviation.
     ///
     /// `None`, the default, measures nothing and marches exactly as before.
     /// The budget a lane carries is what its FIT can absorb (the imprint's
@@ -1685,17 +1632,28 @@ pub struct SurfaceIntersectionOptions {
     /// `r/15` and multiply stations on every curved section.
     #[serde(default)]
     pub span_budget: Option<f64>,
-    /// Off, the default, keeps the grid-then-seeds order byte for byte.
+    /// Start ordering: the starts are traced explicit seeds first (the imprint's trim-boundary pierces),
+    /// grid or tree candidates after, and within each group the most
+    /// transverse first (largest `|n_a × n_b|`, a stable sort), so the
+    /// longest trace runs first and the order no longer depends on which
+    /// operand is presented first. Off, the default, keeps the
+    /// grid-then-seeds order byte for byte.
     #[serde(default)]
     pub ordered_starts: bool,
-    /// A3's second half: a start an earlier trace ran through is consumed
+    /// The ordering's second half: a start an earlier trace ran through is consumed
     /// with a station snapped to it (the start is a refined intersection
     /// point, the chord it lies by is not), instead of merely dropped. Off,
     /// the default, keeps the first-claimant rule. Measured apart from the
     /// ordering because it inserts stations into traced curves.
     #[serde(default)]
     pub consume_starts: bool,
-    /// The transverse gate stays. Off, the default, grids as before.
+    /// Tree seeding: interior candidates come from the two carriers' knot-span control boxes — one
+    /// pair of candidates per overlapping leaf pair, each leaf's parametric
+    /// centre projected onto the other carrier from the other leaf's centre
+    /// and refined onto both — instead of a fixed grid on the first surface,
+    /// so the density follows the surfaces' knot structure and a small loop
+    /// on a heavily knotted face is not stepped over. The transverse gate
+    /// stays. Off, the default, grids as before.
     #[serde(default)]
     pub tree_seeds: bool,
     /// SUB-GATE STARTS (2026-10-17, the revolve-into-bore report): the
@@ -1912,9 +1870,7 @@ fn intersect_surfaces_with_switches(
     let first = surface_info(first_surface)?;
     let second = surface_info(second_surface)?;
     let diagonal = first_box.diagonal().min(second_box.diagonal());
-    let initial_step = diagonal / 100.0;
-    let minimum_step = (options.tolerance * 100.0).max(diagonal * 1e-6);
-    let maximum_step = (diagonal / 15.0).min(options.maximum_step.unwrap_or(f64::INFINITY));
+    let (initial_step, minimum_step, maximum_step) = march_steps(diagonal, options)?;
     let maximum_steps = step_budget(options.maximum_steps, maximum_step, diagonal);
     let mut starts = if options.seed_only {
         Vec::new()
@@ -2071,6 +2027,7 @@ fn intersect_surfaces_with_switches(
             (splice(backward, forward), false)
         };
         if all.points.len() < 2 {
+            crate::relative_floor::note_single_point_drop(crate::relative_floor::opening_mode(), all.points.len());
             continue;
         }
         curves.push(curve_from(all, closed, options.span_budget.is_some()));
@@ -2123,9 +2080,7 @@ pub fn intersect_surfaces_supplemental(
     let first = surface_info(first_surface)?;
     let second = surface_info(second_surface)?;
     let diagonal = first_box.diagonal().min(second_box.diagonal());
-    let initial_step = diagonal / 100.0;
-    let minimum_step = (options.tolerance * 100.0).max(diagonal * 1e-6);
-    let maximum_step = (diagonal / 15.0).min(options.maximum_step.unwrap_or(f64::INFINITY));
+    let (initial_step, minimum_step, maximum_step) = march_steps(diagonal, options)?;
     let maximum_steps = step_budget(options.maximum_steps, maximum_step, diagonal);
 
     // Denser self-seed (≥2× density pushes the ≤24 grid toward its cap so a
@@ -2224,6 +2179,7 @@ pub fn intersect_surfaces_supplemental(
             (splice(backward, forward), false)
         };
         if all.points.len() < 2 {
+            crate::relative_floor::note_single_point_drop(crate::relative_floor::opening_mode(), all.points.len());
             continue;
         }
         // Keep only a branch that is genuinely transverse somewhere along its

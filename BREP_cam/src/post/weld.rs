@@ -43,7 +43,8 @@ pub fn plan(setup: &str, joint: &Joint, angles: Angles, speed: f64, clearance: f
         Run::Line(_) => (None,1),
         Run::Arc { centre,axis,radians } => {
             let sweep = if angles.reverse { -radians } else { radians };
-            (Some((centre,axis,sweep)),(radians.to_degrees()/3.).ceil().max(2.) as usize)
+            let steps = if radians == std::f64::consts::TAU { 120 } else { (radians.to_degrees()/3.).ceil().max(2.) as usize };
+            (Some((centre,axis,sweep)),steps)
         }
     };
     // Enter at the first pose with the process off, then follow the analytic run.

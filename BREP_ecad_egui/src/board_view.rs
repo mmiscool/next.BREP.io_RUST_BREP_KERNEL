@@ -3,11 +3,12 @@ use crate::grips::{self, Handle};
 use super::*;
 use crate::actions::{Action, ActionGroup, command, key, sheet_action};
 use brep_ecad_core::autoroute::RouteJob;
-use brep_ecad_core::board::DrcJob;
+use brep_ecad_core::board::{DrcJob, Refill, checks_at_once};
 use brep_ecad_core::board::{
     Airwire, Board, BoardSync, ClassReason, Connectivity, CopperRef, DEFAULT_CLASS, DesignRules, NetClass, Pad, Placement, Shape, Track,
     Via, ViaKind, ViaPolicy, Violation, ViolationKind, Zone, layer_name, needs_footprint, rectangle,
 };
+use brep_ecad_core::board::reference::{Justify, ReferenceText};
 use brep_ecad_core::board::zones::{self, ZoneReport};
 use brep_ecad_core::board::{BoardCutout, BoardGraphic, MAX_CUTOUTS};
 use brep_ecad_core::graphic::{GraphicLayer, GraphicShape, LayerGraphic};
@@ -158,6 +159,10 @@ pub enum BoardSelection {
     /// says which line of which part the pointer caught, and everything else it
     /// answers for its part, as a pad does.
     Silk(Uuid, usize),
+    /// A placed part's reference designator, as printed on the board. It is
+    /// moved, turned and edited on its own; everything else it answers for its
+    /// part.
+    Reference(Uuid),
     Track(Uuid),
     Via(Uuid),
     /// An item drawn on the board itself ([`Board::graphics`]), owned by no part.
@@ -354,7 +359,12 @@ pub(crate) static BOARD_ACTIONS: &[Action<Editor>] = &[
     )
     .keys(&[key(Key::R)])
     .offered_when(board)
-    .enabled_when(|e| e.board_view.count() > 1 || part_of(e.board_view.selected).is_some() || e.turnable_drawing_or_cutout()),
+    .enabled_when(|e| {
+        e.board_view.count() > 1
+            || part_of(e.board_view.selected).is_some()
+            || matches!(e.board_view.selected, Some(BoardSelection::Reference(_)))
+            || e.turnable_drawing_or_cutout()
+    }),
     sheet_action(
         "board.delete",
         "Delete selection",
@@ -465,6 +475,8 @@ enum Subject {
     /// The whole multi-selection, moved together.
     Group,
     Part(Uuid),
+    /// A part's reference designator, by its centre.
+    Reference(Uuid),
     Via(Uuid),
     Track(Uuid, Grip),
     Zone(Uuid, ZoneGrip),
@@ -484,6 +496,15 @@ enum ZoneGrip {
     Body,
 }
 
+/// Whether `q` is inside the convex quadrilateral `corners`, edges included.
+fn in_quad(corners: &[Point; 4], q: Point) -> bool {
+    let side = |a: Point, b: Point| {
+        (i128::from(b.x) - i128::from(a.x)) * (i128::from(q.y) - i128::from(a.y))
+            - (i128::from(b.y) - i128::from(a.y)) * (i128::from(q.x) - i128::from(a.x))
+    };
+    let sides: Vec<i128> = (0..4).map(|i| side(corners[i], corners[(i + 1) % 4])).collect();
+    sides.iter().all(|&s| s >= 0) || sides.iter().all(|&s| s <= 0)
+}
 /// The middle of each edge of a zone's outline, edge `i` running from corner `i`.
 fn edge_middles(outline: &[Point]) -> Vec<Point> {
     let n = outline.len();
@@ -540,6 +561,8 @@ fn fill_inputs_match(a: &Board, b: &Board) -> bool {
                 && x.thermal_gap == y.thermal_gap
                 && x.spoke_width == y.spoke_width
                 && x.min_width == y.min_width
+                && x.pad_connection == y.pad_connection
+                && x.clearance == y.clearance
         })
 }
 
@@ -646,6 +669,13 @@ pub(crate) struct BoardView {
     pub(crate) violations: Option<Vec<Violation>>,
     /// The findings are of a board that changed while the check ran.
     drc_stale: bool,
+    /// Whether the fill a big board was opened with is what its copper asks
+    /// for, found by refilling a copy a zone a frame
+    /// ([`Editor::poll_stale_check`]).
+    stale_check: Option<StaleCheck>,
+    /// The frame each job last stepped in: a frame egui draws twice (a pass
+    /// discarded and redrawn) steps a job once.
+    stepped: [Option<u64>; 2],
     /// Set when the check ran, for the host to take ([`Editor::take_drc_run`])
     /// and answer with what only it can measure ([`Editor::add_board_findings`]).
     pub(crate) drc_ran: bool,
@@ -703,6 +733,15 @@ pub(crate) struct BoardView {
     /// next fill.
     opened_stale: bool,
 }
+/// The opened board's refill under way: a copy, its netlist, the zones as
+/// opened, and the refill.
+struct StaleCheck {
+    board: Board,
+    netlist: brep_ecad_core::Netlist,
+    opened: Vec<Zone>,
+    refill: Refill,
+}
+
 /// A design rule check under way, and what it started from.
 struct DrcCheck {
     before: Board,
@@ -732,6 +771,8 @@ impl Default for BoardView {
             job: None,
             drc_job: None,
             drc_stale: false,
+            stale_check: None,
+            stepped: [None; 2],
             message: String::new(),
             violations: None,
             drc_ran: false,
@@ -762,6 +803,15 @@ impl Default for BoardView {
     }
 }
 impl BoardView {
+    /// Whether job `which` may step in this frame: once a frame, and the
+    /// frame after is asked for.
+    fn step_once(&mut self, which: usize, ctx: &egui::Context) -> bool {
+        ctx.request_repaint();
+        let frame = ctx.cumulative_frame_nr();
+        let first = self.stepped[which] != Some(frame);
+        self.stepped[which] = Some(frame);
+        first
+    }
     /// The board's pan and zoom, as [`crate::Editor::pan_zoom`] reports them.
     pub(crate) fn pan_zoom(&self) -> (Vec2, f32) {
         (self.pan, self.zoom)
@@ -793,7 +843,13 @@ impl BoardView {
         self.set_members(items);
     }
     fn toggle_member(&mut self, item: BoardSelection) {
-        let mut items = self.members();
+        // A group takes parts, not their references: one picked alone and then
+        // grouped stands for its part.
+        let mut items: Vec<BoardSelection> = self.members().into_iter().map(|m| match m {
+            BoardSelection::Reference(id) => BoardSelection::Part(id),
+            m => m,
+        }).collect();
+        items.dedup();
         if items.contains(&item) {
             items.retain(|i| *i != item);
         } else {
@@ -875,6 +931,9 @@ fn violation_kind(kind: ViolationKind) -> &'static str {
         ViolationKind::Short => "Short",
         ViolationKind::Clearance => "Clearance",
         ViolationKind::TrackWidth => "Width",
+        ViolationKind::ViaDiameter => "Via diameter",
+        ViolationKind::HoleDiameter => "Hole diameter",
+        ViolationKind::Keepout => "Keepout",
         ViolationKind::BoardEdge => "Edge",
         ViolationKind::MissingPad => "Pad",
         ViolationKind::Courtyard => "Courtyard",
@@ -1380,8 +1439,7 @@ impl Editor {
         let Some(mut check) = self.board_view.drc_job.take() else {
             return;
         };
-        let progress = check.job.step();
-        ctx.request_repaint();
+        let progress = if self.board_view.step_once(1, ctx) { check.job.step() } else { check.job.progress() };
         if check.job.is_finished() {
             self.land_design_rule_check(check);
             return;
@@ -1706,6 +1764,12 @@ impl Editor {
     pub fn checking(&self) -> bool {
         self.board_view.drc_job.is_some()
     }
+
+    /// True while the board has work running a step a frame: an autoroute, a
+    /// design rule check, or the stale check of a board just opened.
+    pub fn board_jobs(&self) -> bool {
+        self.routing() || self.board_view.stale_check.is_some()
+    }
     fn set_board_tool(&mut self, tool: BoardTool) {
         if self.board_view.tool != tool {
             self.board_view.draft = None;
@@ -1791,6 +1855,7 @@ impl Editor {
         self.cancel_board();
         self.board_view.job = None;
         self.board_view.drc_job = None;
+        self.board_view.stale_check = None;
         self.board_view.selected = None;
         self.board_view.filled_from = None;
         self.board_view.opened_stale = false;
@@ -1895,6 +1960,7 @@ impl Editor {
             BoardSelection::Part(id) => Some(("part", self.reference_of(id).to_owned())),
             BoardSelection::Pad(id, i) => self.pad_at(id, i).map(|(r, pad)| ("pad", format!("{r}.{}", pad.number))),
             BoardSelection::Silk(id, i) => Some(("silk", format!("{}.{i}", self.reference_of(id)))),
+            BoardSelection::Reference(id) => Some(("reference", self.reference_of(id).to_owned())),
             BoardSelection::Track(id) => index(b.tracks.iter().position(|t| t.id == id)).map(|i| ("track", i)),
             BoardSelection::Via(id) => index(b.vias.iter().position(|v| v.id == id)).map(|i| ("via", i)),
             BoardSelection::Zone(id) => index(b.zones.iter().position(|z| z.id == id)).map(|i| ("zone", i)),
@@ -2096,6 +2162,126 @@ impl Editor {
         }
         true
     }
+    /// Give part `id` the reference text `text`, unless it cannot be kept,
+    /// which is said. Edits sharing `coalesce`, such as typing in one field,
+    /// are one change.
+    fn edit_reference(&mut self, id: Uuid, text: ReferenceText, coalesce: Option<String>) {
+        if let Some(problem) = text.problem() {
+            self.board_view.message = format!("Not changed: {}'s reference {problem}.", self.reference_of(id));
+            return;
+        }
+        if self.document.board.placement(id).is_some_and(|p| p.reference_text == Some(text)) {
+            return;
+        }
+        self.transaction_as(coalesce, |d| {
+            if let Some(p) = d.board.placements.iter_mut().find(|p| p.component == id) {
+                p.reference_text = Some(text);
+            }
+            // A placement with reference text of its own is a later document.
+            d.refresh_version();
+        });
+    }
+    /// The reference designator of part `id`, as the Inspector shows it under
+    /// the part and under the reference itself: whether it is shown, its
+    /// layer, size, angle on the board and how it lies.
+    fn reference_section(&mut self, ui: &mut egui::Ui, id: Uuid) {
+        let Some(placement) = self.document.board.placement(id).cloned() else {
+            return;
+        };
+        let text = placement.reference_text();
+        let mut edited = text;
+        ui.horizontal(|ui| {
+            let mut visible = !edited.hidden;
+            let shown = ui.checkbox(&mut visible, "Visible")
+                .on_hover_text("Print the reference on the board. Hidden, it is still the part's reference.");
+            self.board_view.inspector.mark("reference_visible", &shown);
+            edited.hidden = !visible;
+            let mut upright = !edited.unlocked;
+            let keep = ui.checkbox(&mut upright, "Keep upright")
+                .on_hover_text("As KiCad draws it, text turned past 90° and up to 270° on the board is drawn half a turn back, to read from the front. Untick to draw it at its angle.");
+            self.board_view.inspector.mark("reference_upright", &keep);
+            edited.unlocked = !upright;
+        });
+        ui.horizontal(|ui| {
+            ui.label("Layer");
+            // The board's own layers: the stored one is the part's side's.
+            let flip = |l: GraphicLayer| if placement.bottom { l.flipped() } else { l };
+            let choices: Vec<_> = board_layers().into_iter().filter(|c| {
+                matches!(c.0, GraphicLayer::FrontSilk | GraphicLayer::BackSilk | GraphicLayer::FrontFab | GraphicLayer::BackFab)
+            }).collect();
+            let mut layer = flip(edited.layer);
+            self.board_view.inspector.enum_dropdown(ui, "reference_layer", &choices, &mut layer);
+            edited.layer = flip(layer);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Justify");
+            let choices = [
+                (Justify::Left, "left", "Left"),
+                (Justify::Centre, "centre", "Centre"),
+                (Justify::Right, "right", "Right"),
+            ];
+            self.board_view.inspector.enum_dropdown(ui, "reference_justify", &choices, &mut edited.justify);
+            // KiCad's mirror is of the board: a part on the back has its text
+            // mirrored unless it says otherwise.
+            let mut mirrored = edited.mirrored != placement.bottom;
+            let mirror = ui.checkbox(&mut mirrored, "Mirrored")
+                .on_hover_text("Written right to left as seen from the front of the board, to read from the back.");
+            self.board_view.inspector.mark("reference_mirrored", &mirror);
+            edited.mirrored = mirrored != placement.bottom;
+        });
+        for (key, label, value, range, hint) in [
+            ("reference_height", "Height", edited.height, 0.1..=100.0, "The height of the letters."),
+            ("reference_width", "Pen", edited.width, 0.001..=mm(edited.height), "The width of the pen the letters are drawn with."),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                let mut v = mm(value);
+                let field = ui
+                    .add(egui::DragValue::new(&mut v).speed(0.01).range(range).fixed_decimals(3).suffix(" mm"))
+                    .on_hover_text(hint);
+                self.board_view.inspector.mark(key, &field);
+                if field.changed() {
+                    match key {
+                        "reference_height" => {
+                            edited.height = um(v);
+                            edited.width = edited.width.min(edited.height);
+                        }
+                        _ => edited.width = um(v),
+                    }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Angle");
+            let mut angle = placement.reference_board_angle();
+            let field = ui
+                .add(egui::DragValue::new(&mut angle).speed(1).range(0..=359).suffix("°"))
+                .on_hover_text("Counter-clockwise on the board, as seen from the front. R turns the selected reference a quarter.");
+            self.board_view.inspector.mark("reference_angle", &field);
+            if field.changed() {
+                edited.angle = placement.reference_at_board_angle(angle).angle;
+            }
+        });
+        if edited != text {
+            self.edit_reference(id, edited, Some(format!("reference:{id}:edit")));
+        }
+    }
+    /// The right-click entry that hides part `id`'s reference, or shows it.
+    fn reference_visibility_item(&mut self, ui: &mut egui::Ui, id: Uuid) {
+        let Some(text) = self.document.board.placement(id).map(Placement::reference_text) else {
+            return;
+        };
+        let item = ui.button(if text.hidden { "Show reference" } else { "Hide reference" });
+        self.board_view.menu.push(("menuitem:reference_visibility".into(), item.rect));
+        if item.clicked() {
+            self.edit_reference(id, ReferenceText { hidden: !text.hidden, ..text }, None);
+            // A hidden reference cannot stay selected: it is not on the board.
+            if self.board_view.selected == Some(BoardSelection::Reference(id)) {
+                self.board_view.selected = Some(BoardSelection::Part(id));
+            }
+            ui.close();
+        }
+    }
     fn edit_part(&mut self, id: Uuid, edit: impl FnOnce(&mut Placement)) {
         self.transaction(|d| {
             if let Some(p) = d.board.placements.iter_mut().find(|p| p.component == id) {
@@ -2122,6 +2308,7 @@ impl Editor {
             BoardSelection::Part(id) | BoardSelection::Pad(id, _) | BoardSelection::Silk(id, _) => b.placement(id).map(|p| {
                 p.footprint.pads.iter().map(|pad| p.transform(pad.at)).chain(std::iter::once(p.at)).collect()
             }).unwrap_or_default(),
+            BoardSelection::Reference(id) => b.placement(id).map(|p| vec![p.reference_centre()]).unwrap_or_default(),
             BoardSelection::Track(id) => b.tracks.iter().find(|t| t.id == id).map(|t| t.points.clone()).unwrap_or_default(),
             BoardSelection::Via(id) => b.vias.iter().find(|v| v.id == id).map(|v| vec![v.at]).unwrap_or_default(),
             BoardSelection::Zone(id) => b.zones.iter().find(|z| z.id == id).map(|z| z.outline.clone()).unwrap_or_default(),
@@ -2331,7 +2518,7 @@ impl Editor {
                     BoardSelection::Drawing(id) => d.board.graphics.retain(|g| g.id != id),
                     BoardSelection::Cutout(id) => d.board.cutouts.retain(|c| c.id != id),
                     BoardSelection::Part(id) => d.delete_component(id),
-                    BoardSelection::Pad(..) | BoardSelection::Silk(..) => {}
+                    BoardSelection::Pad(..) | BoardSelection::Silk(..) | BoardSelection::Reference(_) => {}
                 }
             }
             if refill {
@@ -2418,6 +2605,14 @@ impl Editor {
                 }
                 self.commit(before, None);
             }
+            // A reference turns a quarter the way its part does, about its
+            // own point.
+            Some(BoardSelection::Reference(id)) => {
+                if let Some(p) = board.placement(id) {
+                    let turned = p.reference_at_board_angle(p.reference_board_angle() - 90);
+                    self.edit_reference(id, turned, None);
+                }
+            }
             _ => self.rotate_part(),
         }
     }
@@ -2497,6 +2692,13 @@ impl Editor {
                     "That {name} belongs to {reference}'s footprint. Edit it on the part, in the Pads workbench; Delete here removes a track, a via or a whole part."
                 );
             }
+            // A part keeps its reference: it can be hidden, not taken away.
+            Some(BoardSelection::Reference(id)) => {
+                let reference = self.reference_of(id).to_owned();
+                self.board_view.message = format!(
+                    "{reference}'s reference designator is part of {reference}: untick Visible in the Inspector, or Hide reference in the right-click menu, to leave it off the board."
+                );
+            }
             None => {}
         }
     }
@@ -2534,10 +2736,45 @@ impl Editor {
             return;
         }
         self.note_filled(&[]);
-        self.board_view.opened_stale = self.document.board.zones_stale(&self.document.netlist());
+        let mut check = StaleCheck {
+            board: self.document.board.clone(),
+            netlist: self.document.netlist(),
+            opened: self.document.board.zones.clone(),
+            refill: Refill::default(),
+        };
+        if checks_at_once(&check.board) {
+            while !check.refill.is_finished() {
+                check.refill.step(&mut check.board, &check.netlist);
+            }
+            self.land_stale_check(check);
+        } else {
+            // A big board opens at once and learns this a zone a frame: a
+            // refill of the copy is seconds on a dense board.
+            self.board_view.stale_check = Some(check);
+        }
+    }
+
+    /// One zone of the opened board's stale check a frame, whatever the view.
+    pub(crate) fn poll_stale_check(&mut self, ctx: &egui::Context) {
+        if self.board_view.stale_check.is_none() || !self.board_view.step_once(0, ctx) {
+            return;
+        }
+        let mut check = self.board_view.stale_check.take().unwrap();
+        check.refill.step(&mut check.board, &check.netlist);
+        if check.refill.is_finished() {
+            self.land_stale_check(check);
+        } else {
+            self.board_view.stale_check = Some(check);
+        }
+    }
+
+    /// [`Board::zones_stale`] of the board as opened: its refill failed, or
+    /// pours other zones than it was saved with.
+    fn land_stale_check(&mut self, check: StaleCheck) {
+        self.board_view.opened_stale = check.refill.failed() || check.board.zones != check.opened;
         if self.board_view.opened_stale {
             // Said where the board's line is read, not only drawn on the canvas.
-            let line = if self.document.board.zones.iter().all(|z| z.fill.is_empty()) {
+            let line = if check.opened.iter().all(|z| z.fill.is_empty()) {
                 "The zones are not filled yet. Fill zones (B) pours them."
             } else {
                 "The zones' fill was saved out of date: copper changed after it was filled, so it may cross a track \
@@ -2561,6 +2798,16 @@ impl Editor {
             .violations
             .as_ref()
             .map(|v| v.iter().map(|v| (violation_kind(v.kind), v.message.clone(), v.at)).collect())
+    }
+    /// The board's unrouted connections, one airwire each, as the status bar
+    /// counts them: the board view's last ratsnest when the board has not
+    /// changed since, else a new one.
+    pub fn airwires(&self) -> Vec<Airwire> {
+        let netlist = self.document.netlist();
+        match self.board_view.copper.peek(&self.document.board, &netlist) {
+            Some(copper) => copper.airwires.clone(),
+            None => self.document.board.ratsnest(&self.document.board.connectivity(&netlist)),
+        }
     }
     pub fn zones_stale(&self) -> bool {
         !self.document.board.zones.is_empty()
@@ -2876,6 +3123,16 @@ impl Editor {
             Some(BoardSelection::Part(id)) => self.part_inspector(ui, id),
             Some(BoardSelection::Pad(id, index)) => self.pad_inspector(ui, id, index),
             Some(BoardSelection::Silk(id, index)) => self.silk_inspector(ui, id, index),
+            Some(BoardSelection::Reference(id)) => {
+                let reference = self.reference_of(id).to_owned();
+                ui.label(egui::RichText::new(format!("{reference} · reference designator")).color(accent(ui)));
+                self.reference_section(ui, id);
+                let select = ui.button(format!("Select {reference}"));
+                self.board_view.inspector.mark("select_part", &select);
+                if select.clicked() {
+                    self.board_view.selected = Some(BoardSelection::Part(id));
+                }
+            }
             Some(BoardSelection::Track(id)) => {
                 if let Some(t) = self
                     .document
@@ -3218,7 +3475,9 @@ impl Editor {
         } else {
             format!("{:.1} mm² filled in {} piece(s), {holes} hole(s)", zone.fill_area() / 1e6, zone.fill.len())
         };
-        ui.small(format!("{} · {} corners · {fill}", zones::describe(&zone, count), zone.outline.len()));
+        ui.small(format!("{} · {} corners · {fill}", zones::describe(&zone, count), zone.outline.len()))
+            .on_hover_text("Once a piece of the fill touches copper of the zone's net, every piece that touches none is removed. \
+                A fill no piece of which touches copper of its net is kept whole, as KiCad keeps it.");
         // The last fill's thermal reliefs, unless the line under the Inspector
         // is saying exactly that already.
         if let Some(report) = self.board_view.zone_reports.get(&id).cloned() {
@@ -3258,8 +3517,29 @@ impl Editor {
                 settle = true;
             }
         });
+        ui.horizontal(|ui| {
+            ui.label("Pad connection");
+            let mut connection = zone.pad_connection;
+            let choices = [
+                (zones::PadConnection::ThroughHole, "through_hole", "Thermal reliefs on through-hole pads"),
+                (zones::PadConnection::Every, "every", "Thermal reliefs on every pad"),
+                (zones::PadConnection::Solid, "solid", "Every pad solid, no reliefs"),
+            ];
+            self.board_view.inspector.enum_dropdown(ui, "zone_pad_connection", &choices, &mut connection);
+            if connection != zone.pad_connection {
+                edit = Some(Box::new(move |z| z.pad_connection = connection));
+                settle = true;
+            }
+        });
+        if let Some(clearance) = zone.clearance {
+            ui.horizontal(|ui| {
+                ui.label("Clearance");
+                ui.label(format!("{:.3} mm", mm(clearance)))
+                    .on_hover_text("The zone's own clearance, read from KiCad; the fill keeps the larger of it and each net's class clearance.");
+            });
+        }
         for (key, label, value, hint) in [
-            ("thermal_gap", "Thermal gap", zone.thermal_gap, "The gap round a through-hole pad of the zone's net, bridged by spokes. At least the clearance of the net's class."),
+            ("thermal_gap", "Thermal gap", zone.thermal_gap, "The gap round a relieved pad of the zone's net, bridged by spokes. At least the clearance of the net's class."),
             ("spoke_width", "Spoke width", zone.spoke_width, "The width of each thermal spoke."),
             ("min_width", "Minimum width", zone.min_width, "Fill narrower than this is left out."),
         ] {
@@ -3297,6 +3577,8 @@ impl Editor {
                 if let Some(z) = d.board.zones.iter_mut().find(|z| z.id == id) {
                     edit(z);
                 }
+                // The pad connection is a setting a plain zone does not save.
+                d.refresh_version();
             });
         }
         if settle {
@@ -3352,6 +3634,10 @@ impl Editor {
                 self.flip_part();
             }
         });
+        // Its reference designator here too: a hidden one has nothing on the
+        // board to click.
+        ui.label("Reference");
+        self.reference_section(ui, id);
         // A placement's pads are a copy of its part's, edited on the part.
         ui.label("Footprint");
         ui.small(if placement.footprint.name.is_empty() {
@@ -3454,7 +3740,11 @@ impl Editor {
                 (None, _) => "Surface mount".to_owned(),
                 (Some(hole), slot) => format!(
                     "{}, {}",
-                    if pad.plated { "Plated through hole" } else { "Unplated hole" },
+                    match (pad.plated, pad.is_bare_hole()) {
+                        (true, _) => "Plated through hole",
+                        (false, true) => "Unplated hole, no copper",
+                        (false, false) => "Unplated hole with copper",
+                    },
                     if slot {
                         format!("{:.2} × {:.2} mm slot", mm(hole.x), mm(hole.y))
                     } else {
@@ -4287,6 +4577,8 @@ impl Editor {
                 diameter,
                 drill,
                 span: None,
+                protection: Default::default(),
+                net: None,
             });
             draft.layer = layer;
         }
@@ -4646,6 +4938,41 @@ impl Editor {
     /// canvas: each part's courtyard, its numbered pads and its silkscreen
     /// lines, each track's longest segment's middle and each of its interior
     /// corners, each via.
+    /// The `part:<reference>` rect [`Editor::hits`] gives a placed part: its
+    /// courtyard on the screen.
+    fn part_hit(&self, p: &Placement, reference: &str) -> (String, Rect) {
+        let (min, max) = p.courtyard();
+        (format!("part:{reference}"), Rect::from_two_pos(self.board_view.screen(min), self.board_view.screen(max)))
+    }
+
+    /// The board's part references by component id, as [`Editor::hits`] keys
+    /// them: a component the sheet does not hold is keyed by its id.
+    fn part_references(&self) -> BTreeMap<Uuid, &str> {
+        self.document.components.iter().rev().map(|c| (c.id, c.reference.as_str())).collect()
+    }
+
+    /// Only the `part:<reference>` rects of [`Editor::hits`], for the parts
+    /// named, in the board's order. What a host needs to ring parts on the
+    /// board, without every pad, legend line and track rect: those cost 0.47 s
+    /// a frame on a 740-part board whose parts were all out of date, in the
+    /// desktop app with no automation client.
+    pub fn board_part_hits<'a>(&self, references: impl IntoIterator<Item = &'a str>) -> Vec<(String, Rect)> {
+        let wanted: std::collections::BTreeSet<&str> = references.into_iter().collect();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let references = self.part_references();
+        self.document
+            .board
+            .placements
+            .iter()
+            .filter_map(|p| {
+                let reference = references.get(&p.component).map_or_else(|| p.component.to_string(), |r| (*r).to_owned());
+                wanted.contains(reference.as_str()).then(|| self.part_hit(p, &reference))
+            })
+            .collect()
+    }
+
     pub(crate) fn board_hits(&self) -> Vec<(String, Rect)> {
         let view = &self.board_view;
         let board = &self.document.board;
@@ -4658,16 +4985,11 @@ impl Editor {
         ];
         // Each part's component by id, looked up once: a search per part was
         // quadratic in the part count.
-        let references: BTreeMap<Uuid, &str> =
-            self.document.components.iter().rev().map(|c| (c.id, c.reference.as_str())).collect();
+        let references = self.part_references();
         for p in &board.placements {
             let reference =
                 references.get(&p.component).map_or_else(|| p.component.to_string(), |r| (*r).to_owned());
-            let (min, max) = p.courtyard();
-            out.push((
-                format!("part:{reference}"),
-                Rect::from_two_pos(view.screen(min), view.screen(max)),
-            ));
+            out.push(self.part_hit(p, &reference));
             // A pad is keyed by its part and its number, as a sheet pin is
             // (`pin:R1.2`). A MECHANICAL pad has no number to be keyed by and
             // publishes none; it is clicked by its place on the canvas.
@@ -4678,6 +5000,12 @@ impl Editor {
                     format!("pad:{reference}.{}", pad.number),
                     Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(8.))),
                 ));
+            }
+            // The reference designator, keyed by its part: the box its letters
+            // are drawn in, a hidden one none.
+            if let Some((_, corners)) = p.reference_box(references.get(&p.component).copied().unwrap_or("?")) {
+                let rect = Rect::from_points(&corners.map(|c| view.screen(c)));
+                out.push((format!("reference:{reference}"), Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(8.)))));
             }
             // A silkscreen line is keyed by its part and its index, as the Pads
             // editor keys it by its index alone (`silk:0`): a small rect on the
@@ -4965,6 +5293,16 @@ impl Editor {
         // they miss the line. A line is caught within the pointer tolerance of
         // any of its segments, the topmost part's first, as it is drawn.
         // A part's other drawn items answer the same way, after its lines.
+        // A reference designator answers first, anywhere in the box its
+        // letters are drawn in: the gaps between letters are part of it.
+        let references = self.part_references();
+        for placement in board.placements.iter().rev() {
+            if let Some((_, corners)) = placement.reference_box(references.get(&placement.component).copied().unwrap_or("?"))
+                && in_quad(&corners, q)
+            {
+                return Some(BoardSelection::Reference(placement.component));
+            }
+        }
         for placement in board.placements.iter().rev() {
             for (index, drawn) in placement.footprint.drawing().enumerate() {
                 let near = drawn.strokes.iter().flat_map(|line| line.windows(2)).any(|s| {
@@ -5094,6 +5432,7 @@ impl Editor {
                 Some(BoardSelection::Silk(id, index)) => {
                     format!(" · {} of {}", self.drawing_name(id, index), self.reference_of(id))
                 }
+                Some(BoardSelection::Reference(id)) => format!(" · reference designator of {}", self.reference_of(id)),
                 Some(BoardSelection::Zone(id)) => self
                     .document
                     .board
@@ -5231,6 +5570,28 @@ impl Editor {
                         self.flip_part();
                         ui.close();
                     }
+                    if let Some(id) = part_of(self.board_view.selected) {
+                        self.reference_visibility_item(ui, id);
+                    }
+                }
+                // A reference's menu: named, turned on its own, hidden, or
+                // its part selected.
+                Some(BoardSelection::Reference(id)) => {
+                    let reference = self.reference_of(id).to_owned();
+                    ui.label(egui::RichText::new(format!("{reference} · reference designator")).small());
+                    let select = ui.button(format!("Select {reference}"));
+                    self.board_view.menu.push(("menuitem:select_part".into(), select.rect));
+                    if select.clicked() {
+                        self.board_view.selected = Some(BoardSelection::Part(id));
+                        ui.close();
+                    }
+                    let rotate = ui.button("Rotate 90°");
+                    self.board_view.menu.push(("menuitem:rotate".into(), rotate.rect));
+                    if rotate.clicked() {
+                        self.rotate_selection();
+                        ui.close();
+                    }
+                    self.reference_visibility_item(ui, id);
                 }
                 Some(selected) => {
                     if matches!(selected, BoardSelection::Zone(_)) {
@@ -5330,6 +5691,7 @@ impl Editor {
                             | BoardSelection::Pad(id, _)
                             | BoardSelection::Silk(id, _),
                         ) => board.placement(id).map(|p| (Subject::Part(id), p.at)),
+                        Some(BoardSelection::Reference(id)) => board.placement(id).map(|p| (Subject::Reference(id), p.reference_centre())),
                         Some(BoardSelection::Via(id)) => board
                             .vias
                             .iter()
@@ -5403,6 +5765,17 @@ impl Editor {
                                 p.at = target;
                             }
                         }
+                        // Not stored until it has moved: a press that wiggles
+                        // under a grid step leaves BREP's own spot.
+                        Subject::Reference(id) if delta != Point::default() => {
+                            if let Some(p) = board.placements.iter_mut().find(|p| p.component == id) {
+                                let moved = p.reference_moved_to(target);
+                                if moved.problem().is_none() {
+                                    p.reference_text = Some(moved);
+                                }
+                            }
+                        }
+                        Subject::Reference(_) => {}
                         Subject::Via(id) => move_via(board, id, delta),
                         Subject::Track(id, Grip::Vertex(i)) => move_vertex(board, id, i, delta),
                         Subject::Track(id, Grip::Segment(k)) => slide_segment(board, id, k, delta),
@@ -5468,7 +5841,7 @@ impl Editor {
                     self.board_box_select(Rect::from_two_pos(from, to), to.x < from.x, mode);
                 }
                 if response.drag_stopped_by(PointerButton::Primary)
-                    && let Some((before, ..)) = self.board_view.drag.take()
+                    && let Some((before, _, _, what)) = self.board_view.drag.take()
                 {
                     let members = self.board_view.members();
                     // An end left on another net's pad is not snapped, and says why.
@@ -5537,6 +5910,10 @@ impl Editor {
                                 self.board_view.message = words.get(k).cloned().unwrap_or_default();
                             }
                         }
+                        // A reference moved is the placement's own from now on.
+                        if matches!(what, Subject::Reference(_)) {
+                            self.document.refresh_version();
+                        }
                         self.commit(before, None);
                     }
                     // A group drag keeps the group.
@@ -5547,12 +5924,16 @@ impl Editor {
                 if response.clicked_by(PointerButton::Primary)
                     && let Some(p) = pointer
                 {
-                    // Ctrl/Cmd+click adds or takes out one item (a pad or silk
-                    // line, its part).
+                    // Ctrl/Cmd+click adds or takes out one item (a pad, silk
+                    // line or reference, its part).
                     let hit = self.hit_board(p);
                     match hit {
                         Some(h) if ui.input(|i| i.modifiers.command) => {
-                            self.board_view.toggle_member(part_of(Some(h)).map_or(h, BoardSelection::Part));
+                            let part = match h {
+                                BoardSelection::Reference(id) => Some(id),
+                                h => part_of(Some(h)),
+                            };
+                            self.board_view.toggle_member(part.map_or(h, BoardSelection::Part));
                         }
                         _ if ui.input(|i| i.modifiers.command) => {}
                         hit => self.board_view.selected = hit,
@@ -5980,14 +6361,21 @@ impl Editor {
                     ));
                 }
             }
-            if bounds.width() > 12. {
-                painter.text(
-                    Pos2::new(bounds.center().x, bounds.top() - 2.),
-                    Align2::CENTER_BOTTOM,
-                    references.get(&placement.component).copied().unwrap_or("?"),
-                    FontId::proportional((view.zoom * 1000.).clamp(9., 16.)),
-                    silk,
-                );
+            // The reference designator, where the legend prints it: its
+            // strokes made only when its box is on the canvas and tall enough
+            // on screen to read, as a large board zoomed out holds hundreds.
+            let reference = references.get(&placement.component).copied().unwrap_or("?");
+            let readable = placement.reference_box(reference).is_some_and(|(_, corners)| {
+                let rect = Rect::from_points(&corners.map(|c| view.screen(c)));
+                rect.intersects(view.canvas) && view.px(placement.reference_text().height) >= 2.
+            });
+            if readable && let Some((layer, width, strokes)) = placement.reference_ink(reference, &mut BTreeSet::new()) {
+                let chosen = view.is_member(BoardSelection::Reference(placement.component));
+                let color = if chosen { ACCENT } else { graphic_color(layer) };
+                let width = (width as f32 * view.zoom).max(1.);
+                for line in strokes {
+                    painter.add(egui::Shape::line(line.iter().map(|p| view.screen(*p)).collect(), Stroke::new(width, color)));
+                }
             }
             // A pad carries its number as soon as it is big enough on screen to hold
             // one, which is how the footprint editor shows them.
@@ -6078,6 +6466,7 @@ impl Editor {
                 width: draft.width,
                 fixed_width: false,
                 points,
+                net: None,
             };
             // Too close to another net: the preview wears the warning colour,
             // and the copper it is too close to is ringed, before any click.

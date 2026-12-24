@@ -271,6 +271,38 @@ impl MassReport {
     }
 }
 
+/// Qualification inputs read from a solved participant and its owning part.
+pub struct WeldStockData {
+    pub material: Option<String>,
+    pub thickness: Option<(f64, &'static str)>,
+}
+
+fn positive_thickness(value: f64) -> Option<f64> {
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+fn authored_thickness(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).and_then(positive_thickness)
+}
+
+fn modeled_stock_thickness(feature: &Value, expressions: &str, configurator: &Value) -> Option<(f64, &'static str)> {
+    let (source, default) = match feature["type"].as_str()? {
+        "FRAME.PLATE" => ("plateFeature", Some(3.0)),
+        "SM.TAB" | "SM.CF" => ("sheetMetal", None),
+        _ => return None,
+    };
+    let parameter = &feature["inputParams"]["thickness"];
+    let thickness = if parameter.is_null() {
+        default?
+    } else if let Some(value) = parameter.as_f64() {
+        value
+    } else {
+        brep_kernel::feature_pipeline::Env::build(expressions, configurator).ok()?
+            .eval(parameter.as_str()?).ok()?
+    };
+    Some((positive_thickness(thickness)?, source))
+}
+
 impl EngineState {
     /// The part attribute record that owns `solid`: the innermost part along
     /// its component chain (`ACOMP1:ACOMP2:Body` is the part ACOMP2 places
@@ -323,6 +355,45 @@ impl EngineState {
                 .get("document")?;
         }
         Some(document)
+    }
+
+    /// Read base stock once for the set of named participants in a weld job.
+    /// A general solid's bounds are insufficient to identify stock thickness.
+    pub fn weld_stock_data<'a>(
+        &self, names: impl IntoIterator<Item = &'a str>,
+    ) -> std::collections::BTreeMap<String, WeldStockData> {
+        let names: std::collections::BTreeSet<_> = names.into_iter().collect();
+        let handles = if names.iter().any(|name| self.scene.solid(name).is_some_and(|solid| solid.is_sheet_metal)) {
+            self.resident_solid_handles()
+        } else {
+            Default::default()
+        };
+        let namespace = self.component_namespace();
+        let expressions = self.history.expressions();
+        let configurator = self.history.configurator();
+        names.into_iter().filter(|name| self.provenance.contains_key(*name)).map(|name| {
+            let (chain, local) = namespace.split(name);
+            let attributes = self.owning_part_attributes(name).unwrap_or_default();
+            let material = attributes["Material"].as_str().map(str::trim)
+                .filter(|value| !value.is_empty()).map(str::to_owned);
+            let thickness = handles.get(name).and_then(|handle| brep_kernel::sheet_metal_thickness(*handle))
+                .and_then(positive_thickness).map(|value| (value, "sheetMetal"))
+                .or_else(|| {
+                    if let Some(document) = self.occurrence_document(&chain) {
+                        let feature = document["features"].as_array()?.iter()
+                            .find(|feature| feature["inputParams"]["id"].as_str() == Some(local))?;
+                        modeled_stock_thickness(feature, document["expressions"].as_str().unwrap_or_default(), &document["configurator"])
+                    } else if chain.is_empty() {
+                        let feature = self.history.features().iter()
+                            .find(|feature| feature["inputParams"]["id"].as_str() == Some(local))?;
+                        modeled_stock_thickness(feature, &expressions, &configurator)
+                    } else {
+                        None
+                    }
+                }).or_else(|| authored_thickness(&attributes["Weld_Stock_Thickness_mm"])
+                    .map(|value| (value, "authored")));
+            (name.to_owned(), WeldStockData { material, thickness })
+        }).collect()
     }
 
     /// A resistance weld identifies material inside its two sheets. Its solids

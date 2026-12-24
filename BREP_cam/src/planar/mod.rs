@@ -1,4 +1,4 @@
-//! The 2D geometry engine (lane C5): regions bounded by lines and EXACT arcs,
+//! The 2D geometry engine: regions bounded by lines and EXACT arcs,
 //! robust booleans and offsets, point containment and distances.
 //!
 //! A [`Region`] is a set of oriented closed [`Loop`]s with the positive-winding

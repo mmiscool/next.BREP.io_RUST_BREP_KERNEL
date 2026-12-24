@@ -122,6 +122,38 @@ pub struct SheetDrawing {
     /// name and the date, which a projection knows nothing about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<super::frame::FrameDrawing>,
+    /// The saved assembly job rows and any links drawn on this sheet.
+    #[serde(rename = "weldTraveler", skip_serializing_if = "Option::is_none")]
+    pub weld_traveler: Option<WeldTravelerDrawing>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct WeldTravelerDrawing {
+    pub title: String,
+    pub notes: Vec<String>,
+    pub rows: Vec<WeldTravelerRow>,
+    #[serde(rename = "estimateTotals", skip_serializing_if = "Vec::is_empty")]
+    pub estimate_totals: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct WeldTravelerRow {
+    pub weld: String,
+    pub procedure: String,
+    pub status: &'static str,
+    pub findings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub estimate: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<WeldTravelerLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct WeldTravelerLink {
+    pub placement: String,
+    pub annotation: String,
+    /// The linked row's rectangle in paper millimetres.
+    pub bounds: [f64; 4],
 }
 
 /// One placed view, projected. Paper millimetres throughout, measured from the
@@ -343,6 +375,26 @@ pub struct DetailDrawing {
     pub circle: Vec<[f64; 2]>,
     /// The caption: the letter, then the detail's own scale.
     pub texts: Vec<SheetText>,
+    /// The detail's actual projection frame for live drawing annotations.
+    #[serde(skip)]
+    frame: ViewFrame,
+}
+
+impl DetailDrawing {
+    fn contains_tip(&self, tip: [f64; 2]) -> bool {
+        (tip[0] - self.centre[0]).hypot(tip[1] - self.centre[1])
+            <= self.radius_mm * (1.0 + 1e-9) + 1e-9
+    }
+
+    pub(crate) fn contains_bend(
+        &self,
+        placed: &PlacedView,
+        report: Option<&PmiViewReport>,
+        bend: &brep_kernel::feature_pipeline::MemberBend,
+    ) -> bool {
+        let poses = poses_of(report, &bend.id);
+        self.contains_tip(bend_paper_point(&self.frame, placed, &poses, bend_midpoint(bend)))
+    }
 }
 
 /// One detail CIRCLE, drawn on the placement it was picked on: the circle
@@ -669,6 +721,69 @@ pub enum Derived {
     Detail(DetailSetup),
 }
 
+fn preparation_section(model: &Model, placed: &PlacedView, weld: &str, data: Option<&serde_json::Value>, mode: &mut LinesMode) -> ViewDrawing {
+    let name = format!("Weld preparation {weld}");
+    let error = |reason: String| {
+        let mut drawing = ViewDrawing::empty(placed, name.clone());
+        drawing.error = reason;
+        drawing
+    };
+    let Some(data) = data else { return error(format!("{weld}: prepared link source unavailable")) };
+    let Some(row) = data["dimensions"].as_array().into_iter().flatten().find(|row| row["weld"] == weld) else {
+        return error(format!("{weld}: preparation section reference unavailable"));
+    };
+    let point = |field: &str| serde_json::from_value::<brep_kernel::Vec3>(row[field].clone()).ok().map(|p| [p.x, p.y, p.z]);
+    let (Some(target), Some(normal), Some(up)) = (point("sectionPoint"), point("sectionNormal"), point("opening")) else {
+        return error(format!("{weld}: preparation section plane unavailable"));
+    };
+    let camera = PmiCamera { eye: sub(target, normal), target, up,
+        projection: PmiProjection::Orthographic { half_height: 1. }, viewport: [1., 1.] };
+    let setup = SectionSetup { frame: ViewFrame::of(&camera), plane: ClipPlane { point: target, normal },
+        half: None, label: weld.into() };
+    let view = PmiView { id: placed.view.clone(), name, camera: Some(camera), display: Default::default(), annotations: vec![] };
+    let mut drawing = project_view_through(model, placed, Some(&view), None, Some(Derived::Section(setup)), None, mode);
+    let middle = (drawing.bounds[0] + drawing.bounds[2]) * 0.5;
+    let below = drawing.bounds[3];
+    if let Some(section) = drawing.section.as_mut() {
+        let status = data["status"].as_str().unwrap_or("Source unavailable");
+        let side = row["side"].as_u64().unwrap_or(1);
+        let mut notes = vec![format!("{weld} · Side {side} · {status}")];
+        if section.cut.is_empty() {
+            notes.push(format!("{weld}: section does not cross prepared stock"));
+        } else {
+            let mut dimensions = Vec::new();
+            if let Some(angle) = row["bevelDegrees"].as_f64() {
+                let label = if row["double"] == true { "Bevel each opening" } else { "Bevel" };
+                dimensions.push(format!("{label} {angle:.3}°"));
+            }
+            for (key, label) in [("rootLandMm", "Land"), ("rootRadiusMm", "Root radius"), ("depthMm", "Depth")] {
+                if let Some(length) = row[key].as_f64() { dimensions.push(format!("{label} {length:.3} mm")); }
+            }
+            if !dimensions.is_empty() { notes.push(dimensions.join(" · ")); }
+            for taper in row["tapers"].as_array().into_iter().flatten() {
+                if let (Some(side), Some(rise), Some(run)) = (taper["side"].as_str(), taper["riseMm"].as_f64(), taper["runMm"].as_f64()) {
+                    notes.push(format!("{side} taper: {rise:.3} mm rise, {run:.3} mm run"));
+                }
+            }
+        }
+        if let Some(reason) = data["reason"].as_str().filter(|reason| !reason.is_empty()) {
+            // A named source refusal can be much longer than a paper caption.
+            let mut line = String::new();
+            for word in reason.split_whitespace() {
+                if !line.is_empty() && line.len() + word.len() > 62 { notes.push(std::mem::take(&mut line)); }
+                if !line.is_empty() { line.push(' '); }
+                line.push_str(word);
+            }
+            if !line.is_empty() { notes.push(line); }
+        }
+        for (index, note) in notes.into_iter().enumerate() {
+            section.texts.push(SheetText::flat(note, [middle, below + 5.0 + 3.6 * index as f64], 2.4));
+        }
+        drawing.bounds = bounds_of(&drawing, placed);
+    }
+    drawing
+}
+
 /// Project one placed view, optionally through a DERIVED camera — a
 /// section's or a detail's — instead of its saved one.
 ///
@@ -807,6 +922,7 @@ pub fn project_view_through(
                 radius_mm,
                 circle: circle_polyline(placed.position, radius_mm),
                 texts: Vec::new(),
+                frame,
             });
         }
         Some(Derived::Section(setup)) => match exact {
@@ -919,6 +1035,7 @@ pub(crate) struct StageModel {
     pub scene: RenderScene,
     pub report: Option<brep_kernel::PmiReport>,
     pub volumes: std::collections::BTreeMap<String, f64>,
+    pub member_bends: Vec<brep_kernel::feature_pipeline::MemberBend>,
 }
 
 pub(crate) type Stages = std::collections::BTreeMap<String, Result<StageModel, String>>;
@@ -934,6 +1051,9 @@ pub(crate) fn project_sheet_staged(
 ) -> SheetDrawing {
     let unposed = Unposed::new();
     let mut project = |placed: &PlacedView, source: &PlacedView, derived: Option<Derived>, letter: Option<&str>| {
+        if let Some(weld) = placed.preparation_weld() {
+            return preparation_section(model, placed, weld, context.preparation.as_ref(), mode);
+        }
         let saved = views.iter().find(|v| v.id == placed.view);
         let Some(stage) = source.stage.as_ref() else {
             return project_view_through(model, placed, saved, report.and_then(|r| r.view(&placed.view)), derived, letter, mode);
@@ -1067,6 +1187,7 @@ pub(crate) fn project_sheet_staged(
         width_mm,
         height_mm,
         frame: super::frame::frame(sheet, context),
+        weld_traveler: None,
         views: drawn,
         dimensions,
         ordinates,
@@ -1573,6 +1694,97 @@ fn bounds_of(view: &ViewDrawing, placed: &PlacedView) -> [f64; 4] {
         [placed.position[0], placed.position[1], placed.position[0], placed.position[1]]
     } else {
         bounds
+    }
+}
+
+fn bend_midpoint(bend: &brep_kernel::feature_pipeline::MemberBend) -> [f64; 3] {
+    let radial = sub(bend.start_mm, bend.center_mm);
+    let tangent = cross(bend.axis, radial);
+    let (sin, cos) = (0.5 * bend.angle_deg.to_radians()).sin_cos();
+    std::array::from_fn(|i| bend.center_mm[i] + cos * radial[i] + sin * tangent[i])
+}
+
+fn bend_paper_point(
+    frame: &ViewFrame,
+    placed: &PlacedView,
+    poses: &[SolidPose],
+    point: [f64; 3],
+) -> [f64; 2] {
+    let world = poses.iter().fold(point, |point, pose| pose.apply(point));
+    let [x, y, _] = frame.to_view(world);
+    to_paper(placed, x, y)
+}
+
+/// Add live Bend schedule labels to an already projected unsectioned placement.
+/// The leader points at the directed centreline's midpoint and uses the same
+/// pose and paper frame as the member drawn in the placement.
+pub(crate) fn draw_bend_labels(
+    drawing: &mut ViewDrawing,
+    placed: &PlacedView,
+    source_view: &PmiView,
+    report: Option<&PmiViewReport>,
+    bends: &[brep_kernel::feature_pipeline::MemberBend],
+) {
+    if !placed.bend_labels || !drawing.error.is_empty() {
+        return;
+    }
+    if drawing.section.is_some() || (drawing.detail.is_some() && source_view.display.section.is_some()) {
+        drawing.undrawn.push(UndrawnAnnotation {
+            id: format!("{}:bend-numbers", placed.id),
+            message: "Bend numbers require an unsectioned source view".into(),
+        });
+        return;
+    }
+    let frame = if let Some(detail) = &drawing.detail {
+        detail.frame
+    } else {
+        let Some(camera) = &source_view.camera else { return };
+        ViewFrame::of(camera)
+    };
+    let cap = if drawing.text_mm > 1e-9 { drawing.text_mm } else { 12.0 * MM_PER_POINT };
+    let original_count = drawing.annotations.len();
+    for bend in bends.iter().filter(|bend| drawing.solids.contains(&bend.id)) {
+        let poses = poses_of(report, &bend.id);
+        let tip = bend_paper_point(&frame, placed, &poses, bend_midpoint(bend));
+        let (elbow, [ux, uy], side) = if let Some(detail) = &drawing.detail {
+            if !detail.contains_tip(tip) {
+                continue;
+            }
+            // Keep the label beyond the rim and away from the caption below it.
+            let side = if tip[0] < detail.centre[0] { -1.0 } else { 1.0 };
+            let elbow = [detail.centre[0] + side * (detail.radius_mm + cap), tip[1] - cap];
+            let [dx, dy] = [elbow[0] - tip[0], elbow[1] - tip[1]];
+            let length = dx.hypot(dy);
+            (elbow, [dx / length, dy / length], side)
+        } else {
+            let center = bend_paper_point(&frame, placed, &poses, bend.center_mm);
+            let [dx, dy] = [tip[0] - center[0], tip[1] - center[1]];
+            let radius = dx.hypot(dy);
+            let [ux, uy] = if radius > 1e-9 { [dx / radius, dy / radius] } else { [1.0, 0.0] };
+            let side = if ux < -1e-9 { -1.0 } else { 1.0 };
+            ([tip[0] + 3.0 * cap * ux, tip[1] + 3.0 * cap * uy], [ux, uy], side)
+        };
+        let end = [elbow[0] + side * cap, elbow[1]];
+        let arrow = cap * ARROW_PER_TEXT;
+        let [x, y] = [tip[0] + arrow * ux, tip[1] + arrow * uy];
+        let width = arrow * 0.3;
+        let number = bend.stations.as_ref().map_or(1, |row| row.bend_number);
+        let text = format!("{} · Bend {number}", bend.id);
+        let label = [end[0] + side * (text_half_width(&text, cap) + 0.35 * cap), end[1]];
+        drawing.annotations.push(AnnotationDrawing {
+            id: format!("{}:bend:{}:{number}", placed.id, bend.id),
+            kind: "bendLabel".into(),
+            lines: vec![
+                vec![tip, elbow, end],
+                vec![tip, [x - uy * width, y + ux * width], [x + uy * width, y - ux * width], tip],
+            ],
+            texts: vec![SheetText::flat(text.clone(), label, cap)],
+            text,
+            note: String::new(),
+        });
+    }
+    if drawing.annotations.len() != original_count {
+        drawing.bounds = bounds_of(drawing, placed);
     }
 }
 
@@ -2144,8 +2356,10 @@ fn drawn_solids<'a>(scene: &'a RenderScene, unposed: &'a Unposed, view: &PmiView
 /// topology its exact pass needs.
 pub fn sheet_solid_names(scene: &RenderScene, unposed: &Unposed, sheet: &super::Sheet, views: &[PmiView]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    let prepared = PmiView { id:String::new(), name:String::new(), camera:None, display:Default::default(), annotations:vec![] };
     for placed in &sheet.views {
-        let Some(view) = views.iter().find(|view| view.id == placed.view) else { continue };
+        let saved = views.iter().find(|view| view.id == placed.view);
+        let Some(view) = saved.or_else(|| placed.preparation_weld().map(|_| &prepared)) else { continue };
         for solid in drawn_solids(scene, unposed, view) {
             if !names.contains(&solid.name) {
                 names.push(solid.name.clone());

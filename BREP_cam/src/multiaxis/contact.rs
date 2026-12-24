@@ -1,4 +1,4 @@
-//! Contact in the tool frame (lane C10, spec section 5): the primitive rows
+//! Contact in the tool frame (spec section 5): the primitive rows
 //! 3, 4 and 5 share.
 //!
 //! [`drop_along`] drops the cutter along an arbitrary tool axis: the index

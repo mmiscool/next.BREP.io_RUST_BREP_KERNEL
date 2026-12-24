@@ -1,4 +1,4 @@
-//! 3+2 indexed operations (lane C10, row 2): run any 3-axis strategy in the
+//! 3+2 indexed operations (row 2): run any 3-axis strategy in the
 //! work-plane frame of a fixed tool orientation and map its stream back.
 //!
 //! - the frame `F` has its origin at the setup origin, `z = tool_axis`, `x` =

@@ -1,4 +1,4 @@
-//! The report for the UI (lane C13 row 4): what was recognised, what was
+//! The report for the UI: what was recognised, what was
 //! programmed with which operations and tools, what was skipped and why,
 //! and how each generated operation ended.
 

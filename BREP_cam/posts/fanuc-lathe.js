@@ -174,7 +174,7 @@ post.define({
   onCoolant(c) { post.writeBlock(c.mode === 'off' ? 'M9' : 'M8'); },
   onSectionEnd() {},
   onComment(c) { if (!c.isSectionHeader) post.comment(c.text); },
-  // Manual NC entries (lane C15): program stop / optional stop, and user text
+  // Manual NC entries: program stop / optional stop, and user text
   // written as a line of its own, byte for byte.
   onStop(s) { post.writeBlock(s.optional ? 'M1' : 'M0'); },
   onPassThrough(t) { post.writeln(t.text); },

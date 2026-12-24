@@ -1,5 +1,5 @@
-//! Multi-axis machining (lane C10): the 3+2 indexed wrapper, contact in the
-//! tool frame, and collision avoidance by tilting. Strategies that emit
+//! Multi-axis machining: the 3+2 indexed wrapper, contact in the tool
+//! frame, and collision avoidance by tilting. Strategies that emit
 //! simultaneous multi-axis motion live in `strategy/{rotary, swarf,
 //! multiaxis_contour}.rs`.
 

@@ -41,6 +41,14 @@
 //! anything that runs after this one re-stamps the same edges — so leaving them
 //! made an edge's identity depend on where the timeline was cut.
 //!
+//! Empty operands (`inputParams.emptyOperands`, never drawn): by default a
+//! target or tool an earlier feature left empty is refused by name
+//! (`emptied_reference`). With `"empty-set"` (written by the OpenSCAD import)
+//! it is the empty set: an emptied tool drops out of a UNION or SUBTRACT; an
+//! emptied operand of an INTERSECT, or an emptied SUBTRACT target, leaves
+//! nothing (the live operands are consumed); a UNION with an emptied target
+//! is the union of its live tools, under the target's name.
+//!
 //! The result solid name is the established convention above; the loop reuses a
 //! removed operand's name for the result (`SceneMap::apply` removes-then-adds).
 
@@ -83,11 +91,25 @@ fn names_result_after_target(ctx: &FeatureContext) -> bool {
 
 const RESULT_NAME_TARGET: &str = "targetSolid";
 
+/// Whether a Boolean whose result has no faces adds no solid
+/// (`BREP_BOOLEAN_EMPTY_ADDS_NONE`, on unless `=0`). Off, the face-less result
+/// is registered under the result name like any other, and every reading of
+/// it (volume, area, display) is a reading of an empty body: the volume read
+/// refuses ("non-positive volume"). On, the operands are removed and nothing
+/// is added, so the scene holds no solid where there is no material, and a
+/// later reference to the result name is unresolved, as for any removed
+/// solid. The primitives' own `boolean` parameter reads the same switch
+/// (`common::finalize_solid_grouped`, `common::finalize_solids`). It changes
+/// what a history leaves, so it waits for promotion.
+pub(crate) fn empty_result_adds_no_solid() -> bool {
+    crate::switch!("BREP_BOOLEAN_EMPTY_ADDS_NONE", true)
+}
+
 /// The form-visibility hook ([`crate::feature_pipeline::feature_hidden_params`]):
 /// `resultName` is a marker, never drawn, so a form editing a Boolean saved
 /// without it does not write it.
 pub fn hidden_params(_values: &serde_json::Value) -> Vec<&'static str> {
-    vec!["resultName"]
+    vec!["resultName", "emptyOperands"]
 }
 
 fn read_boolean_param(ctx: &FeatureContext) -> BooleanParam {
@@ -225,6 +247,38 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         }
     }
 
+    // `emptyOperands: "empty-set"`: an operand an earlier feature left empty
+    // is the empty set (module note).
+    if common::empty_operands_as_empty_set(ctx)? && common::drop_emptied(ctx, &mut result.unresolved) {
+        let target_empty = target.is_none() && read_target_name(ctx).is_some_and(|name| ctx.scene.emptied.contains_key(&name));
+        let live: Vec<String> = target.iter().map(|(name, _)| name.clone()).chain(tools.iter().map(|(name, _)| name.clone())).collect();
+        match operation {
+            // Nothing from nothing: every live operand is consumed.
+            BooleanOperation::Intersect => {
+                result.removed = live;
+                return Ok(result);
+            }
+            BooleanOperation::Subtract if target_empty => {
+                result.removed = live;
+                return Ok(result);
+            }
+            // The union of the live tools, under the target's name.
+            BooleanOperation::Union if target_empty => {
+                let Some(((first_name, first), rest)) = tools.split_first() else { return Ok(result) };
+                let base = crate::with_registered_solid_str(*first, |solid| Ok(solid.clone()))?;
+                let options = BooleanOptions { merge_coplanar_faces: boolean.merge_coplanar_faces, ..BooleanOptions::default() };
+                let solid = fold_boolean(base, rest, operation, &options)?;
+                let name = read_target_name(ctx).unwrap_or_else(|| first_name.clone());
+                result.added.push(common::register_added(solid, &name));
+                result.removed = live;
+                return Ok(result);
+            }
+            // An emptied tool changes nothing in a union or a cut: the rest
+            // runs as usual, and with no live tool it is a no-op.
+            _ => {}
+        }
+    }
+
     // Need a resolved target AND at least one resolved tool to proceed; otherwise
     // no-op with `unresolved` populated (the caller repairs + re-dispatches).
     let Some((target_name, target_handle)) = target else {
@@ -299,6 +353,13 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         }
     };
 
+    // A result with no faces (an intersection of operands that only touch, or a
+    // cut that leaves nothing) is no solid: the operands go, nothing is added.
+    if empty_result_adds_no_solid() && solid.shells.iter().all(|shell| shell.faces.is_empty()) {
+        result.removed = removed;
+        return Ok(result);
+    }
+
     // Face names propagated by `boolean_operation` stand; the derived EDGE names
     // are re-stamped from the RESULT's adjacency like every other feature's
     // (`common::register_added`) — see the module note on name fidelity.
@@ -357,7 +418,8 @@ pub fn schema() -> serde_json::Value {
             ],
             "default_value": "targetSolid",
             "hint": "Which solid names a UNION or INTERSECT result: the target (every new Boolean), or the first tool (a Boolean saved before this field existed has no value and reads as firstTool). Never drawn; SUBTRACT always keeps the target's name."
-        }
+        },
+        "emptyOperands": common::empty_operands_schema()
     }
 })
 }

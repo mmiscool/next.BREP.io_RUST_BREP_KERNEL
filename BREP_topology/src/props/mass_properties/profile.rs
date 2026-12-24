@@ -378,24 +378,3 @@ pub fn sign_face(shell: usize, face: &crate::FaceRecord, reread: bool, hash_ms: 
             current_caller(), face.id, !reread);
     }
 }
-
-/// Persist successful oracle readings even when case_replay captures a
-/// successful child's stderr. The file is diagnostic evidence, never a memo.
-pub fn emit_sign_oracle(solid: &crate::BrepSolid, reading: f64, exact: f64) -> Result<(), String> {
-    let identity = crate::mass_properties::face_set_identity(solid);
-    let error = (reading - exact).abs();
-    let relative = if exact == 0.0 { 0.0 } else { error / exact.abs() };
-    eprintln!("mass.sign_oracle caller={} faces={} relative={relative:.3e}", current_caller(), identity.faces);
-    if let Some(path) = brep_geometry::env_read::var_os("BREP_SIGN_TERMS_ORACLE_LOG") {
-        use std::io::Write;
-        let row = serde_json::json!({
-            "faces": identity.faces, "identity": identity.hex(),
-            "retained": reading, "whole_body": exact, "relative_error": relative,
-            "caller": current_caller(),
-        });
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
-            .map_err(|error| format!("sign terms oracle log: {error}"))?;
-        writeln!(file, "{row}").map_err(|error| format!("sign terms oracle log: {error}"))?;
-    }
-    Ok(())
-}

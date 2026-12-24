@@ -211,7 +211,7 @@ fn foot(ctx:&FeatureContext,result:&mut FeatureResult,name:&str,t:f64,[w,h]:[f64
     Ok((curves,n,w*h,format!("FOOT {w} x {h} pitch {px} x {py}")))
 }
 
-pub(super) fn check_drill(ctx:&FeatureContext,mount:&str,target:&str,solid:&crate::BrepSolid)->Result<(),String> {
+pub(super) fn check_drill(ctx:&FeatureContext,mount:&str,target:&str,diameter:Result<f64,String>,solid:&crate::BrepSolid)->Result<(),String> {
     let foot=mount.strip_suffix(":Mount").ok_or("missing foot")?;
     let check=||->Result<(),String>{
         let point=|key:&str|ctx.scene.resolve_point(&format!("{mount}:{key}")).ok_or("missing placement reference");
@@ -219,7 +219,7 @@ pub(super) fn check_drill(ctx:&FeatureContext,mount:&str,target:&str,solid:&crat
             || ctx.param("holeType").and_then(Value::as_str).unwrap_or("SIMPLE")!="SIMPLE" {
             return Err("use a simple through hole on the source foot".into());
         }
-        let d=ctx.number("diameter")?;
+        let d=diameter?;
         if !d.is_finite() || d<2e-4 || d*0.5>point("Limit")?.sub(point("P1")?).length()+1e-8 {
             return Err("diameter violates seat, spacing or edge clearance".into());
         }

@@ -1,6 +1,7 @@
 //! Feature execution and schemas, grouped by modeling operation.
 //! Shared parameter readers and solid finalization live in [`common`].
 
+mod face_flatness;
 pub mod common;
 
 // Basic primitives.
@@ -16,12 +17,16 @@ pub mod cylinder;
 pub mod gear;
 pub mod nurbs_solid;
 pub mod pyramid;
+pub mod polyhedron;
+pub mod hull;
+pub mod minkowski;
 pub mod torus;
 pub mod transform_bake;
 
 // Construction geometry and editable curves.
 pub mod datum;
 pub mod helix;
+mod helix_start;
 pub mod spline;
 pub mod waypoint;
 pub mod weld;
@@ -36,6 +41,8 @@ pub mod sketch3d;
 
 // Add-material.
 pub mod extrude;
+mod extrude_up_to;
+mod extrude_zero_leg;
 pub mod fill;
 pub mod loft;
 pub mod path_sweep;
@@ -48,6 +55,7 @@ pub mod tube;
 pub mod boolean;
 pub mod mirror;
 pub mod pattern;
+mod pattern_edge_axis;
 pub mod assembly_pattern;
 pub mod split;
 pub mod split_face;
@@ -62,6 +70,7 @@ pub mod deform_face;
 pub mod draft;
 pub mod sew_to_solid;
 pub mod fillet;
+mod hole_offset;
 pub mod hole;
 pub mod offset_face;
 pub mod offset_shell;

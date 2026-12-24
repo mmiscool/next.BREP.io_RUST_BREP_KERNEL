@@ -149,15 +149,7 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
             if smooth_walked.len() == 1 { "was" } else { "were" },
         ));
     }
-    if !followed.is_empty() {
-        let requested = common::reference_names(ctx.param("edges"));
-        let fulfilment = result.fulfilment.get_or_insert_with(|| crate::feature_pipeline::Fulfilment {
-            applied: requested.clone(),
-            requested,
-            ..Default::default()
-        });
-        fulfilment.followed = followed;
-    }
+    report_followed(ctx, &mut result, followed);
 
     // Names parallel the sampled edge points; the base also names corner patches.
     let blend_base = common::blend_face_base(&ctx.id);
@@ -226,7 +218,7 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
         } else if let Some(body) = taper
             .is_none()
             .then(|| {
-                // `BREP_FILLET_WRAP_RESEAM` (default on): a corner that could
+                // A corner that could
                 // not be wrapped because a periodic support's seam vertex
                 // stands in its reach is wrapped on the body with that seam
                 // moved (the sphere-cylinder report at r >= 1.5).
@@ -384,8 +376,22 @@ fn seams_named_later(ctx: &FeatureContext, edge_names: &[String], wrapped: &crat
     kept
 }
 
+/// The edges Follow tangent added, listed on the feature.
+pub(super) fn report_followed(ctx: &FeatureContext, result: &mut FeatureResult, followed: Vec<String>) {
+    if followed.is_empty() {
+        return;
+    }
+    let requested = common::reference_names(ctx.param("edges"));
+    let fulfilment = result.fulfilment.get_or_insert_with(|| crate::feature_pipeline::Fulfilment {
+        applied: requested.clone(),
+        requested,
+        ..Default::default()
+    });
+    fulfilment.followed = followed;
+}
+
 /// The `followTangent` input: only an explicit `true` turns it on.
-fn follow_tangent(ctx: &FeatureContext) -> bool {
+pub(super) fn follow_tangent(ctx: &FeatureContext) -> bool {
     ctx.param("followTangent").and_then(|value| value.as_bool()).unwrap_or(false)
 }
 
@@ -488,7 +494,7 @@ fn drop_smooth_face_edges(target: &mut common::BlendTarget) -> Result<Vec<String
 /// and, with `faces_follow`, the names of walked edges left out because their
 /// faces meet smoothly. An edge a picked face already gathered is not added
 /// twice: the walk treats every selected edge as taken.
-fn follow_tangent_chains(target: &mut common::BlendTarget, faces_follow: bool) -> Result<(Vec<String>, Vec<String>), FeatureRefusal> {
+pub(super) fn follow_tangent_chains(target: &mut common::BlendTarget, faces_follow: bool) -> Result<(Vec<String>, Vec<String>), FeatureRefusal> {
     const FLAT: f64 = 1e-6;
     let seeds = if faces_follow { target.edge_ids.clone() } else { target.picked_edge_ids.clone() };
     let (expansion, smooth) = crate::with_registered_solid_str(target.handle, |solid| {

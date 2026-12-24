@@ -1,4 +1,4 @@
-//! 5-axis swarf (lane C10, row 4; spec section 7): the side of the tool
+//! 5-axis swarf (row 4; spec section 7): the side of the tool
 //! along the rulings of the selected wall faces.
 //!
 //! Rulings come from the wall's own tessellation: the boundary loop of the

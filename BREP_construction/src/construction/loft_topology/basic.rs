@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "fixed_column.rs"]
+mod fixed_column;
+
 #[derive(Clone)]
 struct SectionFrame {
     normal: Vec3,
@@ -274,6 +277,17 @@ pub fn loft_profile_brep_tangent(
 }
 
 fn loft_profile_brep_core(
+    input_sections: &[Vec<NurbsCurve>],
+    end_tangents: Option<(Vec3, Vec3)>,
+    breaks: &[usize],
+    scan: bool,
+) -> Result<BrepSolid, KernelRefusal> {
+    crate::profile_bands::repair::loft(input_sections, true, |input_sections| {
+        loft_profile_brep_core_original(input_sections, end_tangents, breaks, scan)
+    })
+}
+
+fn loft_profile_brep_core_original(
     input_sections: &[Vec<NurbsCurve>],
     end_tangents: Option<(Vec3, Vec3)>,
     breaks: &[usize],
@@ -624,14 +638,8 @@ fn loft_profile_brep_core(
                         .windows(2)
                         .map(|pair| pair[1].sub(pair[0]).length())
                         .sum();
-                    // A column whose stations coincide still needs a usable
-                    // tangent magnitude; fall back to the section spacing.
-                    let magnitude = if chord > tolerance { chord } else { 1.0 };
-                    crate::interpolate_curve_with_end_tangents(
-                        &points,
-                        &parameters,
-                        start_direction.scale(magnitude),
-                        end_direction.scale(magnitude),
+                    fixed_column::interpolate(
+                        &points, &parameters, start_direction, end_direction, chord, tolerance,
                     )
                     .or_refuse(KernelStage::Refine, "interpolate_tangent")?
                 }
@@ -837,7 +845,13 @@ fn loft_profile_brep_core(
     if !scan {
         return Ok(solid);
     }
-    let accepted = crate::accept_sound(solid, "loftSolid");
+    let accepted = if crate::star_stack::enabled()
+        && crate::star_stack::stack_is_simple(&skins, first_frame.centroid, last_frame.centroid, first_frame.normal)
+    {
+        crate::accept_proved(solid, "loftSolid", "star_stack")
+    } else {
+        crate::accept_sound(solid, "loftSolid")
+    };
     profile.lap("acceptance");
     accepted
 }

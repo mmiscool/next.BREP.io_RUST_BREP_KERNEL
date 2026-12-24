@@ -1,5 +1,15 @@
 use super::*;
 
+/// Full-precision station cell shared by the two Weld list CSV layouts.
+pub fn weld_station_text(runs: &serde_json::Value) -> String {
+    runs.as_array().into_iter().flatten().map(|run| {
+        let side = run["side"].as_str().unwrap_or_default();
+        let start = run["startMm"].as_f64().unwrap_or_default();
+        let stop = run["stopMm"].as_f64().unwrap_or_default();
+        format!("{side} {start}..{stop}")
+    }).collect::<Vec<_>>().join("; ")
+}
+
 impl EngineState {
     /// Ranked candidate list under CSS-pixel `(x, y)`, kernel names, priority
     /// VERTEX > EDGE > FACE > … > SOLID.
@@ -858,7 +868,11 @@ impl EngineState {
         let handles = self.resident_solid_handles();
         let mut rows = Vec::new();
         let (mut total_volume, mut total_mass) = (0.0_f64, 0.0_f64);
-        let mut csv = String::from("Weld,Kind,Status,Size,Run,Seam (mm),Deposited (mm),Bodies,Volume (mm3),Mass,Joint solids,Prepared solids\r\n");
+        let mut csv_rows = Vec::new();
+        let mut fitted = HashMap::<&str, Vec<_>>::new();
+        for run in self.fitted_fillet_runs() {
+            fitted.entry(run.joint.id.as_str()).or_default().push(run);
+        }
         let env = brep_kernel::Env::build(&self.history.expressions(), &self.history.configurator()).ok();
         let view = self.weldment_state().view;
         let custom_fillers = self.custom_weld_fillers();
@@ -931,11 +945,11 @@ impl EngineState {
             let name = crate::features::feature_plain_name(&kind);
             let run = symbol.as_ref().map(|symbol|symbol.length.clone()).unwrap_or_default();
             use super::cut_list::csv_text;
-            csv.push_str(&format!("{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+            csv_rows.push(format!("{},{},{},{},{},{},{},{},{},{},{},{}",
                 csv_text(&id),csv_text(&name),status,csv_text(&size),csv_text(&run),length,
                 deposited.map(|v|v.to_string()).unwrap_or_default(),bodies.len(),volume,mass,
                 csv_text(&joints.join(", ")),csv_text(&prepared.join(", "))));
-            rows.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "id": id,
                 "type": kind,
                 "name": name,
@@ -949,7 +963,36 @@ impl EngineState {
                 "bodies": bodies.len(),
                 "volume": volume,
                 "mass": mass,
-            }));
+            });
+            if kind == "WELD" && status == "MODELED"
+                && brep_kernel::feature_pipeline::has_controlled_fillet_stations(&params)
+            {
+                if let Some(runs) = fitted.get(id.as_str()) {
+                    use brep_kernel::feature_pipeline::FilletSide;
+                    row["stationRuns"] = serde_json::Value::Array(runs.iter().map(|run| serde_json::json!({
+                        "bead": run.bead,
+                        "side": match run.side { FilletSide::Near => "Near", FilletSide::Far => "Far" },
+                        "interval": run.interval,
+                        "startMm": run.stations[0],
+                        "stopMm": run.stations[1],
+                    })).collect());
+                }
+            }
+            rows.push(row);
+        }
+        let show_stations = rows.iter().any(|row| row.get("stationRuns").is_some());
+        let mut csv = String::from("Weld,Kind,Status,Size,Run,Seam (mm),Deposited (mm),Bodies,Volume (mm3),Mass,Joint solids,Prepared solids");
+        if show_stations {
+            csv.push_str(",Solved stations (mm)");
+        }
+        csv.push_str("\r\n");
+        for (line, row) in csv_rows.iter().zip(&rows) {
+            csv.push_str(line);
+            if show_stations {
+                csv.push(',');
+                csv.push_str(&super::cut_list::csv_text(&weld_station_text(&row["stationRuns"])));
+            }
+            csv.push_str("\r\n");
         }
         serde_json::json!({ "welds": rows, "volume": total_volume, "mass": total_mass, "csv":csv })
     }

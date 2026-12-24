@@ -109,8 +109,16 @@ pub(super) fn tessellate_with_parts(
         crate::watertight_tessellation::profile::end(profile, chord_tolerance, mesh.indices.len() / 3);
         return Ok(mesh);
     }
-    if pinch_cusp_switch() {
-        drop_coincident_face_triangles(&mut mesh);
+    if mesh_ids::enabled() && mesh_ids::settle(&mut mesh, &face_shell_signs, solid.shells.len() == 1) {
+        let validation_timer = stage_timer(Stage::Validation);
+        mesh.validate()?;
+        drop(validation_timer);
+        crate::watertight_tessellation::profile::end(profile, chord_tolerance, mesh.indices.len() / 3);
+        return Ok(mesh);
+    }
+    drop_coincident_face_triangles(&mut mesh);
+    if super::shared_chords::enabled() {
+        super::shared_chords::split_shared_chords(&mut mesh, solid);
     }
     // Final orientation pass over the COMPLETE mesh: make every shared edge
     // coherent and match each component to its source shell's material-side
@@ -122,14 +130,12 @@ pub(super) fn tessellate_with_parts(
     let one_shell_faces: Option<Vec<&FaceRecord>> =
         (solid.shells.len() == 1).then(|| solid.shells[0].faces.iter().collect());
     orient_mesh_coherently_with(&mut mesh, chord_tolerance, &face_shell_signs, one_shell_faces.as_deref())?;
-    if single_precision_twins_switch() {
-        let guard = (torus_band::mode() == crate::env_read::Mode::On
-            || (trimmed_torus::mode() == crate::env_read::Mode::On && !scan_mesh::active())
-            || (rational_trim::mode() == crate::env_read::Mode::On && !scan_mesh::active())
-            || sphere_certificate::mode() == crate::env_read::Mode::On)
-            .then_some((solid, chord_tolerance));
-        separate_single_precision_twins(&mut mesh, guard);
-    }
+    let guard = (torus_band::mode() == crate::env_read::Mode::On
+        || (trimmed_torus::mode() == crate::env_read::Mode::On && !scan_mesh::active())
+        || (rational_trim::mode() == crate::env_read::Mode::On && !scan_mesh::active())
+        || sphere_certificate::mode() == crate::env_read::Mode::On)
+        .then_some((solid, chord_tolerance));
+    separate_single_precision_twins(&mut mesh, guard);
     let validation_timer = stage_timer(Stage::Validation);
     mesh.validate()?;
     drop(validation_timer);
@@ -137,7 +143,7 @@ pub(super) fn tessellate_with_parts(
     Ok(mesh)
 }
 
-/// SINGLE-PRECISION TWINS (`BREP_TESS_SINGLE_PRECISION_TWINS`): two vertices at different
+/// SINGLE-PRECISION TWINS: two vertices at different
 /// f64 positions that round to the same f32 point weld when the mesh is read at single
 /// precision, and every edge round them is then used twice each way. One vertex of each such
 /// group is moved along its tangent plane (square to its normal), from two float spacings of
@@ -304,7 +310,7 @@ impl RepairCertificate {
     }
 }
 
-/// PINCH (`BREP_TESS_PINCH_CUSP`): drop every pair of triangles that two DIFFERENT
+/// PINCH: drop every pair of triangles that two DIFFERENT
 /// faces emitted on the same three positions. At a pinch (brep-bench viviani-cut: a
 /// ball bored by a cylinder tangent inside it) two faces bound a sliver whose
 /// thickness falls off quadratically into the node; each face clips its corner ear

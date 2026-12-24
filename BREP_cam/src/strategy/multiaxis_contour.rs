@@ -1,4 +1,4 @@
-//! Multi-axis contour (lane C10, row 4; spec section 7): the tool tip
+//! Multi-axis contour (row 4; spec section 7): the tool tip
 //! follows the containment curves projected onto the drive faces with the
 //! axis derived from the surface normal, lead (about the binormal, forward
 //! positive) and tilt (about the tangent, left positive), smoothed so the

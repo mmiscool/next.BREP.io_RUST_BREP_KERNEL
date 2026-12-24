@@ -1,4 +1,4 @@
-//! The outward shell of a convex polyhedron, built directly.
+//! The shell of a convex polyhedron, built directly.
 //!
 //! The pipeline grows every retained face, imprints the grown carriers on the
 //! source and assembles the fragments. For a convex source whose faces are all
@@ -20,8 +20,14 @@
 //! edge's run is replaced by the connectors [g(v), v] at its ends, so walls
 //! come out as annuli (no opening neighbour) or as single loops.
 //!
+//! With `BREP_SHELL_INWARD_PLANAR` (default on), also build inward shells
+//! with disjoint openings at both ends. The moved planes bound the cavity.
+//! With BREP_SHELL_INWARD_PLANAR_ONE too, allow any number of disjoint
+//! openings, including a closed cavity through offset_shell_closed.
+//! The skins exchange senses and each rim surrounds a smaller inner loop.
+//!
 //! Anything outside that (a curved or holed face, a reflex or flat edge, a
-//! vertex on four faces, an inward or tiny distance, a lattice that moves)
+//! vertex on four faces, a tiny distance, a lattice that moves)
 //! declines to the pipeline, and so does any failure after recognition: the
 //! lane never answers with a refusal the pipeline would not give.
 use super::*;
@@ -33,6 +39,16 @@ const LINEAR_BAR: f64 = 1e-9;
 
 
 
+#[path = "planar_sections.rs"]
+pub(super) mod sections;
+
+#[path = "planar_closed.rs"]
+pub(super) mod closed;
+
+pub(super) fn extended_inward() -> bool {
+    crate::switch!("BREP_SHELL_INWARD_PLANAR_ONE", true) && crate::switch!("BREP_SHELL_INWARD_PLANAR", true)
+}
+
 /// The lane's answer, or `None` when it declines and the pipeline takes the shell.
 pub(super) fn planar_shell(
     source: &BrepSolid,
@@ -40,6 +56,10 @@ pub(super) fn planar_shell(
     distance: f64,
 ) -> Option<OffsetShellResultRecord> {
 
+    if opening_face_ids.is_empty() {
+        // Only offset_shell_closed may request a separate void shell.
+        return None;
+    }
     let polyhedron = match Polyhedron::read(source, opening_face_ids, distance) {
         Ok(polyhedron) => polyhedron,
         Err(reason) => {
@@ -49,6 +69,14 @@ pub(super) fn planar_shell(
     };
     match polyhedron.build() {
         Ok(result) => {
+            if polyhedron.inward && opening_face_ids.len() != 2 {
+                if !result.solid.validate().is_empty() {
+                    return None;
+                }
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("inward planar extension openings={}", opening_face_ids.len());
+                }
+            }
             // The thread's name is the test's under libtest, so a debug run of
             // the suites says which of them reach the lane.
             os_debug!(
@@ -87,6 +115,8 @@ enum Key {
 }
 
 struct Polyhedron {
+    inward: bool,
+    section_ids: bool,
     points: Vec<Vec3>,
     grown: Vec<Vec3>,
     faces: Vec<PlanarFace>,
@@ -103,15 +133,54 @@ struct ShellFace {
     source_face: usize,
 }
 
+/// A loft between straight segments can be a trapezoid. It is bilinear,
+/// but not affine. Require all four corners in one plane to roundoff, with
+/// the same strict turn at each corner. For this unweighted patch the
+/// signed Jacobian is affine, so its corner signs rule out an interior fold.
+fn bilinear_plane(surface: &NurbsSurface) -> Option<(Vec3, Vec3)> {
+    if (surface.degree_u, surface.degree_v) != (1, 1) {
+        return None;
+    }
+    let [first, last] = surface.control_points.as_slice() else { return None };
+    let ([a, d], [b, c]) = (first.as_slice(), last.as_slice()) else { return None };
+    if [a, b, c, d].iter().any(|p| p.w != 1.0) {
+        return None;
+    }
+    let [a, b, c, d] = [a.point().ok()?, b.point().ok()?, c.point().ok()?, d.point().ok()?];
+    let sides = [b.sub(a), c.sub(b), d.sub(c), a.sub(d)];
+    let span = sides.iter().map(|v| v.length()).fold(0.0, f64::max);
+    let normal = b.sub(a).cross(d.sub(a)).normalized().ok()?;
+    if !(normal.dot(c.sub(a)).abs() <= 64.0 * f64::EPSILON * span
+        && (0..4).all(|i| sides[i].cross(sides[(i + 1) % 4]).dot(normal) > LINEAR_BAR * span * span))
+    {
+        return None;
+    }
+    Some((a, normal))
+}
+
 impl Polyhedron {
     fn read(source: &BrepSolid, opening_face_ids: &[u64], distance: f64) -> Result<Self, String> {
-        if !(distance < -MINIMUM_DISTANCE) || !distance.is_finite() {
+        Self::read_planes(source, opening_face_ids, distance, None)
+    }
+
+    fn read_planes(
+        source: &BrepSolid,
+        opening_face_ids: &[u64],
+        distance: f64,
+        section: Option<sections::Proof>,
+    ) -> Result<Self, String> {
+        let inward = distance > MINIMUM_DISTANCE && crate::switch!("BREP_SHELL_INWARD_PLANAR", true)
+            && match opening_face_ids {
+                [a, b] => a != b,
+                _ => extended_inward() && opening_face_ids.iter().enumerate().all(|(i, id)| !opening_face_ids[..i].contains(id)),
+            };
+        if !distance.is_finite() || !(distance < -MINIMUM_DISTANCE || inward) {
             return Err("not a finite outward distance".into());
         }
         let [shell] = &source.shells[..] else {
             return Err(format!("{} shells, not one", source.shells.len()));
         };
-        if opening_face_ids.is_empty() {
+        if !inward && opening_face_ids.is_empty() && section.is_none() {
             return Err("no opening".into());
         }
         if opening_face_ids.iter().any(|id| !shell.faces.iter().any(|face| face.id == *id)) {
@@ -121,6 +190,22 @@ impl Polyhedron {
             return Err("every face is an opening".into());
         }
         let linear = LINEAR_BAR * crate::solid_scale(source).max(1.0);
+        if inward && opening_face_ids.len() != 2 && !(distance > 1e3 * linear) {
+            // Rule C. Even between one and ten source resolutions a wall
+            // is real. The moved planes still have to pass all the same
+            // incidence, convexity and edge-separation checks below.
+            if !crate::switch!("BREP_SHELL_PLANAR_RESOLUTION", true) {
+                return Err("the wall is not well separated at this scale".into());
+            }
+            let resolution = crate::Resolution::of(&[source])
+                .ok_or("the wall is not well separated at this scale")?.r;
+            if !(resolution > 0.0 && distance >= resolution) {
+                return Err("wall below source resolution".into());
+            }
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("planar resolution: wall {distance} resolution {resolution}");
+            }
+        }
         let vertex_index = source
             .vertices
             .iter()
@@ -131,10 +216,14 @@ impl Polyhedron {
         let points = source.vertices.iter().map(|vertex| vertex.point).collect::<Vec<_>>();
         let mut faces = Vec::with_capacity(shell.faces.len());
         for face in &shell.faces {
-            let Some(AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) = face.surface.analytic() else {
-                return Err(format!("face {} is not a plane", face.id));
+            let (origin, mut normal) = if inward || section.is_some() {
+                bilinear_plane(&face.surface).ok_or_else(|| format!("face {} is not a planar patch", face.id))?
+            } else {
+                let Some(AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) = face.surface.analytic() else {
+                    return Err(format!("face {} is not a plane", face.id));
+                };
+                (*origin, u_dir.cross(*v_dir).normalized()?)
             };
-            let mut normal = u_dir.cross(*v_dir).normalized()?;
             if !face.same_sense {
                 normal = normal.scale(-1.0);
             }
@@ -184,7 +273,7 @@ impl Polyhedron {
             if newell(cycle.iter().map(|&index| points[index])).dot(normal) < 0.0 {
                 cycle.reverse();
             }
-            let offset = normal.dot(*origin);
+            let offset = normal.dot(origin);
             let opening = opening_face_ids.contains(&face.id);
             faces.push(PlanarFace {
                 id: face.id,
@@ -206,8 +295,11 @@ impl Polyhedron {
             }
         }
         let mut across = HashMap::<(usize, usize), usize>::default();
-        for (&(a, b), _) in &across_of {
+        for (&(a, b), &this) in &across_of {
             let other = *across_of.get(&(b, a)).ok_or("an edge has one face")?;
+            if inward && faces[other].opening && faces[this].opening {
+                return Err("inward openings share an edge".into());
+            }
             across.insert((a, b), other);
         }
         // Every vertex on exactly three faces.
@@ -221,6 +313,17 @@ impl Polyhedron {
         if used.iter().any(|(_, list)| list.len() != 3) {
             return Err("a vertex is not on exactly three faces".into());
         }
+        if let Some(proof) = &section {
+            if let Some(grown) = proof.ordered_images(&points, &faces) {
+                return Ok(Self { inward, section_ids: true, points, grown, faces, across, linear });
+            }
+            // The half-space proof below applies to a whole convex shrink.
+            // Single openings and sharp growth require the order proof.
+            if !inward || !opening_face_ids.is_empty() {
+                return Err("no ordered planar sections".into());
+            }
+        }
+        let separation = section.as_ref().map_or(1e3 * linear, |proof| proof.gap.max(1e3 * linear));
         // Convex, strictly: every vertex on a face's plane, every other vertex
         // well behind it (a flat or reflex edge puts one on or in front of it).
         for (index, face) in faces.iter().enumerate() {
@@ -230,7 +333,7 @@ impl Polyhedron {
                     if height.abs() > linear {
                         return Err(format!("a vertex of face {} is off its plane", face.id));
                     }
-                } else if height > -1e3 * linear {
+                } else if height > -separation {
                     return Err(format!("the source is not strictly convex at face {}", face.id));
                 }
             }
@@ -253,18 +356,22 @@ impl Polyhedron {
                 .scale(1.0 / determinant);
             grown[vertex] = points[vertex].add(displacement);
         }
-        let polyhedron = Self { points, grown, faces, across, linear };
-        polyhedron.check_lattice(&used.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>())?;
+        let polyhedron = Self { inward, section_ids: section.is_some(), points, grown, faces, across, linear };
+        polyhedron.check_lattice(&used.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>(), separation)?;
         Ok(polyhedron)
     }
 
     /// The grown body keeps the source's face lattice: every image inside
     /// every moved half-space, every grown face a convex polygon turning the
     /// same way as its source face with no edge collapsed.
-    fn check_lattice(&self, used: &[usize]) -> Result<(), String> {
+    fn check_lattice(&self, used: &[usize], separation: f64) -> Result<(), String> {
         for face in &self.faces {
             for &vertex in used {
-                if face.normal.dot(self.grown[vertex]) - face.offset - face.shift > self.linear {
+                let height = face.normal.dot(self.grown[vertex]) - face.offset - face.shift;
+                if self.inward && !face.cycle.contains(&vertex) && !(height < -separation) {
+                    return Err("the cavity meets a nonincident plane".into());
+                }
+                if height > self.linear {
                     return Err(format!("a grown vertex lies outside face {}'s moved plane", face.id));
                 }
             }
@@ -272,7 +379,7 @@ impl Polyhedron {
             for (index, point) in cycle.iter().enumerate() {
                 let next = cycle[(index + 1) % cycle.len()];
                 let after = cycle[(index + 2) % cycle.len()];
-                if next.sub(*point).length() <= 1e3 * self.linear {
+                if next.sub(*point).length() <= separation {
                     return Err(format!("a grown edge of face {} collapses", face.id));
                 }
                 if next.sub(*point).cross(after.sub(next)).dot(face.normal) <= 0.0 {
@@ -301,17 +408,24 @@ impl Polyhedron {
                 source_face: index,
             });
         }
-        for (index, face) in self.faces.iter().enumerate().filter(|(_, face)| !face.opening) {
-            result.push(ShellFace {
-                normal: face.normal,
-                loops: vec![face.cycle.iter().map(|&vertex| Key::Grown(vertex)).collect()],
-                role: OffsetFaceRole::Offset,
-                source_face: index,
-            });
-        }
+        self.append_grown_faces(&mut result);
         for (index, face) in self.faces.iter().enumerate().filter(|(_, face)| face.opening) {
             for loops in self.walls(face)? {
                 result.push(ShellFace { normal: face.normal, loops, role: OffsetFaceRole::Wall, source_face: index });
+            }
+        }
+        if self.inward {
+            for face in &mut result {
+                if face.role == OffsetFaceRole::Wall {
+                    // The source bounds the outside of the rim, the moved
+                    // polygon the hole. Disjoint openings give two cycles.
+                    face.loops.swap(0, 1);
+                } else {
+                    face.normal = face.normal.scale(-1.0);
+                }
+                for cycle in &mut face.loops {
+                    cycle.reverse();
+                }
             }
         }
         Ok(result)
@@ -385,8 +499,22 @@ impl Polyhedron {
         Ok(walls)
     }
 
+    fn append_grown_faces(&self, result: &mut Vec<ShellFace>) {
+        for (index, face) in self.faces.iter().enumerate().filter(|(_, face)| !face.opening) {
+            result.push(ShellFace {
+                normal: face.normal,
+                loops: vec![face.cycle.iter().map(|&vertex| Key::Grown(vertex)).collect()],
+                role: OffsetFaceRole::Offset,
+                source_face: index,
+            });
+        }
+    }
+
     fn build(&self) -> Result<OffsetShellResultRecord, String> {
-        let shell_faces = self.shell_faces()?;
+        self.build_faces(self.shell_faces()?)
+    }
+
+    fn build_faces(&self, shell_faces: Vec<ShellFace>) -> Result<OffsetShellResultRecord, String> {
         let mut vertex_ids = HashMap::<Key, u64>::default();
         let mut vertices = Vec::new();
         let mut edge_index = HashMap::<(Key, Key), usize>::default();
@@ -478,12 +606,20 @@ impl Polyhedron {
                 next_id += 1;
             }
             let source_face = &self.faces[shell_face.source_face];
+            // An inward opening uses the original face as its wall carrier.
+            let name_role = if self.section_ids && shell_face.role == OffsetFaceRole::Wall {
+                OffsetFaceRole::Source
+            } else {
+                shell_face.role
+            };
+            // The general assembler numbers faces independently from one.
+            // Preserve that key for downstream face selections.
             faces.push(FaceRecord {
-                id: next_id,
+                id: if self.section_ids { faces.len() as u64 + 1 } else { next_id },
                 surface,
                 same_sense: true,
                 loops,
-                name: pipeline_name(source_face.name.as_deref(), shell_face.role, &mut used_names),
+                name: pipeline_name(source_face.name.as_deref(), name_role, &mut used_names),
             });
             next_id += 1;
             face_images.push(OffsetShellFaceImageRecord { role: shell_face.role, source_face_id: source_face.id });
@@ -539,3 +675,4 @@ fn newell(points: impl Iterator<Item = Vec3>) -> Vec3 {
     }
     sum.scale(0.5)
 }
+

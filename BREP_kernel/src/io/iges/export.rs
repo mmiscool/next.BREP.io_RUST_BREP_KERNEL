@@ -360,7 +360,7 @@ fn write_loop(
         let entry: Vec<String> = if edge.degenerate {
             // A collapsed edge is a vertex use: TYPE 1 into the vertex list.
             let vertex = vertex_of(&lists.vertex_index, edge.start_vertex_id)?;
-            // No parameter curve: measured on the corpus, OpenCASCADE closes a
+            // No parameter curve: measured on the corpus, a reader closes a
             // collapsed edge's (u, v) line itself and fails its own check on
             // one we supply (m0007, m0139, m0143 invalid with it, valid without).
             vec!["1".into(), lists.vertex_list.to_string(), vertex.to_string(), "1".into(), "0".into()]
@@ -369,8 +369,8 @@ fn write_loop(
             let mut entry = vec!["0".into(), lists.edge_list.to_string(), index.to_string(), flag(forward)];
             match parameter_curve(carrier, &face.surface, lists.band, edge, coedge)? {
                 Some(curve) => {
-                    // A use's parameter curve runs along the loop, as OpenCASCADE
-                    // writes and reads it: reversed where the use runs against
+                    // A use's parameter curve runs along the loop, as
+                    // other writers and readers have it: reversed where the use runs against
                     // its edge. The domain stays the edge curve's.
                     let curve = if forward { curve } else { curve.reversed()? };
                     let pointer = writer.add_entity(curve_to_126(&curve)?);
@@ -500,8 +500,8 @@ fn write_surface(writer: &mut IgesWriter, surface: &NurbsSurface) -> Result<(i64
                     angular_v: true,
                 },
                 // When the inner equator's radius R - r equals the tube's r, a
-                // parallel and a meridian are congruent circles, and OpenCASCADE
-                // reads a pcurve along one as along the other (m0291: R = 1,
+                // parallel and a meridian are congruent circles, and a reader can
+                // take a pcurve along one as along the other (m0291: R = 1,
                 // r = 0.5, an inner-equator edge taken 0.56 mm off). Such a torus
                 // goes without, and the reader projects.
                 AnalyticSurface::Torus { major_radius, minor_radius, .. }

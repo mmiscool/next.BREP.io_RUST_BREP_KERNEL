@@ -1,6 +1,14 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+#[path = "settled_junction.rs"]
+mod settled_junction;
+
+#[path = "plane_residual.rs"]
+mod plane_residual;
+#[path = "residual_merge_resolution.rs"]
+pub(super) mod residual_merge_resolution;
+
 /// Canonical vertex placement need not move a certified section that still
 /// meets those vertices within model identity. Keep its pcurves with it;
 /// rebuilding either would invalidate the source-bound crossing evidence.
@@ -10,7 +18,6 @@ pub(super) fn retain_certified_ruling(
     charts: &FaceCharts<'_>,
     vertices: [Vec3; 2],
     tolerance: f64,
-    stage: &str,
 ) -> bool {
     if piece.certified_ruling_side.is_none() { return false; }
     let supports = piece.support_faces;
@@ -20,13 +27,8 @@ pub(super) fn retain_certified_ruling(
     let ruling = piece.certified_ruling(supports, [
         chart_of(charts, supports[0], first), chart_of(charts, supports[1], second),
     ]);
-    let retained = ruling.is_some_and(|r| r.retains_endpoints(
-        &piece.curve, vertices, tolerance.min(crate::tolerance::DEFAULT_MODEL)));
-    if crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE_CHECK", false) {
-        eprintln!("RULING_JUNCTION stage={} piece={} valid={} retained={}",
-            stage, piece.id, ruling.is_some(), retained);
-    }
-    retained
+    ruling.is_some_and(|r| r.retains_endpoints(
+        &piece.curve, vertices, tolerance.min(crate::tolerance::DEFAULT_MODEL)))
 }
 
 /// Rebuild a piece's pcurve on `surface`, PRESERVING the period branch of the
@@ -128,6 +130,8 @@ pub enum JunctionSource {
 pub struct JunctionEvidence {
     pub radii: HashMap<u64, f64>,
     pub sources: HashMap<u64, JunctionSource>,
+    /// Vertex pairs the registry kept apart under rule A.1, as (smaller id, larger id).
+    pub registry_apart: HashSet<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,7 +429,7 @@ pub fn canonicalize_imprint_junctions(
     // The junctions read exact feet on general revolutions too: with only the
     // section circle's own imprint under them, the round cut by a coaxial
     // cylinder still had its circle settled 2.2e-8 off the cylinder here.
-    let _exact_foot = crate::ExactRevolutionFoot::open(crate::switch!("BREP_BOOLEAN_EXACT_REVOLUTION_FOOT", true));
+    let _exact_foot = crate::ExactRevolutionFoot::open(true);
     let face_map = faces(solid_a, 0)
         .into_iter()
         .chain(faces(solid_b, 1))
@@ -442,7 +446,7 @@ pub fn canonicalize_imprint_junctions(
         .map(|vertex| (0u8, vertex.point))
         .chain(solid_b.vertices.iter().map(|vertex| (1u8, vertex.point)))
         .collect();
-    // Residual-derived coincident-vertex merge (OCCT's ComputeTolReached3d idea).
+    // Residual-derived coincident-vertex merge.
     // Two imprint junctions that are the SAME intersection point — proven by the
     // whole segment between them lying on the UNION of their incident surfaces
     // within the weld band — collapse to ONE vertex here, at the imprint, with
@@ -458,6 +462,7 @@ pub fn canonicalize_imprint_junctions(
     if residual_merge
         && brep_geometry::env_read::var("BREP_IMPRINT_RESIDUAL_MERGE").as_deref() != Ok("0")
         && merge_residual_coincident_vertices(
+            [solid_a, solid_b],
             result,
             &face_map,
             &edge_curves,
@@ -564,7 +569,8 @@ pub fn canonicalize_imprint_junctions(
         };
         let mut current = vertex.point;
         let mut best = current;
-        let mut best_residual = residual(current)?;
+        let initial_residual = residual(current)?;
+        let mut best_residual = initial_residual;
         for _ in 0..60 {
             let projected = surfaces
                 .iter()
@@ -585,6 +591,13 @@ pub fn canonicalize_imprint_junctions(
             }
             current = candidate;
         }
+        if crate::switch!("BREP_IMPRINT_KEEP_SETTLED_JUNCTION", true)
+            && incident_points.get(&vertex.id).is_some_and(|ends| {
+                settled_junction::keep(vertex.point, best, initial_residual, best_residual, ends, tolerance, raw_extent)
+            })
+        {
+            continue;
+        }
         // Do not degrade an already-exact analytic intersection just to make
         // an over-constrained average marginally different.
         let maximum_move = tolerance * 100.0 * (1.0 + vertex.point.sub(reference).length());
@@ -593,6 +606,19 @@ pub fn canonicalize_imprint_junctions(
             let old_maximum = tolerance * 100.0 * (1.0 + vertex.point.length());
             let movement = best.sub(vertex.point).length();
             eprintln!("JUNCTION-OLD-MOVE vertex={} old_maximum={old_maximum:.17e} old_inside={} flip={} faces={keys:?}", vertex.id, movement <= old_maximum, (movement <= old_maximum) != (movement <= maximum_move));
+        }
+        if crate::switch!("BREP_JUNCTION_PLANE_RESIDUAL", true) {
+            let (ordinary, error) = if best.sub(vertex.point).length() <= maximum_move {
+                (best, best_residual)
+            } else {
+                (vertex.point, initial_residual)
+            };
+            if let Some(point) = plane_residual::refine(
+                &surfaces, vertex.point, ordinary, error, tolerance, maximum_move,
+            ) {
+                vertex.point = point;
+                continue;
+            }
         }
         if best.sub(vertex.point).length() <= maximum_move
             && best_residual <= residual(vertex.point)?
@@ -627,7 +653,7 @@ pub fn canonicalize_imprint_junctions(
         {
             continue;
         }
-        if retain_certified_ruling(piece, &face_map, charts, [start,end], tolerance, "canonicalize") {
+        if retain_certified_ruling(piece, &face_map, charts, [start,end], tolerance) {
             continue;
         }
         piece.curve = snap_curve_ends(&piece.curve, start, end)?;
@@ -714,7 +740,7 @@ fn junction_find(parent: &mut HashMap<u64, u64>, mut x: u64) -> u64 {
 
 /// Collapse imprint junction vertices that are the SAME intersection point into
 /// one vertex, using the residual the imprint actually achieved as the identity
-/// evidence (OCCT's `ComputeTolReached3d`). Returns whether any merge happened.
+/// evidence. Returns whether any merge happened.
 ///
 /// Two vertices merge only when the residual evidence PROVES they are one point:
 /// * their incident surfaces span **≥ 3 distinct** carriers (the two endpoints of
@@ -883,6 +909,7 @@ fn separate_cylinder_roots(edge: &EdgeRecord, cylinder: &NurbsSurface, points: [
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn merge_residual_coincident_vertices(
+    inputs: [&BrepSolid; 2],
     result: &mut ImprintResultRecord,
     face_map: &HashMap<FaceKey, &FaceRecord>,
     edge_curves: &HashMap<(u8, u64), &EdgeRecord>,
@@ -1028,8 +1055,11 @@ pub(super) fn merge_residual_coincident_vertices(
     let distinct_section_pierces = |a, b| {
         feature_scale.section_area_pierces.is_some_and(|proof| proof.separate(a, b))
     };
-    let must_stay_apart = |id_a, p_a, id_b, p_b| {
-        distinct_section_pierces(p_a, p_b)
+    let must_stay_apart = |id_a: u64, p_a: Vec3, id_b: u64, p_b: Vec3| {
+        residual_merge_resolution::apart(&evidence.registry_apart, id_a, id_b)
+            || super::distinct_crossings::separate(inputs, p_a, p_b, "residual")
+            || feature_scale.resolved_wedges.separate(p_a.sub(p_b).length(), "residual")
+            || distinct_section_pierces(p_a, p_b)
             || on_different_edges(id_a, p_a, id_b, p_b)
             || separate_secant_roots(id_a, p_a, id_b, p_b)
     };
@@ -1183,7 +1213,7 @@ pub(super) fn merge_residual_coincident_vertices(
             };
             // The whole segment (both ends + midpoint) must lie on every surface.
             let mid = p_a.add(p_b).scale(0.5);
-            // FEATURE SCALE B3 (`BREP_FEATURE_SCALE_IMPRINT`): beside a sliver
+            // FEATURE SCALE B3: beside a sliver
             // the identity proof's band (2·weld·extent, 2e-5 on a 10 mm part)
             // is capped at a quarter of it. The hairline slot's two top corners,
             // one on each wall 1e-6 apart, passed the uncapped proof and were
@@ -1250,6 +1280,11 @@ pub(super) fn merge_residual_coincident_vertices(
                 if debug_junction {
                     eprintln!("residual-merge v{id_a}/v{id_b}: REFUSED, their groups hold distinct edge crossings");
                 }
+                continue;
+            }
+            if super::loopback::enabled()
+                && super::loopback::separate_rings(&result.pieces, &group_a, &group_b)
+            {
                 continue;
             }
             if brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
@@ -1839,7 +1874,7 @@ fn relocate_junctions(
                 kept_pieces.push(piece);
                 continue;
             }
-            if retain_certified_ruling(&piece, face_map, charts, [start,end], tolerance, "relocate") {
+            if retain_certified_ruling(&piece, face_map, charts, [start,end], tolerance) {
                 kept_pieces.push(piece);
                 continue;
             }

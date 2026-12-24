@@ -8,9 +8,12 @@ pub mod finalize;
 mod joints;
 mod image;
 pub mod inherited;
+mod off_carriers;
 mod pipeline;
 mod polish;
+mod refusal_bands;
 mod refusal_welds;
+mod short_section;
 mod vertices;
 
 pub use builder::{Assembler, SourceEdge};
@@ -27,7 +30,7 @@ thread_local! {
 
 /// Assemble, within `action`, fragments cut along sections a caller computed
 /// exactly and classified itself (a dedicated boolean's, such as the swept
-/// tori's `BREP_SWEEP_TUBE_BOOLEAN`): the section edges are not rebuilt from
+/// tori's): the section edges are not rebuilt from
 /// their carriers, inherited trims are not refit, and the result's sign is
 /// not read from its volume (its faces keep their operands' orientation).
 /// Outside it nothing changes.
@@ -43,8 +46,7 @@ pub fn with_exact_sections<T>(action: impl FnOnce() -> T) -> T {
 }
 
 pub(crate) fn exact_sections() -> bool {
-    // (off by the switch, the default path reads only that cached flag)
-    super::dedicated::dedicated_booleans_on_switch() && EXACT_SECTIONS.with(std::cell::Cell::get)
+    EXACT_SECTIONS.with(std::cell::Cell::get)
 }
 pub use refusal_welds::refresh_derived_genus;
 pub use inherited::clear_candidate_memo;

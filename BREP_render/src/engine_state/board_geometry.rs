@@ -1214,29 +1214,38 @@ impl EngineState {
         // SCHEMATIC's answer. The netlist is only asked for when the board has
         // a placement, because a board with no pads can carry no net and the
         // walk would be work for a guaranteed `None`.
-        let document = block
-            .cloned()
-            .and_then(|value| brep_ecad_core::Document::from_value(value).ok());
-        let (board, netlist) = match document {
-            Some(document) => {
-                let netlist = (!document.board.placements.is_empty()).then(|| document.netlist());
-                (Some(document.board), netlist)
+        //
+        // Both are read off the block alone, so the block last read, unchanged,
+        // has nothing new to say (`board_block_read`).
+        let unread = !matches!(&self.board_block_read, Some(read) if read.as_ref() == block);
+        let mut rebuilt = false;
+        if unread {
+            let block = block.cloned();
+            let document = block
+                .clone()
+                .and_then(|value| brep_ecad_core::Document::from_value(value).ok());
+            self.board_block_read = Some(block);
+            let (board, netlist) = match document {
+                Some(document) => {
+                    let netlist = (!document.board.placements.is_empty()).then(|| document.netlist());
+                    (Some(document.board), netlist)
+                }
+                None => (None, None),
+            };
+            // The rebuild test is the board AND the pin-to-net map, because those
+            // two together decide every triangle and every face colour this module
+            // makes. Renaming a net on the schematic moves no copper, so the board
+            // alone would report nothing to do and the traces would keep the old
+            // net's colour until the next routed track.
+            let pin_nets = netlist
+                .as_ref()
+                .map(brep_ecad_core::board::pin_nets)
+                .unwrap_or_default();
+            rebuilt = board != self.board_built_from || pin_nets != self.board_pin_nets;
+            if rebuilt {
+                self.board_pin_nets = pin_nets;
+                self.rebuild_board_displays(board, netlist.as_ref());
             }
-            None => (None, None),
-        };
-        // The rebuild test is the board AND the pin-to-net map, because those
-        // two together decide every triangle and every face colour this module
-        // makes. Renaming a net on the schematic moves no copper, so the board
-        // alone would report nothing to do and the traces would keep the old
-        // net's colour until the next routed track.
-        let pin_nets = netlist
-            .as_ref()
-            .map(brep_ecad_core::board::pin_nets)
-            .unwrap_or_default();
-        let rebuilt = board != self.board_built_from || pin_nets != self.board_pin_nets;
-        if rebuilt {
-            self.board_pin_nets = pin_nets;
-            self.rebuild_board_displays(board, netlist.as_ref());
         }
         // Seat the bodies. Two different things bring us here and each needs
         // its own half of the condition:

@@ -934,7 +934,7 @@ struct EndChain {
 // ======================================================================
 
 /// The refusal class of a one-ended end whose unselected third edge is
-/// CONCAVE and whose pad overshoots it (lane L, 2026-10-15).
+/// CONCAVE and whose pad overshoots it.
 pub const ONE_ENDED_CONCAVE_THIRD_WHAT: &str = "one_ended_concave_third";
 
 /// `BREP_RUNOUT_CYLINDER_FLOOR` (default on; `=0` turns it off): a
@@ -1010,7 +1010,7 @@ impl FloorLevel {
 }
 
 // ======================================================================
-// Lane L row 2 (2026-10-15): the one-ended end with a CONCAVE third edge
+// The one-ended end with a CONCAVE third edge
 // (the wedge nine-pick's spine A at the wall).
 //
 // The pad (the selected concave edge's stripe) overshoots the unselected
@@ -1081,7 +1081,7 @@ fn one_ended_chain(
     let e2_id = match continuation(ring, e1, mid_vertex)? {
         Some(id) => id,
         None => {
-            // Lane L (2026-10-15): the CONCAVE-third branch. When the unselected
+            // The CONCAVE-third branch. When the unselected
             // third edge is concave the pad overshoots it: its end arc on the
             // kept mate climbs past the edge's end and the kept mate's boundary
             // turns BACK down along the unselected edge's continuation (the wedge

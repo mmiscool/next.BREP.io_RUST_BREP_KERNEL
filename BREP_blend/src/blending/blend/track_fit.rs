@@ -294,6 +294,8 @@ fn foot_among_with_point(surface: &NurbsSurface, point: Vec3, seeds: &[[f64; 2]]
 
 
 thread_local! {
+    /// An instrument: seeded projections `foot_among` made since
+    /// the last [`flush_foot_projections`] (counted only while the ledger is on).
     static FOOT_PROJECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -387,10 +389,12 @@ fn unwrap_near(uv: &mut [f64; 2], near: &[f64; 2], periods: [Option<f64>; 2]) {
 /// only m >= p was a line: the revolution's double knots at degree 2, and C0
 /// lines. A degree-2 direction with SINGLE knots is C1 at every one of them
 /// all the same -- the second derivative jumps there as at the revolution's
-/// double knot. Unbroken at those lines its support refits converged O(h^2),
-/// climbed to the top rung (2336 sections) and took repair rounds: 6.4 of the
-/// case's 8.6 s (2026-10-14). Breaking at every non-C2 line is the switch
-/// [`c1_knot_lines_on`] (`BREP_BLEND_TRACK_C1_KNOT_LINES`).
+/// double knot -- and the kernel suite's imported carriers are built that way
+/// (one case's two mates: degree 2 in u, knots 5x3 6 7 ... 12 13x3, closed
+/// in u). Unbroken at those lines its support refits converged O(h^2), climbed
+/// to the top rung (2336 sections) and took repair rounds: 6.4 of the case's
+/// 8.6 s (2026-10-14). Breaking at every non-C2 line
+/// (`BREP_BLEND_TRACK_C1_KNOT_LINES`, default off) was retired unpromoted.
 fn knot_lines(surface: &NurbsSurface) -> Result<[Vec<f64>; 2], KernelRefusal> {
     let (closed_u, closed_v) = surface.closed_directions().or_refuse(KernelStage::Refine, "closed_directions")?;
     let lines = |knots: &[f64], degree: usize, closed: bool| -> Vec<f64> {
@@ -417,28 +421,10 @@ fn knot_lines(surface: &NurbsSurface) -> Result<[Vec<f64>; 2], KernelRefusal> {
 }
 
 /// The least multiplicity of an interior knot [`knot_lines`] breaks a track at
-/// in a direction of `degree`: every line the parameterisation is not C2
-/// across (`degree - 1`, at least 1) on [`c1_knot_lines_on`], only C0 lines
-/// and worse (`degree`, at least 1) off it, as built.
+/// in a direction of `degree`: C0 lines and worse (`degree`, at least 1).
 pub fn line_multiplicity(degree: usize) -> usize {
-    if c1_knot_lines_on() {
-        degree.saturating_sub(1).max(1)
-    } else {
-        degree.max(1)
-    }
+    degree.max(1)
 }
-
-/// The fitter's contract is unchanged (every fit verified out of sample at
-/// the same floor); the pieces, and so the shipped pcurves, are not the same
-/// bytes, so it lands OFF and is promoted only by its census.
-/// `BREP_BLEND_TRACK_C1_KNOT_LINES=1` forces it on, `=0` off;
-/// `set_c1_knot_lines_for_test` forces either way on a test's thread.
-const C1_KNOT_LINES_DEFAULT: bool = false;
-
-pub fn c1_knot_lines_on() -> bool {
-    switch!(live "BREP_BLEND_TRACK_C1_KNOT_LINES", C1_KNOT_LINES_DEFAULT)
-}
-
 
 /// The fractions, over `[t0, t1]` walked forward or back, where `curve` itself
 /// is not C2: interior knots of multiplicity at least its degree. A
@@ -703,11 +689,11 @@ pub(in crate::blend) fn rung_checks(
 /// The carrier points the out-of-sample checks of ONE track fit read, keyed by
 /// the check's curve fraction and the two feet it is sought from (bit for
 /// bit). Each is a pure function of that key (`at`, [`foot_among`] and the
-/// carrier's evaluation), and a local refinement keeps every existing sample's
-/// foot bit for bit, so a check of an interval the refinement did not split
-/// reads the same point again; [`fit_track_locally`] read its 15-point stencil
-/// afresh for every candidate curve on the same track (16 verdicts,
-/// 2026-10-14).
+/// carrier's evaluation), and a local refinement keeps every existing
+/// sample's foot bit for bit, so a check of an interval the refinement did not
+/// split reads the same point again; [`fit_track_locally`] read its 15-point
+/// stencil afresh for every candidate curve on the same track (16 verdicts,
+/// 1.13 M feet and 3.8 s on one case, 2026-10-14).
 #[derive(Default)]
 struct CheckCache {
     points: std::collections::HashMap<[u64; 5], Vec3>,
@@ -1477,34 +1463,23 @@ pub fn read_shipped_pcurve_memo(
     d1: f64,
     memo: &mut FootMemo,
 ) -> Result<(f64, f64, usize, f64), KernelRefusal> {
-    read_shipped_pcurve_bounded(surface, rail, pcurve, d0, d1, memo, None).map(|(read, _)| read)
+    read_shipped_pcurve_bounded(surface, rail, pcurve, d0, d1, memo, None)
 }
 
-/// `BREP_SHIPPED_READ_CERTIFICATE` (default on; `0` restores; `check` reads every
-/// sample beside it, lets the read decide and prints one
-/// `track.shipped_read_certificate_check` line per read: AGREES, DISAGREES or
-/// UNDECIDED): a shipped support pcurve read only for its VERDICT against the
-/// floor ([`read_shipped_pcurve_verdict`]) seeks no foot at a sample the
-/// stencil certificate's bound ([`FootBound`]) proves within half the floor.
+/// [`read_shipped_pcurve_memo`] for a caller that keeps only the VERDICT of
+/// the read against `floor`: whether the miss is within it and, when it is
+/// not, the miss, its sample count and where it sits. It seeks no foot at a
+/// sample the stencil certificate's bound ([`FootBound`]) proves within half
+/// the floor: such a sample counts as a sample of residual zero, so the miss
+/// returned is the largest among the samples read (the true largest whenever
+/// that is over half the floor), and the standoff returned covers only the
+/// samples read. Such a caller must not keep the standoff or the memo's feet.
 ///
 /// Cause: a closed edge's support refit reads its shipped curve at every
 /// knot, 15 points of every knot span and 513 uniform points, a seeded foot
 /// each, and keeps only "is the largest residual within the floor" (the
 /// largest and where it sits when it is not, which a sample under half the
 /// floor cannot be).
-fn shipped_read_certificate_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_SHIPPED_READ_CERTIFICATE", true)
-}
-
-
-/// [`read_shipped_pcurve_memo`] for a caller that keeps only the VERDICT of
-/// the read against `floor`: whether the miss is within it and, when it is
-/// not, the miss, its sample count and where it sits. Under
-/// `BREP_SHIPPED_READ_CERTIFICATE` a sample proved within half the floor is
-/// not read: it counts as a sample of residual zero, so the miss returned is
-/// the largest among the samples read (the true largest whenever that is over
-/// half the floor), and the standoff returned covers only the samples read.
-/// Such a caller must not keep the standoff or the memo's feet.
 pub(in crate::blend) fn read_shipped_pcurve_verdict(
     surface: &NurbsSurface,
     rail: &dyn Fn(f64) -> Result<Vec3, String>,
@@ -1514,32 +1489,17 @@ pub(in crate::blend) fn read_shipped_pcurve_verdict(
     floor: f64,
     memo: &mut FootMemo,
 ) -> Result<(f64, f64, usize, f64), KernelRefusal> {
-    let mode = shipped_read_certificate_mode();
-    let bound = if mode == crate::env_read::Mode::Off || !(floor > 0.0) { None } else { FootBound::of(surface) };
+    let bound = if !(floor > 0.0) { None } else { FootBound::of(surface) };
     let Some(bound) = bound else {
         return read_shipped_pcurve_memo(surface, rail, pcurve, d0, d1, memo);
     };
-    let skip = mode == crate::env_read::Mode::On;
-    let read = read_shipped_pcurve_bounded(surface, rail, pcurve, d0, d1, memo, Some((&bound, floor, skip)));
-    if mode == crate::env_read::Mode::Check {
-        match &read {
-            Ok(((_, _, samples, _), (certified, worst))) => eprintln!(
-                "track.shipped_read_certificate_check certified={certified} of {samples} read={worst:.3e} floor={floor:e} {}",
-                if *certified == 0 { "UNDECIDED" } else if *worst <= floor { "AGREES" } else { "DISAGREES" }
-            ),
-            Err(_) => eprintln!("track.shipped_read_certificate_check unreadable floor={floor:e} UNDECIDED"),
-        }
-    }
-    read.map(|(read, _)| read)
+    read_shipped_pcurve_bounded(surface, rail, pcurve, d0, d1, memo, Some((&bound, floor)))
 }
 
 
-/// [`read_shipped_pcurve_memo`]'s read. With `bound = (certificate, floor,
-/// skip)` each sample is first put to the certificate; one it proves is
-/// counted, and with `skip` is not read (residual zero, no standoff).
-/// Returns the read and `(samples certified, largest residual READ at a
-/// certified sample)`: zero with `skip`, infinite where a certified sample
-/// was unreadable.
+/// [`read_shipped_pcurve_memo`]'s read. With `bound = (certificate, floor)`
+/// each sample is first put to the certificate; one it proves is not read
+/// (residual zero, no standoff).
 fn read_shipped_pcurve_bounded(
     surface: &NurbsSurface,
     rail: &dyn Fn(f64) -> Result<Vec3, String>,
@@ -1547,8 +1507,8 @@ fn read_shipped_pcurve_bounded(
     d0: f64,
     d1: f64,
     memo: &mut FootMemo,
-    bound: Option<(&FootBound, f64, bool)>,
-) -> Result<((f64, f64, usize, f64), (usize, f64)), KernelRefusal> {
+    bound: Option<(&FootBound, f64)>,
+) -> Result<(f64, f64, usize, f64), KernelRefusal> {
     let _timer = crate::blend::BlendTimer::start("timing.track.shipped_read_ms");
     let mut parameters: Vec<f64> = pcurve.knots.iter().copied().filter(|knot| *knot >= d0 && *knot <= d1).collect();
     parameters.push(d0);
@@ -1560,18 +1520,14 @@ fn read_shipped_pcurve_bounded(
     parameters.extend((0..=512).map(|k| d0 + (d1 - d0) * k as f64 / 512.0));
     let mut residuals = Vec::with_capacity(parameters.len());
     let mut offset = 0.0_f64;
-    let mut certified = (0usize, 0.0_f64);
     for &t in &parameters {
-        let known = bound.is_some_and(|(bound, floor, _)| match (rail(t), pcurve.evaluate(t)) {
+        let known = bound.is_some_and(|(bound, floor)| match (rail(t), pcurve.evaluate(t)) {
             (Ok(point), Ok(uv)) => bound.within(point, uv.x, uv.y, floor),
             _ => false,
         });
         if known {
-            certified.0 += 1;
-            if bound.is_some_and(|(_, _, skip)| skip) {
-                residuals.push(0.0);
-                continue;
-            }
+            residuals.push(0.0);
+            continue;
         }
         let read = (|| -> Result<(f64, f64), KernelRefusal> {
             let FootRead { uv, point, on_carrier } = memo.at(surface, rail, pcurve, t)?;
@@ -1584,22 +1540,14 @@ fn read_shipped_pcurve_bounded(
             Ok((residual, standoff)) if residual.is_finite() && standoff.is_finite() => {
                 residuals.push(residual);
                 offset = offset.max(standoff);
-                if known {
-                    certified.1 = certified.1.max(residual);
-                }
             }
-            _ => {
-                residuals.push(f64::NAN);
-                if known {
-                    certified.1 = f64::INFINITY;
-                }
-            }
+            _ => residuals.push(f64::NAN),
         }
     }
     crate::blend::record_count("count.track.shipped_samples", parameters.len() as u64);
     let (miss, _) = classify_checks(&residuals, f64::INFINITY)?;
     let worst = residuals.iter().zip(&parameters).fold((0.0_f64, d0), |best, (&residual, &t)| if residual > best.0 { (residual, t) } else { best }).1;
-    Ok(((miss, offset, residuals.len(), worst), certified))
+    Ok((miss, offset, residuals.len(), worst))
 }
 
 
@@ -1679,23 +1627,6 @@ pub fn standoff_over_nearest_memo(
 /// j/16, j = 1..15 — the midpoint `fit_track` checks and the quarters among them.
 const LOCAL_STENCIL: usize = 16;
 
-
-/// `BREP_TRACK_STENCIL_CERTIFICATE` (default on; `0` restores; `check` reads the
-/// whole stencil beside it, lets the stencil decide and prints one
-/// `track.stencil_certificate_check` line per verdict: AGREES, DISAGREES or
-/// UNDECIDED): [`stencil_certified`] answers "no stencil point of this
-/// interval is over the floor" for the first verdict on a fit already on the
-/// floor by its midpoints, without seeking the points' feet.
-///
-/// Cause (brep-bench fillet/elliptic-cylinder-rim, elliptic-boss-root,
-/// elliptic-hole-rim, spline-boss-rim and the chamfer twins: 40-50 % of the
-/// whole case): on a carrier with no closed-form foot every stencil point is
-/// two seeded Newton projections and two polishes (a rail stands 1e-8 or so
-/// off its carrier, so the first seed's foot never ends the search), and a rim
-/// fitted at 2048 sections reads 33 750 of them to learn that none is over.
-fn stencil_certificate_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_TRACK_STENCIL_CERTIFICATE", true)
-}
 
 
 /// The share of the floor a certified stencil point's bound may reach: the
@@ -1960,25 +1891,19 @@ pub fn fit_track_locally(
         // over is read again, whole, by the loop below (its `judged` is
         // empty), so intervals the certificate proves under the floor need
         // no stencil here.
-        let mode = stencil_certificate_mode();
-        let certified = (mode != crate::env_read::Mode::Off)
-            .then(|| stencil_certified(surface, track, at, &fit.curve, tolerance));
-        let skip = if mode == crate::env_read::Mode::On { certified.as_deref() } else { None };
-        let verdict = stencil_verdict_cached(surface, track, at, &fit.curve, tolerance, Some(&mut cache), skip);
-        if let (crate::env_read::Mode::Check, Some(certified)) = (mode, &certified) {
-            let count = certified.iter().filter(|known| **known).count();
-            let worst = match &verdict {
-                Ok((_, _, _, located)) => located.iter().zip(certified).filter(|(_, known)| **known)
-                    .map(|(read, _)| read.0).fold(0.0_f64, f64::max),
-                Err(_) => f64::INFINITY,
-            };
-            eprintln!(
-                "track.stencil_certificate_check certified={count} of {} stencil={worst:.3e} floor={tolerance:e} {}",
-                certified.len(),
-                if count == 0 { "UNDECIDED" } else if worst <= tolerance { "AGREES" } else { "DISAGREES" }
-            );
-        }
-        let (_, over, _, _) = verdict?;
+        //
+        // [`stencil_certified`] answers "no stencil point of this interval is
+        // over the floor" for the first verdict on a fit already on the floor
+        // by its midpoints, without seeking the points' feet. Cause
+        // (brep-bench fillet/elliptic-cylinder-rim, elliptic-boss-root,
+        // elliptic-hole-rim, spline-boss-rim and the chamfer twins: 40-50 % of
+        // the whole case): on a carrier with no closed-form foot every stencil
+        // point is two seeded Newton projections and two polishes (a rail
+        // stands 1e-8 or so off its carrier, so the first seed's foot never
+        // ends the search), and a rim fitted at 2048 sections reads 33 750 of
+        // them to learn that none is over.
+        let certified = stencil_certified(surface, track, at, &fit.curve, tolerance);
+        let (_, over, _, _) = stencil_verdict_cached(surface, track, at, &fit.curve, tolerance, Some(&mut cache), Some(&certified))?;
         if over.is_empty() {
             return Ok((fit, 0));
         }
@@ -2407,13 +2332,14 @@ fn fit_in_c1_pieces(
     Ok((NurbsCurve::new(FIT_DEGREE, knots, control).or_refuse(KernelStage::Refine, "curve_new")?, samples))
 }
 
-/// A square collocation matrix held as its band while every entry set lies in it
-/// ([`crate::fit::CollocationBand`], `degree` either side of the diagonal), and
-/// as the dense matrix from the first entry that does not. Solved by
+/// A square collocation matrix held as its band while every entry set lies in
+/// it ([`crate::fit::CollocationBand`], `degree` either side of the diagonal),
+/// and as the dense matrix from the first entry that does not. Solved by
 /// [`crate::fit::solve_collocation_banded`] or [`crate::fit::solve_collocation`]
 /// respectively, which perform the same operations on the same entries: the
-/// solution is the dense solve's to the bit either way. The dense form allocated
-/// and zeroed (n+1)^2 entries per solve.
+/// solution is the dense solve's to the bit either way. The dense form
+/// allocated and zeroed (n+1)^2 entries per solve -- 43 MB at a 2336-sample
+/// top rung, 1.8 s of one case's ladder (2026-10-14).
 enum BandOrDense {
     /// The band, its order, and every entry set so far in order (to replay
     /// into the dense form should a later entry fall outside the band).
@@ -2446,6 +2372,11 @@ impl BandOrDense {
 
     fn solve(&self, rhs: &[f64], degree: usize) -> Result<Vec<f64>, String> {
         match self {
+            BandOrDense::Band(band, n, _)
+                if *n >= 256 && crate::switch!("BREP_BLEND_PIVOTED_BAND", true) =>
+            {
+                crate::fit::solve_collocation_banded_pivoted(band, rhs)
+            }
             BandOrDense::Band(band, _, _) => crate::fit::solve_collocation_banded(band, rhs),
             BandOrDense::Dense(dense) => crate::fit::solve_collocation(dense, rhs, degree),
         }

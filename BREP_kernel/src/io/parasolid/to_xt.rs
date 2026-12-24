@@ -1004,8 +1004,8 @@ impl Builder {
 /// A solid's lumps, largest first, each its outer shell and its cavities'
 /// shells; and for each lump the cavity (lump, cavity index) it sits inside,
 /// if any.
-struct Lumps {
-    lumps: Vec<(usize, Vec<usize>)>,
+pub(crate) struct Lumps {
+    pub(crate) lumps: Vec<(usize, Vec<usize>)>,
     within: Vec<Option<(usize, usize)>>,
 }
 
@@ -1014,7 +1014,7 @@ struct Lumps {
 /// the cavity) lies in the smallest of them that holds a point of it. Each
 /// lump is a solid region of its own (§4.3); a lump inside another's cavity
 /// has its outside in that cavity's void region.
-fn lumps(solid: &BrepSolid) -> Result<Lumps, String> {
+pub(crate) fn lumps(solid: &BrepSolid) -> Result<Lumps, String> {
     if solid.shells.is_empty() {
         return Err("the solid has no shells".into());
     }

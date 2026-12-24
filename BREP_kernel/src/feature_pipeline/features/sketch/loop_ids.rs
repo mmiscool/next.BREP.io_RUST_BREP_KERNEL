@@ -267,6 +267,10 @@ fn loop_members(doc: &serde_json::Value) -> Option<Vec<Vec<(u64, Option<u64>)>>>
             "arc" if points.len() == 3 => {
                 segments.push((gid, stored, points[1].clone(), points[2].clone()))
             }
+            // `[center, majorEnd, minorEnd, start, end]`.
+            "ellipseArc" if points.len() == 5 => {
+                segments.push((gid, stored, points[3].clone(), points[4].clone()))
+            }
             // `[p0, …, pn]` — the spline's endpoints are its first and last.
             "bezier" if points.len() >= 2 => {
                 segments.push((gid, stored, points[0].clone(), points[points.len() - 1].clone()))

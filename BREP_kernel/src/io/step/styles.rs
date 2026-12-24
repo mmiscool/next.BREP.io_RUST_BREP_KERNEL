@@ -17,7 +17,7 @@
 //! ```
 //!
 //! `SURFACE_STYLE_FILL_AREA` (the SHADED colour) is written rather than
-//! `SURFACE_STYLE_RENDERING`: it is the form OpenCASCADE's XCAF reader takes
+//! `SURFACE_STYLE_RENDERING`: it is the form readers take
 //! first, the form the corpus fixtures overwhelmingly carry, and the only one
 //! the importer's fill-area lane needs. `.BOTH.` because the kernel shades one
 //! face with one colour and has no side-specific notion to express.

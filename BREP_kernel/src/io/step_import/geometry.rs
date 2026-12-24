@@ -430,7 +430,7 @@ pub(super) fn seam_crossing_parameter(
     // boundary of the periodic direction).
     let seam_distance = |c: f64| (c - d0).abs().min((d1 - c).abs());
     // 32 stations, or 8 per knot span of the edge's curve within its range
-    // when 32 skip whole windings (`BREP_STEP_SEAM_SAMPLES_PER_SPAN`). A helix
+    // when 32 skip whole windings. A helix
     // winding many turns round a cylinder, at 32 stations, moves about a whole
     // period between stations and reads as never crossing the seam (ABC
     // 00000778 6-32x1: a thread root of 32 turns advanced one turn a station,
@@ -498,6 +498,24 @@ pub(super) fn seam_crossing_parameter(
         if before_reach < reach_floor || after_reach < reach_floor {
             continue;
         }
+        // An angle is no distance: near a pole an edge that runs along the seam
+        // itself reads any angle at all, and is cut a hair from the pole.
+        if super::builder::equator_tori::enabled() {
+            let clear = |range: std::ops::Range<usize>| -> Result<bool, String> {
+                for &t in &ts[range] {
+                    let point = edge.curve.evaluate(t)?;
+                    let at = crate::project_point_to_surface(surface, point)?;
+                    let seam = if along_u { surface.evaluate(d0, at.v)? } else { surface.evaluate(at.u, d0)? };
+                    if seam.sub(surface.evaluate(at.u, at.v)?).length() > IMPORT_IDENTITY_TOLERANCE {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            if !clear(0..index)? || !clear(index..ts.len())? {
+                continue;
+            }
+        }
         // Bisect the jump interval down to the crossing parameter,
         // re-anchoring the reference coordinate on the no-jump side.
         let (mut lo, mut hi) = (ts[index - 1], ts[index]);
@@ -516,10 +534,32 @@ pub(super) fn seam_crossing_parameter(
         // NurbsCurve::split needs a strictly interior parameter; a crossing
         // pinned numerically onto an endpoint is a touch.
         if split_parameter_is_strictly_interior(t_split, edge.t0, edge.t1) {
+            if super::builder::equator_tori::enabled() && !crosses_seam_at(surface, edge.curve.evaluate(t_split)?, along_u)? {
+                continue;
+            }
             return Ok(Some(t_split));
         }
     }
     Ok(None)
+}
+
+/// Whether `point`, where an edge's angle was found to jump, is a crossing: it
+/// lies on the seam, and the seam is not a pole there. An edge through a pole
+/// jumps by half a period, which rounding reads as more than half, and the
+/// search for the crossing then ends somewhere beyond the pole. The point's
+/// foot is what is asked about: a file's edge may stand off its surface. The
+/// seam has two sides, which a free surface may leave a gap between. And the
+/// jump is found up to the tolerance short of the seam, since a point that near
+/// it is projected onto it.
+fn crosses_seam_at(surface: &NurbsSurface, point: Vec3, along_u: bool) -> Result<bool, String> {
+    let at = crate::project_point_to_surface(surface, point)?;
+    let [d0, d1] = if along_u { surface.domain_u()? } else { surface.domain_v()? };
+    let half = 0.5 * (d0 + d1);
+    let on = |period: f64| if along_u { surface.evaluate(period, at.v) } else { surface.evaluate(at.u, period) };
+    let (seam, far_side, across) = (on(d0)?, on(d1)?, on(half)?);
+    let foot = surface.evaluate(at.u, at.v)?;
+    let off = seam.sub(foot).length().min(far_side.sub(foot).length());
+    Ok(off <= 2.0 * IMPORT_IDENTITY_TOLERANCE + seam.sub(far_side).length() && seam.sub(across).length() > IMPORT_IDENTITY_TOLERANCE)
 }
 
 /// Stations for `seam_crossing_parameter` when 32 skip the windings of
@@ -527,9 +567,6 @@ pub(super) fn seam_crossing_parameter(
 /// through that many points is more than half as long again as the one
 /// through 32; else None.
 fn dense_seam_samples(edge: &EdgeRecord) -> Result<Option<usize>, String> {
-    if !switch!("BREP_STEP_SEAM_SAMPLES_PER_SPAN", true) {
-        return Ok(None);
-    }
     let [lo_t, hi_t] = [edge.t0.min(edge.t1), edge.t0.max(edge.t1)];
     let spans = edge.curve.knots.windows(2).filter(|pair| pair[1] > pair[0] && pair[1] > lo_t && pair[0] < hi_t).count();
     let dense = (8 * spans).clamp(32, 4096);
@@ -686,7 +723,7 @@ pub(super) fn u_periodic_normalized(surface: NurbsSurface) -> Result<NurbsSurfac
 /// keep its u = 0 seam OUT of the covered angular range: rotate the whole
 /// generatrix about the axis so the seam falls in the gap the face's sampled
 /// boundary leaves open. A full-wrap face keeps the profile where the file put
-/// it, so its meridian aligns with OCC's doubled seam edge (`seam_meridian`
+/// it, so its meridian aligns with the file's doubled seam edge (`seam_meridian`
 /// returns the frame's x direction, which the rotation then leaves untouched).
 pub(super) fn build_revolution(
     profile: &NurbsCurve,
@@ -768,7 +805,7 @@ fn rotate_curve_about_axis(
 
 /// Re-place a revolution frame's u = 0 seam so it falls in the angular GAP the
 /// face's edges leave uncovered. A partial cylindrical/conical/spherical/toroidal
-/// face (e.g. a 262° OCC/FreeCAD patch) then keeps all its pcurves inside [0,1]
+/// face (e.g. a 262° patch) then keeps all its pcurves inside [0,1]
 /// and never crosses the seam; a full-wrap face (dense coverage, or a seam-only
 /// meridian sample) keeps the placement's ref_direction, where its doubled seam
 /// edge lives, for the existing seam-pair handling.
@@ -1217,11 +1254,16 @@ pub(super) fn interior_pole_loop_seam(
 /// The u = 0 radial direction. For a partial-coverage face (a genuine azimuthal
 /// gap, roughly 30°–330°) the seam goes in the middle of the gap so no edge
 /// crosses it; for a full wrap it keeps the placement ref_direction (where
-/// OCC/FreeCAD put the rim circles' seam vertices).
+/// many files put the rim circles' seam vertices).
 fn seam_meridian(frame: &Frame, samples: &[Vec3]) -> Vec3 {
     let mut angles: Vec<f64> = samples.iter().filter_map(|p| azimuth(frame, *p)).collect();
-    if angles.len() >= 2 {
+    if args::guarded() {
+        angles.retain(|angle| angle.is_finite());
+        angles.sort_by(f64::total_cmp);
+    } else if angles.len() >= 2 {
         angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    if angles.len() >= 2 {
         let mut best_gap = 0.0;
         let mut best_mid = 0.0;
         for index in 0..angles.len() {
@@ -1475,7 +1517,7 @@ pub(super) fn build_conic_edge(
     // purely how far each vertex sits off the ideal conic — genuine CAD
     // modelling noise (the source system placed the vertex, an intersection with
     // a neighbouring edge, a fraction of a micron off the nominal circle), not a
-    // parse error, and OpenCASCADE imports the same edges without complaint.
+    // parse error.
     //
     // The band is [`conic_vertex_band`]: a wrong radius or placement puts a
     // vertex O(radius) off — orders of magnitude above it — so a genuinely
@@ -2013,7 +2055,7 @@ pub(super) fn euler_genus(solid: &BrepSolid) -> i64 {
         .sum();
     let hole_count = solid.bounding_hole_count();
     let shell_count = solid.shells.len() as i64;
-    // Credit OCC coincident parallel edge pairs exactly like validate() does,
+    // Credit coincident parallel edge pairs exactly like validate() does,
     // so the derived genus matches the Euler check.
     let characteristic = vertex_count - edge_count + face_count - hole_count
         + solid.coincident_parallel_edge_pairs() as i64;

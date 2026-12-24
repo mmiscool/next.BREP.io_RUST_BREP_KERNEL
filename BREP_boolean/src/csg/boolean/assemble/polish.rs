@@ -27,6 +27,15 @@ pub fn polish_triple_junction_vertices_in(
     tolerance: f64,
     scope: Option<&HashSet<u64>>,
 ) -> Result<usize, KernelRefusal> {
+    polish_with(solid, tolerance, scope, crate::NurbsSurface::derivatives)
+}
+
+fn polish_with(
+    solid: &mut BrepSolid,
+    tolerance: f64,
+    scope: Option<&HashSet<u64>>,
+    mut derivatives: impl FnMut(&crate::NurbsSurface, f64, f64, usize) -> Result<Vec<Vec<Vec3>>, String>,
+) -> Result<usize, KernelRefusal> {
     let weld_tolerance = assembler_weld(tolerance);
     let mut vertex_faces = HashMap::<u64, Vec<usize>>::default();
     let edge_vertices: HashMap<u64, (u64, u64)> = solid
@@ -96,9 +105,16 @@ pub fn polish_triple_junction_vertices_in(
         let mut parameters = seeds;
         let mut solved = None;
         for _ in 0..25 {
-            let d0 = surfaces[0].derivatives(parameters[0][0], parameters[0][1], 1).or_refuse(KernelStage::Sew, "derivatives")?;
-            let d1 = surfaces[1].derivatives(parameters[1][0], parameters[1][1], 1).or_refuse(KernelStage::Sew, "derivatives")?;
-            let d2 = surfaces[2].derivatives(parameters[2][0], parameters[2][1], 1).or_refuse(KernelStage::Sew, "derivatives")?;
+            let mut read = |i: usize| derivatives(surfaces[i], parameters[i][0], parameters[i][1], 1);
+            let jets = (|| Ok::<_, String>([read(0)?, read(1)?, read(2)?]))();
+            if jets.is_err() && crate::switch!("BREP_POLISH_SKIP_BAD_DERIVATIVE", true) {
+                // Abandon this vertex, just as for a singular Newton system.
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("polish: skipped derivative error");
+                }
+                break;
+            }
+            let [d0, d1, d2] = jets.or_refuse(KernelStage::Sew, "derivatives")?;
             let gap02 = d0[0][0].sub(d2[0][0]);
             let gap12 = d1[0][0].sub(d2[0][0]);
             if gap02.length() <= tolerance && gap12.length() <= tolerance {
@@ -378,4 +394,5 @@ pub(super) fn sew_coincident_one_use_edges(solid: &mut BrepSolid, tolerance: f64
         .retain(|vertex| used_vertices.contains(&vertex.id));
     Ok(())
 }
+
 

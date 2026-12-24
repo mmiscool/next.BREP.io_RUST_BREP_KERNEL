@@ -371,7 +371,9 @@ fn build_hole(params: &Value, resolved: &ResolvedRefs) -> Vec<FeatureDimAnnotati
     };
     let diameter = resolve_number(params, "diameter");
     let mut out = Vec::new();
-    if diameter.is_finite() && diameter > 0.0 {
+    if matches!(brep_kernel::feature_pipeline::standard_hole_size(params), Ok(None))
+        && diameter.is_finite() && diameter > 0.0
+    {
         let r = diameter * 0.5;
         let rim = [hole.wall_top[0] + hole.radial[0] * r, hole.wall_top[1] + hole.radial[1] * r, hole.wall_top[2] + hole.radial[2] * r];
         out.push(FeatureDimAnnotation::linear("diameter", hole.wall_top, rim, diameter, "\u{2300}").positive());
@@ -496,8 +498,13 @@ fn build_torus(params: &Value, transform: Option<&Value>) -> Vec<FeatureDimAnnot
 /// plane NORMAL by `distance` (`D`), plus the two-sided `distanceBack` leg along
 /// `-normal` (`Db`). Needs the resolved profile center + normal (a sketch
 /// profile's, or a resident solid face's — the engine sources both). Ported from
-/// the previous extrude-annotation builder.
+/// the previous extrude-annotation builder. None when it ends on faces: the
+/// distance is not read then, and the back leg runs away from the faces, on
+/// either side of the profile.
 fn build_extrude(params: &Value, resolved: &ResolvedRefs) -> Vec<FeatureDimAnnotation> {
+    if params.get("extent").and_then(Value::as_str) == Some("Up to faces") {
+        return Vec::new();
+    }
     let (Some(center), Some(normal)) = (resolved.profile_center, resolved.profile_normal) else {
         return Vec::new();
     };

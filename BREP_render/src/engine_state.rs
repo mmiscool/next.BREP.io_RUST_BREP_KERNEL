@@ -205,6 +205,12 @@ pub struct EngineState {
     /// this is the second half of the rebuild test. Empty for a board with no
     /// placements, which can carry no net at all.
     board_pin_nets: std::collections::BTreeMap<(brep_ecad_core::Uuid, String), String>,
+    /// The `pcb` block the rebuild test last read (`None` before the first
+    /// read). The board and the pin-to-net map are read off the block alone,
+    /// so a block equal to this one answers "nothing to rebuild" without
+    /// reading it again: every history run of a document with a board comes
+    /// here, and reading a 740-part board's block took 0.2 s a run.
+    board_block_read: Option<Option<serde_json::Value>>,
     /// What that build cost, for the Scene tree and the tests.
     board_build: board_geometry::BoardBuild,
     /// The built bodies themselves, KEPT across runs. The scene reconcile drops
@@ -241,10 +247,14 @@ pub struct EngineState {
     sketch_paths: Vec<(String, Vec<brep_kernel::NurbsCurve>)>,
     member_cuts: Vec<brep_kernel::feature_pipeline::MemberCut>,
     member_bends: Vec<brep_kernel::feature_pipeline::MemberBend>,
+    member_bend_faces: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>,
     weld_records: std::collections::BTreeMap<String,crate::pipeline::WeldRecord>,
     pub(crate) groove_fills: Vec<brep_kernel::feature_pipeline::GrooveFill>,
+    pub(crate) double_groove_fills: Vec<brep_kernel::feature_pipeline::DoubleGrooveFill>,
+    pub(crate) circumferential_grooves: Vec<brep_kernel::feature_pipeline::CircumferentialGroove>,
     pub(crate) weld_path_limits: std::collections::BTreeMap<String,String>,
     pub(crate) fillet_runs: Vec<brep_kernel::feature_pipeline::FilletRun>,
+    pub(crate) tack_runs: Vec<brep_kernel::feature_pipeline::FilletRun>,
     pub(crate) fillet_joints: Vec<brep_kernel::feature_pipeline::FilletJoint>,
     /// The named world POINTS the last history run produced `(point name, point)`.
     /// Stored alongside [`sketch_paths`](Self::sketch_paths) so
@@ -365,6 +375,8 @@ pub struct EngineState {
     /// sheet is a hidden-line pass over the whole model and must never run
     /// per frame.
     pub(crate) sheet_cache: Option<sheet_ops::SheetCache>,
+    preparation_owner_available: bool,
+    weld_traveler: Option<fn(&Self, &str, &crate::sheets::BomTable) -> crate::sheets::project::WeldTravelerDrawing>,
     /// The sheet's exact passes on the runner and waiting for it.
     pub(crate) sheet_lines: sheet_ops::SheetLinesWork,
     /// The open document's name, as the shell means it (the tab, the file, the
@@ -541,6 +553,7 @@ pub struct EngineState {
     pub(crate) mesh_preview_phases: std::collections::VecDeque<crate::runner::MeshImportPhaseReply>,
     /// Completed region refits, oldest first.
     pub(crate) region_fit_results: std::collections::VecDeque<crate::runner::RegionFitReply>,
+    weld_clash: weld_clash::WeldClashReview,
     pub(crate) apply_choices_results: std::collections::VecDeque<crate::runner::ApplyRegionChoicesReply>,
     /// Monotonic id for pairing mesh import replies with submissions.
     pub(crate) next_mesh_import_id: u64,
@@ -934,6 +947,7 @@ impl Default for EngineState {
             shown_board_ids: Vec::new(),
             board_built_from: None,
             board_pin_nets: Default::default(),
+            board_block_read: None,
             board_build: board_geometry::BoardBuild::default(),
             board_displays: Vec::new(),
             construction_frames: Vec::new(),
@@ -942,10 +956,14 @@ impl Default for EngineState {
             sketch_paths: Vec::new(),
             member_cuts: Vec::new(),
             member_bends: Vec::new(),
+            member_bend_faces: Default::default(),
             weld_records: Default::default(),
             groove_fills: Vec::new(),
+            double_groove_fills: Vec::new(),
+            circumferential_grooves: Vec::new(),
             weld_path_limits: Default::default(),
             fillet_runs: Vec::new(),
+            tack_runs: Vec::new(),
             fillet_joints: Vec::new(),
             sketch_points: Vec::new(),
             sketch_axes: Vec::new(),
@@ -958,6 +976,8 @@ impl Default for EngineState {
             sheet_selected_object: None,
             sheet_weld_callout: None,
             sheet_cache: None,
+            preparation_owner_available: false,
+            weld_traveler: None,
             sheet_lines: Default::default(),
             document_name: String::new(),
             pmi_report: None,
@@ -1026,6 +1046,7 @@ impl Default for EngineState {
             mesh_preview_results: std::collections::VecDeque::new(),
             mesh_preview_phases: std::collections::VecDeque::new(),
             region_fit_results: std::collections::VecDeque::new(),
+            weld_clash: Default::default(),
             apply_choices_results: std::collections::VecDeque::new(),
             next_mesh_import_id: 0,
             pending_topology: std::collections::HashSet::new(),
@@ -1143,14 +1164,17 @@ pub mod replace_component;
 /// quantity}` parts list off the main-side parts library + live component
 /// projection, serialized as CSV / JSON for the file dialog's Export modal.
 mod bom;
+pub use bom::csv_field;
 /// Mass properties of a part: computed from its geometry and the density the
 /// PART carries (never per occurrence), and the load-time migration of old
 /// occurrence-stored Mass/Material onto the part.
 pub mod part_mass;
 mod cut_list;
 mod joints;
+pub use joints::face_batch::{WeldFacePicks, WeldFaceReview, WeldFaceRow};
 mod frame_accessories;
 pub mod marks;
+pub mod stock_plan;
 /// Camera & view commands (zoom-to-fit, resize, pointer/wheel ingestion,
 /// projection, standard views, camera state/matrices, world→screen) plus the
 /// widget-overlay feeds (datums/overlay/dimensions/transform JSON), the
@@ -1219,7 +1243,10 @@ pub use box_select::BoxSelectMode;
 /// visibility + color overrides, `scene_listing_json`, `depth_range_bbox`,
 /// `scene_entities_json`/select-by-name, mass properties + object info, tests.
 mod scene_query;
+pub use scene_query::weld_station_text;
 mod weld_joints;
+pub(crate) mod weld_clash;
+pub use weld_clash::{WeldClashKind, WeldClashPhase, WeldClashReport};
 pub use weld_joints::{WeldJointRow, WeldJointReference, WeldJointParticipant, WeldJointCallout};
 /// The selection-filter state + kind gating (`SelectionFilter`,
 /// `select_filtered_at`, hide-selected) and its tests.
@@ -1307,7 +1334,7 @@ mod sheet_ops;
 mod sheet_stages;
 mod spot_stack;
 mod spot_point_sets;
-pub use spot_point_sets::{SpotPointSet, SpotReviewPoint, SpotStockAttachment, SPOT_POINT_SETS_KEY};
+pub use spot_point_sets::{SpotPointSet, SpotReviewLimits, SpotReviewPoint, SpotStockAttachment, SPOT_POINT_SETS_KEY};
 pub(crate) mod pmi_overlay;
 pub use pmi_overlay::PmiLabel;
 /// The 3D spline-anchor editor: the resolved anchor list, the value edits

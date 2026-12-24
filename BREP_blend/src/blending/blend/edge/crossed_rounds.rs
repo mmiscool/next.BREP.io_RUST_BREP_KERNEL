@@ -60,3 +60,19 @@ pub(super) fn contact(rows: &FittedRows, wall_uv: Vec4, end: &FaceRecord, end_uv
     // curvature. Keep the actual station along the ruling.
     (width <= crate::KernelTolerances::default().model).then_some(contact)
 }
+
+/// `uv` with a parameter that stands past the patch's own edge by rounding
+/// alone put back on it. One step outside, the patch is read as its linear
+/// extension, whose curvature is zero: whether a round ends on an earlier
+/// one's tangent edge would hang on the last digit of a projection.
+pub(super) fn on_the_patch(surface: &NurbsSurface, uv: [f64; 2]) -> [f64; 2] {
+    if !crate::switch!("BREP_BLEND_TANGENT_END_ON_PATCH", true) {
+        return uv;
+    }
+    let settled = |t: f64, domain: Result<[f64; 2], String>| match domain {
+        Ok([lo, hi]) if t < lo && lo - t <= 1e-10 * (hi - lo) => lo,
+        Ok([lo, hi]) if t > hi && t - hi <= 1e-10 * (hi - lo) => hi,
+        _ => t,
+    };
+    [settled(uv[0], surface.domain_u()), settled(uv[1], surface.domain_v())]
+}

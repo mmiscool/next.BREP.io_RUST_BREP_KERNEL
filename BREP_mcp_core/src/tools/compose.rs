@@ -1861,8 +1861,8 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
         ToolSpec::new(
             "document_import",
             "document",
-            "Import a STEP / IGES / Parasolid (.x_t, .x_b) / SolidWorks (.sldprt, .sldasm with its parts beside it) / STL / OBJ / 3MF file from the host's files (the filesystem natively; the page's document store in the browser, which holds text formats only — a binary file goes through `doc_import` with its content) as an Import 3D Model feature (format by extension unless given).",
-            object_schema(json!({ "path": { "type": "string" }, "format": { "type": "string", "enum": ["step", "iges", "parasolid", "solidworks", "stl", "obj", "3mf"] }, "timeout_ms": { "type": "integer", "default": 120000 } }), &["path"]),
+            "Import a STEP / IGES / Parasolid (.x_t, .x_b) / OpenCASCADE BRep (.brep, .brp text) / FreeCAD (.FCStd, the final shapes of its objects) / SolidWorks (.sldprt, .sldasm with its parts beside it) / STL / OBJ / 3MF file from the host's files (the filesystem natively; the page's document store in the browser, which holds text formats only — a binary file goes through `doc_import` with its content) as an Import 3D Model feature (format by extension unless given).",
+            object_schema(json!({ "path": { "type": "string" }, "format": { "type": "string", "enum": ["step", "iges", "parasolid", "opencascade_brep", "fcstd", "solidworks", "stl", "obj", "3mf"] }, "timeout_ms": { "type": "integer", "default": 120000 } }), &["path"]),
             Annotations { read_only: false, destructive: false, idempotent: false, waits: true },
             move |args| {
                 let slot = import_slot.clone();
@@ -1874,6 +1874,8 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                         "step" | "stp" => "step".into(),
                         "iges" | "igs" => "iges".into(),
                         "x_t" | "xmt_txt" | "p_t" | "x_b" | "xmt_bin" | "p_b" => "parasolid".into(),
+                        "brep" | "brp" => "opencascade_brep".into(),
+                        "fcstd" => "fcstd".into(),
                         "sldprt" | "sldasm" => "solidworks".into(),
                         "stl" => "stl".into(),
                         "obj" => "obj".into(),
@@ -1900,7 +1902,7 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
         ToolSpec::new(
             "document_open_with",
             "document",
-            "Open a file from the host's files as the OS \"Open with\" does when it is not a model document: a STEP (.step/.stp/.p21), IGES, Parasolid (.x_t/.xmt_txt), STL, 3MF, OBJ or KiCad file goes through the File > Import importer for its extension into a NEW untitled tab labelled with the file's stem. Any other extension is refused. Returns the tabs once the import has settled (a mesh waits in its preview).",
+            "Open a file from the host's files as the OS \"Open with\" does when it is not a model document: a STEP (.step/.stp/.p21), IGES, Parasolid (.x_t/.xmt_txt), OpenCASCADE BRep (.brep/.brp), FreeCAD (.FCStd), STL, 3MF, OBJ or KiCad file goes through the File > Import importer for its extension into a NEW untitled tab labelled with the file's stem. Any other extension is refused. Returns the tabs once the import has settled (a mesh waits in its preview).",
             object_schema(json!({ "path": { "type": "string" }, "timeout_ms": { "type": "integer", "default": 120000 } }), &["path"]),
             Annotations { read_only: false, destructive: false, idempotent: false, waits: true },
             move |args| {
@@ -1910,8 +1912,10 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                     let path = s(&args, "path").ok_or("missing `path`")?;
                     let bytes = session.host.platform.read_bytes(path.clone()).await?;
                     let name = file_name(&path).unwrap_or_default();
-                    // Native project import resolves companion files beside the selected project.
-                    let name = if name.to_ascii_lowercase().ends_with(".kicad_pro") { path } else { name };
+                    // Native project import resolves companion files beside the selected
+                    // project or board.
+                    let lower = name.to_ascii_lowercase();
+                    let name = if lower.ends_with(".kicad_pro") || lower.ends_with(".kicad_pcb") { path } else { name };
                     let mut r = session.host.call_ok("doc_open_with", json!({ "name": name, "base64": base64_encode(&bytes) })).await?.result.unwrap_or(Value::Null);
                     r["after"] = after_wait(&session, u(&args, "timeout_ms", 120_000)).await?;
                     session.record("document_open_with", &args, true, json!({}));
@@ -1922,15 +1926,21 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
         ToolSpec::new(
             "document_export",
             "document",
-            "Export the active document to a file (a filesystem path natively; in the browser a download under that name, where the Export dialog's goes): brep (native JSON), step, stl (binary STL, for slicers) and stl_ascii (the same triangles as text), obj, iges, parasolid (a Parasolid .x_t part, the route to SolidWorks, NX and Solid Edge) and parasolid_binary (.x_b), glb (binary glTF 2.0), 3mf (a 3MF package, one object per body with the model's colours as base materials), 3mf_bambu (the same package shaped for Bambu Studio: touching bodies as one multipart object, each body a part on its own filament number, one per colour, in Metadata/model_settings.config), the sheet-metal flat pattern as dxf / svg, the open drawing sheet as sheet_svg, every drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order), or that drawing set with the live 3D model as sheet_pdf_3d (a 3D box over every placement marked `threeD`, and a last page given over to the model), or, for a document whose PCB board has parts, its manufacturing files: fabrication (a zip of Gerber X2 layers, Excellon drills, pick-and-place and parts-BOM CSVs and a README), pick_place_csv or ecad_bom_csv, or, for a document with components or harness wires, its BOM as bom_csv / bom_json (each part row with its quantity, material, densityGcm3, volumeMm3, massKg and totalMassKg, read off the PART). The kicad_project format exports an editable project and its local libraries as a ZIP. KiCad 10 is the default. KiCad 9 supports flat schematics and direct single or repeated child sheets on boards with two copper layers or an explicit rigid four-layer stack. It supports top- and bottom-side placements and line-and-arc board outlines and cutouts. Both editions preserve named net classes with explicit net assignments, clearance, track width, and through-via diameter and drill. Use bend_schedule_csv for the same solved rows and full-precision millimetre and degree values as File > Export > Bend schedule (CSV). A native project ZIP or Bend schedule CSV is written atomically and requires a new destination. Mesh formats accept quality presets or a custom chord tolerance and angle. The reply carries the file's size and first bytes, for the sheet formats `texts`: every text string the file shows, read back from what was written, and for sheet_pdf_3d `model3d`: its 3D boxes, views, view buttons and U3D size, read back likewise, and for fabrication `files` (each file in the zip), `readBack` (copper flashes, drill hits, outline size and CSV rows, counted from the files) and `warnings`; the CSVs answer `rows`, and the BOM formats `bomRows`: every row read back from the file written.",
-            object_schema(json!({ "format": { "type": "string", "enum": ["brep", "step", "stl", "stl_ascii", "obj", "iges", "parasolid", "parasolid_binary", "glb", "3mf", "3mf_bambu", "dxf", "svg", "sheet_svg", "sheet_pdf", "sheet_pdf_3d", "fabrication", "pick_place_csv", "ecad_bom_csv", "bom_csv", "bom_json", "kicad_project", "bend_schedule_csv"] }, "path": {
+            "Export the active document to a file (a filesystem path natively; in the browser a download under that name, where the Export dialog's goes): brep (native JSON), step, stl (binary STL, for slicers) and stl_ascii (the same triangles as text), obj, iges, parasolid (a Parasolid .x_t part, the route to SolidWorks, NX and Solid Edge) and parasolid_binary (.x_b), opencascade_brep (OpenCASCADE BRep text, .brep), fcstd (a FreeCAD document, .FCStd, an object per solid), glb (binary glTF 2.0), 3mf (a 3MF package, one object per body with the model's colours as base materials), 3mf_bambu (the same package shaped for Bambu Studio: touching bodies as one multipart object, each body a part on its own filament number, one per colour, in Metadata/model_settings.config), the sheet-metal flat pattern as dxf / svg, the open drawing sheet as sheet_svg, every drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order), or that drawing set with the live 3D model as sheet_pdf_3d (a 3D box over every placement marked `threeD`, and a last page given over to the model), or, for a document whose PCB board has parts, its manufacturing files: fabrication (a zip of Gerber X2 layers, Excellon drills, pick-and-place and parts-BOM CSVs and a README), pick_place_csv or ecad_bom_csv, or, for a document with components or harness wires, its BOM as bom_csv / bom_json (each part row with its quantity, material, densityGcm3, volumeMm3, massKg and totalMassKg, read off the PART). The kicad_project format exports an editable project and its local libraries as a ZIP. KiCad 10 is the default. KiCad 9 supports flat schematics and direct single or repeated child sheets on boards with two copper layers or an explicit rigid four-layer stack. It supports top- and bottom-side placements and line-and-arc board outlines and cutouts. Both editions preserve named net classes with explicit net assignments, clearance, track width, and through-via diameter and drill. Use bend_schedule_csv for the same solved rows and full-precision millimetre and degree values as File > Export > Bend schedule (CSV). Use sheet_bend_schedule_csv for Drawing Bend schedule (CSV), using the table's scope on the open sheet or the first sheet when none is open. Use spot_review_csv with spot_set for the same full CSV as Save review CSV in the BOM. Use spot_findings_csv with the same spot_set for Save findings CSV, including only points with attachment issues, geometry warnings or limit findings. A valid empty table or review export writes its header and returns zero rows. Use weld_job_estimate_csv with weld_job for the job pane estimate, with one row per weld and a total row in the same full-precision CSV as Save estimate CSV. Use spot_weld_job_csv with weld_job for the full-precision contact targets of a current spot station job. Use stock_plan_csv for the saved stock allocation, including cut order, issue status, remnants, waste and shortages. Native project ZIP, Bend schedule, spot review, weld estimate, spot station jobs and stock plan exports are atomic and require a new destination. Mesh formats accept quality presets or a custom chord tolerance and angle. The reply carries the file's size and first bytes, for the sheet formats `texts`: every text string the file shows, read back from what was written, and for sheet_pdf_3d `model3d`: its 3D boxes, views, view buttons and U3D size, read back likewise, and for fabrication `files` (each file in the zip), `readBack` (copper flashes, drill hits, outline size and CSV rows, counted from the files) and `warnings`; the CSVs answer `rows`, and the BOM formats `bomRows`: every row read back from the file written.",
+            object_schema(json!({ "format": { "type": "string", "enum": ["brep", "step", "stl", "stl_ascii", "obj", "iges", "parasolid", "parasolid_binary", "opencascade_brep", "fcstd", "glb", "3mf", "3mf_bambu", "dxf", "svg", "sheet_svg", "sheet_pdf", "sheet_pdf_3d", "fabrication", "pick_place_csv", "ecad_bom_csv", "bom_csv", "bom_json", "kicad_project", "bend_schedule_csv", "sheet_bend_schedule_csv", "spot_review_csv", "spot_findings_csv", "weld_job_estimate_csv", "spot_weld_job_csv", "stock_plan_csv"] }, "path": {
                 "type": "string",
-                "description": "Native KiCad project ZIP and Bend schedule CSV exports require a new destination. An existing file is refused by name."
+                "description": "Native KiCad project ZIP, Bend schedule, spot review, weld estimate, spot station job and stock plan exports require a new destination. An existing file is refused by name."
             }, "kicad_version": {
                 "type": "string",
                 "enum": ["9", "10"],
                 "default": "10",
                 "description": "KiCad project exports only. KiCad 9 supports flat schematics and direct single or repeated child sheets with two copper layers or an explicit rigid four-layer stack."
+            }, "spot_set": {
+                "type": "string",
+                "description": "The saved point-set ID. Required for spot_review_csv and spot_findings_csv."
+            }, "weld_job": {
+                "type": "string",
+                "description": "The saved spot station or multi-setup weld job ID, or the single-setup job's setup ID. Required for spot_weld_job_csv and weld_job_estimate_csv."
             }, "quality": {
                 "description": "Mesh formats only. Omit for the current mesh. Named presets scale the chord with the model.",
                 "oneOf": [
@@ -1963,6 +1973,12 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                     if let Some(version) = args.get("kicad_version") {
                         request["kicad_version"] = version.clone();
                     }
+                    if let Some(set) = args.get("spot_set") {
+                        request["spot_set"] = set.clone();
+                    }
+                    if let Some(job) = args.get("weld_job") {
+                        request["weld_job"] = job.clone();
+                    }
                     let r = session.host.call_ok("doc_export", request).await?.result.unwrap_or(Value::Null);
                     // A BINARY format (glb, 3mf, a PDF) answers in `base64` and leaves
                     // `text` empty; everything else answers in `text`. The
@@ -1977,7 +1993,11 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                     let head = String::from_utf8_lossy(&bytes[..size.min(16)]).into_owned();
                     let path = match format.as_str() {
                         "kicad_project" => session.host.platform.write_kicad_archive(path, bytes).await?,
-                        "bend_schedule_csv" => session.host.platform.write_bend_schedule_csv(path, bytes).await?,
+                        "bend_schedule_csv" | "sheet_bend_schedule_csv" => session.host.platform.write_new_csv(path, bytes, "Bend schedule").await?,
+                        "spot_review_csv" | "spot_findings_csv" => session.host.platform.write_new_csv(path, bytes, "Spot review").await?,
+                        "weld_job_estimate_csv" => session.host.platform.write_new_csv(path, bytes, "Weld job estimate").await?,
+                        "spot_weld_job_csv" => session.host.platform.write_new_csv(path, bytes, "Spot station job").await?,
+                        "stock_plan_csv" => session.host.platform.write_new_csv(path, bytes, "Stock plan").await?,
                         _ => session.host.platform.write_file(path, bytes, true).await?,
                     };
                     session.record("document_export", &args, true, json!({}));

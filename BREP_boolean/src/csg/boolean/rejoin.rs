@@ -1,4 +1,4 @@
-//! The seam rejoin (`BREP_FACE_MERGE_RESEAM`): after the face merge, two
+//! The seam rejoin: after the face merge, two
 //! pieces of one cylinder or frustum carrier whose only shared edge is the
 //! carrier's seam are joined into one face
 //! ([`crate::face_merge::rejoin_seam_split_pairs`]).
@@ -19,12 +19,19 @@ use crate::face_names::stamp_derived_edge_names;
 use crate::topology::BrepSolid;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+/// Never, except where a test holds every seam split as built (the test-only
+/// key `test:seam_rejoin` forced false, which no environment variable reads),
+/// to read the split body a later reference would keep.
+fn rejoin_held() -> bool {
+    false
+}
+
 /// `merged` joined across its seam splits, or `merged` itself when the
-/// rejoin is off, the caller cannot say what follows, nothing joins, or a
+/// caller cannot say what follows, nothing joins, or a
 /// later reference would read the joined body differently.
 pub(super) fn rejoin_unless_referenced(merged: BrepSolid, options: &BooleanOptions, tolerance: f64) -> BrepSolid {
     let Some(later) = &options.seam_rejoin_later_references else { return merged };
-    if merged.kind == crate::BodyKind::Cellular || !crate::face_merge::seam_reseam_enabled_switch() {
+    if merged.kind == crate::BodyKind::Cellular || rejoin_held() {
         return merged;
     }
     let Ok(Some((joined, joins))) =

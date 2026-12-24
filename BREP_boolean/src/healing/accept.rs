@@ -212,6 +212,18 @@ pub fn accept_sound(solid: BrepSolid, entry: &str) -> Result<BrepSolid, KernelRe
     accept_or_break_out(repaired, entry, &after)
 }
 
+/// [`accept_sound`] for a body its builder has PROVED not to pass through
+/// itself: `certificate` names the proof and stands where the scan's reading
+/// would. The hole-containment floor and the undecided rule still run.
+pub fn accept_proved(solid: BrepSolid, entry: &str, certificate: &'static str) -> Result<BrepSolid, KernelRefusal> {
+    let mut report = crate::soundness::empty_intersection_report(SelfIntersectionOptions::for_solid(&solid));
+    report.certificate = Some(certificate);
+    if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+        eprintln!("accepted by proof: {certificate}");
+    }
+    accept_or_break_out(solid, entry, &report)
+}
+
 /// How many hole-containment breaches one acceptance may break out, before it
 /// stops and refuses.
 ///
@@ -272,34 +284,54 @@ fn accept_or_break_out(solid: BrepSolid, entry: &str, report: &SelfIntersectionR
 /// be flagged; the END of it is not. Nothing is returned that would not have
 /// been accepted had it been built that way in the first place.
 fn break_out_until_contained(solid: BrepSolid, entry: &str) -> Result<BrepSolid, KernelRefusal> {
-    let mut current = solid;
+    break_out_with(solid, entry, repair_hole_breakout)
+}
+
+fn checked_breakout(current: BrepSolid, entry: &str) -> Result<BrepSolid, KernelRefusal> {
+    // Contained. It still has to be SOUND to be returned.
+    let report = scan_output(&current, entry)?;
+    if report.is_flagged() {
+        return Err(KernelRefusal::unsound(
+            KernelStage::Validate,
+            SoundnessDefect::Crossing,
+            crossing_faces(&report),
+            format!(
+                "{entry}: the breakout repair built a body and it SELF-INTERSECTS — {}",
+                report.summary().unwrap_or_else(|| "no summary".into()),
+            ),
+        ));
+    }
+    Ok(current)
+}
+
+fn break_out_with(
+    mut current: BrepSolid,
+    entry: &str,
+    mut repair: impl FnMut(&BrepSolid, &HoleBreach) -> Result<BrepSolid, KernelRefusal>,
+) -> Result<BrepSolid, KernelRefusal> {
     for _ in 0..MAX_BREAKOUT_ROUNDS {
         let Some(breach) = first_hole_breach(&current) else {
-            // Contained. It still has to be SOUND to be returned.
-            let report = scan_output(&current, entry)?;
-            if report.is_flagged() {
-                return Err(KernelRefusal::unsound(
-                    KernelStage::Validate,
-                    SoundnessDefect::Crossing,
-                    crossing_faces(&report),
-                    format!(
-                        "{entry}: the breakout repair built a body and it SELF-INTERSECTS — {}",
-                        report.summary().unwrap_or_else(|| "no summary".into()),
-                    ),
-                ));
-            }
-            return Ok(current);
+            return checked_breakout(current, entry);
         };
         // The floor's refusal is the primary one; the breakout's decline is
         // context appended to it, and the class stays the floor's.
         let floor = hole_breach_refusal(&current, &breach, entry);
-        current = repair_hole_breakout(&current, &breach).map_err(|reason| {
+        current = repair(&current, &breach).map_err(|reason| {
             floor.with_message(|floor| {
                 format!("{floor}. The breakout repair was offered this body and declined it: {reason}")
             })
         })?;
     }
-    let breach = first_hole_breach(&current).expect("the loop only falls through on a breach");
+    // The last repair may have cleared the last breach. It owes exactly
+    // the same soundness scan as a body contained after an earlier round.
+    let remaining = first_hole_breach(&current);
+    if remaining.is_none() && crate::switch!("BREP_BREAKOUT_FINAL_ROUND_CHECK", true) {
+        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+            eprintln!("breakout: contained on final round");
+        }
+        return checked_breakout(current, entry);
+    }
+    let breach = remaining.expect("the loop only falls through on a breach");
     Err(
         hole_breach_refusal(&current, &breach, entry).with_message(|floor| {
             format!(
@@ -409,9 +441,8 @@ fn scan(solid: &BrepSolid, entry: &str) -> Result<SelfIntersectionReport, Kernel
 /// did not settle them either (`brep/soundness/resolve.rs`). It is refused,
 /// naming the face pairs and why each stayed open. A report that is flagged is
 /// left to the crossing and fold refusals, which say what is wrong.
-#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
 pub fn undecided_refusal(report: &SelfIntersectionReport, entry: &str) -> Option<KernelRefusal> {
-    if !crate::soundness::resolve::enabled() || !crate::soundness::resolve::refuse_enabled() {
+    if !crate::soundness::resolve::refuse_enabled() {
         return None;
     }
     undecided_refusal_message(report, entry)
@@ -3473,7 +3504,10 @@ fn rebuild(
     let solid = finalize_assembled_solid(solid, assembly_tolerance)
         .map_err(|error| error.with_message(|error| format!("the assembly did not finalize: {error}")))?;
 
-    let issues = solid.validate();
+    let mut issues = solid.validate();
+    if issues.is_empty() {
+        issues = crate::topology::degenerate_reach::open_rims(&solid, &[split]);
+    }
     if !issues.is_empty() {
         return Err(KernelRefusal::internal(KernelStage::Validate, "rebuild.validate", format!(
             "the rebuilt body fails validate(): {}",
@@ -3957,5 +3991,6 @@ fn trace_fragments(fragments: &[crate::fragment::FaceFragmentRecord]) {
         }
     }
 }
+
 
 

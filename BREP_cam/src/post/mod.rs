@@ -1,4 +1,4 @@
-//! Post-processing (lane C4, rows 5 and 6): posts are JavaScript files run
+//! Post-processing (rows 5 and 6): posts are JavaScript files run
 //! on the shared Boa interpreter (`BREP_script_core`, the same engine the
 //! plugin host and the app's scripts use), with the host prelude in
 //! `host.js` defining the post API. A post calls `post.define({...})` once
@@ -193,7 +193,7 @@ mod runtime {
         serde_json::from_value(value).map_err(|e| PostError { message: format!("{name}: invalid post definition: {e}"), logs })
     }
 
-    /// Resolve the program through lane C10's kinematics when the machine has
+    /// Resolve the program through the kinematics when the machine has
     /// rotary axes: one chain per setup (its work offset origin), the rotary
     /// angles carried from one setup into the next, section ranges rebuilt the
     /// way `kinematics::post::resolve_program` builds them (an inserted block
@@ -205,6 +205,9 @@ mod runtime {
         use crate::kinematics::{Chain, KinematicsOptions};
         use crate::model::MachineKind;
         let Some(machine) = &program.machine else { return Ok(None) };
+        if matches!(machine.kind, MachineKind::Welding { .. }) {
+            return Err(PostError { message: "welding profiles are available for offline review only".into(), logs: Vec::new() });
+        }
         if !matches!(machine.kind, MachineKind::Mill4 { .. } | MachineKind::Mill5 { .. } | MachineKind::MillTurn { .. }) {
             return Ok(None);
         }
@@ -283,7 +286,7 @@ mod runtime {
     }
 
     /// Run a post over a program. Programs on machines with rotary axes are
-    /// resolved through lane C10's kinematics first (see [`resolve_for_post`]).
+    /// resolved through the kinematics first (see `resolve_for_post`).
     pub fn run(script: &str, name: &str, request: &PostRequest) -> Result<PostOutput, PostError> {
         let mut input = serde_json::to_value(request).map_err(|e| PostError { message: e.to_string(), logs: Vec::new() })?;
         if let Some(resolved) = resolve_for_post(script, name, &request.program)? {

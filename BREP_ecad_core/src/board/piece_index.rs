@@ -134,6 +134,129 @@ impl<'a> PieceIndex<'a> {
     }
 }
 
+/// A fill piece's edges filed in a grid of square cells, for the gap from
+/// another fill piece: [`FillPiece::distance_to_piece`] measures every edge
+/// of one piece against every edge of the other, which on two pours of a
+/// crowded layer (tens of thousands of edges each) took seconds per pair.
+///
+/// [`Self::gap_from`] is [`FillPiece::distance_to_piece`] bit for bit wherever
+/// that is below `reach`, else some gap at least `reach`. Two edges closer than
+/// `reach` have boxes within `reach` of each other on both axes, so the cells
+/// the first edge's box widened by `reach` + 1 meets hold the second, and their
+/// distance is the same expression, measured the same way round.
+pub(super) struct EdgeGrid<'a> {
+    piece: &'a FillPiece,
+    /// The outer ring, then each hole.
+    rings: Vec<&'a [Point]>,
+    /// The lower corner of cell (0, 0), the side of every cell in
+    /// micrometres, and the number of cells across and down.
+    x0: i64,
+    y0: i64,
+    cell: i64,
+    across: usize,
+    down: usize,
+    /// Per cell, row by row: (ring, index of the edge's first point in that ring).
+    cells: Vec<Vec<(u32, u32)>>,
+}
+
+impl<'a> EdgeGrid<'a> {
+    pub(super) fn new(piece: &'a FillPiece) -> Self {
+        let mut grid = Self { piece, rings: vec![], x0: 0, y0: 0, cell: 1, across: 0, down: 0, cells: vec![] };
+        // An analytic (profile) piece keeps its own measure.
+        if piece.profile.is_some() || piece.outer.is_empty() {
+            return grid;
+        }
+        grid.rings = std::iter::once(piece.outer.as_slice()).chain(piece.holes.iter().map(Vec::as_slice)).collect();
+        let (mut lo, mut hi) = ((i64::MAX, i64::MAX), (i64::MIN, i64::MIN));
+        let mut edges = 0usize;
+        for ring in &grid.rings {
+            edges += ring.len();
+            for p in ring.iter() {
+                lo = (lo.0.min(i64::from(p.x)), lo.1.min(i64::from(p.y)));
+                hi = (hi.0.max(i64::from(p.x)), hi.1.max(i64::from(p.y)));
+            }
+        }
+        // About four edges a cell.
+        let (width, height) = (hi.0 - lo.0 + 1, hi.1 - lo.1 + 1);
+        let count = (edges / 4).clamp(1, 1 << 20) as f64;
+        let cell = (((width as f64) * (height as f64) / count).sqrt().ceil() as i64).max(1);
+        grid.x0 = lo.0;
+        grid.y0 = lo.1;
+        grid.cell = cell;
+        grid.across = ((width + cell - 1) / cell) as usize;
+        grid.down = ((height + cell - 1) / cell) as usize;
+        grid.cells = vec![vec![]; grid.across * grid.down];
+        for r in 0..grid.rings.len() {
+            let ring = grid.rings[r];
+            for i in 0..ring.len() {
+                let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+                let (cx, cy) = grid.span(a.x.min(b.x).into(), a.y.min(b.y).into(), a.x.max(b.x).into(), a.y.max(b.y).into());
+                for y in cy.0..=cy.1 {
+                    for x in cx.0..=cx.1 {
+                        grid.cells[y * grid.across + x].push((r as u32, i as u32));
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    /// The cells across and down that the box from (`lx`, `ly`) to (`hx`, `hy`)
+    /// meets, clamped to the grid.
+    fn span(&self, lx: i64, ly: i64, hx: i64, hy: i64) -> ((usize, usize), (usize, usize)) {
+        let at = |v: i64, origin: i64, n: usize| ((v - origin).div_euclid(self.cell)).clamp(0, n as i64 - 1) as usize;
+        (
+            (at(lx, self.x0, self.across), at(hx, self.x0, self.across)),
+            (at(ly, self.y0, self.down), at(hy, self.y0, self.down)),
+        )
+    }
+
+    /// [`FillPiece::distance_to_piece`] from `piece` to this grid's piece
+    /// wherever it is below `reach`, else some gap at least `reach`.
+    pub(super) fn gap_from(&self, piece: &FillPiece, reach: i32) -> f64 {
+        let other = self.piece;
+        if self.cells.is_empty() || piece.profile.is_some() {
+            return piece.distance_to_piece(other);
+        }
+        if other.outer.first().is_some_and(|p| piece.contains(*p))
+            || piece.outer.first().is_some_and(|p| other.contains(*p))
+        {
+            return 0.;
+        }
+        let r = i64::from(reach.max(0)) + 1;
+        let mut best = f64::INFINITY;
+        for (a, b) in piece.edges() {
+            let edge = Shape::segment(a, b, 0);
+            let (e0, e1) = edge.bounds();
+            let (lx, ly, hx, hy) = (i64::from(e0.x) - r, i64::from(e0.y) - r, i64::from(e1.x) + r, i64::from(e1.y) + r);
+            if hx < self.x0
+                || hy < self.y0
+                || lx >= self.x0 + self.cell * self.across as i64
+                || ly >= self.y0 + self.cell * self.down as i64
+            {
+                continue;
+            }
+            let (cx, cy) = self.span(lx, ly, hx, hy);
+            for y in cy.0..=cy.1 {
+                for &(ring, i) in self.cells[y * self.across + cx.0..=y * self.across + cx.1].iter().flatten() {
+                    let ring = self.rings[ring as usize];
+                    let i = i as usize;
+                    let (c, d) = (ring[i], ring[(i + 1) % ring.len()]);
+                    if i64::from(c.x.max(d.x)) < lx
+                        || i64::from(c.x.min(d.x)) > hx
+                        || i64::from(c.y.max(d.y)) < ly
+                        || i64::from(c.y.min(d.y)) > hy
+                    {
+                        continue;
+                    }
+                    best = best.min(edge.distance(&Shape::segment(c, d, 0)));
+                }
+            }
+        }
+        best
+    }
+}
+
 /// The index's answer, or under a test that asks for it the full scan the
 /// index replaces, for comparing the two on whole boards.
 pub(super) fn touches(index: &PieceIndex<'_>, piece: &FillPiece, shape: &Shape) -> bool {
@@ -145,6 +268,11 @@ pub(super) fn touches(index: &PieceIndex<'_>, piece: &FillPiece, shape: &Shape) 
 pub(super) fn distance(index: &PieceIndex<'_>, piece: &FillPiece, shape: &Shape, reach: i32) -> f64 {
     let _ = piece;
     index.distance(shape, reach)
+}
+
+/// [`EdgeGrid::gap_from`], or under a test that asks for it the full scan.
+pub(super) fn gap(grid: &EdgeGrid<'_>, piece: &FillPiece, reach: i32) -> f64 {
+    grid.gap_from(piece, reach)
 }
 
 

@@ -1,5 +1,5 @@
 //! Stock resolved into MACHINE coordinates for one setup: the shapes the
-//! material-removal simulation (lane C7) starts from. No simulation here.
+//! material-removal simulation starts from. No simulation here.
 
 use crate::mesh::MeshSnapshot;
 use crate::model::{Bounds3, Point3, RigidTransform, Setup, SetupId, Stock};

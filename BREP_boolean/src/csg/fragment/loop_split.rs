@@ -1,6 +1,12 @@
+//! Insert a section into a loop instead of re-arranging the face.
+//!
 //! The 2-D arrangement (`face_split.rs`) samples every loop and every cut of a
 //! face into chains, intersects the chains pairwise, extracts the cycles and
-//! rebuilds the loops from them. This module does the same for a face whose
+//! rebuilds the loops from them. Loop insertion never arranges: it splits
+//! one loop by one curve whose ends lie on it, joins two loops when the ends
+//! lie on different loops, and a closed curve in the face interior becomes a
+//! new loop; the proto-topology has resolved every crossing between sections
+//! before any face is edited. This module does the same for a face whose
 //! pieces are SIMPLE, and declines every other face to the arrangement:
 //!
 //! * every open piece ends on a vertex of the face's loops (after
@@ -29,12 +35,8 @@
 //! promotion were a graze (a frustum's flat tangent to its top rim) and a
 //! loop that started at a seam coedge instead of the bottom rim.
 //!
-//! Behind `BREP_LOOP_SPLIT`: unset or `on` (the default since the second
-//! promotion, 2026-10-11, after the whole kernel battery ran green with it
-//! on) returns the loop split's fragments where the face is simple and the
-//! arrangement's elsewhere; `off` or `0` is the arrangement alone, the A/B
-//! hatch; `check` runs both paths on every eligible face, returns the
-//! arrangement's fragments and appends one line per face to
+//! The loop split's fragments are returned where the face is simple and the
+//! arrangement's elsewhere. A face the split declines appends one line to
 //! `BREP_LOOP_SPLIT_CENSUS=<file>` (`loop-split census:`, with
 //! `BREP_CENSUS_LABEL`).
 
@@ -45,42 +47,17 @@ use super::*;
 use crate::tolerance::WELD_FLOOR;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoopSplitMode {
-    Off,
-    Check,
-    On,
-}
-
-/// `BREP_LOOP_SPLIT`, read once per process (while `BREP_ENV_READ_ONCE` is on).
-pub fn loop_split_mode() -> LoopSplitMode {
-    match mode_switch!("BREP_LOOP_SPLIT", true) {
-        crate::env_read::Mode::Off => LoopSplitMode::Off,
-        crate::env_read::Mode::Check => LoopSplitMode::Check,
-        crate::env_read::Mode::On => LoopSplitMode::On,
-    }
-}
-
-/// `BREP_LOOP_SPLIT_COSURFACE` (default on since 0.37.0,
-/// `=0` off):
-/// whether a face with a cosurface partner may take the loop split. Off: such
-/// a face is declined ([`Decline::Cosurface`]) and arranged, as before. On:
-/// it is held to every other condition of the split (simple pieces, no graze
+/// A face with a cosurface partner takes the loop split (since 0.37.0) when
+/// it meets every other condition of the split (simple pieces, no graze
 /// within the chart band, no piece on an existing edge, no seam hop), and
-/// two more: no cut may be the other operand's copy of a boundary edge
+/// three more: no cut may be the other operand's copy of a boundary edge
 /// ([`Decline::CosurfaceCopy`]), no boundary coedge may be collapsed in the
-/// chart ([`Decline::CosurfaceCollapsedEdge`]), and each region's test points must be sound
-/// against its loops drawn to the arrangement tolerance
-/// ([`Decline::CoarseChart`]); where it meets them it is split loop by loop. Check: the split runs on such a
-/// face, the arrangement's fragments are returned, and the comparison goes to
-/// the `BREP_LOOP_SPLIT_CENSUS` file as for `BREP_LOOP_SPLIT=check`.
-/// Measured on the brep-bench middle band (host, 2026-12-06): faces declined
-/// for a cosurface partner hold 61% of fragment time, nearly all of it coplanar
-/// caps whose cut is a circle near the rim, sampled into thousands of chords.
-pub fn cosurface_mode() -> crate::env_read::Mode {
-    mode_switch!("BREP_LOOP_SPLIT_COSURFACE", true)
-}
-
+/// chart ([`Decline::CosurfaceCollapsedEdge`]), and each region's test points
+/// must be sound against its loops drawn to the arrangement tolerance
+/// ([`Decline::CoarseChart`]). Measured on the brep-bench middle band (host,
+/// 2026-12-06): faces declined for a cosurface partner held 61% of fragment
+/// time, nearly all of it coplanar caps whose cut is a circle near the rim,
+/// sampled into thousands of chords.
 
 /// Whether `face_key` pairs with a face of the other operand read as one surface.
 pub(crate) fn has_cosurface_partner(index: &FragmentIndex, face_key: FaceKey) -> bool {
@@ -91,9 +68,6 @@ pub(crate) fn has_cosurface_partner(index: &FragmentIndex, face_key: FaceKey) ->
 /// can count them and a test can pin the fallback.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decline {
-    /// The face pairs with a cosurface partner: selection reads those faces
-    /// against each other and the arrangement path owns that class.
-    Cosurface,
     /// A piece rides an existing edge (`shared_edge`).
     SharedEdge,
     /// Two pieces are one section minted twice (the arrangement's key drop).
@@ -124,15 +98,15 @@ pub enum Decline {
     RingOutside(u64),
     /// A region has no interior point, or its point reads outside the face.
     NoInterior,
-    /// Under `BREP_LOOP_SPLIT_COSURFACE`: a cut of the face may be the other
+    /// A cosurface face: a cut of the face may be the other
     /// operand's copy of one of its boundary edges, which the arrangement
     /// reads at the weld band and the split cannot.
     CosurfaceCopy,
-    /// Under `BREP_LOOP_SPLIT_COSURFACE`: a boundary coedge of the face is no
+    /// A cosurface face: a boundary coedge of the face is no
     /// longer in the chart than the arrangement tolerance; the arrangement
     /// drops such a chain from its cycle, the split would keep it.
     CosurfaceCollapsedEdge,
-    /// Under `BREP_LOOP_SPLIT_COSURFACE`: no interior point of a cosurface
+    /// No interior point of a cosurface
     /// face's region is sound against its loops sampled to the arrangement
     /// tolerance ([`sound_test_points`]). The arrangement resolves such a strip.
     CoarseChart,
@@ -425,66 +399,24 @@ pub fn loop_split_face(
 ) -> Result<Result<Vec<FaceFragmentRecord>, Decline>, KernelRefusal> {
     let cycles = !matches!(brep_geometry::env_read::var("BREP_LOOP_SPLIT_CYCLES").as_deref(), Ok("0") | Ok("off"));
     let shared_rings = !matches!(brep_geometry::env_read::var("BREP_LOOP_SPLIT_SHARED_RINGS").as_deref(), Ok("0") | Ok("off"));
-    let touch_rings = touch_rings_enabled();
-    loop_split_face_impl(solid, operand, face, face_key, piece_ids, index, cycles, shared_rings, touch_rings, touch_rings && junction_chords_enabled())
-}
-
-/// A periodic chart join: two section arcs close physically at one seam
-/// vertex but form a chord between its two distinct boundary-chart uses.
-/// The original pcurves and all crossing/clearance checks are retained.
-/// On by default; `BREP_LOOP_SPLIT_PERIODIC_JOINS=0`/`off` retains the
-/// arrangement fallback for this class.
-pub(super) fn periodic_chart_joins_enabled() -> bool {
-    switch!(live "BREP_LOOP_SPLIT_PERIODIC_JOINS", true)
-}
-
-
-/// `BREP_LOOP_SPLIT_JUNCTION_CHORDS` (lane X row 6): the touching pieces of a
-/// face reach TWO or more loop junctions through vertices inside the face (the
-/// wall of a bore tangent to the box wall: each cap circle crosses the chart
-/// from seam to seam through its tangent vertex, and the tangent line joins
-/// the two tangent vertices). Each path of pieces from a loop junction through
-/// interior vertices to a loop junction is a chord, inserted as an open piece
-/// is; its interior vertices are junctions for the next. A piece left with an
-/// end on no loop declines. On by default: `0`/`off` declines the class (it
-/// needs `BREP_LOOP_SPLIT_TOUCH_RINGS`).
-pub(super) fn junction_chords_enabled() -> bool {
-    switch!(live "BREP_LOOP_SPLIT_JUNCTION_CHORDS", true)
-}
-
-
-/// `BREP_LOOP_SPLIT_TOUCH_RINGS` (lane X row 1): a closed section that touches
-/// a loop at ONE minted junction and is otherwise interior (a bore tangent to
-/// the box wall: the cap circle meets the wall edge at the tangent vertex and
-/// is split at the cylinder's seam vertex inside the face). The arrangement
-/// splices that ring into the loop at the junction, a pinched loop, and makes
-/// the disc its own region; so does the split. On by default: `0`/`off`
-/// declines the class.
-pub(super) fn touch_rings_enabled() -> bool {
-    switch!(live "BREP_LOOP_SPLIT_TOUCH_RINGS", true)
-}
-
-/// `BREP_LOOP_SPLIT_MIXED_CHORDS`: junction
-/// chords on a face that ALSO carries ordinary open pieces. A small circle
-/// cut across a slot in a plate crosses the slot's two sides four times: one
-/// arc runs loop to loop (an open piece) and the other is minted as two
-/// pieces joined at the circle's seam vertex inside the face (a chord through
-/// an interior junction). The chord path used to run only on a face with no
-/// open piece, so that face went to the full arrangement, whose cost grows
-/// with the face's loop count: a watch bezel's top face with 46 loops paid
-/// ~0.1-0.3 s on each of 44 relief subtracts. The open pieces are inserted
-/// first, then the chords; a chord whose loop junction is also an open
-/// piece's end, or whose arcs do not meet in the chart, declines. On by
-/// default: `0`/`off` declines the class (it needs
-/// `BREP_LOOP_SPLIT_JUNCTION_CHORDS`).
-pub(super) fn mixed_chords_enabled() -> bool {
-    switch!(live "BREP_LOOP_SPLIT_MIXED_CHORDS", true)
+    loop_split_face_impl(solid, operand, face, face_key, piece_ids, index, cycles, shared_rings, true, true)
 }
 
 
 
 
+#[path = "nested_ring.rs"]
+mod nested_ring;
 
+/// `touch_rings`: a closed section that touches a loop at ONE minted junction
+/// and is otherwise interior (a bore tangent to the box wall) is spliced into
+/// the loop at the junction, a pinched loop, with the disc its own region, as
+/// the arrangement does. `junction_chords` (with `touch_rings`): touching
+/// pieces that reach two or more loop junctions through vertices inside the
+/// face are inserted as chords, also beside ordinary open pieces (a small
+/// circle cut across a slot), and a periodic chart join (two arcs meeting at
+/// one seam vertex through its two chart uses) is one chord; a piece left
+/// with an end on no loop declines.
 #[allow(clippy::too_many_arguments)]
 fn loop_split_face_impl(
     solid: &BrepSolid,
@@ -498,10 +430,37 @@ fn loop_split_face_impl(
     touch_rings: bool,
     junction_chords: bool,
 ) -> Result<Result<Vec<FaceFragmentRecord>, Decline>, KernelRefusal> {
-    let cosurface = has_cosurface_partner(index, face_key);
-    if cosurface && cosurface_mode() == crate::env_read::Mode::Off {
-        return Ok(Err(Decline::Cosurface));
+    let split = |proven| {
+        loop_split_pass(solid, operand, face, face_key, piece_ids, index, cycles, shared_rings, touch_rings, junction_chords, proven)
+    };
+    let result = split(None)?;
+    if crate::switch!("BREP_LOOP_SPLIT_NESTED_RING", true) {
+        if let Err(Decline::Crosses(id)) = &result {
+            if piece_ids == [*id] && !has_cosurface_partner(index, face_key) {
+                if let Some(records) = nested_ring::retry(solid, face, index, *id, || split(Some(*id)).ok()?.ok()) {
+                    return Ok(Ok(records));
+                }
+            }
+        }
     }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_split_pass(
+    solid: &BrepSolid,
+    operand: u8,
+    face: &FaceRecord,
+    face_key: FaceKey,
+    piece_ids: &[u64],
+    index: &FragmentIndex,
+    cycles: bool,
+    shared_rings: bool,
+    touch_rings: bool,
+    junction_chords: bool,
+    proven_ring: Option<u64>,
+) -> Result<Result<Vec<FaceFragmentRecord>, Decline>, KernelRefusal> {
+    let cosurface = has_cosurface_partner(index, face_key);
     if cosurface && super::face_split::cosurface_copy_possible(solid, face, face_key, piece_ids, index) {
         return Ok(Err(Decline::CosurfaceCopy));
     }
@@ -514,7 +473,7 @@ fn loop_split_face_impl(
     // under any feature of the chart.
     let arrangement_tolerance = 1e-7f64.max(diagonal * 1e-6);
     let uv_match = (arrangement_tolerance * 100.0).max(diagonal * 1e-5);
-    // Under `BREP_LOOP_SPLIT_COSURFACE`: a boundary coedge no longer in the
+    // A cosurface face: a boundary coedge no longer in the
     // chart than the arrangement's resolution (a collapsed edge) is a chain
     // the arrangement drops from its cycle and the split would keep.
     if cosurface {
@@ -618,6 +577,8 @@ fn loop_split_face_impl(
     let mut touch_arcs: Vec<(Entry<'_>, u64, u64)> = Vec::new();
     let mut open_pieces: Vec<OpenPiece<'_>> = Vec::new();
     let mut rings: Vec<Ring<'_>> = Vec::new();
+    let mut detached = HashSet::default();
+    let resolution = index.snap;
     let mut keys: HashSet<((i64, i64), (i64, i64), (i64, i64))> = HashSet::default();
     let quantize = |point: Vec2| ((point.x / arrangement_tolerance).round() as i64, (point.y / arrangement_tolerance).round() as i64);
     let on_a_loop = |point: Vec3, regions: &[Region<'_>]| {
@@ -685,11 +646,30 @@ fn loop_split_face_impl(
             );
         }
         if closed {
-            // `BREP_COSURFACE_EXACT_APART`: a ring proven off every boundary
+            // A ring proven off every boundary
             // edge by more than the On band touches no loop, whatever the
             // weld floor reads of its vertex beside a loop vertex (coaxial
             // cylinders put both seams on one side, 2.1e-6 apart).
-            let apart = crate::switch!("BREP_COSURFACE_EXACT_APART", true) && ring_apart_from_edges(solid, face, index, *piece_id, 1e-6);
+            let mut apart = ring_apart_from_edges(solid, face, index, *piece_id, 1e-6);
+            if let Some(r) = resolution {
+                if !apart && touch_rings && shared_ring.is_none()
+                    && regions.iter()
+                    .flat_map(|region| std::iter::once(&region.outer).chain(&region.holes))
+                    .flat_map(|l| &l.entries)
+                    .any(|entry| {
+                        (entry.start_point.sub(start_point).length() <= vertex_band
+                            && !r.permits(solid, index, entry.start_point, start_point))
+                            || r.near_unsplit_edge(start_point, entry.start_point, entry.end_point, vertex_band)
+                    })
+                    && r.detached(solid, face, exact_circle(&piece.curve))
+                {
+                    if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                        eprintln!("snap stop loop f={} clear=true", face.id);
+                    }
+                    detached.insert(*piece_id);
+                    apart = true;
+                }
+            }
             if !apart && touch_rings && shared_ring.is_none() && on_a_loop(start_point, &regions) {
                 touch_arcs.push((cut_entry(*piece_id, pcurve, &samples, start_point, end_point, key), piece.start_vertex_id, piece.end_vertex_id));
                 continue;
@@ -770,10 +750,10 @@ fn loop_split_face_impl(
     // more loop junctions, with no other piece on the face, leave the
     // one-junction ring path for the chord insertion below.
     let mut chord_arcs: Vec<(Entry<'_>, u64, u64)> = Vec::new();
-    // Mixed chords (`mixed_chords_enabled`): open pieces on the same face
+    // Mixed chords: open pieces on the same face
     // are inserted first; the chords follow through the same junction walk.
     let mixed = !open_pieces.is_empty();
-    if junction_chords && !touch_arcs.is_empty() && (!mixed || mixed_chords_enabled()) && rings.is_empty() && interior_arcs.is_empty() {
+    if junction_chords && !touch_arcs.is_empty() && rings.is_empty() && interior_arcs.is_empty() {
         let mut junctions: Vec<u64> = Vec::new();
         for (entry, start_id, end_id) in &touch_arcs {
             for (id, point) in [(*start_id, entry.start_point), (*end_id, entry.end_point)] {
@@ -788,7 +768,7 @@ fn loop_split_face_impl(
         // This is an open chart chord, not a UV-closed touching ring. No seam
         // hop is admitted inside the chord or across any ordinary loop join.
         let periodic_chord = junctions.len() == 1 && touch_arcs.len() == 2
-            && (closed.0 != closed.1) && periodic_chart_joins_enabled()
+            && (closed.0 != closed.1)
             && {
                 let junction = junctions[0];
                 let ends = touch_arcs.iter().map(|(entry, start, end)| {
@@ -934,19 +914,15 @@ fn loop_split_face_impl(
         let chord_start = piece_chains.len() - chord_arcs.len();
         let chord_ends: Vec<Vec<Vec2>> = chord_arcs.iter().map(|(entry, _, _)| vec![entry.start(), entry.end()]).collect();
         let piece_boxes: Vec<[Vec2; 2]> = piece_chains.iter().map(|(_, chain, _)| chain_box(chain, band)).collect();
-        // `BREP_COSURFACE_EXACT_APART`: a ring of one closed piece proven off
+        // A ring of one closed piece proven off
         // every boundary edge of the face by more than the On band (concentric
         // coplanar circles, `ring_apart_from_edges`) neither crosses nor
         // grazes the loops, however near it runs in the chart (a coaxial
         // cylinder's circle 2.1e-6 inside a cap's rim).
-        let exact_apart_rings: HashSet<u64> = if crate::switch!("BREP_COSURFACE_EXACT_APART", true) {
-            rings.iter().filter(|ring| ring.entries.len() == 1 && ring_apart_from_edges(solid, face, index, ring.id, 1e-6)).map(|ring| ring.id).collect()
-        } else {
-            HashSet::default()
-        };
+        let exact_apart_rings: HashSet<u64> = rings.iter().filter(|ring| ring.entries.len() == 1 && ring_apart_from_edges(solid, face, index, ring.id, 1e-6)).map(|ring| ring.id).collect();
         for (i, (id, chain, clear)) in piece_chains.iter().enumerate() {
             for (loop_chain, loop_box) in loop_chains.iter().zip(&loop_boxes) {
-                if exact_apart_rings.contains(id) {
+                if proven_ring == Some(*id) || exact_apart_rings.contains(id) || detached.contains(id) {
                     break;
                 }
                 if boxes_meet(&piece_boxes[i], loop_box) && chains_meet(chain, loop_chain, band, clear, clear_radius).is_some() {
@@ -1250,7 +1226,7 @@ fn loop_split_face_impl(
         }
         let area = region.outer.area() + region.holes.iter().map(|hole| hole.area()).sum::<f64>();
         let candidates = interior_points_in_polygons(&outer_polygon, &hole_polygons, area, 3);
-        // A cosurface face (`BREP_LOOP_SPLIT_COSURFACE`): the coarse chart
+        // A cosurface face: the coarse chart
         // polygons can put a point of a thin strip outside it (two concentric
         // rims 1e-4 apart drawn at the same 96 angles nest, and a chord's
         // middle stands inside the inner rim). Keep only points sound against
@@ -1591,15 +1567,6 @@ fn locally_sound_test_points(region: &Region<'_>, coarse_outer: &[Vec2], candida
     Ok((!sound.is_empty()).then_some(sound))
 }
 
-/// `BREP_LOOP_SPLIT_COSURFACE_LOCAL` (default on under the cosurface switch;
-/// `=0` draws whole loops to the tolerance as before; `=check` reads both,
-/// writes a `local-check` line to the `BREP_LOOP_SPLIT_CENSUS` file and keeps
-/// the whole-loop reading): read test points against the loops refined only
-/// near them.
-fn cosurface_local_mode() -> crate::env_read::Mode {
-    mode_switch!("BREP_LOOP_SPLIT_COSURFACE_LOCAL", true)
-}
-
 /// Whether `point` is sound against whole loops drawn to `bound`: inside the
 /// outer polygon, outside every hole, and more than twice `bound` from every
 /// chord.
@@ -1647,26 +1614,12 @@ fn sound_test_points(
     if candidates.first().is_some_and(&coarse_sound) {
         return Ok(Some(candidates.into_iter().filter(|point| coarse_sound(point)).collect()));
     }
-    let local_mode = cosurface_local_mode();
-    let local = match local_mode {
-        crate::env_read::Mode::Off => None,
-        _ => locally_sound_test_points(region, coarse_outer, &candidates, bound)?,
-    };
-    if local_mode == crate::env_read::Mode::On {
-        if let Some(sound) = local {
-            return Ok(Some(sound));
-        }
+    // Test points read against the loops refined only near them first.
+    if let Some(sound) = locally_sound_test_points(region, coarse_outer, &candidates, bound)? {
+        return Ok(Some(sound));
     }
     let (outer, holes) = fine_region_polygons(region, bound)?;
     let sound = |point: &Vec2| fine_sound(&outer, &holes, *point, bound);
-    if local_mode == crate::env_read::Mode::Check {
-        let verdict = match &local {
-            Some(points) if points.iter().all(sound) => format!("agree {} local points sound", points.len()),
-            Some(points) => format!("MISMATCH {} of {} local points unsound", points.iter().filter(|point| !sound(point)).count(), points.len()),
-            None => "none (whole-loop reading follows)".to_string(),
-        };
-        loop_split_census(|| format!("local-check {verdict}"));
-    }
     if candidates.first().is_some_and(&sound) {
         return Ok(Some(candidates.into_iter().filter(|point| sound(point)).collect()));
     }
@@ -1736,7 +1689,7 @@ fn record_polygons(fragment: &FaceFragmentRecord) -> Result<(Vec<Vec2>, Vec<Vec<
 /// again to a millionth of that sag (at most 2^16 chords a pcurve), so a
 /// point in a ring thinner than one coarse chord's sag is read against the
 /// ring itself.
-fn record_contains(fragment: &FaceFragmentRecord, point: Vec2) -> Result<bool, KernelRefusal> {
+pub(crate) fn record_contains(fragment: &FaceFragmentRecord, point: Vec2) -> Result<bool, KernelRefusal> {
     let (outer, holes) = record_polygons(fragment)?;
     let mut sag = 0.0f64;
     for coedge in fragment.loops.iter().flat_map(|l| &l.coedges) {

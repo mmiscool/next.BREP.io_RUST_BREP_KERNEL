@@ -111,9 +111,6 @@ pub const COLLAPSE_FACTOR: f64 = 1e-6;
 /// a regular station with the shared outward-normal evaluator. No fold
 /// threshold or non-spherical scan changes.
 fn certified_sphere_offset_factor(face: &FaceRecord, distance: f64) -> Result<Option<f64>, KernelRefusal> {
-    if brep_geometry::env_read::var("BREP_OFFSET_FOLD_CHART").as_deref() == Ok("0") {
-        return Ok(None);
-    }
     let mut geometry = face.surface.analytic().and_then(|shape| shape.sphere_geometry());
     if geometry.is_none() && face.surface.degree_u == 2 && face.surface.degree_v == 2 {
         let transposed = crate::offset::transpose_offset_surface(&face.surface)?;
@@ -181,6 +178,9 @@ fn offset_curvature_collapsed(face: &FaceRecord, distance: f64) -> Result<bool, 
     }
     let displacement = shell_displacement(face, distance);
     let region = TrimRegion::from_face(face)?;
+    if super::cone_factor::regular(face, distance, Some(&region)) {
+        return Ok(false);
+    }
     let scan = scan_offset_regularity(
         &face.surface,
         &region,
@@ -304,18 +304,15 @@ pub struct CarvedSupport {
     pub(super) other_pieces: Vec<CarvedSupport>,
 }
 
-/// Lane O row 35a's switch, default on since batch 17 (`0`/`off` restores the scan): the carve certifies a
-/// circular cylinder's constant area factor instead of scanning it.
-fn cylinder_carve_cert_on() -> bool {
-    switch!("BREP_OFFSET_CYLINDER_CARVE_CERT", true)
-}
-
 
 pub fn carve_folded_support(
     source: &BrepSolid,
     face: &FaceRecord,
     distance: f64,
 ) -> Result<Option<CarvedSupport>, KernelRefusal> {
+    if super::cone_factor::regular(face, distance, None) {
+        return Ok(None);
+    }
     carve_folded_support_impl(source, face, distance, None)
 }
 
@@ -328,6 +325,9 @@ pub(super) fn carve_shell_support(
     openings: &[u64],
     whole_body: bool,
 ) -> Result<Option<CarvedSupport>, KernelRefusal> {
+    if super::cone_factor::regular(face, distance, None) {
+        return Ok(None);
+    }
     if whole_body {
         if let Some(pieces) = whole_body_band_pieces(source, face, distance)? {
             return Ok(Some(pieces));
@@ -437,16 +437,14 @@ fn carve_folded_support_impl(
     if certified_sphere_offset_factor(face, distance)?.is_some_and(|factor| factor > COLLAPSE_FACTOR) {
         return Ok(None);
     }
-    // Lane O row 35a (`BREP_OFFSET_CYLINDER_CARVE_CERT`, default off): a
-    // circular cylinder's offset area factor is the constant `(R ± d)/R`
-    // across the ruling direction (1 along it), so a factor above the collapse
-    // bar is the scan's `Certainty::Regular` everywhere, read without the scan.
-    if cylinder_carve_cert_on() {
-        if let Some((_, _, _, factor)) = crate::offset::cylinder_offset_factor(&face.surface, face.same_sense, distance)? {
-            if factor > COLLAPSE_FACTOR {
-                os_debug!("certified cylinder factor face {}: {factor:.12}", face.id);
-                return Ok(None);
-            }
+    // A circular cylinder's offset area factor is the
+    // constant `(R ± d)/R` across the ruling direction (1 along it), so a
+    // factor above the collapse bar is the scan's `Certainty::Regular`
+    // everywhere, read without the scan.
+    if let Some((_, _, _, factor)) = crate::offset::cylinder_offset_factor(&face.surface, face.same_sense, distance)? {
+        if factor > COLLAPSE_FACTOR {
+            os_debug!("certified cylinder factor face {}: {factor:.12}", face.id);
+            return Ok(None);
         }
     }
     let loops = face
@@ -1089,20 +1087,30 @@ pub(super) fn drop_wall_interior_loops(wall: &mut BrepSolid) -> Result<(), Kerne
     Ok(())
 }
 
+// Match the imprint registry on both the pairwise and composite paths.
+// The absolute weld floor must not itself grow with the part. Otherwise
+// even after the imprint kept two vertices distinct this remap can still
+// collapse the end of the carrier padding onto the opening.
+pub(super) fn carrier_merge_band(tolerance: f64, base: f64, scale: f64) -> f64 {
+    if base < tolerance {
+        (base * 10.0 * crate::tolerance::merge_scale(scale)).max(1e-5)
+    } else {
+        tolerance.max(1e-5) * crate::tolerance::merge_scale(scale)
+    }
+}
+
 pub(super) fn merge_vertex(
     vertices: &mut Vec<ImprintVertex>,
     point: Vec3,
     next_id: &mut u64,
-    tolerance: f64,
-    scale: f64,
+    merge: f64,
 ) -> u64 {
-    // `crate::tolerance::merge_scale` IS this band's size factor, and its doc
+    // `carrier_merge_band` uses `crate::tolerance::merge_scale`, whose doc
     // records why: the former `1 + ‖point‖` coupling gave a part far from the
     // origin a wrongly-inflated merge band, so the same geometry translated
     // away produced different volumes.  The shared imprint was moved off that
     // anti-pattern; offset-shell's private copy of `merge_vertex` was not, and
     // still read the distance from the world origin until audit slice 0.
-    let merge = tolerance.max(1e-5) * crate::tolerance::merge_scale(scale);
     if let Some(vertex) = vertices
         .iter()
         .find(|vertex| vertex.point.sub(point).length() <= merge)
@@ -1122,8 +1130,7 @@ pub(super) fn merge_pair_imprint(
     second_operand: u8,
     next_piece_id: &mut u64,
     next_vertex_id: &mut u64,
-    tolerance: f64,
-    scale: f64,
+    merge: f64,
 ) {
     let remap_operand = |operand| {
         if operand == 0 {
@@ -1140,8 +1147,7 @@ pub(super) fn merge_pair_imprint(
                 &mut global.vertices,
                 vertex.point,
                 next_vertex_id,
-                tolerance,
-                scale,
+                merge,
             ),
         );
     }
@@ -1603,7 +1609,7 @@ fn miter_distance_with_neighbours(
         if edge.degenerate {
             continue;
         }
-        // SEGMENT MITER (lane O row 13, 2026-10-28): on a straight edge (non-rational degree 1, two
+        // SEGMENT MITER: on a straight edge (non-rational degree 1, two
         // equal-weight controls, linear in its parameter) the exact projection
         // is a dot product, clamped to the curve's domain as the projector
         // clamps it and then to [t0, t1] as below. Same reading to round-off;
@@ -1760,7 +1766,7 @@ fn vertex_edges_all_tangent(
 /// the miter extension band past its own rim. A trace quantity.
 /// Distance from `point` to the window `[t0, t1]` of a straight edge curve
 /// (row 13): `None` for any other curve.
-fn segment_edge_distance(curve: &NurbsCurve, t0: f64, t1: f64, point: Vec3) -> Option<(f64, bool)> {
+pub(super) fn segment_edge_distance(curve: &NurbsCurve, t0: f64, t1: f64, point: Vec3) -> Option<(f64, bool)> {
     if curve.degree != 1 || curve.control_points.len() != 2 || curve.knots.len() != 4 {
         return None;
     }
@@ -1791,7 +1797,15 @@ pub(super) fn own_miter_departure(
     distance: f64,
 ) -> Option<f64> {
     let (face, edges) = retained_faces.iter().find(|(face, _)| face.id == own_face_id)?;
-    let measured = miter_distance_to_trimmed_face(face, edges, point).ok()??;
+    let outward = if distance < 0.0 && super::outward_miter::enabled() {
+        super::outward_miter::reading(face, edges, point, retained_faces).ok()?
+    } else {
+        None
+    };
+    let measured = match outward {
+        Some(measured) => measured,
+        None => miter_distance_to_trimmed_face(face, edges, point).ok()??,
+    };
     Some(measured - distance.abs())
 }
 
@@ -1894,92 +1908,6 @@ pub(super) fn fragments_holding_true_skin(
     }
     os_debug!("  true skin votes for source face {}: {:?}", face.id, votes);
     Ok(fragments.iter().zip(&votes).filter(|(_, (on, off))| *on > *off).map(|(fragment, _)| fragment.clone()).collect())
-}
-
-/// `BREP_OFFSET_MIXED_FRAGMENT_REPORT` (default off, reporting only): print the
-/// planar offset fragments that hold both skin and shadow — the mixed fragments
-/// of the shadow cascade, which no per-fragment reading can decide. Changes
-/// nothing the shell builds.
-pub(super) fn mixed_fragment_report_on() -> bool {
-    switch!("BREP_OFFSET_MIXED_FRAGMENT_REPORT", false)
-}
-
-/// What [`mixed_fragment_reading`] counts over one fragment.
-#[derive(Clone, Debug, Default)]
-pub(super) struct MixedReading {
-    /// Grid points inside the fragment's trim that read On, on the source's
-    /// material side.
-    pub skin: usize,
-    /// Grid points that read shadowed, and by which retained faces.
-    pub shadowed: usize,
-    pub shadowing: Vec<u64>,
-    /// Grid points inside the trim at all.
-    pub inside: usize,
-}
-
-impl MixedReading {
-    pub fn mixed(&self) -> bool {
-        self.skin > 0 && self.shadowed > 0
-    }
-}
-
-/// The design note's mixed test on a PLANAR fragment: a 9 × 9 grid over its uv
-/// box, inside its own trim, read through the selection's own
-/// [`offset_skin_reading`] (the mitered metric on planar faces). `None` for a
-/// curved fragment, whose predicate does not agree with the selection.
-pub(super) fn mixed_fragment_reading(
-    fragment: &FaceFragmentRecord,
-    source: &BrepSolid,
-    retained_faces: &[(&FaceRecord, Vec<&EdgeRecord>)],
-    distance: f64,
-    tolerance: f64,
-) -> Result<Option<MixedReading>, KernelRefusal> {
-    const GRID: usize = 9;
-    if !fragment.surface.is_affine().or_refuse(KernelStage::Select, "is_affine")? {
-        return Ok(None);
-    }
-    let trim = fragment_as_trim(fragment);
-    let mut box_uv = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
-    for coedge in fragment.loops.iter().flat_map(|loop_record| &loop_record.coedges) {
-        let [a, b] = coedge.pcurve.domain().or_refuse(KernelStage::Select, "domain")?;
-        for step in 0..=16 {
-            let uv = coedge.pcurve.evaluate(a + (b - a) * step as f64 / 16.0).or_refuse(KernelStage::Select, "evaluate")?;
-            box_uv = [box_uv[0].min(uv.x), box_uv[1].max(uv.x), box_uv[2].min(uv.y), box_uv[3].max(uv.y)];
-        }
-    }
-    let classify_tolerance = 1e-8 * crate::solid_scale(source).max(1.0);
-    let mut reading = MixedReading::default();
-    for i in 0..GRID {
-        for j in 0..GRID {
-            let uv = Vec2 {
-                x: box_uv[0] + (box_uv[1] - box_uv[0]) * (i as f64 + 0.5) / GRID as f64,
-                y: box_uv[2] + (box_uv[3] - box_uv[2]) * (j as f64 + 0.5) / GRID as f64,
-            };
-            if parameter_point_in_face(&trim, uv, 1e-9).or_refuse(KernelStage::Select, "parameter_point_in_face")? != PolygonClass::Inside {
-                continue;
-            }
-            reading.inside += 1;
-            let point = fragment.surface.evaluate(uv.x, uv.y).or_refuse(KernelStage::Select, "evaluate")?;
-            match offset_skin_reading(point, retained_faces, distance, tolerance) {
-                SkinReading::Shadowed { face, .. } => {
-                    reading.shadowed += 1;
-                    if !reading.shadowing.contains(&face) {
-                        reading.shadowing.push(face);
-                    }
-                }
-                SkinReading::On => {
-                    let class = classify_point(point, source, classify_tolerance).or_refuse(KernelStage::Select, "classify_point")?.class;
-                    let material = if distance > 0.0 { class == PointClass::In } else { class == PointClass::Out };
-                    if material {
-                        reading.skin += 1;
-                    }
-                }
-                SkinReading::Unmeasured { .. } => {}
-            }
-        }
-    }
-    reading.shadowing.sort_unstable();
-    Ok(Some(reading))
 }
 
 /// Whether a point's projection onto the face's surface lands inside its trim.
@@ -2359,7 +2287,7 @@ pub(super) fn sealing_distance(
     Ok(best)
 }
 
-// Lane O row 31 (2026-10-31): [`coincident_offset_face`] skips a face whose every
+// [`coincident_offset_face`] skips a face whose every
 // possible foot lies farther from the point than the band's far edge, before
 // projecting onto it. The feet [`nearest_on_trimmed_face`] can return are a
 // surface point (the projection, kept when it lands in the trim) or a sample
@@ -2565,7 +2493,17 @@ pub fn offset_skin_reading(
     let target = distance.abs();
     let mut unmeasured = None;
     for (face, edges) in retained_faces {
-        match skin_distance_to_trimmed_face(face, edges, point, retained_faces) {
+        let outward = if distance < 0.0 && super::outward_miter::enabled() {
+            super::outward_miter::reading(face, edges, point, retained_faces)
+        } else {
+            Ok(None)
+        };
+        let measured = match outward {
+            Ok(Some(measured)) => Ok(measured),
+            Ok(None) => skin_distance_to_trimmed_face(face, edges, point, retained_faces),
+            Err(error) => Err(error),
+        };
+        match measured {
             Ok(separation) if separation.is_finite() => {
                 if separation < target - tolerance {
                     return SkinReading::Shadowed {
@@ -3116,12 +3054,9 @@ pub(super) fn compose_imprint_operands(members: &[(u8, &BrepSolid)]) -> Composit
 /// two retained faces, a face tagged as operand 0 in one pair and 1 in
 /// another) are merged the way `merge_pair_imprint` merges them across pairs.
 /// Piece and vertex ids are the driver's own and stay unique.
-/// `tolerance` / `scale`: the shell's own, for the cross-pair vertex identity
-/// below (offset-shell lane 2026-10-27). The per-pair path never shared a
-/// vertex between two pair calls except through [`merge_vertex`]: a positional
-/// merge at `tolerance.max(1e-5) * merge_scale(scale)` that keeps the first
-/// point and moves no curve end. The composite's builder registry is tighter
-/// (`tolerance * 10 * merge_scale`), so the per-pair band is applied here to
+/// `merge` is the shell's cross-pair vertex band from `carrier_merge_band`.
+/// As in [`merge_vertex`], keep the first point and move no curve end.
+/// The composite builder's registry can be tighter, so apply this band to
 /// the translated record — the slot one hair under twice the distance needs
 /// its two wall-offset junctions 1e-4 apart to be one vertex, exactly as the
 /// per-pair merge made them — while the driver's residual-evidence merge,
@@ -3130,8 +3065,7 @@ pub(super) fn compose_imprint_operands(members: &[(u8, &BrepSolid)]) -> Composit
 pub(super) fn translate_composite_imprint(
     record: ImprintResultRecord,
     composite: &CompositeOperands,
-    tolerance: f64,
-    scale: f64,
+    merge: f64,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
     let face = |key: &FaceKey| -> Result<FaceKey, KernelRefusal> {
         let (operand, face_id) = *composite.faces.get(&key.face_id).ok_or_else(|| {
@@ -3220,7 +3154,6 @@ pub(super) fn translate_composite_imprint(
     out.operand_sliver_regions.extend(record.operand_sliver_regions);
     // The per-pair cross-pair vertex identity (see the doc above): a greedy
     // positional registry in the driver's minting order, first point kept.
-    let merge = tolerance.max(1e-5) * crate::tolerance::merge_scale(scale);
     let mut kept: Vec<ImprintVertex> = Vec::with_capacity(out.vertices.len());
     let mut remap: HashMap<u64, u64> = HashMap::default();
     for vertex in &out.vertices {

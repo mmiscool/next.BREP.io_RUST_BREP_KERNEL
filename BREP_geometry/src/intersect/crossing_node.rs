@@ -1,6 +1,5 @@
 //! CROSSING-NODE SPLIT — cut a marched section at every passage through an
-//! isolated tangent node (2026-11-06, `BREP_SSI_NODE_SPLIT`, default on
-//! since the 2026-11-06 promotion, `=0` restores the march as it was).
+//! isolated tangent node.
 //!
 //! Where two carriers touch at one point with a SADDLE height difference
 //! (the eigenvalues of `H = II_a − II_b` of opposite sign, see
@@ -58,13 +57,6 @@ use crate::{NurbsSurface, Vec3};
 /// only as low as that station's distance allows. The refinement and the
 /// saddle test decide; a witness near no contact refines onto none.
 const NODE_WITNESS_CROSS: f64 = 0.25;
-
-/// Is the crossing-node split on (`BREP_SSI_NODE_SPLIT`, default on; `=0`
-/// off)?
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn crossing_node_split_enabled() -> bool {
-    crate::switch!("BREP_SSI_NODE_SPLIT", true)
-}
 
 /// One crossing node: its point, its parameters on both carriers, and the
 /// ambiguity radius around it.

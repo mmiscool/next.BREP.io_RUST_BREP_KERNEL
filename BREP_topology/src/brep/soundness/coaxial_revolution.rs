@@ -1,9 +1,7 @@
-//! Coaxial revolution certificate
-//! (`BREP_SOUNDNESS_COAXIAL_REVOLUTION_CHECK=1` runs the full scan as well,
-//! returns ITS report, and says so on stderr when the scan flags a body the
-//! certificate passed).
+//! Coaxial revolution certificate.
 //!
-//! The class it accepts, and nothing else:
+//! With `BREP_SOUNDNESS_POLAR_HOLLOW` enabled, `polar_hollow` also admits
+//! a monotone polar skin, alone or inside a spheroid. The usual class is
 //! - every face of every shell is a FULL-TURN revolution of a straight segment
 //!   or of a circular arc (one to four rational quadratic spans, each the
 //!   standard arc of one circle, turning one way, less than a whole turn in
@@ -45,6 +43,9 @@
 //! cold. Anything else declines to the scan.
 use super::*;
 
+#[path = "polar_hollow.rs"]
+mod polar_hollow;
+
 /// Why a body was left to the full scan.
 pub type Decline = &'static str;
 
@@ -80,14 +81,10 @@ const MIN_SINE: f64 = 1e-3;
 /// stays straight to far under the slack over the reach of a hidden crossing.
 const MIN_RADIUS: f64 = 1e-3;
 
-pub(super) fn check_mode() -> bool {
-    crate::switch!("BREP_SOUNDNESS_COAXIAL_REVOLUTION_CHECK", false)
-}
-
-/// `BREP_SOUNDNESS_COAXIAL_BANDS` (default on; `0` turns it off): the class also takes bands
-/// and planes square to the axis; see [`band_sides`] and [`plane_piece`].
+/// The class also takes bands and planes square to the axis; see [`band_sides`] and
+/// [`plane_piece`]. Always, except where a test holds them off to read another certificate.
 fn bands_enabled() -> bool {
-    crate::switch!("BREP_SOUNDNESS_COAXIAL_BANDS", true)
+    true
 }
 
 
@@ -150,6 +147,11 @@ pub fn verdict_within(solid: &BrepSolid, straddle_band: f64) -> Result<(), Decli
     }
     if !(scale.is_finite() && scale > 0.0) {
         return Err("no size");
+    }
+    if crate::switch!("BREP_SOUNDNESS_POLAR_HOLLOW", true)
+        && polar_hollow::certifies(solid, scale, straddle_band).is_some()
+    {
+        return Ok(());
     }
     let slack = DELTA * scale;
     let bands = bands_enabled();
@@ -474,7 +476,7 @@ fn degenerate_sides(solid: &BrepSolid, edges: &[Vec<u64>; 2]) -> Result<[bool; 2
     Ok(degenerate)
 }
 
-/// A full-turn face's one loop as a band of its domain (`BREP_SOUNDNESS_COAXIAL_BANDS`):
+/// A full-turn face's one loop as a band of its domain:
 /// the rectangle `[u0, u1] × [va, vb]` with `v0 <= va < vb <= v1`, run by
 /// straight pcurves along its four sides (the seam sides at `u0` and `u1`, the
 /// circles at `va` and `vb`), chained end to end and enclosing the rectangle's
@@ -691,7 +693,7 @@ fn flat_net(surface: &NurbsSurface, slack: f64) -> Option<(Vec3, Vec3, Vec3, [f6
     Some((corner, u_side, v_side, [ku[1], ku[2], kv[1], kv[2]]))
 }
 
-/// A plane face square to the axis (`BREP_SOUNDNESS_COAXIAL_BANDS`): a flat
+/// A plane face square to the axis: a flat
 /// net whose normal is the axis to `DELTA` and whose corners sit at one level
 /// to twice the slack, trimmed by one loop (a disk) or two (an annulus, the
 /// loops turning opposite ways), each loop a chain of the standard arcs of ONE

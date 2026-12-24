@@ -1,6 +1,4 @@
-//! Concave rounds whose pad runs off a planar support's outline into air
-//! (`BREP_FILLET_OUTLINE_EXTEND`, default on; `=0` restores the ordinary lanes,
-//! `check` builds both and reports).
+//! Concave rounds whose pad runs off a planar support's outline into air.
 //!
 //! A slab with rounded corners standing on a box (a cabin roof over its walls)
 //! whose box corners come within the round of the slab's corners: the round of
@@ -24,12 +22,6 @@
 use super::*;
 use super::analyze::{analyze_edge, edge_and_faces, face_plane_normal, EdgePath};
 use super::edges::resolve_edge_by_point;
-
-/// `BREP_FILLET_OUTLINE_EXTEND` (default on; `=0` off, `=check` builds both
-/// and reports, returning the ordinary answer).
-pub(super) fn mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_FILLET_OUTLINE_EXTEND", true)
-}
 
 thread_local! {
     // Set while the extended body is rounded, so that round does not ask again.
@@ -359,81 +351,6 @@ fn prism_wall(wall: &FaceRecord, normal: Vec3, at: Vec3, angular: f64) -> bool {
         }
         _ => false,
     }
-}
-
-/// [`reversed_in`] of `result` less those `solid` already had (a shelf's top
-/// level with a selected underside is no fin).
-pub(super) fn new_reversed_support_faces(solid: &BrepSolid, result: &BrepSolid, edge_points: &[Vec3], radius: f64) -> usize {
-    reversed_in(solid, result, edge_points, radius).saturating_sub(reversed_in(solid, solid, edge_points, radius))
-}
-
-/// What the check mode reports: `None` when the candidate and the ordinary
-/// answer agree (volume to 1e-9 and area to 1e-8 relative, the same face and
-/// edge names), or
-/// when there is no candidate.
-pub(super) fn disagreement(candidate: Option<&BrepSolid>, ordinary: Result<&BrepSolid, &KernelRefusal>) -> Option<String> {
-    let candidate = candidate?;
-    let ordinary = match ordinary {
-        Ok(body) => body,
-        Err(refusal) => return Some(format!("the candidate builds, the ordinary lanes refuse: {}", refusal.message)),
-    };
-    let measure = |body: &BrepSolid| crate::solid_mass_properties(body).ok().map(|m| (m.volume, m.surface_area));
-    let names = |body: &BrepSolid| {
-        let mut faces: Vec<Option<String>> = body.shells.iter().flat_map(|s| &s.faces).map(|f| f.name.clone()).collect();
-        let mut edges: Vec<Option<String>> = body.edges.iter().map(|e| e.name.clone()).collect();
-        faces.sort();
-        edges.sort();
-        (faces, edges)
-    };
-    // The area quadrature reads the same body to about 1e-9 relative.
-    let close = |a: f64, b: f64, bar: f64| (a - b).abs() <= bar * a.abs().max(b.abs()).max(1.0);
-    let (a, b) = (measure(candidate), measure(ordinary));
-    let same_measure = matches!((a, b), (Some((v1, s1)), Some((v2, s2))) if close(v1, v2, 1e-9) && close(s1, s2, 1e-8));
-    let (na, nb) = (names(candidate), names(ordinary));
-    if same_measure && na == nb {
-        return None;
-    }
-    Some(format!("candidate {a:?} ordinary {b:?}; face names {:?} vs {:?}; edge names {:?} vs {:?}", na.0, nb.0, na.1, nb.1))
-}
-
-/// Planar faces of `result` lying in the plane of a planar support of one of
-/// the selected concave edges of `solid` and facing the other way: a fill
-/// standing past its support's outline has its top there (the fins this path
-/// exists for). A material-side probe misses them, since a fin's top has its
-/// fill below it; the reversed normal in the support's own plane does not.
-fn reversed_in(solid: &BrepSolid, result: &BrepSolid, edge_points: &[Vec3], radius: f64) -> usize {
-    let tolerances = crate::KernelTolerances::for_solid(solid, 1e-7);
-    let mut planes: Vec<(Vec3, Vec3)> = Vec::new();
-    for point in edge_points {
-        let Ok(edge_id) = resolve_edge_by_point(solid, *point) else { continue };
-        if analyze_edge(solid, edge_id, radius).map_or(true, |cross| cross.convex) {
-            continue;
-        }
-        let Ok((_, faces)) = edge_and_faces(solid, edge_id) else { continue };
-        for face in faces {
-            if matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })) {
-                if let Ok(plane) = face_plane_normal(face, *point) {
-                    planes.push(plane);
-                }
-            }
-        }
-    }
-    result
-        .shells
-        .iter()
-        .flat_map(|shell| &shell.faces)
-        .filter(|face| matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })))
-        .filter(|face| {
-            let Some(edge) = face.loops.first().and_then(|l| l.coedges.first()).and_then(|c| result.edges.iter().find(|e| e.id == c.edge_id)) else {
-                return false;
-            };
-            let Ok(on) = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)) else { return false };
-            let Ok((_, normal)) = face_plane_normal(face, on) else { return false };
-            planes.iter().any(|(origin, support)| {
-                normal.dot(*support) < -1.0 + tolerances.angular && on.sub(*origin).dot(*support).abs() <= 10.0 * tolerances.model
-            })
-        })
-        .count()
 }
 
 /// A boolean can hand back two loops (or coedges) under one id, which

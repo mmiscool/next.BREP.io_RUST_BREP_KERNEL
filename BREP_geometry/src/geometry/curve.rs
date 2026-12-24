@@ -930,8 +930,7 @@ impl NurbsCurve {
         parameter: f64,
         derivative_count: usize,
     ) -> Result<Vec<Vec3>, String> {
-        #[allow(deprecated)]
-        if derivative_count <= 2 && small_curve_derivatives_enabled() {
+        if derivative_count <= 2 {
             return Ok(self.derivatives_small(parameter, derivative_count)?[..=derivative_count].to_vec());
         }
         self.ensure_valid()?;
@@ -1327,6 +1326,72 @@ impl NurbsCurve {
         Ok(Self::new(self.degree, knots, control_points)?.with_provenance_of(self))
     }
 
+    /// The curve with one occurrence of its interior knot `knots[index]` removed, if that moves it
+    /// by at most `tolerance`: Piegl and Tiller's knot removal (A5.8, one removal), on the
+    /// homogeneous poles, for a knot of any multiplicity. The parameterization is kept; `None`
+    /// when the knot is not interior or the removal would move the curve more.
+    pub fn remove_knot(&self, index: usize, tolerance: f64) -> Option<Self> {
+        let p = self.degree;
+        let knots = &self.knots;
+        if index <= p || index + p + 1 >= knots.len() {
+            return None;
+        }
+        let u = knots[index];
+        // the run's last index and its multiplicity
+        let mut r = index;
+        while r + 1 < knots.len() && knots[r + 1] == u {
+            r += 1;
+        }
+        let s = (0..=r).rev().take_while(|&k| knots[k] == u).count();
+        if s > p || r < p + 1 || r + 1 >= knots.len() - p {
+            return None;
+        }
+        let poles = &self.control_points;
+        let (first, last) = (r - p, r - s);
+        let off = first - 1;
+        let lerp = |a: Vec4, b: Vec4, ta: f64, tb: f64| Vec4 { x: a.x * ta + b.x * tb, y: a.y * ta + b.y * tb, z: a.z * ta + b.z * tb, w: a.w * ta + b.w * tb };
+        let mut temp = vec![Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }; 2 * p + 1];
+        temp[0] = poles[off];
+        temp[last + 1 - off] = poles[last + 1];
+        let (mut i, mut j) = (first, last);
+        let (mut ii, mut jj) = (1usize, last - off);
+        while j > i {
+            let alfi = (u - knots[i]) / (knots[i + p + 1] - knots[i]);
+            let alfj = (u - knots[j]) / (knots[j + p + 1] - knots[j]);
+            if !(alfi.abs() > 0.0) || !((1.0 - alfj).abs() > 0.0) {
+                return None;
+            }
+            temp[ii] = lerp(poles[i], temp[ii - 1], 1.0 / alfi, -(1.0 - alfi) / alfi);
+            temp[jj] = lerp(poles[j], temp[jj + 1], 1.0 / (1.0 - alfj), -alfj / (1.0 - alfj));
+            i += 1;
+            ii += 1;
+            j -= 1;
+            jj -= 1;
+        }
+        let distance = |a: Vec4, b: Vec4| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2) + (a.w - b.w).powi(2)).sqrt();
+        let off_by = if j < i {
+            distance(temp[ii - 1], temp[jj + 1])
+        } else {
+            let alfi = (u - knots[i]) / (knots[i + p + 1] - knots[i]);
+            distance(poles[i], lerp(temp[ii + 1], temp[ii - 1], alfi, 1.0 - alfi))
+        };
+        if !(off_by <= tolerance) {
+            return None;
+        }
+        let mut new_poles = poles.clone();
+        let (mut i, mut j) = (first, last);
+        while j > i {
+            new_poles[i] = temp[i - off];
+            new_poles[j] = temp[j - off];
+            i += 1;
+            j -= 1;
+        }
+        new_poles.remove((2 * r - s - p) / 2);
+        let mut new_knots = knots.clone();
+        new_knots.remove(r);
+        Some(Self::new(p, new_knots, new_poles).ok()?.with_provenance_of(self))
+    }
+
     pub fn insert_knot(&self, parameter: f64, requested: usize) -> Result<Self, String> {
         Ok(self.insert_knot_raw(parameter, requested)?.with_provenance_of(self))
     }
@@ -1696,19 +1761,6 @@ fn binomial(n: usize, k: usize) -> f64 {
 }
 
 
-
-
-/// SMALL CURVE DERIVATIVES (lane O row 21, 2026-10-29; on by default since
-/// the batch 5 promotion, `BREP_CURVE_SMALL_DERIVATIVES=0` reads the heap): `NurbsCurve::derivatives`
-/// up to second order is read from the stack twin
-/// [`NurbsCurve::derivatives_small`] (one allocation for the result instead of
-/// two), and the hot callers — point-in-face's nearest-curve refinement, the
-/// imprint's parameter tolerance and its pierce tangents — read the twin
-/// directly. Same arithmetic, same bits.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn small_curve_derivatives_enabled() -> bool {
-    switch!("BREP_CURVE_SMALL_DERIVATIVES", true)
-}
 
 
 

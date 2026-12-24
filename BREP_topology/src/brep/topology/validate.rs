@@ -1,15 +1,5 @@
 pub use super::*;
 
-/// Whether [`BrepSolid::validate`] checks that every loop id and every
-/// coedge id is used once across the solid (`BREP_VALIDATE_WIRE_IDS`,
-/// default on since 2026-11-26, once the full kernel suites read clean with
-/// it; `=0` turns it off). [`crate::TopologyArena`] refuses a body that
-/// repeats either ("duplicate loop wire id"), so a body that validated but
-/// repeated one failed later, far from its producer.
-pub fn wire_ids_checked() -> bool {
-    crate::switch!("BREP_VALIDATE_WIRE_IDS", true)
-}
-
 impl BrepSolid {
     /// Every loop id and coedge id used more than once across the solid, as
     /// `duplicate loop id N` / `duplicate coedge id N` (each id once).
@@ -84,7 +74,7 @@ impl BrepSolid {
     }
 
     /// [`validate`](Self::validate) with its CLEAN verdicts memoised by the
-    /// body's content (lane R1 row 3, lane B's B3). A rim built by the
+    /// body's content. A rim built by the
     /// closed-rim lane is validated by the surgery's repaired-branch check, by
     /// the group lane and by the pipeline's exit acceptance; `validate` is a
     /// pure function of the body, so a body whose serialised record read clean
@@ -158,23 +148,6 @@ impl BrepSolid {
             return self.validate_detailed_scoped_read(tolerances, geometry_faces);
         };
         if let Some(kept) = repeat_memo::lookup(&key) {
-            if repeat_memo::check_mode() {
-                let read = self.validate_detailed_scoped_read(tolerances, geometry_faces);
-                let same = read.issues.is_empty()
-                    && read.max_pcurve_error.to_bits() == kept.max_pcurve_error.to_bits()
-                    && read.wire_warnings.len() == kept.wire_warnings.len()
-                    && read.wire_warnings.iter().zip(&kept.wire_warnings).all(|(a, b)| a.message == b.message && a.severity == b.severity);
-                let faces = self.shells.iter().map(|shell| shell.faces.len()).sum::<usize>();
-                if same {
-                    eprintln!("validate.repeat_memo AGREES faces={faces}");
-                } else {
-                    eprintln!(
-                        "validate.repeat_memo DISAGREES faces={faces}: read again, the body has {} issue(s), {} wire warning(s), max pcurve error {:e}; the memo held 0, {}, {:e}",
-                        read.issues.len(), read.wire_warnings.len(), read.max_pcurve_error, kept.wire_warnings.len(), kept.max_pcurve_error,
-                    );
-                }
-                return read;
-            }
             return kept;
         }
         let report = self.validate_detailed_scoped_read(tolerances, geometry_faces);
@@ -250,9 +223,8 @@ impl BrepSolid {
         // ABSOLUTE amount (ABC 00000084/109/218 fail ONLY here: every gap clusters
         // tightly at ~1.0-2.2e-5 regardless of the sub-unit part size; ABC 00010746
         // has the same repeated pattern at ~3.2-3.9e-5 on 24 matching endpoints —
-        // a fixed export-precision offset, not a size-relative one). Like OCC/Parasolid
-        // absorbing the gap in a widened per-vertex tolerance, accept it: floor the
-        // identity band at a vendor-precision absolute and size-couple for large
+        // a fixed export-precision offset, not a size-relative one). Accept
+        // it: floor the identity band at a vendor-precision absolute and size-couple for large
         // parts via `heal_band`. The old fixed `max(model*100, 1e-5)` band (model
         // is pinned at 1e-7, so a flat 1e-5) rejected these shared vertices; a
         // genuinely disconnected edge sits orders of magnitude above this floor, so
@@ -287,9 +259,7 @@ impl BrepSolid {
             issues.push(ValidationIssue::error("duplicate edge id"));
         }
 
-        if wire_ids_checked() {
-            issues.extend(self.repeated_wire_ids().into_iter().map(ValidationIssue::error));
-        }
+        issues.extend(self.repeated_wire_ids().into_iter().map(ValidationIssue::error));
 
         let mut edge_uses: HashMap<u64, Vec<bool>> = HashMap::default();
         let mut face_ids = HashSet::default();
@@ -750,7 +720,7 @@ impl BrepSolid {
         // Non-manifold plan 1.2: a Sheet does not declare a solid genus,
         // including when its particular set of faces happens to be closed.
         if !matches!(self.kind, BodyKind::Sheet | BodyKind::Cellular) && closed && actual != expected {
-            // OCC-style models carry COINCIDENT PARALLEL edges: two
+            // Imported models can carry COINCIDENT PARALLEL edges: two
             // ref-distinct edges riding one geometric locus between the same
             // vertices (a wall split exactly where an adjoining ring meets
             // it). The complex is manifold — the four incident faces pair
@@ -831,20 +801,39 @@ impl BrepSolid {
                 pcurve_limit,
             );
         }
-        // `BREP_VALIDATE_ZERO_AREA_FACE` (default on since 2026-12-03, `=0`
-        // off; every suite passed with it on once the boolean's assembly
-        // gate and the blend's join and spoke gates took these faces as the
-        // repair's, `IssueKind::ZeroAreaFace`):
-        // a face whose only loop is two edges on one curve bounds no region
+        // A face whose only loop is two edges on one curve bounds no region
         // of its surface (`zero_area_faces`), and a face with no area is not
-        // a valid face. The other checks pass it: it closes, each edge is used
+        // a valid face (`IssueKind::ZeroAreaFace`; the boolean's assembly
+        // gate and the blend's join and spoke gates take these faces as the
+        // repair's). The other checks pass it: it closes, each edge is used
         // twice, the Euler count holds.
-        if crate::switch!("BREP_VALIDATE_ZERO_AREA_FACE", true) {
-            for face in super::zero_area_faces(self, crate::tolerance::COINCIDENCE_DISTANCE_FLOOR) {
-                issues.push(ValidationIssue::error_kind(IssueKind::ZeroAreaFace, format!(
-                    "face {} has no area: its only loop is edges {} and {}, one running along the other",
-                    face.face_id, face.kept_edge, face.along_edge
-                )));
+        for face in super::zero_area_faces(self, crate::tolerance::COINCIDENCE_DISTANCE_FLOOR) {
+            issues.push(ValidationIssue::error_kind(IssueKind::ZeroAreaFace, format!(
+                "face {} has no area: its only loop is edges {} and {}, one running along the other",
+                face.face_id, face.kept_edge, face.along_edge
+            )));
+        }
+        // `BREP_VALIDATE_SHELL_OWN_EDGES` (default off; logic in `shell_edges.rs`): each shell
+        // closed along its own edges and in one piece.
+        if super::shell_edges::enabled() {
+            issues.extend(super::shell_edges::issues(self));
+        }
+        // `BREP_VALIDATE_TWIN_LOOPS` (default on; logic in `twin_loops.rs`): a face whose two
+        // loops run over the same edges in opposite senses has no area either.
+        let twin_census = super::twin_loops::census();
+        if twin_census || super::twin_loops::enabled() {
+            let twins = super::twin_loop_faces(self);
+            if twin_census && !twins.is_empty() {
+                eprintln!("TWINLOOP solid test={} faces={} ids={:?}", census_thread(), twins.len(),
+                    twins.iter().map(|twin| twin.face_id).collect::<Vec<_>>());
+            }
+            if super::twin_loops::enabled() {
+                for twin in twins {
+                    issues.push(ValidationIssue::error_kind(IssueKind::ZeroAreaFace, format!(
+                        "face {} has no area: loops {} and {} run over the same edges in opposite senses",
+                        twin.face_id, twin.first_loop, twin.second_loop
+                    )));
+                }
             }
         }
         issues.extend(kernel_bar_issues);
@@ -1004,7 +993,7 @@ impl BrepSolid {
     }
 
     /// Count disjoint pairs of non-degenerate edges that ride ONE geometric
-    /// locus between the same endpoint vertices (OCC wall-split rims). Each
+    /// locus between the same endpoint vertices (wall-split rims). Each
     /// such pair contributes a single locus to the cell complex, so Euler
     /// accounting credits it once.
     ///
@@ -1237,7 +1226,7 @@ fn retain_coedge_reading(key: Vec<u64>, value: f64) {
     });
 }
 
-// The coedge memo (lane X): while a [`CoedgeMemoScope`] is open,
+// The coedge memo: while a [`CoedgeMemoScope`] is open,
 // `validate` reads each coedge's geometry check once per distinct input.
 // [`coedge_error_floored`] is a pure function of the carrier, the pcurve, the
 // edge curve, the edge's `[t0, t1]`, the sense and the band (validate builds
@@ -1316,20 +1305,6 @@ fn coedge_memo_key(
     key
 }
 
-/// `BREP_VALIDATE_EXACT_LINES` (lane X): `validate` reads a line coedge on a
-/// plane exactly instead of sampling it. On by default; `0`/`off` disables it.
-/// Only `validate`'s own per-coedge read takes it: every other caller of
-/// [`coedge_error_floored`] / [`adaptive_coedge_error`] keeps the sampler.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn exact_lines_enabled() -> bool {
-    exact_lines_switch()
-}
-
-pub(crate) fn exact_lines_switch() -> bool {
-    switch!("BREP_VALIDATE_EXACT_LINES", true)
-}
-
-
 /// The coedge error of a line edge on a plane, exactly, when the coedge's 3-D
 /// curve and its pcurve image are one line BY CONSTRUCTION; `None` sends the
 /// coedge to the sampler. The admitted class: an edge curve of degree 1 with
@@ -1398,7 +1373,7 @@ pub fn exact_line_on_plane_error(
 }
 
 /// An upper bound on the coedge error when the pcurve is an ISO-LINE of the
-/// carrier run at the edge's own parameter (lane O row 37); `None` sends the
+/// carrier run at the edge's own parameter; `None` sends the
 /// coedge to the sampler. The admitted class: a pcurve of degree 1 with two
 /// control points of equal weight, or one of any degree with equal weights
 /// whose running controls are its knots' Greville abscissae (it reads `q` at
@@ -1524,20 +1499,6 @@ pub fn exact_iso_image_error(
     Some(gap + 4.0 * weight_defect * diameter)
 }
 
-/// `BREP_VALIDATE_EXACT_IMAGES` (lane N, 2026-10-28): `validate` bounds a
-/// coedge on an affine plane in closed form when its pcurve is the plane's
-/// chart image of its edge curve (`exact_plane_image_error`). On by default;
-/// `0`/`off` sends it to the sampler.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn exact_images_enabled() -> bool {
-    exact_images_enabled_switch()
-}
-
-pub(crate) fn exact_images_enabled_switch() -> bool {
-    switch!(live "BREP_VALIDATE_EXACT_IMAGES", true)
-}
-
-
 /// A bound on the coedge error when the pcurve is the affine plane's chart
 /// image of the edge curve, BY CONSTRUCTION: the carrier of degree 1 × 1 on a
 /// 2 × 2 net of equal weights with no parallelogram defect (an affine map
@@ -1647,19 +1608,6 @@ fn homogeneous_net_bound(a: &[crate::Vec4], b: &[crate::Vec4]) -> Option<f64> {
     bound.is_finite().then_some(bound)
 }
 
-/// Lane R1 (granted 2026-10-18): the closed-form coedge reading of an
-/// iso-parameter line. On by default (promoted 2026-10-18 on the 98 + 144
-/// census); `BREP_VALIDATE_EXACT_ISO=0` (or `off`) sends it to the sampler.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn exact_iso_enabled() -> bool {
-    exact_iso_switch()
-}
-
-pub(crate) fn exact_iso_switch() -> bool {
-    switch!("BREP_VALIDATE_EXACT_ISO", true)
-}
-
-
 /// The coedge error of an ISO-PARAMETER line, bounded in closed form; `None`
 /// sends the coedge to the sampler. The admitted class: a pcurve of degree 1
 /// with two control points of equal weight (linear in its parameter) along
@@ -1719,11 +1667,11 @@ pub fn exact_iso_line_error(
             && iso.knots.iter().zip(&curve.knots).all(|(x, y)| x.to_bits() == y.to_bits())
             && iso.control_points.len() == curve.control_points.len()
     };
-    // Lane N (2026-10-28, with `exact_images_enabled`): an edge that is a
+    // An edge that is a
     // trimmed piece of the iso curve — a blend row cut to its crossing window
     // by two splits (`trim_row`: split at the low end, then at the high end) —
     // is compared with the iso curve cut the same way, which reproduces it.
-    let iso = if !matches(&iso) && exact_images_enabled_switch() {
+    let iso = if !matches(&iso) {
         let (low, high) = (from.min(to), from.max(to));
         let [d0, d1] = iso.domain().ok()?;
         let tail = if low == d0 { iso } else { iso.split(low).ok()?.1 };
@@ -1768,22 +1716,16 @@ fn memoized_coedge_error(
     forward: bool,
     tolerance: f64,
 ) -> Result<f64, String> {
-    if exact_lines_switch() {
-        if let Some(error) = exact_line_on_plane_error(surface, pcurve, curve, edge, forward) {
-            return Ok(error);
-        }
+    if let Some(error) = exact_line_on_plane_error(surface, pcurve, curve, edge, forward) {
+        return Ok(error);
     }
-    if exact_iso_switch() {
-        if let Some(error) = exact_iso_line_error(surface, pcurve, curve, edge, forward) {
-            crate::blend_timing::record_count("count.validate.exact_iso", 1);
-            return Ok(error);
-        }
+    if let Some(error) = exact_iso_line_error(surface, pcurve, curve, edge, forward) {
+        crate::blend_timing::record_count("count.validate.exact_iso", 1);
+        return Ok(error);
     }
-    if exact_images_enabled_switch() {
-        if let Some(error) = exact_plane_image_error(surface, pcurve, curve, edge, forward) {
-            crate::blend_timing::record_count("count.validate.exact_image", 1);
-            return Ok(error);
-        }
+    if let Some(error) = exact_plane_image_error(surface, pcurve, curve, edge, forward) {
+        crate::blend_timing::record_count("count.validate.exact_image", 1);
+        return Ok(error);
     }
     if COEDGE_MEMO.with(|memo| memo.borrow().is_none()) {
         return coedge_error_floored(surface, pcurve, curve, edge, forward, tolerance);
@@ -1954,7 +1896,7 @@ fn validate_periodic_boundary_winding(
     ))
 }
 
-fn validate_uv_wire(
+pub(super) fn validate_uv_wire(
     surface: &NurbsSurface,
     loop_record: &LoopRecord,
     edges: &HashMap<u64, &EdgeRecord>,
@@ -1989,18 +1931,10 @@ fn validate_uv_wire(
                 y: value.y,
             };
             if let Some(previous) = points.last() {
-                while point.x - previous.x > u_span * 0.5 {
-                    point.x -= u_span;
-                }
-                while point.x - previous.x < -u_span * 0.5 {
-                    point.x += u_span;
-                }
-                while point.y - previous.y > v_span * 0.5 {
-                    point.y -= v_span;
-                }
-                while point.y - previous.y < -v_span * 0.5 {
-                    point.y += v_span;
-                }
+                // The stepping loops, in closed form past four spans when
+                // `BREP_VALIDATE_UV_UNWRAP_FOLD` is on.
+                point.x = super::uv_unwrap::unwrap_coordinate(point.x, previous.x, u_span);
+                point.y = super::uv_unwrap::unwrap_coordinate(point.y, previous.y, v_span);
             }
             points.push(point);
         }
@@ -2072,20 +2006,13 @@ fn validate_uv_wire(
 /// the records, so no cache of the body is trusted), so the kept report is the
 /// report a second read returns: its wire warnings and its largest pcurve
 /// error are kept with it. A body with issues is never kept.
-/// `BREP_VALIDATE_REPEAT_CHECK=1` reads again beside every hit, prints
-/// whether the two agree and returns the fresh read.
 mod repeat_memo {
     use super::*;
-
-    pub(super) fn check_mode() -> bool {
-        crate::switch!("BREP_VALIDATE_REPEAT_CHECK", false)
-    }
 
     /// Whether a test has forced a switch on this thread. A process reads
     /// each switch once, so the kept reports were read under the switches a
     /// second read would see; a test that forces one between two reads of a
-    /// body breaks that, and reads every time. (Only the memo's own check
-    /// switch may be forced.)
+    /// body breaks that, and reads every time.
     pub(super) fn switches_forced() -> bool {
         false
     }

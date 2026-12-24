@@ -56,18 +56,19 @@ pub(super) fn cross_section_profile(
     Ok(profile)
 }
 
-/// The FULL ROUND of a circular edge (lane F row 4): a convex rim whose ball radius
-/// equals the distance from the rim to its axis along one support, so that support's
-/// tangency lands ON the revolve axis and the blend wall is a sphere capping the
-/// rod's end. The ordinary profile (corner, tangency, arc, tangency) then pinches to
-/// a point at the pole — the cap line and the arc meet tangentially on the axis —
-/// and its revolution is not a manifold solid (Euler 1, expected 2). This profile
-/// grows the cutter into the air past the pinched support instead: it runs from a
-/// point one radius beyond the corner down the other support to its tangency, along
-/// the arc to the pole, up the axis and back out, so the revolved cutter is the end
-/// slab minus the ball, with the ball's pole on the axis. The arc stays the second
-/// curve (the blend wall, `build_exact_tool`). `None` when no tangency is on the
-/// axis: that edge takes `cross_section_profile`.
+/// The FULL ROUND of a circular edge (one suite case): a
+/// convex rim whose ball radius equals the distance from the rim to its axis
+/// along one support, so that support's tangency lands ON the revolve axis and
+/// the blend wall is a sphere capping the rod's end. The ordinary profile
+/// (corner, tangency, arc, tangency) then pinches to a point at the pole — the
+/// cap line and the arc meet tangentially on the axis — and its revolution is
+/// not a manifold solid (Euler 1, expected 2). This profile grows the cutter
+/// into the air past the pinched support instead: it runs from a point one
+/// radius beyond the corner down the other support to its tangency, along the arc to
+/// the pole, up the axis and back out, so the revolved cutter is the end slab
+/// minus the ball, with the ball's pole on the axis. The arc stays the second
+/// curve (the blend wall, `build_exact_tool`). `None` when no tangency is on
+/// the axis: that edge takes `cross_section_profile`.
 fn full_round_profile(
     cross: &EdgeCross,
     radius: f64,
@@ -470,7 +471,7 @@ pub(super) fn chamfer_angle_second_distance(
     Ok(t)
 }
 
-fn tool_boolean_setup(convex: bool) -> (BooleanOperation, BooleanOptions) {
+pub(super) fn tool_boolean_setup(convex: bool) -> (BooleanOperation, BooleanOptions) {
     let operation = if convex {
         BooleanOperation::Subtract
     } else {
@@ -621,12 +622,12 @@ fn fillet_or_chamfer_inner(
     lane: Lane,
 ) -> Result<BrepSolid, KernelRefusal> {
     // A lone straight chamfer whose rails run on past the edge's ends is cut
-    // through to the faces those ends meet (`BREP_CHAMFER_THROUGH_END_FACES`,
-    // default on; `=0` restores); it declines to the lanes below on anything else.
+    // through to the faces those ends meet (`chamfer_through_ends`); it
+    // declines to the lanes below on anything else.
     // A pad below rounding (`tool_ends_to_original_extent` of an untrimmed
     // edge reads 1.8e-15 at its end) is no pad.
     let flush = ends.start.abs() <= 1e-9 * (1.0 + radius) && ends.end.abs() <= 1e-9 * (1.0 + radius);
-    if chamfer && flush && lane == Lane::GeneralFirst && chamfer_through_end_faces_on() {
+    if chamfer && flush && lane == Lane::GeneralFirst {
         let through = analyze_edge(solid, edge_id, radius).ok().and_then(|cross| {
             let profile = match full_round_profile(&cross, radius, true).ok()? {
                 Some(profile) => profile,
@@ -653,6 +654,15 @@ fn fillet_or_chamfer_inner(
         .find(|edge| edge.id == edge_id)
         .map(|edge| edge.start_vertex_id == edge.end_vertex_id)
         .unwrap_or(false);
+    // A lone edge ending at a reflex corner (`blend/edge/reflex_end.rs`): the
+    // cutter's flat end would stand in the material beyond it, so it is not
+    // asked. The group's pads carry rounding (7e-15 for none).
+    let reflex_end = crate::blend::reflex_end_crossing_on()
+        && !closed
+        && lane == Lane::GeneralFirst
+        && crate::Resolution::of(&[solid]).is_some_and(|resolution| ends.start.max(ends.end) <= resolution.r)
+        && analyze_edge(solid, edge_id, radius).is_ok_and(|cross| reflex_end_stops(solid, edge_id, &cross));
+    let ends = if reflex_end { ToolEnds::default() } else { ends };
     // `BREP_CUTTER_FIRST=1` restores the pre-network order for A/B
     // comparison; the general lane is otherwise first.
     // The three lane notes below are not refusals of the shape: they say the
@@ -663,7 +673,7 @@ fn fillet_or_chamfer_inner(
     };
     // A concave fill that runs past its support face into air is built only
     // by the clipped cutter: the general lanes would build the pad unclipped,
-    // overhanging the part (lane F row 5).
+    // overhanging the part.
     let clip_probe = crate::blend::BlendTimer::start("timing.cutter.clip_probe_ms");
     let clipped_fill = !chamfer && ends == ToolEnds::default() && concave_clip_face(solid, edge_id, radius).is_some();
     clip_probe.stop();
@@ -747,6 +757,16 @@ fn fillet_or_chamfer_inner(
     if is_terminal_blend_refusal(&general_error) {
         return Err(general_error);
     }
+    // An end that opens out of the material where no march ends: the flush
+    // cutter below would stop square at both ends, inside the part.
+    if flush && !clipped_fill && lane == Lane::GeneralFirst {
+        if let Some(result) = super::open_end::sized(solid, edge_id, radius, chamfer, name) {
+            return Ok(result);
+        }
+    }
+    if reflex_end {
+        return Err(general_error);
+    }
     let exact_timer = crate::blend::BlendTimer::start("timing.cutter.exact_ms");
     let exact = fillet_or_chamfer_exact(solid, edge_id, radius, chamfer, name, ends, lane);
     exact_timer.stop();
@@ -759,10 +779,10 @@ fn fillet_or_chamfer_inner(
             // other edge goes through the general §4.9 tangency march with
             // direct §6.9 surgery.
             let general = if closed {
-                // BREP lane L: begin lcount201_knot_aware_last_rung_20261016
                 // The last rung: a support pcurve off the floor is terminal for
                 // the whole fillet here, so the closed rim gets ONE knot-aware
-                // retry; a retry that also fails keeps the first refusal.
+                // retry (one suite case); a retry that also fails keeps the
+                // first refusal.
                 crate::blend::blend_closed_edge_reusing(solid, edge_id, radius, chamfer, name).or_else(|first| {
                     if crate::blend::is_pcurve_floor_refusal(&first) {
                         crate::blend::blend_closed_edge_knot_aware(solid, edge_id, radius, chamfer, name).map_err(|_| first)
@@ -770,7 +790,6 @@ fn fillet_or_chamfer_inner(
                         Err(first)
                     }
                 })
-                // BREP lane L: end lcount201_knot_aware_last_rung_20261016
             } else {
                 let rung = crate::blend::BlendTimer::start("timing.cutter.general_last.smooth_chain_ms");
                 let chain = crate::blend::blend_smooth_chain(solid, edge_id, radius, chamfer, name);
@@ -817,7 +836,8 @@ fn fillet_or_chamfer_inner(
                         // Tried LAST so a composition the open-edge march
                         // already answers keeps that answer; the march's own
                         // refusal is what is reported when the network
-                        // declines too.
+                        // declines too, except for a collocation failure
+                        // hidden behind the earlier track floor miss.
                         let names = [name.map(str::to_string)];
                         match crate::blend::blend_star_network(
                             solid,
@@ -835,7 +855,7 @@ fn fillet_or_chamfer_inner(
                                 if is_terminal_blend_refusal(&network_error) {
                                     return Err(network_error);
                                 }
-                                Err(error)
+                                Err(crate::blend::pcurve_retry::retry_failure(error, network_error))
                             }
                         }
                     })
@@ -877,8 +897,8 @@ fn fillet_or_chamfer_inner(
 /// (see `tool_ends_to_original_extent`); a lone blend keeps both ends flush.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) struct ToolEnds {
-    start: f64,
-    end: f64,
+    pub(super) start: f64,
+    pub(super) end: f64,
 }
 
 impl ToolEnds {
@@ -964,8 +984,14 @@ pub(super) fn build_exact_tool(
             } else {
                 profile.to_vec()
             };
-            revolve_profile_brep_seamed(&rotated, *center, *axis, total)
-                .or_refuse(KernelStage::Fragment, "revolve_profile")?
+            brep_construction::revolve_topology::revolve_cutter_seamed(
+                &rotated,
+                *center,
+                *axis,
+                total,
+                crate::blend::source_resolution::current(),
+            )
+            .or_refuse(KernelStage::Fragment, "revolve_profile")?
         }
     };
     // Side faces are emitted in input-curve order; the blend wall is the
@@ -993,24 +1019,18 @@ pub(super) fn build_exact_tool(
     Ok(tool)
 }
 
-/// Whether a concave fill's end follows its two floor edges (below): on unless
-/// `BREP_FILLET_CONCAVE_TILTED_END=0`/`off`.
-fn concave_tilted_end_on() -> bool {
-    switch!(live "BREP_FILLET_CONCAVE_TILTED_END", true)
-}
-
 /// The plane a concave fill stops on at one end of its edge.
-struct TiltedEnd {
+pub(super) struct TiltedEnd {
     /// The edge's end vertex: on the plane.
-    point: Vec3,
+    pub(super) point: Vec3,
     /// Unit plane normal, pointing along the edge into the fill.
-    inward: Vec3,
+    pub(super) inward: Vec3,
     /// A unit direction in the plane.
     along: Vec3,
 }
 
 /// The farthest the section profile reaches from the edge at `origin`.
-fn profile_reach(profile: &[NurbsCurve], origin: Vec3) -> Result<f64, KernelRefusal> {
+pub(super) fn profile_reach(profile: &[NurbsCurve], origin: Vec3) -> Result<f64, KernelRefusal> {
     let mut reach = 0.0_f64;
     for curve in profile {
         let [t0, t1] = curve.domain().or_refuse(KernelStage::Fragment, "profile_domain")?;
@@ -1037,9 +1057,6 @@ fn profile_reach(profile: &[NurbsCurve], origin: Vec3) -> Result<f64, KernelRefu
 /// Only floors made of two different faces take it.
 fn concave_tilted_ends(solid: &BrepSolid, edge_id: u64, cross: &EdgeCross, reach: f64) -> [Option<TiltedEnd>; 2] {
     let EdgePath::Straight { direction, .. } = cross.path else { return [None, None] };
-    if !concave_tilted_end_on() {
-        return [None, None];
-    }
     let Some(edge) = solid.edges.iter().find(|edge| edge.id == edge_id) else { return [None, None] };
     let point_of = |id: u64| solid.vertices.iter().find(|vertex| vertex.id == id).map(|vertex| vertex.point);
     let (Some(first), Some(last)) = (point_of(edge.start_vertex_id), point_of(edge.end_vertex_id)) else {
@@ -1114,7 +1131,7 @@ fn concave_tilted_ends(solid: &BrepSolid, edge_id: u64, cross: &EdgeCross, reach
 /// Cut `tool` back to each tilted end plane: intersect it with a slab standing
 /// on the plane, far larger than the tool on every other side. The new cap
 /// is scaffold like the tool's own, so it is settled and named the same way.
-fn clip_fill_to_tilted_ends(
+pub(super) fn clip_fill_to_tilted_ends(
     solid: &BrepSolid,
     mut tool: BrepSolid,
     ends: &[Option<TiltedEnd>; 2],
@@ -1148,13 +1165,13 @@ fn clip_fill_to_tilted_ends(
 }
 
 /// Clip a concave edge's fill tool by the prism of its support face's outline
-/// (lane F row 5): where the fill's contact runs past the face's outer boundary
-/// into air, the blend is the fill cut back to the side planes the face is
-/// bounded by — the outline, extruded along the face's normal
-/// (`concave_clip_outline` admits only walls parallel to it). A hole loop of
-/// the face (a through-hole the fill runs over, lCount_415) is cut out of the
-/// clipped fill by its own prism, so the fill neither bridges the hole nor
-/// plugs it. Each prism reaches `depth` below the face and the fill's whole
+/// (one suite case): where the fill's contact runs past
+/// the face's outer boundary into air, the blend is the fill cut back to the
+/// side planes the face is bounded by — the outline, extruded along the face's
+/// normal (`concave_clip_outline` admits only walls parallel to it). A hole
+/// loop of the face (a through-hole the fill runs over) is cut out
+/// of the clipped fill by its own prism, so the fill neither bridges the hole
+/// nor plugs it. Each prism reaches `depth` below the face and the fill's whole
 /// height above it; its faces are scaffold like the tool's own, so where they
 /// survive on the walls they settle into them.
 fn clip_fill_by_face_outline(
@@ -1244,7 +1261,7 @@ pub(super) fn scaffold_tag(wall: Option<&str>) -> String {
 
 /// The wall name a scaffold tag carries, or `None` for a face that is not
 /// scaffold.
-fn scaffold_wall(name: Option<&str>) -> Option<&str> {
+pub(super) fn scaffold_wall(name: Option<&str>) -> Option<&str> {
     let rest = name?.strip_prefix(CUTTER_SCAFFOLD_NAME)?;
     Some(rest.split('\u{1}').next().unwrap_or(""))
 }
@@ -1480,21 +1497,6 @@ pub(super) fn tool_ends_to_original_extent(
     }
 }
 
-/// `BREP_CHAMFER_THROUGH_END_FACES` (default on; `=0` restores): a lone
-/// chamfer of a straight edge runs on to the faces its ends meet.
-///
-/// A chamfer made after its neighbour (brep-bench `chamfer/box-top-asymmetric`,
-/// `chamfer/octahedron-all-edges-mitered`) is on an edge the neighbour already
-/// trimmed: the edge ends on the neighbour's slanted chamfer face, while the
-/// chamfer's own rails, the lines at its setbacks on the two faces, run on along
-/// those faces until they meet it. A cutter as long as the edge stops short of
-/// that and leaves a wedge of material capped by its own end plane, and the
-/// march caps the stripe at the same place.
-pub(super) fn chamfer_through_end_faces_on() -> bool {
-    switch!("BREP_CHAMFER_THROUGH_END_FACES", true)
-}
-
-
 /// How far one rail of a straight edge's chamfer runs on past each end of the
 /// edge before it leaves the planar face it lies on: `(past the start, past
 /// the end)`, each negative where the rail leaves the face short of that end
@@ -1506,7 +1508,7 @@ pub(super) fn chamfer_through_end_faces_on() -> bool {
 /// boundary (every loop, each edge sampled) bound the stretch of it inside the
 /// face that holds the edge's middle. `None` when neither of `faces` is a plane
 /// through the rail, or the line does not leave the face on both sides.
-fn rail_overrun(
+pub(super) fn rail_overrun(
     solid: &BrepSolid,
     faces: &[&FaceRecord],
     rail: Vec3,
@@ -1564,7 +1566,7 @@ fn rail_overrun(
 }
 
 /// The lone straight chamfer cut through to the faces its ends meet
-/// (`chamfer_through_end_faces_on`): the cutter of `profile` padded at each end
+/// (`chamfer_through_ends`): the cutter of `profile` padded at each end
 /// past where either rail leaves its face, by a quarter, one and then four times
 /// the larger setback more, until its end caps clear the solid. At the last
 /// chamfer of a mitered corner the edge starts where the rails have already
@@ -1589,6 +1591,15 @@ pub(super) fn chamfer_through_end_faces(
 /// (each by its rails' overrun, at least nothing, plus the margin), not only
 /// an end a rail runs on past: the miter composition's retry of a chamfer whose
 /// flush cutter left its own end cap standing (`chamfer_miter_unit_through`).
+///
+/// A lone chamfer of a straight edge runs on to the faces its ends meet. A
+/// chamfer made after its neighbour (brep-bench `chamfer/box-top-asymmetric`,
+/// `chamfer/octahedron-all-edges-mitered`) is on an edge the neighbour already
+/// trimmed: the edge ends on the neighbour's slanted chamfer face, while the
+/// chamfer's own rails, the lines at its setbacks on the two faces, run on along
+/// those faces until they meet it. A cutter as long as the edge stops short of
+/// that and leaves a wedge of material capped by its own end plane, and the
+/// march caps the stripe at the same place.
 fn chamfer_through_ends(
     solid: &BrepSolid,
     edge_id: u64,
@@ -1597,7 +1608,7 @@ fn chamfer_through_ends(
     name: Option<&str>,
     pad_every_end: bool,
 ) -> Option<BrepSolid> {
-    if !chamfer_through_end_faces_on() || !cross.convex {
+    if !cross.convex {
         return None;
     }
     let EdgePath::Straight { direction, length } = &cross.path else {
@@ -1648,24 +1659,137 @@ fn chamfer_through_ends(
     if needed == [false, false] {
         return None;
     }
-    for margin in [0.25, 1.0, 4.0].map(|share| share * setback) {
-        let padded = ToolEnds {
-            start: if needed[0] { ends.start + margin } else { 0.0 },
-            end: if needed[1] { ends.end + margin } else { 0.0 },
-        };
-        let tool = build_exact_tool(cross, profile, 0.0, padded, name).ok()?;
-        let Ok(result) = apply_tool_exact(solid, &tool, cross.convex) else {
-            continue;
-        };
-        if count_cutter_scaffold(&result) == 0 && result.validate().is_empty() {
-            return Some(result);
+    let through = |needed: [bool; 2]| {
+        for margin in [0.25, 1.0, 4.0].map(|share| share * setback) {
+            let padded = ToolEnds {
+                start: if needed[0] { ends.start + margin } else { 0.0 },
+                end: if needed[1] { ends.end + margin } else { 0.0 },
+            };
+            let tool = build_exact_tool(cross, profile, 0.0, padded, name).ok()?;
+            let Ok(result) = apply_tool_exact(solid, &tool, cross.convex) else {
+                continue;
+            };
+            if count_cutter_scaffold(&result) == 0 && result.validate().is_empty() {
+                return Some(result);
+            }
+        }
+        None
+    };
+    // A bevel stops where its edge does: an end closed only by planes square
+    // to the edge is that end, whatever stands beyond it on the same faces.
+    let mut stops = [false, false];
+    if !pad_every_end && switch!("BREP_CHAMFER_SQUARE_END_STOP", true) {
+        if let Some(square) = super::edges::square_ends(solid, edge_id, *direction) {
+            stops = [0, 1].map(|end| needed[end] && square[end] == Some(true));
         }
     }
-    None
+    let result = through(needed);
+    if stops == [false, false] || result.as_ref().is_some_and(|body| !bevel_passes(solid, body, cross.start, *direction, *length, rails, stops)) {
+        return result;
+    }
+    let needed = [0, 1].map(|end| needed[end] && !stops[end]);
+    (needed != [false, false]).then(|| through(needed)).flatten()
 }
 
-/// `BREP_CHAMFER_MITER_THROUGH` (default on; `=0` restores the flush cutter):
-/// in the miter composition (`fillet_edges_group`, each selected edge cut on
+/// Whether the bevel through `rails` on `body` goes on past an end of the edge
+/// marked in `stops`: the cut took material that stands beyond it.
+fn bevel_passes(solid: &BrepSolid, body: &BrepSolid, start: Vec3, direction: Vec3, length: f64, rails: [Vec3; 2], stops: [bool; 2]) -> bool {
+    let Some(r) = crate::Resolution::of(&[solid]).map(|resolution| resolution.r) else { return true };
+    let Ok(normal) = direction.cross(rails[1].sub(rails[0])).normalized() else { return true };
+    let on_bevel = |point: Vec3| point.sub(rails[0]).dot(normal).abs() <= r;
+    body.shells.iter().flat_map(|shell| &shell.faces).any(|face| {
+        let mut points = Vec::new();
+        for coedge in face.loops.iter().flat_map(|lp| &lp.coedges) {
+            let Some(edge) = body.edges.iter().find(|edge| edge.id == coedge.edge_id) else { return true };
+            for k in 0..=8 {
+                let Ok(point) = edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * f64::from(k) / 8.0) else { return true };
+                points.push(point);
+            }
+        }
+        points.iter().all(|&point| on_bevel(point))
+            && points.iter().any(|point| {
+                let along = point.sub(start).dot(direction);
+                stops[0] && along < -r || stops[1] && along > length + r
+            })
+    })
+}
+
+/// `BREP_CHAMFER_END_PLANES`, default off: a straight convex chamfer whose ends
+/// each meet one plane is cut to those planes exactly.
+fn end_planes_on() -> bool {
+    switch!("BREP_CHAMFER_END_PLANES", true)
+}
+
+/// The one plane the faces met at `vertex` besides the edge's `own` lie in, its
+/// normal turned `inward` along the edge. `None` where one is curved or two
+/// planes differ, or where the plane stands nearly along the edge.
+pub(super) fn end_plane(solid: &BrepSolid, own: &[&FaceRecord], vertex: u64, inward: Vec3) -> Option<TiltedEnd> {
+    let point = solid.vertices.iter().find(|other| other.id == vertex)?.point;
+    let touches = |face: &FaceRecord| {
+        face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| {
+            solid.edges.iter().any(|other| other.id == coedge.edge_id && (other.start_vertex_id == vertex || other.end_vertex_id == vertex))
+        })
+    };
+    let mut met: Option<TiltedEnd> = None;
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        if own.iter().any(|mate| mate.id == face.id) || !touches(face) {
+            continue;
+        }
+        let Some(crate::AnalyticSurface::Plane { u_dir, v_dir, .. }) = face.surface.analytic() else { return None };
+        let normal = u_dir.cross(*v_dir).normalized().ok()?;
+        let normal = if normal.dot(inward) < 0.0 { normal.scale(-1.0) } else { normal };
+        match &met {
+            Some(first) if first.inward.cross(normal).length() > 1e-9 => return None,
+            Some(_) => {}
+            None => met = Some(TiltedEnd { point, inward: normal, along: u_dir.normalized().ok()? }),
+        }
+    }
+    met.filter(|end| end.inward.dot(inward) > 0.05)
+}
+
+/// The lone straight chamfer cut to the planes its ends meet: its wedge run on
+/// past both ends and clipped by them ([`clip_fill_to_tilted_ends`]). Neither
+/// the through cut (the material runs on past an end) nor the march answers an
+/// edge its neighbours cut shorter than the chamfer: past a certain setback
+/// one contact line has no length left, and the two end planes cross inside
+/// the wedge. An end square to the edge keeps the flush cap. `None` where an
+/// end meets a curved face or two planes, or the result does not validate.
+pub(super) fn chamfer_to_end_planes(solid: &BrepSolid, edge_id: u64, cross: &EdgeCross, profile: &[NurbsCurve], name: Option<&str>) -> Option<BrepSolid> {
+    let EdgePath::Straight { direction, length } = cross.path else { return None };
+    if !end_planes_on() || !cross.convex {
+        return None;
+    }
+    let (edge, own) = super::analyze::edge_and_faces(solid, edge_id).ok()?;
+    let reach = profile_reach(profile, cross.start).ok()?;
+    let plane_at = |vertex: u64, inward: Vec3| end_plane(solid, &own, vertex, inward);
+    let first = solid.vertices.iter().find(|vertex| vertex.id == edge.start_vertex_id)?.point;
+    let (start, end) = if first.sub(cross.start).length() <= first.sub(cross.start.add(direction.scale(length))).length() {
+        (edge.start_vertex_id, edge.end_vertex_id)
+    } else {
+        (edge.end_vertex_id, edge.start_vertex_id)
+    };
+    let mut ends = [Some(plane_at(start, direction)?), Some(plane_at(end, direction.scale(-1.0))?)];
+    // How far past its end the wedge must run for the plane to cut all of it.
+    let mut pads = [0.0; 2];
+    for ((end, pad), inward) in ends.iter_mut().zip(&mut pads).zip([direction, direction.scale(-1.0)]) {
+        let tilt = end.as_ref()?.inward.dot(inward);
+        if tilt >= 1.0 - 1e-9 {
+            *end = None;
+        } else {
+            *pad = reach * (1.0 - tilt * tilt).sqrt() / tilt + reach;
+        }
+    }
+    let tool = build_exact_tool(cross, profile, 0.0, ToolEnds { start: pads[0], end: pads[1] }, name).ok()?;
+    let tool = clip_fill_to_tilted_ends(solid, tool, &ends, reach, name).ok()?;
+    let result = settle_cutter_scaffold(apply_tool(solid, &tool, true).ok()?);
+    result.validate().is_empty().then_some(result)
+}
+
+/// One chamfered edge of the miter composition: the cutter-first build
+/// ([`fillet_or_chamfer`], flush ends), cut through its ends instead where the
+/// flush cutter left its own faces standing.
+///
+/// In the miter composition (`fillet_edges_group`, each selected edge cut on
 /// the original body and the results intersected), a chamfer whose flush
 /// cutter leaves its own end cap standing is cut through both its ends.
 ///
@@ -1678,16 +1802,9 @@ fn chamfer_through_ends(
 /// edges chamfered kept both of its end caps square-cornered that way. Cut through, each chamfer plane runs out
 /// across the end face, and at a kink the intersected results meet along the
 /// line the two chamfer planes share.
-pub(super) fn chamfer_miter_through_on() -> bool {
-    switch!("BREP_CHAMFER_MITER_THROUGH", true)
-}
-
-/// One chamfered edge of the miter composition: the cutter-first build
-/// ([`fillet_or_chamfer`], flush ends), cut through its ends instead where the
-/// flush cutter left its own faces standing ([`chamfer_miter_through_on`]).
 pub(super) fn chamfer_miter_unit(solid: &BrepSolid, edge_id: u64, distance: f64, name: Option<&str>) -> Result<BrepSolid, KernelRefusal> {
     let flush = fillet_or_chamfer(solid, edge_id, distance, true, name, ToolEnds::default(), Lane::CutterFirst)?;
-    if !chamfer_miter_through_on() || count_cutter_scaffold(&flush) == 0 {
+    if count_cutter_scaffold(&flush) == 0 {
         return Ok(flush);
     }
     // The same healed body the flush build cut (`fillet_or_chamfer`).
@@ -1696,11 +1813,14 @@ pub(super) fn chamfer_miter_unit(solid: &BrepSolid, edge_id: u64, distance: f64,
     crate::heal::heal_operands(&mut healed, &policy)?;
     match chamfer_miter_unit_through(&healed, edge_id, distance, name) {
         Some(through) => finish_blend(&healed, through, distance, Lane::CutterFirst),
-        None => Ok(flush),
+        None => match super::open_end::sized(&healed, edge_id, distance, true, name) {
+            Some(open) => finish_blend(&healed, open, distance, Lane::CutterFirst),
+            None => Ok(flush),
+        },
     }
 }
 
-/// The through cut of [`chamfer_miter_through_on`]: `None` when the edge is
+/// The through cut of [`chamfer_miter_unit`]: `None` when the edge is
 /// not a straight convex edge between planes, or no padding leaves a valid
 /// body with none of the cutter standing but its wall (material really
 /// continues past an end), in which case the flush cut stays.
@@ -1711,13 +1831,6 @@ fn chamfer_miter_unit_through(solid: &BrepSolid, edge_id: u64, distance: f64, na
         None => cross_section_profile(&cross, distance, true).ok()?,
     };
     chamfer_through_ends(solid, edge_id, &cross, &profile, name, true)
-}
-
-/// `BREP_CUTTER_OVERSHOOT_IN_AIR` (default on, `=0` restores): a group
-/// composition's overshoot cutter is refused when its own faces stand on the
-/// result (see the ladder in [`fillet_or_chamfer_exact`]).
-fn cutter_overshoot_in_air_on() -> bool {
-    crate::switch!("BREP_CUTTER_OVERSHOOT_IN_AIR", true)
 }
 
 /// `BREP_FILLET_RING_PAST_END_PLANE` (default on; `=0` restores the flush ring).
@@ -1786,6 +1899,39 @@ fn clip_ring_to_end_planes(tool: BrepSolid, planes: &[(Vec3, Vec3); 2], cross: &
         tool = crate::boolean_operation_with_diagnostics(&tool, &slab, BooleanOperation::Intersect, &options)?.value;
     }
     Ok(tool)
+}
+
+/// Room for the blends of the straight edges at `points` to end at reflex
+/// corners ([`crate::blend::give_room`]).
+pub(super) fn reflex_end_room(solid: &mut BrepSolid, points: &[Vec3], radius: f64) {
+    if !crate::blend::reflex_end_crossing_on() {
+        return;
+    }
+    for point in points {
+        let Ok(edge_id) = super::edges::resolve_edge_by_point(solid, *point) else { continue };
+        let Ok(cross) = analyze_edge(solid, edge_id, radius) else { continue };
+        // The ball's contact stands r / tan(half the angle between the mates) in.
+        let half = 0.5 * cross.into_first.dot(cross.into_second).clamp(-1.0, 1.0).acos();
+        reflex_end_room_at(solid, edge_id, &cross, radius / half.tan());
+    }
+}
+
+/// [`reflex_end_room`] for one edge and contacts at most `setback` in from it.
+pub(super) fn reflex_end_room_at(solid: &mut BrepSolid, edge_id: u64, cross: &EdgeCross, setback: f64) {
+    let Ok((_, faces)) = super::analyze::edge_and_faces(solid, edge_id) else { return };
+    if !matches!(cross.path, EdgePath::Straight { .. }) || faces.len() != 2 {
+        return;
+    }
+    let mates = [(faces[0].id, cross.into_first), (faces[1].id, cross.into_second)];
+    crate::blend::give_room(solid, edge_id, mates, setback);
+}
+
+/// Whether the straight edge's cutter would end at a reflex corner.
+pub(super) fn reflex_end_stops(solid: &BrepSolid, edge_id: u64, cross: &EdgeCross) -> bool {
+    let Ok((_, faces)) = super::analyze::edge_and_faces(solid, edge_id) else { return false };
+    matches!(cross.path, EdgePath::Straight { .. })
+        && faces.len() == 2
+        && crate::blend::cutter_stopped(solid, edge_id, [(faces[0], cross.into_first), (faces[1], cross.into_second)])
 }
 
 fn fillet_or_chamfer_exact(
@@ -1935,7 +2081,7 @@ fn fillet_or_chamfer_exact(
                     // valid body with 3779 mm3 taken where 2688 is the round.
                     // The flush cut's bulkhead is the composition's own (the
                     // next cutter in the chain removes it) and stays accepted.
-                    if !prefer_through && overshoot > 0.0 && survivors > 0 && cutter_overshoot_in_air_on() {
+                    if !prefer_through && overshoot > 0.0 && survivors > 0 {
                         crate::blend::record_count("count.cutter.overshoot_in_material", 1);
                         last_error = KernelRefusal::internal(
                             KernelStage::Validate,
@@ -1985,6 +2131,8 @@ fn fillet_or_chamfer_exact(
         }
         // An exactly assembled cut, bulkhead and all, beats a perturbed one.
         if let Some(result) = capped.take() {
+            let walls: Vec<_> = result.shells.iter().flat_map(|shell| &shell.faces).filter(|face| scaffold_wall(face.name.as_deref()).is_some()).collect();
+            super::end_wall::check(solid, edge_id, &cross, &walls, &result.edges)?;
             return Ok(result);
         }
     }

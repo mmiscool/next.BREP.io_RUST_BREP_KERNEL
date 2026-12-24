@@ -1,10 +1,73 @@
 //! Authored physical layers of a rigid PCB, from front to back.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The document family version for boards that store a physical stack.
 /// A legacy reader refuses it rather than applying its implicit thickness.
 pub const DOCUMENT_VERSION: u32 = 7;
+
+/// The document version for a board carrying stack layer types or manufacturing settings.
+pub const SETTINGS_DOCUMENT_VERSION: u32 = 17;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopperLayerType {
+    #[default]
+    Signal,
+    Power,
+    Mixed,
+    Jumper,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeConnector {
+    #[default]
+    None,
+    Yes,
+    Bevelled,
+}
+
+/// Attributes of either an implicit or a measured stack. Copper geometry and
+/// checking use the layer index, the authored copper and the board's rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// Non-signal types, indexed from the front foil of the board.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub copper_types: BTreeMap<u8, CopperLayerType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copper_finish: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub dielectric_constraints: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub edge_plating: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub castellated_pads: bool,
+    #[serde(skip_serializing_if = "EdgeConnector::is_none")]
+    pub edge_connector: EdgeConnector,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+impl EdgeConnector {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
+impl Settings {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn copper_type(&self, layer: u8) -> CopperLayerType {
+        self.copper_types.get(&layer).copied().unwrap_or_default()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

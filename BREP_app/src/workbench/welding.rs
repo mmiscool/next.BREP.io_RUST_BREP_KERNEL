@@ -5,7 +5,7 @@
 //! the workbenches in [`HOSTS`] (Modeling, Sheet Metal, Assembly, Welding — and
 //! All, which sees everything) include every weld type ([`is_weld_type`]), so
 //! the tab, the add-feature palette and the context bar offer welds there.
-use super::{FeatureInfo, Workbench};
+use super::{ButtonState, CommandSize, FeatureInfo, Workbench, WorkbenchButton};
 
 /// The ribbon tab every weld type's button sits under.
 pub const TAB: &str = "Welding";
@@ -27,7 +27,21 @@ pub static WELDING: Workbench = Workbench {
         is_weld_type(feature.type_code)
             || matches!(feature.type_code, "FRAME" | "FRAME.BEND" | "FRAME.PLATE" | "WELDMENT.CUT" | "S" | "D" | "P" | "ACOMP" | "APAT")
     },
-    buttons: &[],
+    buttons: &[
+        WorkbenchButton {
+            id:"welding.prepare_variant", glyph:"\u{E12E}", ribbon_path:"Welding/Preparation/Create prepared variant",
+            size:CommandSize::Large, tooltip:"Make a linked manufacturing part from selected groove preparations",
+            when:Some(|state: &ButtonState<'_>| state.engine.history_has_assembly()
+                && state.engine.history.features().iter().any(|f| f["type"] == "WELD.GROOVE")),
+            pressed:None, disabled:None, caption:None, menu:&[],
+        },
+        WorkbenchButton {
+            id:"welding.prepared_parts", glyph:"\u{E12F}", ribbon_path:"Welding/Preparation/Prepared variants",
+            size:CommandSize::Large, tooltip:"Open a prepared part or review its link status",
+            when:Some(|state: &ButtonState<'_>| !state.engine.prepared_parts().is_empty()),
+            pressed:None, disabled:None, caption:None, menu:&[],
+        },
+    ],
     panels: &[
         super::cam::PANEL_ID,
         super::pmi::PANEL_ID,

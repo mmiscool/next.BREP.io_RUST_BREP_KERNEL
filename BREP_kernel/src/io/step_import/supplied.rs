@@ -191,7 +191,7 @@ pub(super) enum StepSurface {
     /// `CYLINDRICAL_SURFACE`: S(u,v) = o + r(cos u·x̂ + sin u·ŷ) + v·ẑ.
     Cylinder { frame: Frame, radius: f64 },
     /// `CONICAL_SURFACE`: S(u,v) = o + (r + v·tan α)(cos u·x̂ + sin u·ŷ) + v·ẑ,
-    /// v the AXIAL coordinate (see the writer's note on OCC's generatrix form).
+    /// v the AXIAL coordinate (see the writer's note on the generatrix form).
     Cone {
         frame: Frame,
         radius: f64,
@@ -472,7 +472,7 @@ impl SuppliedPcurve {
     /// `previous` carries the last accepted `(u, v)`; the azimuth (and, on a
     /// torus, the minor angle) is lifted to the branch nearest it before the
     /// snap, which is how a supplied curve that runs OUTSIDE the canonical
-    /// period — OCC writes cone rims at u ∈ [−2.09, 8.38] — is read on the
+    /// period — some files write cone rims at u ∈ [−2.09, 8.38] — is read on the
     /// branch the vendor actually meant.
     pub(super) fn snap(
         &self,
@@ -891,7 +891,7 @@ impl<'a> Resolver<'a> {
         knot_values: &[Value],
         weights: &[f64],
     ) -> Option<Curve2d> {
-        let mut knots = expand_knots(multiplicities, knot_values).ok()?;
+        let mut knots = expand_knots(multiplicities, knot_values, point_refs.len()).ok()?;
         let mut control_points = point_refs
             .iter()
             .enumerate()

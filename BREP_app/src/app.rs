@@ -393,7 +393,7 @@ pub(crate) fn app_style(style: &mut egui::Style) {
     style.spacing.scroll = egui::style::ScrollStyle::solid();
     // Captions (`ui.small`, `RichText::small`): egui's 9 pt was too small to
     // read beside 12.5 pt body text in the Info window, the eCAD inspectors and
-    // the Selection actions summary (lane U audit item 9). 10.5 keeps them
+    // the Selection actions summary. 10.5 keeps them
     // visibly secondary. The toolbar/Ribbon group captions stay at 9
     // (`ribbon::CHROME_CAPTION_SIZE`) so the chrome keeps its height.
     style.text_styles.insert(egui::TextStyle::Small, egui::FontId::new(SMALL_TEXT_SIZE, egui::FontFamily::Proportional));
@@ -604,7 +604,7 @@ impl BrepApp {
                 Err(e) => self.refuse_command_line_path(format!("import failed: cannot read {name}: {e}")),
             },
             CommandLineLane::Refuse => self.refuse_command_line_path(format!(
-                "cannot open {name}: not a BREP document (.nbrep, .fbrep, .tbrep) or a file BREP imports (STEP, IGES, Parasolid, STL, 3MF, OBJ, KiCad)"
+                "cannot open {name}: not a BREP document (.nbrep, .fbrep, .tbrep) or a file BREP imports (STEP, IGES, Parasolid, OpenCASCADE BRep, FreeCAD, STL, 3MF, OBJ, KiCad)"
             )),
         }
     }
@@ -615,6 +615,18 @@ impl BrepApp {
     pub(crate) fn import_file_into_new_tab(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
         let Self { file, docs, model_store, .. } = self;
         file.import_into_new_tab(docs, model_store.as_ref(), name, bytes)
+    }
+
+    /// An OpenSCAD program, with files it includes given by name, into a new
+    /// tab as a feature history: the automation's `doc_import_scad`.
+    pub(crate) fn import_scad_into_new_tab(
+        &mut self,
+        name: &str,
+        text: &str,
+        files: &std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::panels::file::openscad_import::ScadImported, String> {
+        let Self { file, docs, model_store, .. } = self;
+        file.import_scad_into_new_tab(docs, model_store.as_ref(), name, text, files)
     }
 
     /// Say why a command-line path was not opened: the status line and a
@@ -2198,7 +2210,7 @@ impl BrepApp {
             }
             // Assembly's Auto Constraints: open the inference window and scan
             // the current placement NOW, so it opens showing real counts.
-            mode @ ("assembly.links" | "assembly.link_geometry" | "assembly.create_linked_part" | "assembly.create_members" | "assembly.cutout" | "assembly.reference_sets") => {
+            mode @ ("assembly.links" | "assembly.link_geometry" | "assembly.create_linked_part" | "assembly.create_members" | "assembly.cutout" | "assembly.reference_sets" | "welding.prepare_variant" | "welding.prepared_parts") => {
                 self.links.open(mode, self.docs.engine_mut());
             }
             "assembly.auto_constrain" => {
@@ -2385,6 +2397,7 @@ impl eframe::App for BrepApp {
         // macOS: Ctrl+click is the secondary click (after the automation
         // input, so scripts exercise it too).
         crate::select_mods::rewrite_raw(ctx, raw_input);
+        crate::viewport::touch::take_finger_times(ctx, raw_input);
     }
 
 
@@ -2396,6 +2409,10 @@ impl eframe::App for BrepApp {
         crate::perf::tick();
         let _ui_span = crate::perf::span(crate::perf::Phase::Ui);
         let _frame_trace = crate::perf::trace("frame");
+        // What is published only for a reader is built in this pass when a
+        // queued command will read its layout (`registry::layout_wanted`).
+        #[cfg(feature = "automation")]
+        crate::automation::registry::set_layout_wanted(self.automation.begin_pass());
 
         // The native store and PLM queue (`plm::native`): every task whose I/O
         // answered since the last frame finishes here, on this thread, FIRST —
@@ -2619,6 +2636,7 @@ impl eframe::App for BrepApp {
         if work_in_flight {
             ctx.request_repaint();
         }
+        self.cam.clear_stale_job_overlay(self.docs.engine_mut());
         // The CAM simulation player, whether or not its pane is drawn.
         let dt = ctx.input(|i| i.stable_dt as f64).clamp(0.0, 0.25);
         if self.cam.sim.pump(self.docs.engine_mut(), dt) {
@@ -2765,13 +2783,18 @@ impl eframe::App for BrepApp {
         // there before any row or pane reads it, whatever changed the workbench.
         // Both the tab and the document drawn in it (a Work part edited in
         // place is `view`, not `active`); one document when no Work part is up.
+        // An editor not yet handed its sheet holds the view only (`hold_view`).
         {
-            let doc = self.docs.active_mut();
-            let workbench = doc.engine.settings.workbench.clone();
-            doc.ecad.pin_view(&workbench);
-            let doc = self.docs.view_mut();
-            let workbench = doc.engine.settings.workbench.clone();
-            doc.ecad.pin_view(&workbench);
+            fn pin(doc: &mut crate::document::Document) {
+                let workbench = doc.engine.settings.workbench.clone();
+                if doc.ecad_sheet_pulled() {
+                    doc.ecad.pin_view(&workbench);
+                } else {
+                    doc.ecad.hold_view(&workbench);
+                }
+            }
+            pin(self.docs.active_mut());
+            pin(self.docs.view_mut());
         }
         // A sheet's "Edit this board": that board becomes the Work part.
         crate::panels::ecad_parts::enter_requested_boards(&mut self.docs);
@@ -3362,6 +3385,11 @@ impl eframe::App for BrepApp {
             }
             if let Some(request) = outcome.component_request.or_else(|| self.viewport.take_component_request()) {
                 self.run_component_request(request, compact);
+            }
+            if let Some(request) = outcome.save_file {
+                if let Err(error) = self.file.request_save_file(&mut self.docs, self.model_store.as_ref(), request) {
+                    self.docs.engine_mut().push_notice(error);
+                }
             }
         }
 

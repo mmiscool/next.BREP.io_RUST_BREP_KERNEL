@@ -122,16 +122,15 @@ pub fn fast_path_carrier_readings(fit: &PolylineFit, run: &[Vec3], first: &Nurbs
     (station, midspan_carrier_upper(fit, first, second))
 }
 
-/// SECTION-REFINE READ MEMO (`BREP_SECTION_REFINE_READ_MEMO`, default on, =0 restores).
-/// One section refine reads the carrier distance of
+/// SECTION-REFINE READ MEMO. One section refine reads the carrier distance of
 /// the SAME points several times: a representative round reads every mid-span
 /// in [`midspan_misses`], again in [`midspan_carrier_upper`], and, once a
 /// representative has run, the mid-spans and knot interiors a second time on
 /// the unchanged fit. In wasm the planter's carrier upper reads were 103 ms of
 /// its 395 ms section fit. This keeps each `(carrier, point bits)` reading for
 /// one `refine_section_against_carriers_inner` call, error included, so every
-/// caller sees exactly the value (or error) the first read returned. Off, it
-/// is the projector itself.
+/// caller sees exactly the value (or error) the first read returned.
+/// [`CarrierReads::off`] is the projector itself.
 pub struct CarrierReads {
     memo: Option<HashMap<(usize, [u64; 3]), Result<f64, String>>>,
 }
@@ -140,7 +139,7 @@ impl CarrierReads {
         Self { memo: None }
     }
     pub fn open() -> Self {
-        Self { memo: switch!(live "BREP_SECTION_REFINE_READ_MEMO", true).then(HashMap::default) }
+        Self { memo: Some(HashMap::default()) }
     }
     /// The carrier distance at `point` on carrier `side` (0 first, 1 second).
     pub fn distance(&mut self, side: usize, surface: &NurbsSurface, point: Vec3) -> Result<f64, String> {
@@ -285,19 +284,19 @@ pub fn boxes_overlap(a: &[Vec3; 2], b: &[Vec3; 2]) -> bool {
 /// dropped (`drop`); `off` restores the unevened fit for a before/after
 /// reading. Returns how many ends were evened.
 ///
-/// ON BY DEFAULT since 2026-09-30 (lane K6), behind the measurement in
-/// [`even_sliver_ends_measured`]: only a section whose fit shows the ringing signature
-/// ([`ringing_signature`]) is evened, and the evened fit stands only where it reads closer to
-/// the carriers by [`SLIVER_END_GAIN`]. The ringing is what a marched section carries into the
-/// result: on `anotherBooleanFail` the sphere sections leave the analytic vendor torus by
-/// 3.1e-3 within 1% of their span (measured against the STEP file's own `TOROIDAL_SURFACE`,
-/// not the projector), the cut torus faces depart from their edges by 2.6e-4 and the result
-/// shell's vector-area closure reads 1.88e-4 against a 3.83e-5 bar. Evened, the sections sit
-/// 5e-8 off, the shell closes at 1.7e-6 and the boolean takes 2.3 s instead of 9.1 s. The
-/// 2026-09-27 shelving reason was three fixture-25 exact-value pins moving under a blanket
-/// `resolve`; a blanket default also refused fixture 28's reversed subtract and broke fixture
-/// 26's idempotence, which is why the signature gates it. Fixture 25's sections do not show
-/// the signature at the shipped contrast and its pins stand.
+/// ON BY DEFAULT since 2026-09-30, behind the measurement in [`even_sliver_ends_measured`]:
+/// only a section whose fit shows the ringing signature ([`ringing_signature`]) is evened, and
+/// the evened fit stands only where it reads closer to the carriers by [`SLIVER_END_GAIN`].
+/// The ringing is what a marched section carries into the result: on `anotherBooleanFail` the
+/// sphere sections leave the analytic vendor torus by 3.1e-3 within 1% of their span (measured
+/// against the STEP file's own `TOROIDAL_SURFACE`, not the projector), the cut torus faces
+/// depart from their edges by 2.6e-4 and the result shell's vector-area closure reads 1.88e-4
+/// against a 3.83e-5 bar. Evened, the sections sit 5e-8 off, the shell closes at 1.7e-6 and
+/// the boolean takes 2.3 s instead of 9.1 s. The 2026-09-27 shelving reason was three
+/// fixture-25 exact-value pins moving under a blanket `resolve`; a blanket default also
+/// refused fixture 28's reversed subtract and broke fixture 26's idempotence, which is why the
+/// signature gates it. Fixture 25's sections do not show the signature at the shipped contrast
+/// and its pins stand.
 fn even_sliver_ends(
     section: &mut Vec<Vec3>,
     first: &NurbsSurface,
@@ -372,7 +371,7 @@ const SLIVER_END_FRACTION: f64 = 0.5;
 /// `anotherBooleanFail` section reaches this cap (the march lands several
 /// closely spaced stations beside each clip end), and the evened fits read
 /// 2.2e-8..5.4e-8 against the carriers under it; whether a higher cap would
-/// read differently was not measured (lane K6, 2026-09-30).
+/// read differently was not measured.
 const SLIVER_END_ROUNDS: usize = 4;
 
 /// `BREP_SECTION_SLIVER_FRACTION` overrides [`SLIVER_END_FRACTION`] for the
@@ -561,7 +560,7 @@ fn distance_to_segment_sq(point: Vec3, from: Vec3, to: Vec3) -> f64 {
 /// stalls near its floor (crossing cylinders, a tangent cone: 1.2e-8 to
 /// 1.3e-7 at a 1e-7 tolerance) keeps its fit; the swept rim walls' hairpin
 /// sections miss by 0.1 to 4.4e2.
-const HERMITE_3D_GROSS_MISS: f64 = 1e3;
+pub(super) const HERMITE_3D_GROSS_MISS: f64 = 1e3;
 
 /// How a mid-span refinement left (`SECTION_MIDSPAN_*`), for the pair trace.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1366,6 +1365,8 @@ fn refine_section_against_carriers_inner(
     }
 }
 use super::*;
+#[path = "driver/candidate_node.rs"]
+mod candidate_node;
 use super::gate_census::{census_pair, fit_census_enabled};
 
 fn preserves_branch_prefix(
@@ -1421,8 +1422,20 @@ pub fn build_imprints(
     solid_b: &BrepSolid,
     options: &ImprintOptions,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
-    super::imprint_memo::reuse(solid_a, solid_b, options, false, false, || {
-        build_imprints_impl(solid_a, solid_b, options, false, super::pcurve_cache::enabled())
+    build_imprints_with_merge_tolerance(solid_a, solid_b, options, options.tolerance)
+}
+
+/// As above, with a separate model tolerance for size-scaled vertex and
+/// section joins. The fit budget remains the one in the imprint options.
+#[doc(hidden)]
+pub fn build_imprints_with_merge_tolerance(
+    solid_a: &BrepSolid,
+    solid_b: &BrepSolid,
+    options: &ImprintOptions,
+    merge_tolerance: f64,
+) -> Result<ImprintResultRecord, KernelRefusal> {
+    super::imprint_memo::reuse(solid_a, solid_b, options, false, false, merge_tolerance, || {
+        build_imprints_impl(solid_a, solid_b, options, false, true, merge_tolerance)
     })
 }
 
@@ -1434,9 +1447,22 @@ pub fn build_carrier_imprints(
     options: &ImprintOptions,
     tree_seeds: bool,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
-    super::imprint_memo::reuse(solid_a, solid_b, options, true, tree_seeds, || {
+    build_carrier_imprints_with_merge_tolerance(solid_a, solid_b, options, tree_seeds, options.tolerance)
+}
+
+/// As above, with a separate model tolerance for size-scaled vertex and
+/// section joins. The fit budget remains the one in the imprint options.
+#[doc(hidden)]
+pub fn build_carrier_imprints_with_merge_tolerance(
+    solid_a: &BrepSolid,
+    solid_b: &BrepSolid,
+    options: &ImprintOptions,
+    tree_seeds: bool,
+    merge_tolerance: f64,
+) -> Result<ImprintResultRecord, KernelRefusal> {
+    super::imprint_memo::reuse(solid_a, solid_b, options, true, tree_seeds, merge_tolerance, || {
         build_imprints_with_carrier_seeds(
-            solid_a, solid_b, options, true, super::pcurve_cache::enabled(), tree_seeds, None,
+            solid_a, solid_b, options, true, true, tree_seeds, None, merge_tolerance,
         )
     })
 }
@@ -1453,23 +1479,27 @@ pub fn build_carrier_imprints_within(
     options: &ImprintOptions,
     tree_seeds: bool,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
-    build_imprints_with_carrier_seeds(
-        solid, solid, options, true, super::pcurve_cache::enabled(), tree_seeds, Some(admit),
-    )
+    build_carrier_imprints_within_with_merge_tolerance(solid, admit, options, tree_seeds, options.tolerance)
 }
 
-/// `BREP_IMPRINT_PLANE_POINT_SKIP` (lane X row 5): skip the march for two
-/// exact parallelogram faces whose contact is one point
-/// ([`super::support::planar_point_contact`]) once their seeds are accepted.
-/// On by default; `0`/`off` disables it.
-pub(super) fn plane_point_skip_enabled() -> bool {
-    switch!(live "BREP_IMPRINT_PLANE_POINT_SKIP", true)
+/// As above, with a separate model tolerance for size-scaled vertex and
+/// section joins. The fit budget remains the one in the imprint options.
+#[doc(hidden)]
+pub fn build_carrier_imprints_within_with_merge_tolerance(
+    solid: &BrepSolid,
+    admit: &dyn Fn(usize, usize) -> bool,
+    options: &ImprintOptions,
+    tree_seeds: bool,
+    merge_tolerance: f64,
+) -> Result<ImprintResultRecord, KernelRefusal> {
+    build_imprints_with_carrier_seeds(
+        solid, solid, options, true, true, tree_seeds, Some(admit), merge_tolerance,
+    )
 }
 
 thread_local! {
     static PLANE_POINT_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-
 
 
 pub(super) fn build_imprints_impl(
@@ -1478,8 +1508,9 @@ pub(super) fn build_imprints_impl(
     options: &ImprintOptions,
     open_carriers: bool,
     pcurve_cache: bool,
+    merge_tolerance: f64,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
-    build_imprints_with_carrier_seeds(solid_a, solid_b, options, open_carriers, pcurve_cache, false, None)
+    build_imprints_with_carrier_seeds(solid_a, solid_b, options, open_carriers, pcurve_cache, false, None, merge_tolerance)
 }
 
 // A carved offset can have a narrow transverse section beside its fold.
@@ -1494,6 +1525,7 @@ fn build_imprints_with_carrier_seeds(
     // `Some`: `solid_a` IS `solid_b` and only face pairs (first < second) the
     // predicate admits are processed ([`build_carrier_imprints_within`]).
     self_pairs: Option<&dyn Fn(usize, usize) -> bool>,
+    merge_tolerance: f64,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
     let _wall = crate::wall_profile::Stage::open("imprint");
     let _profile_sink = ProfileSink::open();
@@ -1508,13 +1540,12 @@ fn build_imprints_with_carrier_seeds(
         brep_geometry::env_read::var("BREP_OFFSET_IMPRINT_READINGS").map_or(true, |v| v != "0" && v != "off");
     let mut section_evidence = false;
     let edges = edge_map(solid_a, solid_b);
-    // FEATURE SCALE (`BREP_FEATURE_SCALE_IMPRINT`, default on, `=0` off):
-    // the slivers between almost parallel plane faces of the two operands,
-    // measured before any section is processed so that every band the
-    // imprint applies sees them. A sliver a quarter of which is under the
-    // tolerance cannot be resolved by any band, so the boolean refuses
-    // rather than merge it away.
-    let mut feature_scale = if crate::feature_scale::imprint_switch() {
+    // FEATURE SCALE: the slivers between almost parallel plane faces of the
+    // two operands, measured before any section is processed so that every
+    // band the imprint applies sees them. A sliver a quarter of which is
+    // under the tolerance cannot be resolved by any band, so the boolean
+    // refuses rather than merge it away.
+    let mut feature_scale = {
         let scale = crate::feature_scale::FeatureScale::between(solid_a, solid_b, options.tolerance)
             .or_refuse(KernelStage::Intersect, "feature_scale")?;
         if let Some(thinnest) = scale.thinnest() {
@@ -1531,34 +1562,33 @@ fn build_imprints_with_carrier_seeds(
             }
         }
         scale
-    } else {
-        Default::default()
     };
     feature_scale.section_area_pierces = options.section_area_pierces;
     // The tail passes (coincident-piece merge, junction canonicalisation)
     // run after the builder is consumed; they read the same scale.
     let tail_feature_scale = feature_scale.clone();
     let mut builder = ImprintBuilder {
+        inputs: [solid_a, solid_b],
         feature_scale,
         open_carriers,
         edges,
         tolerance: options.tolerance,
+        merge_tolerance,
         barrier_edges: HashSet::default(),
         overlap_ridden_edges: HashSet::default(),
         scale: solid_scale(solid_a).max(solid_scale(solid_b)),
         vertices: Vec::new(),
         vertex_radii: HashMap::default(),
+        registry_apart: HashSet::default(),
         vertex_sources: HashMap::default(),
         pieces: Vec::new(),
         section_end_seeds: Vec::new(),
         section_end_evidence: Default::default(),
         // Open offset carriers do not have a closed solid's wall/cap incidence.
-        record_planar_sections: !open_carriers && (switch!("BREP_PLANAR_SECTION_END_DISCOVERY", true)
-            || switch!("BREP_PLANAR_SECTION_END_DISCOVERY_CHECK", false)),
+        record_planar_sections: !open_carriers,
         planar_sections: Vec::new(),
         marched_section: false,
         exchanged_rides: Vec::new(),
-        exchanged_rides_mode: crate::env_read::Mode::Off,
         by_face: HashMap::default(),
         edge_stubs: Vec::new(),
         edge_stub_splits: Vec::new(),
@@ -1572,9 +1602,7 @@ fn build_imprints_with_carrier_seeds(
         next_id: 1,
     };
     let requested_hermite_lane = hermite_sections(options);
-    #[allow(deprecated)]
-    let hermite_lane = requested_hermite_lane || super::hermite::carried_uv_enabled();
-    let hermite_min_stations = if hermite_lane { super::hermite::carried_uv_min_stations() } else { 2 };
+    let hermite_min_stations = super::hermite::carried_uv_min_stations();
     let exact_iso = exact_iso_pcurves(options);
     let (ordered_starts, consume_starts, tree_seeds) = march_starts(options, carrier_tree_seeds);
     builder.exact_pcurve_check = exact_iso == ExactIsoPcurves::Check;
@@ -1695,6 +1723,7 @@ fn build_imprints_with_carrier_seeds(
     // Planar tangent runs to IMPRINT once every pair has minted its pieces
     // (`ImprintOptions::tangent_curve_imprint`): (section index, run, pair).
     let mut tangent_imprint_candidates: Vec<(usize, Vec<Vec3>, TaggedFace<'_>, TaggedFace<'_>)> = Vec::new();
+    let separate_planes = super::cosurface_resolution::enabled();
     let mut cosurface_pairs: Vec<(FaceKey, FaceKey)> = Vec::new();
     let mut deferred_boundary_spans = Vec::new();
     let mut work_pairs = super::work_profile::Pairs::new(first_faces.len() * second_faces.len());
@@ -1703,27 +1732,7 @@ fn build_imprints_with_carrier_seeds(
     // imprint PROVED apart (`ImprintResultRecord::faces_in_unproved_pairs`).
     let mut visited_pairs: Vec<(usize, usize)> = Vec::new();
     let mut proved_apart_pairs: HashSet<(usize, usize)> = HashSet::default();
-    // Sections between nonplanar walls supply the endpoints that split a
-    // later planar section. Keep face storage and admission indices intact;
-    // only visit the planar pairs after their incident wall pairs.
-    let section_end_order = switch!("BREP_PLANAR_SECTION_END_JUNCTIONS", false);
-    let check_section_end_order = switch!("BREP_PLANAR_SECTION_END_JUNCTIONS_CHECK", false);
-    let order_sections = |indices: &mut Vec<usize>, faces: &[TaggedFace<'_>], side: &str| {
-        if !(section_end_order || check_section_end_order) { return; }
-        let mut ordered = indices.clone();
-        ordered.sort_by_key(|&index| matches!(faces[index].face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })));
-        if check_section_end_order && ordered != *indices {
-            eprintln!("planar section end order {side}: {:?} -> {:?}, enabled={section_end_order}", indices, ordered);
-        }
-        if section_end_order { *indices = ordered; }
-    };
-    let first_order = if section_end_order || check_section_end_order {
-        let mut indices: Vec<_> = (0..first_faces.len()).collect();
-        order_sections(&mut indices, &first_faces, "first");
-        Some(indices)
-    } else { None };
-    for position in 0..first_faces.len() {
-        let first_index = first_order.as_ref().map_or(position, |order| order[position]);
+    for first_index in 0..first_faces.len() {
         let first = first_faces[first_index];
         paired.clear();
         second_bvh.overlapping(
@@ -1732,7 +1741,6 @@ fn build_imprints_with_carrier_seeds(
             &mut paired,
         );
         paired.sort_unstable();
-        order_sections(&mut paired, &second_faces, "second");
         let debug_pairs = brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok();
         if debug_pairs {
             eprintln!(
@@ -1802,7 +1810,7 @@ fn build_imprints_with_carrier_seeds(
             // the strict reconstruction test misses (partial overlaps,
             // differing parameterizations); both route to the boundary-curve
             // exchange below.
-            // `BREP_COSURFACE_EXACT_APART` (default on, `=0` off): two exact
+            // Two exact
             // concentric carriers proved apart by more than the On band
             // (coaxial cylinders 2.1e-6 apart in radius) are two surfaces,
             // whatever the sampled reading's band (1e-5) says, unless their
@@ -1812,36 +1820,19 @@ fn build_imprints_with_carrier_seeds(
             // A complete finite profile crossing cover excludes a shared
             // profile arc. Unlike a sampled off-carrier point, it cannot veto
             // a genuinely coincident trimmed portion elsewhere on a carrier.
-            let certified_check = crate::switch!("BREP_EXTRUSION_CERTIFIED_CROSSINGS_CHECK", false);
             let certified_sections = match (first.face.surface.linear_extrusion(),second.face.surface.linear_extrusion()) {
                 (Some(a),Some(b)) if a.profile.degree>1 && b.profile.degree>1 =>
                     brep_geometry::analytic_surface::certified_parallel_extrusion_sections(a,b,options.tolerance),
                 _=>None,
             };
-            let ruling_on = crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE", true);
-            let ruling_check = crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE_CHECK", false);
-            let rulings = if ruling_on || ruling_check {
-                match (first.face.surface.linear_extrusion(), second.face.surface.linear_extrusion()) {
-                    (Some(a), Some(b)) if a.profile.degree > 1 && b.profile.degree > 1 =>
-                        brep_geometry::certified_planar::ruling::sections(first.chart(), second.chart(), options.tolerance),
-                    _ => None,
-                }
-            } else { None };
-            if ruling_check {
-                eprintln!("SECTOR_EXTRUSION_RULING_SIDE pair={}x{} old={:?} certified={:?} applied={}",
-                    first.face.id, second.face.id, certified_sections.as_ref().map(Vec::len),
-                    rulings.as_ref().map(Vec::len), ruling_on && rulings.is_some());
-            }
-            let rulings = if ruling_on { rulings } else { None };
+            let rulings = match (first.face.surface.linear_extrusion(), second.face.surface.linear_extrusion()) {
+                (Some(a), Some(b)) if a.profile.degree > 1 && b.profile.degree > 1 =>
+                    brep_geometry::certified_planar::ruling::sections(first.chart(), second.chart(), options.tolerance),
+                _ => None,
+            };
             let certified_sections = rulings.as_ref().map(|rs| rs.iter().map(|r| r.curve().clone()).collect())
                 .or(certified_sections);
             let witness_apart = certified_sections.is_some();
-            if certified_check {
-                if let Some(sections)=&certified_sections {
-                    eprintln!("EXTRUSION_CERTIFIED_CROSSINGS pair={}x{} sections={} sampled={:?} enabled=true",
-                        first.face.id,second.face.id,sections.len(),pair_classification.relation);
-                }
-            }
             // OPERAND SLIVERS (`BREP_FEATURE_SCALE_OPERAND_SLIVERS`): two
             // planes FeatureScale measured a resolvable sliver apart are two
             // surfaces, whatever the pair reading's band says; read as one,
@@ -1852,33 +1843,41 @@ fn build_imprints_with_carrier_seeds(
             };
             let is_cosurface = !operand_sliver
                 && !(concentric_apart
-                    && crate::switch!("BREP_COSURFACE_EXACT_APART", true)
                     && !boundaries_within(&face_edge_lists[&first.key()], &face_edge_lists[&second.key()], 2.0 * crate::tolerance::WELD_FLOOR))
                 && !witness_apart
-                && (pair_classification.relation == SurfacePairRelation::Cosurface
-                    || cosurface_pair(&first.face.surface, &second.face.surface, options.tolerance)?);
+                && super::plane_identity::same_surface(
+                    first.face, second.face, (first.operand, second.operand),
+                    pair_classification.relation == SurfacePairRelation::Cosurface,
+                    options.tolerance,
+                    || super::plane_identity::registered_wedge(first, second, &tail_feature_scale),
+                )?;
             profile.cosurface += profile.lap(&mut lap_start);
+            if separate_planes && is_cosurface && super::cosurface_resolution::apart(
+                first.face, &first_classify[first_index], second.face, &second_classify[second_index],
+            )
+            {
+                proved_apart_pairs.insert((first_index, second_index));
+                continue;
+            }
             if is_cosurface {
                 if debug_pairs {
                     eprintln!("pair {}x{}: cosurface", first.face.id, second.face.id);
                 }
                 cosurface_pairs.push((first.key(), second.key()));
-                let tangent_mode = tangent_cylinders_off_carrier_mode();
-                let tangent_cylinders = tangent_mode != crate::env_read::Mode::Off
+                let tangent_cylinders = tangent_cylinder_filter_on()
                     && distinct_cylinder_carriers(&first.face.surface, &second.face.surface, options.tolerance);
                 let off_carrier = |edge: &EdgeRecord, target: TaggedFace<'_>| -> Result<bool, KernelRefusal> {
                     if !tangent_cylinders {
                         return Ok(false);
                     }
                     let off = edge_interior_off_carrier(edge, &target.face.surface, options.tolerance)?;
-                    if off && (debug_pairs || tangent_mode == crate::env_read::Mode::Check) {
+                    if off && debug_pairs {
                         eprintln!(
-                            "pair {}x{}: tangent cylinders read cosurface: edge {} lies off face {}:{}'s carrier, {}",
-                            first.face.id, second.face.id, edge.id, target.operand, target.face.id,
-                            if tangent_mode == crate::env_read::Mode::On { "not exchanged" } else { "exchanged (check)" }
+                            "pair {}x{}: tangent cylinders read cosurface: edge {} lies off face {}:{}'s carrier, not exchanged",
+                            first.face.id, second.face.id, edge.id, target.operand, target.face.id
                         );
                     }
-                    Ok(off && tangent_mode == crate::env_read::Mode::On)
+                    Ok(off)
                 };
                 for edge in &face_edge_lists[&second.key()] {
                     if !edge.degenerate && !off_carrier(edge, first)? {
@@ -1916,12 +1915,9 @@ fn build_imprints_with_carrier_seeds(
             // exchange order, and append missing partial spans after all pairs
             // have run so duplicate sections retain their established IDs and
             // fragment names. Seams are retained by the exact lane itself.
-            // OPERAND WEDGES (`BREP_FEATURE_SCALE_OPERAND_WEDGES`): a tilted
+            // OPERAND WEDGES: a tilted
             // pair FeatureScale registered is sectioned below the usual angle.
-            let operand_wedge = crate::feature_scale::operand_wedges_mode() == crate::env_read::Mode::On && {
-                let (zero, one) = if first.operand == 0 { (first.face.id, second.face.id) } else { (second.face.id, first.face.id) };
-                first.operand != second.operand && tail_feature_scale.operand_wedge(zero, one)
-            };
+            let operand_wedge = super::plane_identity::registered_wedge(first, second, &tail_feature_scale);
             let planar_iso = super::support::with_operand_wedge_pair(operand_wedge, || planar_iso_section(
                 &first.face.surface,
                 &second.face.surface,
@@ -1933,13 +1929,18 @@ fn build_imprints_with_carrier_seeds(
                 &second.face.surface,
                 options.tolerance,
             ) };
+            let touching = super::contact::touching(
+                (first.face, &face_edge_lists[&first.key()]),
+                (second.face, &face_edge_lists[&second.key()]),
+                analytic.as_deref(),
+                options.tolerance,
+            )?;
+            let analytic = if touching.is_some() { Some(Vec::new()) } else { analytic };
             profile.analytic += profile.lap(&mut lap_start);
             let exact_section = planar_iso.is_some() || analytic.is_some();
             // The pieces this pair's lies-on exchange mints (each its curve's
-            // own range), for `BREP_MARCH_RIDES_EXCHANGED_SPAN` to read the pair's
-            // marched runs against. A span the exchange processes but mints
-            // nothing from, or defers, is not one.
-            let exchanged_mode = exchanged_span_mode();
+            // own range), to read the pair's marched runs against. A span the
+            // exchange processes but mints nothing from, or defers, is not one.
             let mut exchanged_spans: Vec<(NurbsCurve, f64, f64)> = Vec::new();
 
             for (source, target) in [(first, second), (second, first)] {
@@ -1948,10 +1949,13 @@ fn build_imprints_with_carrier_seeds(
                         continue;
                     }
                     let curve = cached_subcurve(source.operand, edge)?;
-                    let spans = curve_spans_on_face_impl(
+                    let mut spans = curve_spans_on_face_impl(
                         Cow::Borrowed(curve.as_ref()), target.face, &face_edge_lists[&target.key()],
                         options.tolerance, exact_section,
                     )?;
+                    if let Some(r) = touching.filter(|_| spans.is_empty()) {
+                        spans = super::contact::rides(&curve, target.face, &face_edge_lists[&target.key()], r)?;
+                    }
                     let seam = source.face.loops.iter().flat_map(|loop_record| &loop_record.coedges)
                         .filter(|coedge| coedge.edge_id == edge.id).count() >= 2;
                     if spans.is_empty() && exact_section && !seam {
@@ -1974,9 +1978,7 @@ fn build_imprints_with_carrier_seeds(
                     for span in spans {
                         let minted_before = builder.pieces.len();
                         builder.process_curve(span, first, second, &[target], &[target], false, None)?;
-                        if exchanged_mode != crate::env_read::Mode::Off {
-                            exchanged_spans.extend(builder.pieces[minted_before..].iter().map(|piece| (piece.curve.clone(), piece.t0, piece.t1)));
-                        }
+                        exchanged_spans.extend(builder.pieces[minted_before..].iter().map(|piece| (piece.curve.clone(), piece.t0, piece.t1)));
                     }
                 }
             }
@@ -2225,7 +2227,7 @@ fn build_imprints_with_carrier_seeds(
                             tangent_sections.push(section);
                         }
                     }
-                    // RIM BRIDGE (`BREP_RIM_BRIDGE`, default on, `=0` off). A pair
+                    // RIM BRIDGE. A pair
                     // tangent along one stretch (two swept walls along the
                     // join of the sweeps) can still cross elsewhere along a
                     // section shorter than the march can see: where a rim of
@@ -2237,9 +2239,7 @@ fn build_imprints_with_carrier_seeds(
                     // shell tears there. The bridge is the straight segment
                     // between a crossing pierce of each operand inside both
                     // trims, mutual nearest and within the grazing reach.
-                    if rim_bridge_enabled() {
-                        rim_bridge(&mut builder, first, second, first_march, second_march, &face_edge_lists, options, debug_pairs)?;
-                    }
+                    rim_bridge(&mut builder, first, second, first_march, second_march, &face_edge_lists, options, debug_pairs)?;
                     continue;
                 }
                 // A transverse curve EXISTS. What would make it unimprintable is
@@ -2330,9 +2330,8 @@ fn build_imprints_with_carrier_seeds(
                         // carrier, short of a contact: the contact lies off
                         // the carrier, so within both the pair only nears
                         // tangency at that edge and its section is an ordinary
-                        // curve (`BREP_IMPRINT_TANGENCY_OFF_CARRIER`).
-                        None if super::tangent_contact::tangency_off_carrier_on()
-                            && super::tangent_contact::tangency_runs_off_carrier(
+                        // curve.
+                        None if super::tangent_contact::tangency_runs_off_carrier(
                                 &first.face.surface,
                                 &second.face.surface,
                                 tangency_witness,
@@ -2410,13 +2409,11 @@ fn build_imprints_with_carrier_seeds(
                 .as_ref()
                 .map(|window| &window.surface)
                 .unwrap_or(&second.face.surface);
-            // Trim-window carriers PROVED apart by their span hulls
-            // (`BREP_SSI_SEPARATION_PREFILTER`) have nothing to seed or march:
-            // every cheaper lane above has had the pair, and only the pairs
-            // that reach the march pay for the proof (each face's hulls are
-            // built once).
-            #[allow(deprecated)]
-            let proved_apart = crate::separation_prefilter_enabled() && {
+            // Trim-window carriers PROVED apart by their span hulls have
+            // nothing to seed or march: every cheaper lane above has had the
+            // pair, and only the pairs that reach the march pay for the proof
+            // (each face's hulls are built once).
+            let proved_apart = {
                 let hulls_a = first_hulls[first_index].get_or_init(|| span_hulls_memoized(first_march));
                 let hulls_b = second_hulls[second_index].get_or_init(|| span_hulls_memoized(second_march));
                 matches!((hulls_a.as_ref(), hulls_b.as_ref()), (Some(a), Some(b)) if crate::hull_sets_proved_apart(a, b, options.tolerance * 10.0))
@@ -2429,7 +2426,7 @@ fn build_imprints_with_carrier_seeds(
                 }
                 continue;
             }
-            let pair_hermite_lane = hermite_lane && super::hermite::refinement_carriers_eligible(
+            let pair_hermite_lane = super::hermite::refinement_carriers_eligible(
                 &first.face.surface, &second.face.surface,
             );
             let mut seed_points = Vec::new();
@@ -2571,32 +2568,17 @@ fn build_imprints_with_carrier_seeds(
                 }
             }
             profile.seeds += profile.lap(&mut lap_start);
-            // POINT CONTACT (`BREP_IMPRINT_PLANE_POINT_SKIP`, lane X row 5):
+            // POINT CONTACT:
             // two exact parallelograms meeting at one point have no section
             // curve. Once a seed is accepted the pair's contact evidence is
             // already recorded and the march could only trace that point, so
             // it is skipped; an unseeded pair still marches.
             if !seed_points.is_empty()
-                && plane_point_skip_enabled()
                 && super::support::planar_point_contact(&first.face.surface, &second.face.surface, options.tolerance) == Some(true)
             {
                 PLANE_POINT_SKIPS.with(|count| count.set(count.get() + 1));
                 if debug_pairs {
                     eprintln!("pair {}x{}: planar point contact, march skipped", first.face.id, second.face.id);
-                }
-                continue;
-            }
-            // BOUNDARY TOUCH (`BREP_IMPRINT_BOUNDARY_TOUCH`, default off): a carrier
-            // that meets a flat face's plane only along one of its own boundary
-            // iso-curves ([`super::support::touches_plane_only_on_boundary`]) has
-            // no section but that boundary, which the edge exchange imprints; the
-            // march along it traced the rim in short branches a ULP decided.
-            if super::support::boundary_touch_enabled()
-                && (super::support::touches_plane_only_on_boundary(&first.face.surface, &second.face.surface, options.tolerance)
-                    || super::support::touches_plane_only_on_boundary(&second.face.surface, &first.face.surface, options.tolerance))
-            {
-                if debug_pairs {
-                    eprintln!("pair {}x{}: boundary touch on a flat face, march skipped", first.face.id, second.face.id);
                 }
                 continue;
             }
@@ -2881,7 +2863,6 @@ fn build_imprints_with_carrier_seeds(
             // admission bound and every branch already returned by the march.
             // Seed ordering and consumption can alter earlier branches, so
             // those modes retain their existing behavior here.
-            let check_completion = switch!("BREP_GRAZING_BRANCH_COMPLETION_CHECK", false);
             if !branches.is_empty() && seed_points.is_empty() && !grazing_hits.is_empty()
                 && options.tangent_curve_lane && !ordered_starts && !consume_starts
             {
@@ -2893,8 +2874,6 @@ fn build_imprints_with_carrier_seeds(
                             continue;
                         };
                         if edge_crosses_carrier(edge, &face_edge_lists[&owner.key()], t, other_march, options.tolerance)?
-                            && !(super::support::near_end_snap_enabled()
-                                && pierce_is_end_contact(edge, t, point, other_march, options.tolerance)?)
                             && !pierces.iter().any(|seen| seen.sub(point).length() <= options.tolerance)
                             && inside_both_trims(point, first, second)?
                         {
@@ -2924,7 +2903,7 @@ fn build_imprints_with_carrier_seeds(
                     Ok(Some((pierces, extended))) => {
                         let preserved = preserves_branch_prefix(&branches, &extended);
                         let added = extended.len().saturating_sub(branches.len());
-                        if check_completion || debug_pairs {
+                        if debug_pairs {
                             eprintln!("grazing completion {}x{}: pierces={} branches={}->{} prefix_preserved={preserved} added={added} enabled=true",
                                 first.face.id, second.face.id, pierces.len(), branches.len(), extended.len());
                         }
@@ -2936,18 +2915,17 @@ fn build_imprints_with_carrier_seeds(
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        if check_completion || debug_pairs {
+                        if debug_pairs {
                             eprintln!("grazing completion {}x{}: retained original branches after {error}", first.face.id, second.face.id);
                         }
                     }
                 }
             }
-            // CROSSING-NODE SPLIT (`BREP_SSI_NODE_SPLIT`, default on, `=0` off;
-            // `intersect/crossing_node.rs`): a branch the marcher carried
-            // through a saddle tangent node is cut at every passage, so the
-            // node is a vertex where the four half-branches meet.
-            #[allow(deprecated)]
-            if crate::crossing_node_split_enabled() && !branches.is_empty() {
+            // CROSSING-NODE SPLIT (`intersect/crossing_node.rs`): a branch the
+            // marcher carried through a saddle tangent node is cut at every
+            // passage, so the node is a vertex where the four half-branches
+            // meet.
+            if !branches.is_empty() {
                 let (split, nodes) = crate::split_at_crossing_nodes(
                     first_march,
                     second_march,
@@ -3016,8 +2994,7 @@ fn build_imprints_with_carrier_seeds(
                     let Some(edge) = face_edge_lists[&owner.key()].iter().find(|edge| edge.id == edge_id) else {
                         continue;
                     };
-                    let crosses = edge_crosses_carrier(edge, &face_edge_lists[&owner.key()], t, other_march, options.tolerance)?
-                        && !(super::support::near_end_snap_enabled() && pierce_is_end_contact(edge, t, point, other_march, options.tolerance)?);
+                    let crosses = edge_crosses_carrier(edge, &face_edge_lists[&owner.key()], t, other_march, options.tolerance)?;
                     // The two halves of a split edge report one pierce at
                     // their shared vertex: it is one section point, once.
                     if crosses && inside.iter().any(|(seen, ..)| seen.sub(point).length() <= options.tolerance) {
@@ -3196,9 +3173,8 @@ fn build_imprints_with_carrier_seeds(
                 // A crease fading to tangency along a rim brushes it at |tan.n|
                 // around 1e-4 for its last stretch, and those hits cut the
                 // section into micro-pieces whose ends disagree; the interval
-                // this path exists for pierced at 3.5e-3. `BREP_GRAZING_CLIP_FLOOR=0`
-                // restores the resolvable bound alone.
-                let resolvable = if switch!("BREP_GRAZING_CLIP_FLOOR", true) { resolvable.max(1e-3) } else { resolvable };
+                // this path exists for pierced at 3.5e-3.
+                let resolvable = resolvable.max(1e-3);
                 let mut points = seed_points.clone();
                 points.extend(grazing_hits.iter().filter(|hit| hit.1 >= resolvable).map(|hit| hit.0));
                 if debug_pairs && points.len() != seed_points.len() {
@@ -3254,6 +3230,7 @@ fn build_imprints_with_carrier_seeds(
                             second,
                             &face_edge_lists,
                             options.tolerance,
+                            options.tolerance * builder.scale.max(1.0),
                         )? {
                             if debug_pairs {
                                 eprintln!(
@@ -3266,6 +3243,13 @@ fn build_imprints_with_carrier_seeds(
                             builder.add_edge_split(operand, edge, parameter)?;
                         }
                     }
+                } else if super::candidate_node_enabled()
+                    && !open_carriers && self_pairs.is_none()
+                {
+                    let _ = candidate_node::try_land(
+                        &mut runs, first, second, pair_classification.relation, &face_edge_lists, &grazing_hits,
+                        [solid_a, solid_b], &mut builder,
+                    );
                 }
                 if debug_pairs {
                     let dups = |points: &[Vec3]| points.windows(2).enumerate().filter(|(_, pair)| pair[1].sub(pair[0]).length() <= options.tolerance).map(|(i, pair)| format!("{i}:{:.2e}", pair[1].sub(pair[0]).length())).collect::<Vec<_>>();
@@ -3330,6 +3314,18 @@ fn build_imprints_with_carrier_seeds(
                     if length <= options.tolerance * 100.0 {
                         continue;
                     }
+                    if super::registry_resolution_enabled() && !open_carriers && self_pairs.is_none() {
+                        if let Some(margin) = super::loopback::working_resolution().and_then(|r| {
+                            super::registry_resolution::rim::exchanged(
+                                [&first.face.surface, &second.face.surface], &exchanged_spans, &run, r,
+                            )
+                        }) {
+                            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                eprintln!("registry exact rim {}x{} margin={margin:e}", first.face.id, second.face.id);
+                            }
+                            continue;
+                        }
+                    }
                     let shared_started = profile.enabled.then(Instant::now);
                     let follows_shared = branch_follows_shared_boundary(
                         &run,
@@ -3339,11 +3335,21 @@ fn build_imprints_with_carrier_seeds(
                         [&first_faces[..], &second_faces[..]],
                         options.tolerance,
                         builder.scale,
+                        &tail_feature_scale,
                     )?;
                     if let Some(started) = shared_started {
                         profile.shared_boundary += started.elapsed();
                     }
-                    if follows_shared {
+                    let leaves = follows_shared
+                        && super::settled_run_end::leaves_the_boundary(
+                            &run, [first, second], &face_edge_lists,
+                            super::sections::tangential_band(options.tolerance, builder.scale), options.tolerance,
+                            options.tolerance * builder.scale.max(1.0),
+                        );
+                    if leaves && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                        eprintln!("section leaves the shared boundary: {}x{}", first.face.id, second.face.id);
+                    }
+                    if follows_shared && !leaves {
                         if debug_pairs {
                             eprintln!(
                                 "pair {}x{}: run dropped (follows shared boundary)",
@@ -3644,16 +3650,29 @@ fn build_imprints_with_carrier_seeds(
                                 fit.curve = curve;
                                 lane_pcurves = Some(pcurves);
                             }
+                        } else if refine_unconverged && crate::switch!("BREP_IMPRINT_SECTION_CARRIER_CHECK", true) {
+                            if let Some((curve, pcurves)) = super::section_carrier::replacement(
+                                &fit.curve, [first.face, second.face], &run[start..=end], &branch, fit_tolerance,
+                                pair_classification.relation, paired_grazing_crossings,
+                            ) {
+                                fit.curve = curve;
+                                lane_pcurves = Some(pcurves);
+                            }
+                        }
+                        if crate::switch!("BREP_IMPRINT_RULED_PLANE_FIT", true) {
+                            if let Some((curve, charts)) = super::ruled_plane::section(
+                                [first.face, second.face], &run[start..=end], fit_tolerance, &fit.curve,
+                            ) {
+                                fit.curve = curve;
+                                lane_pcurves = Some(charts);
+                            }
                         }
                         (fit.curve, lane_pcurves)
                             }
                         };
                         let process_started = profile.enabled.then(Instant::now);
                         builder.marched_section = true;
-                        if exchanged_mode != crate::env_read::Mode::Off {
-                            builder.exchanged_rides = exchanged_spans.clone();
-                            builder.exchanged_rides_mode = exchanged_mode;
-                        }
+                        builder.exchanged_rides = exchanged_spans.clone();
                         builder.process_curve(
                             section_curve,
                             first,
@@ -3665,7 +3684,6 @@ fn build_imprints_with_carrier_seeds(
                         )?;
                         builder.marched_section = false;
                         builder.exchanged_rides.clear();
-                        builder.exchanged_rides_mode = crate::env_read::Mode::Off;
                         if let Some(started) = process_started {
                             profile.process += started.elapsed();
                         }
@@ -3690,18 +3708,9 @@ fn build_imprints_with_carrier_seeds(
     for (span, first, second, target) in deferred_boundary_spans {
         builder.process_curve(span, first, second, &[target], &[target], false, None)?;
     }
-    let discover = switch!("BREP_PLANAR_SECTION_END_DISCOVERY", true);
-    let check_discovery = switch!("BREP_PLANAR_SECTION_END_DISCOVERY_CHECK", false);
-    if !open_carriers && (discover || check_discovery) {
+    if !open_carriers {
         let all_faces: Vec<_> = first_faces.iter().chain(&second_faces).copied().collect();
-        if discover {
-            builder.replay_planar_sections(&all_faces, check_discovery)?;
-        } else {
-            let mut probe = builder.clone();
-            if let Err(error) = probe.replay_planar_sections(&all_faces, true) {
-                eprintln!("planar local discovery: replay refused: {error}");
-            }
-        }
+        builder.replay_planar_sections(&all_faces)?;
     }
     if let Some(scope) = pairs_fits {
         profile.pairs_fits = scope.close().fits;
@@ -3833,6 +3842,7 @@ fn build_imprints_with_carrier_seeds(
     let junction_evidence = JunctionEvidence {
         radii: std::mem::take(&mut builder.vertex_radii),
         sources: std::mem::take(&mut builder.vertex_sources),
+        registry_apart: std::mem::take(&mut builder.registry_apart),
     };
     // Published for the plain two-operand loop only: a self-imprint's pairs
     // are within one solid and say nothing about the other operand.
@@ -3849,6 +3859,7 @@ fn build_imprints_with_carrier_seeds(
         faces
     });
     let mut result = ImprintResultRecord {
+        resolved_rims: Vec::new(),
         faces_in_unproved_pairs,
         tangent_nodes,
         tangent_sections,
@@ -3933,7 +3944,7 @@ fn build_imprints_with_carrier_seeds(
                     && {
                         let a = &result.pieces[index];
                         let b = &result.pieces[other];
-                        // FEATURE SCALE B2 (`BREP_FEATURE_SCALE_IMPRINT`):
+                        // FEATURE SCALE B2:
                         // the weld (1e-6) equals the hairline slot's width,
                         // so the two walls' pieces read as one; beside a
                         // feature the weld is capped at a quarter of it.
@@ -3946,13 +3957,13 @@ fn build_imprints_with_carrier_seeds(
                             && max_curve_deviation(&a.curve, &b.curve)? <= weld
                             && max_curve_deviation(&b.curve, &a.curve)? <= weld
                     };
-                if coincide {
+                if coincide && !(super::distinct_crossings::enabled()
+                    && super::distinct_crossings::distinct_spans([solid_a, solid_b], ends[index], ends[other])) {
                     let absorbed = result.pieces.remove(other);
                     ends.remove(other);
                     boxes.remove(other);
                     removed.push(absorbed.id);
                     let keeper = &mut result.pieces[index];
-                    let keeper_ends = ends[index];
                     for pcurve in absorbed.pcurves {
                         if !keeper
                             .pcurves
@@ -3962,11 +3973,6 @@ fn build_imprints_with_carrier_seeds(
                                     && existing.face_id == pcurve.face_id
                             })
                         {
-                            let pcurve = if coincident_merge_orient_enabled() {
-                                oriented_to_keeper(pcurve, keeper_ends, end_band, solid_a, solid_b, &charts)
-                            } else {
-                                pcurve
-                            };
                             let key = FaceKey { operand: pcurve.operand, face_id: pcurve.face_id };
                             if emitted_pcurves.remove(&(absorbed.id, key)) {
                                 emitted_pcurves.insert((keeper.id, key));
@@ -4039,6 +4045,7 @@ fn build_imprints_with_carrier_seeds(
         solid_b,
         &charts,
         options.tolerance,
+        merge_tolerance,
     )?;
     if dissolved > 0 && brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
         eprintln!("origin-dissolve: {dissolved} parameterization vertex/vertices removed");
@@ -4055,6 +4062,10 @@ fn build_imprints_with_carrier_seeds(
         solid_b,
         options.tolerance,
     )?;
+    if super::registry_resolution_enabled() {
+        super::split_rim::reconcile(&mut result, [solid_a, solid_b], options.tolerance);
+    }
+    super::coincident_after_junctions::merge(&mut result);
     // Capstone step 1 — instrumentation only, zero behavior change: report
     // every (section piece × boundary edge) contact where the piece runs
     // within the scale-derived band of the edge over a real span. Measuring
@@ -4187,11 +4198,6 @@ fn report_graze_contacts(
     Ok(())
 }
 
-/// `BREP_RIM_BRIDGE` (default on, `=0` off): see RIM BRIDGE in the pair loop.
-fn rim_bridge_enabled() -> bool {
-    crate::switch!("BREP_RIM_BRIDGE", true)
-}
-
 /// The rim pierces of a tangential-only pair, bridged (see RIM BRIDGE in the
 /// pair loop): every edge of each face that CROSSES the other carrier at a
 /// grazing angle (`|tan·n|` under the seed gate) inside both trims, and for
@@ -4295,43 +4301,6 @@ fn rim_bridge(
 /// A CLOSED edge (a cap's rim circle) has no end: a hit within a step of its
 /// seam reads its far side across the seam (the G1 elbow's arm cap pierces
 /// the lower torus half at t = 0.0037 of its rim circle).
-/// A grazing pierce of `edge` near one of its end vertices that is the vertex
-/// touching `carrier`, not a crossing (`BREP_IMPRINT_NEAR_END_SNAP`): the end
-/// lies on the carrier and the edge from the pierce to it stays within the
-/// overlap floor of it, inside the tangency band where a touch reads as a dip
-/// through the carrier and back (a sweep's top edge leaving a disk's rim at the
-/// sweep's end corner pierced the tool's wall 1.5e-3 from the corner and set
-/// off a march along the contact). The end must be a true vertex of an open
-/// edge lying on the carrier, and the stretch is certified over its whole
-/// length ([`super::support::span_hull_within_surface`]), not sampled.
-fn pierce_is_end_contact(edge: &EdgeRecord, t: f64, point: Vec3, carrier: &NurbsSurface, tolerance: f64) -> Result<bool, KernelRefusal> {
-    let floor = tolerance.max(1e-5);
-    let reach = 256.0 * floor;
-    let (start, end) = (
-        edge.curve.evaluate(edge.t0).or_refuse(KernelStage::Intersect, "evaluate")?,
-        edge.curve.evaluate(edge.t1).or_refuse(KernelStage::Intersect, "evaluate")?,
-    );
-    // A closed edge's seam is no vertex the edge touches anything at.
-    if edge.degenerate || start.sub(end).length() <= floor {
-        return Ok(false);
-    }
-    for (parameter, end_point) in [(edge.t0, start), (edge.t1, end)] {
-        if parameter == t || end_point.sub(point).length() > reach {
-            continue;
-        }
-        // The end itself lies on the carrier, as the corner a touch is at does.
-        let on = project_point_to_surface(carrier, end_point).or_refuse(KernelStage::Intersect, "project_point_to_surface")?;
-        if !(on.distance <= tolerance * 10.0) {
-            continue;
-        }
-        let mut budget = super::support::hug_budget();
-        if super::support::span_hull_within_surface(&edge.curve, t.min(parameter), t.max(parameter), carrier, floor, &mut budget)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn edge_crosses_carrier(
     edge: &EdgeRecord,
     siblings: &[&EdgeRecord],
@@ -4469,11 +4438,13 @@ fn land_run_ends_on_tangent_rim(
     second: TaggedFace<'_>,
     face_edge_lists: &HashMap<FaceKey, Vec<&EdgeRecord>>,
     tolerance: f64,
+    resolution: f64,
 ) -> Result<Vec<(u8, u64, f64, Vec3, Vec3)>, KernelRefusal> {
     let mut landings = Vec::new();
     if run.len() < 2 || brep_geometry::env_read::var("BREP_TANGENT_RIM_LANDING").as_deref() == Ok("0") {
         return Ok(landings);
     }
+    let marched = [run[0], run[run.len() - 1]];
     for index in [0, run.len() - 1] {
         let point = run[index];
         let clearance = (tolerance * 100.0).max(1e-6) * (1.0 + point.length());
@@ -4535,6 +4506,12 @@ fn land_run_ends_on_tangent_rim(
         let Some(&(_, _, _, _, landing)) = feet.iter().min_by(|a, b| a.0.total_cmp(&b.0)) else {
             continue;
         };
+        if super::settled_run_end::on_a_crossed_edge(run, marched, index, landing.sub(point).length(), [first, second], face_edge_lists, tolerance, resolution) {
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("settled run end kept: {}x{}, landing was {:.3e} away", first.face.id, second.face.id, landing.sub(point).length());
+            }
+            continue;
+        }
         for (_, operand, edge_id, parameter, foot) in feet {
             if foot.sub(landing).length() <= tolerance * 10.0 {
                 landings.push((operand, edge_id, parameter, point, landing));
@@ -4680,7 +4657,7 @@ fn land_run_ends_on_tangent_node(
 /// marched chord is. A segment that leaves either carrier mid-way (a chord
 /// across a curved rim: its sagitta clears the clearance by orders) is NOT
 /// the missing stretch, whatever its ends read, and is refused here.
-fn landing_segment_within(
+pub(super) fn landing_segment_within(
     first: &NurbsSurface,
     second: &NurbsSurface,
     from: Vec3,
@@ -5175,8 +5152,7 @@ fn split_pieces_at_tangent_ends(
 /// Past the first tangency witness of `clipped` (judged by the caller), every
 /// other stretch of the runs where the pair's normals are parallel is judged
 /// once, at its first point: an isolated node or a tangency off its carrier
-/// is admitted; anything else (an extended or an unproven contact) is not
-/// (`BREP_IMPRINT_TANGENCY_OFF_CARRIER`).
+/// is admitted; anything else (an extended or an unproven contact) is not.
 fn every_other_tangency_admitted(
     first: TaggedFace<'_>,
     second: TaggedFace<'_>,
@@ -5326,7 +5302,7 @@ fn pair_normals_parallel_at(
 /// of `second`. Straight edges (a cylinder's seam, along its axis) are not
 /// read: two coaxial walls 2.1e-6 apart have their seams that close whatever
 /// their rims do. Read only to decline [`concentric_carriers_apart`]'s use as
-/// two surfaces (`BREP_COSURFACE_EXACT_APART`), so a missed closest point
+/// two surfaces, so a missed closest point
 /// keeps that use.
 fn boundaries_within(first: &[&EdgeRecord], second: &[&EdgeRecord], reach: f64) -> bool {
     let curved = |edge: &&&EdgeRecord| !edge.degenerate && !straight(&edge.curve);
@@ -5425,7 +5401,7 @@ fn concentric_carriers_apart(first: &NurbsSurface, second: &NurbsSurface, band: 
 /// read only where its own arc runs. Pieces that are not both exact circles
 /// are left to the weld.
 
-fn distinct_exact_circles(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, KernelRefusal> {
+pub(super) fn distinct_exact_circles(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, KernelRefusal> {
     // The acceptance residual follows the arc's chord as the band below
     // does: a conic that is no circle but sits within a radius-scaled
     // residual of one would then read off its own fitted circle.
@@ -5535,26 +5511,18 @@ fn distinct_exact_conics(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, KernelR
     Ok(off(b, a)? > band || off(a, b)? > band)
 }
 
-/// `BREP_COSURFACE_TANGENT_CYLINDERS` (default off; `on`, `check`). Two
-/// cylinders tangent from outside along a line their seams share read
-/// cosurface to the sampled pair classification (every sample on the shared
-/// seam line is close and parallel), and the cosurface branch exchanges each
-/// face's whole boundary onto the other. Only the shared seam lies on both
-/// carriers; a rim touches the other carrier at one point. Once a rim carries
-/// a vertex off that point (a second contact, where a hole is cut between two
-/// earlier holes), an arc of it is minted on a carrier it does not lie on and
-/// its pcurve refuses ("endpoint projection failed"). Under it, an edge whose
-/// interior lies wholly off the other carrier is not exchanged for such a
-/// pair. `check` prints the edges it would skip and exchanges them as before.
-/// The boolean's cylinder re-seat retry ([`with_tangent_cylinder_filter`])
-/// turns it on for its own attempt.
-fn tangent_cylinders_off_carrier_mode() -> crate::env_read::Mode {
-    if TANGENT_CYLINDER_FILTER.with(|cell| cell.get()) {
-        return crate::env_read::Mode::On;
-    }
-    crate::mode_switch!("BREP_COSURFACE_TANGENT_CYLINDERS", false)
-}
-
+// TANGENT CYLINDERS. Two
+// cylinders tangent from outside along a line their seams share read
+// cosurface to the sampled pair classification (every sample on the shared
+// seam line is close and parallel), and the cosurface branch exchanges each
+// face's whole boundary onto the other. Only the shared seam lies on both
+// carriers; a rim touches the other carrier at one point. Once a rim carries
+// a vertex off that point (a second contact, where a hole is cut between two
+// earlier holes), an arc of it is minted on a carrier it does not lie on and
+// its pcurve refuses ("endpoint projection failed"). Under the boolean's
+// cylinder re-seat retry ([`with_tangent_cylinder_filter`]), an edge whose
+// interior lies wholly off the other carrier is not exchanged for such a
+// pair.
 thread_local! {
     static TANGENT_CYLINDER_FILTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -5565,7 +5533,7 @@ pub(super) fn tangent_cylinder_filter_on() -> bool {
     TANGENT_CYLINDER_FILTER.with(|cell| cell.get())
 }
 
-/// Run `action` with `BREP_COSURFACE_TANGENT_CYLINDERS` on for this thread's
+/// Run `action` with the tangent cylinder filter on for this thread's
 /// imprints (the re-seated attempt of a boolean, whose seams were moved onto
 /// tangent contacts that read cosurface).
 pub fn with_tangent_cylinder_filter<T>(action: impl FnOnce() -> T) -> T {
@@ -5605,58 +5573,4 @@ fn edge_interior_off_carrier(edge: &EdgeRecord, surface: &NurbsSurface, toleranc
         }
     }
     Ok(true)
-}
-
-/// `BREP_COINCIDENT_MERGE_ORIENT` (default off, `=1` on; debug trace
-/// `BREP_COINCIDENT_MERGE_ORIENT_TRACE=1`): the coincident-piece
-/// merge brings an absorbed piece's pcurve onto the keeper running the
-/// keeper's way. Two pieces of one section can be minted in opposite
-/// directions (a section 1e-12 from another face's tangent edge is minted by
-/// both faces), and the merge's end test accepts the reversed match; off, the
-/// absorbed pcurve was copied as it ran, so it ran backwards on its face.
-fn coincident_merge_orient_enabled() -> bool {
-    crate::switch!("BREP_COINCIDENT_MERGE_ORIENT", false)
-}
-
-/// `pcurve` reversed when its image on its face starts at the keeper's end and
-/// ends at its start (each within `band`) and does not run the keeper's way;
-/// as given otherwise, and for a closed keeper, whose ends say nothing.
-fn oriented_to_keeper(
-    pcurve: FacePcurve,
-    keeper: [Vec3; 2],
-    band: f64,
-    solid_a: &BrepSolid,
-    solid_b: &BrepSolid,
-    charts: &FaceCharts<'_>,
-) -> FacePcurve {
-    let near = |p: Vec3, q: Vec3| p.sub(q).length() <= band;
-    if near(keeper[0], keeper[1]) {
-        return pcurve;
-    }
-    let solid = if pcurve.operand == 0 { solid_a } else { solid_b };
-    let Some(face) = solid.shells.iter().flat_map(|shell| &shell.faces).find(|face| face.id == pcurve.face_id) else {
-        return pcurve;
-    };
-    let surface = chart_of(charts, FaceKey { operand: pcurve.operand, face_id: pcurve.face_id }, face);
-    let image = |curve: &NurbsCurve| -> Option<[Vec3; 2]> {
-        let [d0, d1] = curve.domain().ok()?;
-        let at = |t: f64| curve.evaluate(t).ok().and_then(|uv| surface.evaluate(uv.x, uv.y).ok());
-        Some([at(d0)?, at(d1)?])
-    };
-    let Some([start, end]) = image(&pcurve.pcurve) else { return pcurve };
-    if near(start, keeper[0]) && near(end, keeper[1]) {
-        return pcurve;
-    }
-    if !(near(start, keeper[1]) && near(end, keeper[0])) {
-        return pcurve;
-    }
-    match pcurve.pcurve.reversed() {
-        Ok(reversed) if image(&reversed).is_some_and(|[s, e]| near(s, keeper[0]) && near(e, keeper[1])) => {
-            if crate::switch!("BREP_COINCIDENT_MERGE_ORIENT_TRACE", false) {
-                eprintln!("coincident merge orient: reversed the pcurve on face {}/{} of a piece from {:?} to {:?}", pcurve.operand, pcurve.face_id, keeper[0], keeper[1]);
-            }
-            FacePcurve { pcurve: reversed, ..pcurve }
-        }
-        _ => pcurve,
-    }
 }

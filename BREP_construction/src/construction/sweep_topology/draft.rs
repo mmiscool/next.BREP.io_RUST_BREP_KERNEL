@@ -28,6 +28,18 @@ pub fn extrude_profile_brep_draft(
     draft_angle_rad: f64,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, true, |profile| {
+        extrude_profile_brep_draft_original(profile, direction, distance, draft_angle_rad, name)
+    })
+}
+
+fn extrude_profile_brep_draft_original(
+    profile: &[NurbsCurve],
+    direction: Vec3,
+    distance: f64,
+    draft_angle_rad: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     // The builder carries no face names; accept `name` for ABI symmetry with
     // the other builders (the app stamps names onto the emitted face order).
     let _ = name;
@@ -131,7 +143,7 @@ pub fn extrude_profile_brep_draft(
     //     original vertices (offset 0), the mid-height offsets (d/2, the conic
     //     shoulder witnesses), and the far offsets (d, raised by the extrude
     //     vector).  Every station is an exact offset-primitive intersection.
-    let segs = classify_profile_segments(&curves, zh)
+    let segs = super::rib::classify_draft_segments(&curves, zh)
         .map_err(|e| e.with_message(|e| format!("draftExtrude: {e}")))?;
     let count = segs.len();
     let mut bottom_junctions = Vec::with_capacity(count);
@@ -287,7 +299,7 @@ pub fn extrude_profile_brep_draft(
                     ));
                 }
                 let r_offset = radius - signed_d * turn;
-                if r_offset <= tolerance {
+                if r_offset <= segs[index].segment_tolerance() {
                     return Err(KernelRefusal::input(
                         KernelStage::Classify,
                         "arc_collapse",

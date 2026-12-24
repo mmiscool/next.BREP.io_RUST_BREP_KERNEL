@@ -26,8 +26,8 @@ pub struct SourceEdge {
     pub boundary_key: Option<(u8, u64)>,
     /// The imprint piece a section source is (`None` for boundary and
     /// derived sources): two different pieces running apart by more than ten
-    /// identity tolerances at their middles are not welded into one edge
-    /// under `BREP_FEATURE_SCALE_LENS`, whatever the weld band reads (a
+    /// identity tolerances at their middles are not welded into one edge,
+    /// whatever the weld band reads (a
     /// plane across a lens 1.8e-6 thick cuts its two walls in two arcs that
     /// share both ends).
     pub piece: Option<u64>,
@@ -48,7 +48,7 @@ pub struct SourceEdge {
     /// every other source: the scan pairs by arrival as before. Appended at
     /// the end of the struct (2026-10-11).
     pub tangent_side: Option<Vec3>,
-    /// `BREP_ASSEMBLY_FEATURE_WELD`: the weld radius at this source's
+    /// FEATURE WELD: the weld radius at this source's
     /// `[start, end]`, a quarter of the shortest edge its fragment loop
     /// meets there (see [`FeatureWeld`]). `None` where no loop was read:
     /// the band alone decides, as before.
@@ -423,22 +423,16 @@ pub struct Assembler {
     /// boundary key is a region's edge pair; radial validation certifies
     /// the resulting multi-region edge before anything is returned.
     pub cellular: bool,
-    /// `BREP_ASSEMBLY_FEATURE_WELD` state: the mode, each vertex's weld
-    /// radius and the fragment being assembled (for check-mode reports).
+    /// The feature weld's state: the mode and each vertex's weld radius.
     pub feature: FeatureWeld,
 }
-
-/// Differing check-mode decisions printed per process before only the
-/// per-assembly count is (see [`FeatureWeld::report`]).
-const FEATURE_WELD_REPORT_LINES: usize = 20;
 
 /// Below this a feature is under the model tolerance and the feature weld
 /// stops shrinking: two points closer than it are one point.
 pub(super) const FEATURE_WELD_FLOOR: f64 = 1e-7;
 
-/// `BREP_ASSEMBLY_FEATURE_WELD` (default on, `0` restores; `check` keeps the
-/// band weld and reports every decision the feature weld would make
-/// differently). The band weld merges any two endpoints within the caller's
+/// FEATURE WELD (the Boolean's assembly; an assembler built with the default
+/// mode keeps the band weld). The band weld merges any two endpoints within the caller's
 /// tolerance (1e-5 for booleans, 2e-3 for offset) and reads any edge whose
 /// chord falls within it as degenerate, even where the imprint and the
 /// fragmenter have already proved the two points distinct: two ends of one
@@ -454,42 +448,19 @@ pub struct FeatureWeld {
     pub mode: FeatureWeldMode,
     /// Weld radius per assembler vertex id (absent: the band).
     pub radius: HashMap<u64, f64>,
-    /// `(operand, source face id)` of the fragment being assembled.
-    pub fragment: Option<(u8, u64)>,
-    /// Decisions that differed in check mode.
-    pub differences: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FeatureWeldMode {
     #[default]
     Off,
-    Check,
     On,
 }
 
 impl FeatureWeld {
-    pub(super) fn from_switch() -> Self {
-        let mode = match crate::mode_switch!(live "BREP_ASSEMBLY_FEATURE_WELD", true) {
-            crate::env_read::Mode::Off => FeatureWeldMode::Off,
-            crate::env_read::Mode::Check => FeatureWeldMode::Check,
-            crate::env_read::Mode::On => FeatureWeldMode::On,
-        };
-        FeatureWeld { mode, ..Default::default() }
-    }
-
-    /// Counts a differing decision; prints the first
-    /// [`FEATURE_WELD_REPORT_LINES`] per process (every one under
-    /// `BREP_ASSEMBLY_FEATURE_WELD_LOG=all`), so a check-mode census does
-    /// not flood its log. The count is printed per assembly at its end.
-    fn report(&mut self, what: std::fmt::Arguments<'_>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static PRINTED: AtomicUsize = AtomicUsize::new(0);
-        self.differences += 1;
-        let all = env_read!("BREP_ASSEMBLY_FEATURE_WELD_LOG").as_deref() == Some("all");
-        if all || PRINTED.fetch_add(1, Ordering::Relaxed) < FEATURE_WELD_REPORT_LINES {
-            eprintln!("FEATURE_WELD differs fragment={:?}: {what}", self.fragment);
-        }
+    /// The feature weld on, as the Boolean's assembly runs it.
+    pub(super) fn on() -> Self {
+        FeatureWeld { mode: FeatureWeldMode::On, ..Default::default() }
     }
 }
 
@@ -519,7 +490,7 @@ const FEATURE_WELD_PAIRWISE_LOOP: usize = 64;
 /// of the short source pair only through the band weld, so keeping the short
 /// edge would leave both copies one-use. Such a short source and its mates
 /// keep the band reading. [`Assembler::edge`] keeps a qualifying source's
-/// ends apart under `BREP_ASSEMBLY_FEATURE_WELD`.
+/// ends apart under the feature weld.
 pub(super) fn short_source_mates(
     fragments: &[crate::fragment::FaceFragmentRecord],
     index: &AssembleIndex,
@@ -785,7 +756,7 @@ impl Assembler {
     }
 
     /// [`Self::join_weld_endpoints`] with the source's feature radii: under
-    /// `BREP_ASSEMBLY_FEATURE_WELD=on` no vertex moves farther than its own
+    /// the feature weld no vertex moves farther than its own
     /// radius.
     fn join_weld_endpoints_within(
         &mut self, source_start: Vec3, source_end: Vec3,
@@ -857,7 +828,7 @@ impl Assembler {
     }
 
     /// The vertex at `point`: the first within the weld band, or, under
-    /// `BREP_ASSEMBLY_FEATURE_WELD`, the first within both this point's
+    /// the feature weld, the first within both this point's
     /// feature `radius` and the found vertex's own (see [`FeatureWeld`]).
     fn vertex_within(&mut self, point: Vec3, radius: Option<f64>) -> u64 {
         // Offset/intersection endpoints are independently fitted and can
@@ -871,15 +842,7 @@ impl Assembler {
             band
         } else {
             let own = radius.unwrap_or(tolerance).min(tolerance);
-            let feature = self.vertex_lookup(point, tolerance, Some(own));
-            if mode == FeatureWeldMode::Check && feature != band {
-                let (band_id, feature_id) = (band.map(|id| self.canonical_vertex(id)), feature.map(|id| self.canonical_vertex(id)));
-                self.feature.report(format_args!(
-                    "vertex at ({:.9},{:.9},{:.9}) band={tolerance:.3e} radius={own:.3e}: band welds to {band_id:?}, feature to {feature_id:?}",
-                    point.x, point.y, point.z,
-                ));
-            }
-            if mode == FeatureWeldMode::On { feature } else { band }
+            self.vertex_lookup(point, tolerance, Some(own))
         };
         if let Some(record) = found {
             // The radius rides the vertex RECORD the lookup admits by.
@@ -934,11 +897,18 @@ impl Assembler {
         source: SourceEdge,
         incoming_forward: bool,
     ) -> Result<(u64, bool), KernelRefusal> {
+        self.edge_in_loop(source, incoming_forward, None)
+    }
+
+    pub(super) fn edge_in_loop(
+        &mut self, source: SourceEdge, incoming_forward: bool,
+        single: Option<&AssembleIndex<'_>>,
+    ) -> Result<(u64, bool), KernelRefusal> {
         let weld_tolerance = assembler_weld(self.tolerance);
         let identity_tolerance = self.tolerance.max(1e-7);
         let chord = source.start.sub(source.end).length();
         let band_degenerate = source.degenerate || chord <= identity_tolerance;
-        // `BREP_ASSEMBLY_FEATURE_WELD`: a source that is a feature
+        // FEATURE WELD: a source that is a feature
         // (`SourceEdge::distinct_ends`; a short one only when another face
         // carries its mate, `short_source_mates`) is degenerate only when
         // flagged or under the model floor; any other keeps the band reading.
@@ -949,20 +919,8 @@ impl Assembler {
             Some(_) => band_degenerate,
             None => band_degenerate,
         };
-        let kind = match (source.boundary_key, source.piece) {
-            (Some(_), _) => "boundary",
-            (None, Some(_)) => "imprint",
-            (None, None) => "derived",
-        };
-        if feature_mode == FeatureWeldMode::Check && feature_degenerate != band_degenerate {
-            self.feature.report(format_args!(
-                "{kind} edge ({:.9},{:.9},{:.9})->({:.9},{:.9},{:.9}) chord={chord:.3e} band={identity_tolerance:.3e}: band reads degenerate={band_degenerate}, feature {feature_degenerate}",
-                source.start.x, source.start.y, source.start.z, source.end.x, source.end.y, source.end.z,
-            ));
-        }
         let source_degenerate =
             if feature_mode == FeatureWeldMode::On { feature_degenerate } else { band_degenerate };
-        let source_kind = kind;
         // The pairing bands: today's band, and the feature weld's, bounded by
         // the source's own end radii and a quarter of its chord.
         let source_pair_radius = feature_radius.map(|[start, end]| start.min(end));
@@ -1026,14 +984,6 @@ impl Assembler {
                 };
                 let band_ends = ends_match(identity_tolerance, identity_tolerance);
                 let feature_ends = feature_identity.map(|identity| ends_match(identity, FEATURE_WELD_FLOOR));
-                if feature_mode == FeatureWeldMode::Check {
-                    if let Some(feature_ends) = feature_ends.filter(|ends| *ends != band_ends) {
-                        self.feature.report(format_args!(
-                            "{source_kind} pair ({:.9},{:.9},{:.9})->({:.9},{:.9},{:.9}) with edge {}: band ends {band_ends:?}, feature {feature_ends:?} (gaps {direct_gap:.3e}/{reversed_gap:.3e})",
-                            source.start.x, source.start.y, source.start.z, source.end.x, source.end.y, source.end.z, edge.id,
-                        ));
-                    }
-                }
                 let (ends, curve_band) = match (feature_mode, feature_ends) {
                     (FeatureWeldMode::On, Some(ends)) => (ends, feature_curve_band),
                     _ => (band_ends, weld_tolerance),
@@ -1079,8 +1029,7 @@ impl Assembler {
                                     && projection.u >= low - margin
                                     && projection.u <= high + margin
                             })
-                    }) && (!crate::switch!("BREP_NEAR_SEAM_RIM_SPLIT", true)
-                        || reaches_into(&edge.curve, edge.t0, edge.t1, &source.curve, source.t0, source.t1, weld_tolerance));
+                    }) && reaches_into(&edge.curve, edge.t0, edge.t1, &source.curve, source.t0, source.t1, weld_tolerance);
                 if same_curve {
                     // Two coedges on one edge must have OPPOSITE sense; a
                     // same-sense pair is non-manifold (topology.rs). When a
@@ -1130,11 +1079,14 @@ impl Assembler {
         // placeholders (poles) stay face-local.
         let interior_sweeps_away =
             |curve: &crate::NurbsCurve, t0: f64, t1: f64, anchor: Vec3| -> bool {
-                [0.25, 0.5, 0.75].into_iter().any(|fraction| {
-                    curve
-                        .evaluate(t0 + (t1 - t0) * fraction)
-                        .is_ok_and(|point| point.sub(anchor).length() > 10.0 * weld_tolerance)
-                })
+                let mut reach = 0.0_f64;
+                for fraction in [0.25, 0.5, 0.75] {
+                    if let Ok(point) = curve.evaluate(t0 + (t1 - t0) * fraction) {
+                        reach = reach.max(point.sub(anchor).length());
+                        if reach > 10.0 * weld_tolerance { return true; }
+                    }
+                }
+                crate::imprint::loopback::enabled() && crate::imprint::loopback::distinct(reach)
             };
         // Admit ANY genuinely closed source — not only degenerate-flagged
         // ones. The scan was built for the cone-seam class whose closed
@@ -1187,8 +1139,21 @@ impl Assembler {
                 // geometry sharing the seam vertex; a different seam
                 // position means the mate's loop starts elsewhere and the
                 // copies cannot share topology.
+                let gap = start.sub(source.start).length();
+                let isolated = gap > identity_tolerance;
+                let curve_band = if isolated {
+                    if !crate::imprint::loopback::enabled() || source.boundary_key.is_some()
+                        || self.cellular || edge.start_vertex_id != edge.end_vertex_id
+                    { continue; }
+                    let Some(inputs) = single else { continue; };
+                    let points = inputs.operand_vertices.values().flat_map(|v| v.values().copied())
+                        .chain(inputs.imprint_vertices.values().copied())
+                        .chain(self.vertices.iter().map(|v| v.point));
+                    let Some(band) = crate::imprint::loopback::seam_band(source.start, start, points, weld_tolerance)
+                        else { continue; };
+                    band
+                } else { weld_tolerance };
                 if start.sub(end).length() > identity_tolerance
-                    || start.sub(source.start).length() > identity_tolerance
                     || !interior_sweeps_away(&edge.curve, edge.t0, edge.t1, start)
                 {
                     continue;
@@ -1201,7 +1166,7 @@ impl Assembler {
                             .evaluate(source.t0 + (source.t1 - source.t0) * fraction)
                             .ok()
                             .and_then(|point| project_point_to_curve(&edge.curve, point).ok())
-                            .is_some_and(|projection| projection.distance <= weld_tolerance)
+                            .is_some_and(|projection| projection.distance <= curve_band)
                     });
                 if !same_curve {
                     continue;
@@ -1254,8 +1219,11 @@ impl Assembler {
                     continue;
                 }
                 let endpoints = (edge.start_vertex_id, edge.end_vertex_id);
-                if !self.join_weld_endpoints(source.start, source.end,
+                if !isolated && !self.join_weld_endpoints(source.start, source.end,
                     endpoints.0, endpoints.1, reversed)? { continue; }
+                if isolated && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("loopback seam accepted gap={gap:e} band={curve_band:e}");
+                }
                 welded = Some((index, reversed));
                 break;
             }
@@ -1296,6 +1264,7 @@ impl Assembler {
         // pole edges use) replaces it so the curve-end-matches-vertex and
         // pcurve-consistency validations both hold.
         let collapses_to_vertex = source_degenerate
+            && !(source_closed && crate::imprint::loopback::enabled())
             && start_vertex_id == end_vertex_id
             && [0.25, 0.5, 0.75, 1.0].into_iter().all(|fraction| {
                 let parameter = source.t0 + (source.t1 - source.t0) * fraction;
@@ -1402,14 +1371,13 @@ impl Assembler {
     }
 
     /// [`edge`](Self::edge) for a coedge of a face the operation did not
-    /// touch. Such a face's operand edge is whole and coincides with no
-    /// section, so an assembler edge already minted from the SAME operand
-    /// edge is its mate: the curve, span and endpoints are the operand's on
-    /// both sides, and the geometric scan would read the same record. The
-    /// scan still answers everything else — a closed or degenerate source,
-    /// a first use, a mate already two-use or facing the same way (a
-    /// non-manifold input), or a key the scan may have welded onto another
-    /// operand's coincident edge first.
+    /// touch. Such a face's operand edge is whole and coincides with no section, so an assembler edge already
+    /// minted from the SAME operand edge is its mate: the curve, span and
+    /// endpoints are the operand's on both sides, and the geometric scan
+    /// would read the same record. The scan still answers everything else —
+    /// a closed or degenerate source, a first use, a mate already two-use
+    /// or facing the same way (a non-manifold input), or a key the scan may
+    /// have welded onto another operand's coincident edge first.
     pub(in crate::boolean) fn edge_untouched(
         &mut self,
         source: SourceEdge,
@@ -1443,12 +1411,12 @@ impl Assembler {
 /// edge, however close their geometry runs. Anything else (cross-operand, or
 /// an imprint/derived source on either side) is left to the geometric +
 /// opposite-sense checks that follow.
-/// Whether two different imprint pieces stand apart (`SourceEdge::piece`,
-/// `BREP_FEATURE_SCALE_LENS`): their curves' middles farther than ten
+/// Whether two different imprint pieces stand apart (`SourceEdge::piece`):
+/// their curves' middles farther than ten
 /// identity tolerances from each other's curve.
 fn pieces_apart(incoming: Option<u64>, existing: Option<u64>, source: &SourceEdge, edge: &EdgeRecord, identity_tolerance: f64) -> bool {
     let (Some(a), Some(b)) = (incoming, existing) else { return false };
-    if a == b || !crate::switch!("BREP_FEATURE_SCALE_LENS", true) {
+    if a == b {
         return false;
     }
     let middle = |curve: &crate::NurbsCurve, t0: f64, t1: f64| curve.evaluate(0.5 * (t0 + t1)).ok();

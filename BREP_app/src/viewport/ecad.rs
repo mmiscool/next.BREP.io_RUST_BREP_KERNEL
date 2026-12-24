@@ -64,6 +64,8 @@ pub(crate) fn block_of(target: Target) -> Block {
 pub struct EcadViewport {
     hits: HashMap<String, egui::Rect>,
     label_armed: bool,
+    /// The Text tool was up last frame: its field takes the keys as it arms.
+    text_note_armed: bool,
     focus: Option<egui::Id>,
     /// The history revision the pads editor was last told its symbol's pins at.
     pins_at: Option<u64>,
@@ -425,7 +427,7 @@ fn unreadable_notice(target: Target, reason: &str, diagnosis: &Diagnosis) -> Str
 /// placements its components have pads for (`board_view`'s `follow_parts`).
 /// That is written as part of the document with no undo step: an undo step
 /// there was a step no one made, and Ctrl+Z took the parts off the board and
-/// left it stale (round seven's lane U, measured on `ecad-sheet.nbrep`).
+/// left it stale (measured on `ecad-sheet.nbrep`).
 /// Returns the saved document before and after such a write, for the host to
 /// move the clean baseline with it (`Document::absorb_open_write`).
 ///
@@ -743,6 +745,20 @@ fn mm(micrometres: i32) -> f64 {
 
 /// The sheet widget `key` in words: a part by its reference and value, a pin
 /// as `J1.2`, a label by its name.
+/// The board state's `unrouted`: the status bar's count, the count of each
+/// net that has any, and each connection's net and two ends in micrometres.
+fn unrouted_state(editor: &brep_ecad_egui::Editor) -> serde_json::Value {
+    let airwires = editor.airwires();
+    let mut by_net: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for wire in &airwires {
+        *by_net.entry(wire.net.as_str()).or_default() += 1;
+    }
+    let connections: Vec<_> = airwires
+        .iter()
+        .map(|w| serde_json::json!({ "net": w.net, "from": [w.a.x, w.a.y], "to": [w.b.x, w.b.y] }))
+        .collect();
+    serde_json::json!({ "count": airwires.len(), "byNet": by_net, "connections": connections })
+}
 fn sheet_words(editor: &brep_ecad_egui::Editor, key: &str) -> String {
     let (kind, id) = key.split_once(':').unwrap_or((key, ""));
     match kind {
@@ -859,7 +875,7 @@ impl Viewport {
             // The name and the rest butt together, so the first separator is
             // the same " · " as the others; it used to sit after the labels'
             // item gap with two spaces after it ("Schematic ·   Select",
-            // lane U audit item 10).
+            // with the pane's own spacing).
             ui.spacing_mut().item_spacing.x = 0.0;
             let (name, rest) = status.text.split_once(" · ").unwrap_or((status.text.as_str(), ""));
             ui.label(egui::RichText::new(name).strong());
@@ -887,6 +903,7 @@ impl Viewport {
         self.ecad.status = Status::default();
         self.ecad.outdated.clear();
         self.ecad.label_armed = false;
+        self.ecad.text_note_armed = false;
         self.ecad.publish(None);
     }
 }
@@ -1064,14 +1081,23 @@ pub(crate) fn host_frame(
     // Each clickable thing, by key, from the editor's own mapping and bounds:
     // what the status strip names under the pointer, the rings of the
     // outdated-parts card, and what automation clicks. The BOARD's line names
-    // what is under the pointer itself, so on the board they are built only
-    // when automation reads them or a part is out of date: on a 740-part board
-    // they cost 1.5 s a frame.
+    // what is under the pointer itself, so on the board every rect is built
+    // only in a pass whose layout a queued command will read
+    // (`registry::layout_wanted`: `hit_rects`, `ecad_state`, a widget press;
+    // on a 740-part board they cost 1 to 1.5 s a frame), and otherwise only the
+    // out-of-date parts' courtyards the card rings: building every rect for the
+    // card cost 0.47 s a frame in the desktop app on a board whose 740 parts
+    // were all out of date.
     let board = target == Target::Pcb && ecad.pcb.view == brep_ecad_egui::View::Board;
-    let wanted = !board || crate::automation::registry::enabled() || !host.outdated.is_empty();
+    let every = !board || crate::automation::registry::layout_wanted();
+    // Nothing is published with the registry off, so nothing is left out.
+    if !every && crate::automation::registry::enabled() {
+        crate::automation::registry::skip_layout();
+    }
     let drawn = match (target, tile) {
         (_, None) => vec![],
-        _ if unreadable.is_some() || !wanted => vec![],
+        _ if unreadable.is_some() => vec![],
+        (Target::Pcb, Some(_)) if !every => ecad.pcb.board_part_hits(host.outdated.iter().map(|(reference, _)| reference.as_str())),
         (Target::Pcb, Some(canvas)) => ecad.pcb.hits(canvas),
         (Target::Symbol, Some(canvas)) => ecad.symbol.hits(canvas),
         (Target::Pads, Some(canvas)) => ecad.pads.hits(canvas),
@@ -1097,9 +1123,9 @@ pub(crate) fn host_frame(
         host.hits.extend(drawn);
     }
     match target {
-        _ if unreadable.is_some() => host.label_armed = false,
+        _ if unreadable.is_some() => (host.label_armed, host.text_note_armed) = (false, false),
         Target::Pcb => host.card(ui.ctx(), tile, &mut ecad.pcb),
-        Target::Symbol | Target::Pads => host.label_armed = false,
+        Target::Symbol | Target::Pads => (host.label_armed, host.text_note_armed) = (false, false),
     }
     let opened = match store(target, ecad, sync, diagram_sync.as_deref_mut(), engine, opening) {
         Ok(opened) => opened,
@@ -1360,12 +1386,16 @@ impl EcadViewport {
         let on_sheet = editor.view == brep_ecad_egui::View::Schematic;
         let label = on_sheet && editor.tool == brep_ecad_egui::Tool::Label;
         let power = on_sheet && editor.tool == brep_ecad_egui::Tool::Power;
+        let text_note = on_sheet && editor.tool == brep_ecad_egui::Tool::Text;
+        let line_note = on_sheet && editor.tool == brep_ecad_egui::Tool::Line;
         let stock = on_sheet
             && editor.tool == brep_ecad_egui::Tool::Select
             && editor.harness_tools_up();
         let armed = label && !self.label_armed;
         self.label_armed = label;
-        let Some(tile) = tile.filter(|_| label || stock || power) else {
+        let text_armed = text_note && !self.text_note_armed;
+        self.text_note_armed = text_note;
+        let Some(tile) = tile.filter(|_| label || stock || power || text_note || line_note) else {
             return;
         };
         let hits = &mut self.hits;
@@ -1389,6 +1419,38 @@ impl EcadViewport {
                             egui::TextEdit::store_state(ctx, field.id, state);
                         }
                         hits.insert("label".into(), field.rect);
+                    }
+                    if text_note {
+                        // The Text tool's next note: its words, taken from the
+                        // keyboard as the tool arms with them selected, and its size.
+                        ui.label("Note text");
+                        let field = ui.add(egui::TextEdit::singleline(&mut editor.text_note_text).desired_width(160.0));
+                        // As the tool arms AND after each placement, as for a label.
+                        if editor.take_text_note_placed() || text_armed {
+                            field.request_focus();
+                            let mut state = egui::TextEdit::load_state(ctx, field.id).unwrap_or_default();
+                            let end = egui::text::CCursor::new(editor.text_note_text.chars().count());
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                            egui::TextEdit::store_state(ctx, field.id, state);
+                        }
+                        hits.insert("text_note".into(), field.rect);
+                        ui.horizontal(|ui| {
+                            ui.label("Size");
+                            let mut mm = f64::from(editor.text_note_height) / 1000.0;
+                            let size = ui.add(egui::DragValue::new(&mut mm).speed(0.05).range(0.001..=100.0).max_decimals(3).suffix(" mm"));
+                            if size.changed() {
+                                editor.text_note_height = (mm * 1000.0).round() as i32;
+                            }
+                            hits.insert("text_note_height".into(), size.rect);
+                        });
+                        ui.small("Click the sheet to place it. A note is drawing only: it joins no net.");
+                    }
+                    if line_note {
+                        ui.label(match editor.line_point_count() {
+                            0 => "Click the first point of the line.".to_owned(),
+                            1 => "Click the next point.".to_owned(),
+                            n => format!("{n} points: click the next, or the last again (or Enter) to finish. Escape drops the line."),
+                        });
                     }
                     if power {
                         // The Power tool's net: the four KiCad's power library
@@ -1424,8 +1486,17 @@ impl EcadViewport {
 
     /// The `__brepEcad` state and the `ecad/…` rects — `target: null` while no
     /// eCAD editor is drawn, so a script never reads a stale editor.
+    /// An editor's state is published only in a pass whose layout a queued
+    /// command will read (`registry::layout_wanted`): the state of a 740-part
+    /// board took 0.25 s a frame to write. A pass that leaves it out says so
+    /// (`registry::skip_layout`), and the queue answers no layout read from it.
     fn publish(&self, shown: Option<(Target, &Editors, &BlockSync, &History, &egui::Context)>) {
         if !crate::automation::registry::enabled() {
+            return;
+        }
+        // That no editor is drawn costs nothing to say, and is always said.
+        if shown.is_some() && !crate::automation::registry::layout_wanted() {
+            crate::automation::registry::skip_layout();
             return;
         }
         let state = match shown {
@@ -1517,7 +1588,7 @@ fn graphic_json(g: &brep_ecad_core::graphic::LayerGraphic) -> serde_json::Value 
     item
 }
 /// What `__brepEcad` and the `ecad_state` command say about an editor.
-pub(crate) const STATE_DOC: &str = "the eCAD editor drawn in the central tile: target (diagram|pcb|symbol|pads, null when none); inStep, true when the editor's document is exactly its block of the document (or the empty document when there is no block) — false after ANY edit that did not reach the document or any document change that did not reach the editor; the history revision; pan [x,y] in points and zoom in points per micrometre; why its block is not being edited (unreadable), and while it is not, the parts at fault by name (offender, null when the host cannot name them) and the unreadable card's one-click repair (repair, its button's words, null when there is none); for the sheet editors the view, tool, kind (sheet for the assembly's one sheet), harnessTools (the harness tools are up: Harness diagram), boardZone (the board zone's two corners in micrometres, null with no part on the board), subBoards (each board of its own the assembly places, drawn read-only as a zone of the sheet: its occurrence, reference, zone corners, parts by reference and declared, the pins of them a harness wire may end on), selection, components (each with offBoard, outside the board zone, and subBoard, the reference of the board of its own it is drawn from or null), wires (connections, by terminal name, each with harness: a harness wire rather than a net), labels, nets (the Connectivity panel's, each net's name and pins), erc (the Connectivity panel's electrical rule check: run, whether its button has been pressed; findings, each with severity, kind, message, at in micrometres, pins and the fix it offers; noConnects and powerFlags, the pins its fixes marked) and board (counts; each placement's pads with their centres on the board; each track's net, layer, width and points in micrometres as trackPaths; each copper zone as zones — its net, layer, outline, and its fill's pieces, holes, vertices, area in mm² and, once filled in this session, the spokes each relieved pad got — with zonesStale, true when copper has changed since the fill on show was made, and selectedZone, the selected zone's index or null; drawings, what is drawn on the board itself on F/B.SilkS or F/B.Fab, each reported as a Pads drawn item is (layer, kind, width, filled, points, radius/text/height/angle), and selectedDrawing, the selected one's index or null; cutouts, the holes milled through the board inside its outline, each its corners in micrometres, and selectedCutout, the selected one's index or null; the board's selected pad by reference and number, its selected silkscreen line or drawn item by reference and index (the part's silkscreen lines first, then its drawn items), and its message, the Inspector's line from the last sync, autoroute or refused board edit, \"\" once spent); for Symbol its tool (select|line|rectangle|circle|pin|text), pins, graphics (each drawn item by index: kind path|circle|text and points — a path's points, a circle's centre with radius, a text's top-left anchor with text, size and angle in whole degrees counter-clockwise) and the selection (a pin by number, a drawn item by index); for Pads its tool (select|smd|through_hole|line|rectangle|circle|arc|text), pads (each its number, at and size in micrometres, shape and layers), its silkscreen lines, its graphics (each drawn item on F/B.SilkS, F/B.Fab or F/B.CrtYd: layer, kind polyline|arc|circle|text, width in micrometres, filled, points — a polyline's points, an arc's start, through and end, a circle's centre with radius, a text's anchor with text, height and angle, whole degrees counter-clockwise) and the selection (a pad by number, a silk line or drawn item by index); popupOpen, a menu or combo box open as the frame ends (the popup clause of the editors' key rule); modalOpen, a modal up last pass; keysReachEditor, the key rule's answer (no text field focused, no popup, no modal); status, the status strip under the editor: its text, the pointer's place in the editor's micrometres and the hit key under it (both null off the canvas); and outdated, for the sheet editors the components placed from a part whose saved version changed after they were placed, each as its reference and part (what the Update parts card lists and the canvas rings; empty when none)";
+pub(crate) const STATE_DOC: &str = "the eCAD editor drawn in the central tile: target (diagram|pcb|symbol|pads, null when none); inStep, true when the editor's document is exactly its block of the document (or the empty document when there is no block) — false after ANY edit that did not reach the document or any document change that did not reach the editor; the history revision; pan [x,y] in points and zoom in points per micrometre; why its block is not being edited (unreadable), and while it is not, the parts at fault by name (offender, null when the host cannot name them) and the unreadable card's one-click repair (repair, its button's words, null when there is none); for the sheet editors the view, tool, kind (sheet for the assembly's one sheet), harnessTools (the harness tools are up: Harness diagram), boardZone (the board zone's two corners in micrometres, null with no part on the board), subBoards (each board of its own the assembly places, drawn read-only as a zone of the sheet: its occurrence, reference, zone corners, parts by reference and declared, the pins of them a harness wire may end on), selection, components (each with offBoard, outside the board zone, and subBoard, the reference of the board of its own it is drawn from or null), wires (connections, by terminal name, each with harness: a harness wire rather than a net), labels, nets (the Connectivity panel's, each net's name and pins), erc (the Connectivity panel's electrical rule check: run, whether its button has been pressed; findings, each with severity, kind, message, at in micrometres, pins and the fix it offers; noConnects and powerFlags, the pins its fixes marked) and board (counts; each placement's pads with their centres on the board; each track's net, layer, width and points in micrometres as trackPaths; each copper zone as zones — its net, layer, outline, and its fill's pieces, holes, vertices, area in mm², padConnection (through_hole: thermal reliefs on through-hole pads, surface-mount pads solid; every: thermal reliefs on every pad, KiCad's default) and, once filled in this session, the spokes each relieved pad got — with zonesStale, true when copper has changed since the fill on show was made, and selectedZone, the selected zone's index or null; drawings, what is drawn on the board itself on F/B.SilkS or F/B.Fab, each reported as a Pads drawn item is (layer, kind, width, filled, points, radius/text/height/angle), and selectedDrawing, the selected one's index or null; cutouts, the holes milled through the board inside its outline, each its corners in micrometres, and selectedCutout, the selected one's index or null; the board's selected pad by reference and number, its selected silkscreen line or drawn item by reference and index (the part's silkscreen lines first, then its drawn items), and its message, the Inspector's line from the last sync, autoroute or refused board edit, \"\" once spent); for Symbol its tool (select|line|rectangle|circle|pin|text), pins, graphics (each drawn item by index: kind path|circle|text and points — a path's points, a circle's centre with radius, a text's top-left anchor with text, size and angle in whole degrees counter-clockwise) and the selection (a pin by number, a drawn item by index); for Pads its tool (select|smd|through_hole|line|rectangle|circle|arc|text), pads (each its number, at and size in micrometres, shape and layers), its silkscreen lines, its graphics (each drawn item on F/B.SilkS, F/B.Fab or F/B.CrtYd: layer, kind polyline|arc|circle|text, width in micrometres, filled, points — a polyline's points, an arc's start, through and end, a circle's centre with radius, a text's anchor with text, height and angle, whole degrees counter-clockwise) and the selection (a pad by number, a silk line or drawn item by index); popupOpen, a menu or combo box open as the frame ends (the popup clause of the editors' key rule); modalOpen, a modal up last pass; keysReachEditor, the key rule's answer (no text field focused, no popup, no modal); status, the status strip under the editor: its text, the pointer's place in the editor's micrometres and the hit key under it (both null off the canvas); and outdated, for the sheet editors the components placed from a part whose saved version changed after they were placed, each as its reference and part (what the Update parts card lists and the canvas rings; empty when none)";
 
 /// Whether the editor's document is exactly its block of `history` — the empty
 /// document when there is no block. One comparison that fails whatever the
@@ -1608,6 +1679,8 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
             state["labelText"] = editor.label_text.clone().into();
             state["powerNetText"] = editor.power_net_text.clone().into();
             state["stockPartNumber"] = editor.stock_part_number.clone().into();
+            state["textNoteText"] = editor.text_note_text.clone().into();
+            state["textNoteHeight"] = editor.text_note_height.into();
             let selection_json = |s: &brep_ecad_egui::Selection| match s {
                 brep_ecad_egui::Selection::Component(id) => {
                     json!({ "kind": "component", "id": id.to_string(), "reference": reference(id) })
@@ -1615,6 +1688,7 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                 brep_ecad_egui::Selection::Wire(id) => json!({ "kind": "wire", "id": id.to_string() }),
                 brep_ecad_egui::Selection::Label(id) => json!({ "kind": "label", "id": id.to_string() }),
                 brep_ecad_egui::Selection::Junction(at) => json!({ "kind": "junction", "at": point(*at) }),
+                brep_ecad_egui::Selection::Note(id) => json!({ "kind": "note", "id": id.to_string() }),
             };
             state["selection"] = editor.selected.as_ref().map_or(serde_json::Value::Null, selection_json);
             // Every selected item (the multi-selection), oldest first and the
@@ -1631,6 +1705,12 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                         "symbol": c.symbol.library_id,
                         "at": point(c.at),
                         "rotation": c.rotation,
+                        "mirror": c.mirror,
+                        // Bill of materials, fitting and position file
+                        // (`brep_ecad_core::Fitting`).
+                        "excludeFromBom": c.fitting.exclude_from_bom,
+                        "doNotPopulate": c.fitting.do_not_populate,
+                        "excludeFromPositionFiles": c.fitting.exclude_from_position_files,
                         "pins": c.symbol.pins.len(),
                         // The name the sheet shows for each pin that serves
                         // more than one function (`Pin::alternates`): the one
@@ -1675,6 +1755,26 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                 .labels
                 .iter()
                 .map(|l| json!({ "id": l.id.to_string(), "name": l.name, "at": point(l.at), "rotation": l.rotation }))
+                .collect::<Vec<_>>()
+                .into();
+            // Every page's notes: free text, lines and images, drawing only.
+            state["notes"] = document
+                .all_notes()
+                .map(|note| match note {
+                    brep_ecad_core::note::Note::Text(t) => json!({
+                        "kind": "text", "id": t.id.to_string(), "text": t.text, "at": point(t.at), "angle": t.angle,
+                        "height": t.height, "width": t.width, "horizontal": t.horizontal, "vertical": t.vertical,
+                        "bold": t.bold, "italic": t.italic,
+                    }),
+                    brep_ecad_core::note::Note::Line(l) => json!({
+                        "kind": "line", "id": l.id.to_string(), "points": l.points.iter().map(|p| point(*p)).collect::<Vec<_>>(),
+                        "width": l.width, "style": l.style,
+                    }),
+                    brep_ecad_core::note::Note::Image(i) => json!({
+                        "kind": "image", "id": i.id.to_string(), "at": point(i.at),
+                        "dimensions": i.data.dimensions(), "scale": i.scale_factor(),
+                    }),
+                })
                 .collect::<Vec<_>>()
                 .into();
             state["junctions"] = document.junctions.len().into();
@@ -1746,6 +1846,7 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                                 .iter()
                                 .map(|pad| json!({ "number": pad.number, "at": point(p.transform(pad.at)) }))
                                 .collect::<Vec<_>>(),
+                            "referenceText": reference_text_state(p),
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -1770,6 +1871,11 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                             "holes": z.fill.iter().map(|p| p.hole_count()).sum::<usize>(),
                             "vertices": z.fill.iter().map(|p| p.vertex_count()).sum::<usize>(),
                             "area": (z.fill_area() / 1000.).round() / 1000.,
+                            "padConnection": match z.pad_connection {
+                                brep_ecad_core::board::zones::PadConnection::ThroughHole => "through_hole",
+                                brep_ecad_core::board::zones::PadConnection::Every => "every",
+                                brep_ecad_core::board::zones::PadConnection::Solid => "solid",
+                            },
                             "spokes": editor.zone_spokes(z.id).map(|spokes| {
                                 spokes.into_iter().map(|(pad, n)| json!({ "pad": pad, "spokes": n })).collect::<Vec<_>>()
                             }),
@@ -1777,6 +1883,27 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                     })
                     .collect::<Vec<_>>(),
                 "zonesStale": editor.zones_stale(),
+                // The unrouted connections the status bar counts: one per
+                // airwire, each joining two copper islands of its net (KiCad's
+                // unconnected items count the same thing). `byNet` is the count
+                // for each net that has any; each connection gives its net and
+                // its two ends in micrometres.
+                "unrouted": unrouted_state(editor),
+                // Each rule area (a KiCad keepout zone, which fills nothing):
+                // its name, copper layers, outline, and the items it keeps
+                // out. An area that keeps nothing out is still carried, for
+                // the custom rules that name it.
+                "ruleAreas": document.board.rule_areas.iter().map(|area| {
+                    let r = &area.restrictions;
+                    let keeps_out: Vec<&str> = [(r.tracks, "tracks"), (r.vias, "vias"), (r.pads, "pads"), (r.copperpour, "copperpour"), (r.footprints, "footprints")]
+                        .into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect();
+                    json!({
+                        "name": area.name,
+                        "layers": area.layers,
+                        "outline": area.outline.iter().map(|p| point(*p)).collect::<Vec<_>>(),
+                        "keepsOut": keeps_out,
+                    })
+                }).collect::<Vec<_>>(),
                 // The net classes, Default first (the board's own rules), each
                 // with its sizes in µm, its name patterns and the nets it holds;
                 // `netClassOf` the class every net on the sheet resolves to,
@@ -1902,6 +2029,13 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                         "paste": pad.paste_open(true) || pad.paste_open(false),
                         // The hole's width and height (equal for a round one), or null.
                         "hole": pad.hole_size().map(|h| point(h)),
+                        // The pad's own connection to its net's zones, or null to take the zone's.
+                        "zoneConnection": pad.zone_connection.map(|c| match c {
+                            brep_ecad_core::board::zones::PadZoneConnection::None => "none",
+                            brep_ecad_core::board::zones::PadZoneConnection::Thermal => "thermal",
+                            brep_ecad_core::board::zones::PadZoneConnection::Solid => "solid",
+                            brep_ecad_core::board::zones::PadZoneConnection::ThroughHoleThermal => "through_hole_thermal",
+                        }),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1948,3 +2082,28 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
 }
 
 
+
+/// A placement's reference designator as the eCAD state gives it: its point
+/// and angle on the board, its board layer, and whether it is the
+/// placement's own or BREP's default spot.
+fn reference_text_state(p: &brep_ecad_core::board::Placement) -> serde_json::Value {
+    use brep_ecad_core::board::reference::Justify;
+    let text = p.reference_text();
+    let at = p.reference_centre();
+    serde_json::json!({
+        "at": [at.x, at.y],
+        "angle": p.reference_board_angle(),
+        "layer": if p.bottom { text.layer.flipped() } else { text.layer }.name(),
+        "height": text.height,
+        "width": text.width,
+        "justify": match text.justify {
+            Justify::Left => "left",
+            Justify::Centre => "centre",
+            Justify::Right => "right",
+        },
+        "visible": !text.hidden,
+        "upright": !text.unlocked,
+        "mirrored": text.mirrored != p.bottom,
+        "own": p.reference_text.is_some(),
+    })
+}

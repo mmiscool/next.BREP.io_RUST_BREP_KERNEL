@@ -1,9 +1,9 @@
 //! The product's recognition switches (the STL conversion's recognition
-//! options and the freeform split). Lane S's `BREP_RANSAC_ADAPTIVE` was
+//! options and the freeform split). `BREP_RANSAC_ADAPTIVE` was
 //! removed for BREP_RANSAC 0.2.0: its census pair favoured the classical
 //! policy, which keeps the adaptive policy out of the recognizer's public API.
 
-/// Lane U row 3, promoted ON 2026-10-29: `RecognitionOptions::torus_fast` at
+/// Promoted ON 2026-10-29: `RecognitionOptions::torus_fast` at
 /// the STL conversion's recognition and the freeform split (output identical
 /// on every sweep and census row, census recognition 2.7x faster).
 /// `BREP_RANSAC_TORUS_FAST=0` (exactly) restores the old fit. The

@@ -1,8 +1,8 @@
 //! A closed rim whose only vertex is a CORNER of the rim and the crease of
-//! its periodic mate's seam (refusal census 2026-10-26 row 2): a right prism
-//! whose wall is ONE face whose profile closes with a C0 corner, so the wall
-//! is creased along its own seam and the rim has a corner at its closing
-//! point.
+//! its periodic mate's seam (one suite case, refusal census
+//! 2026-10-26 row 2): a right prism whose wall is ONE face whose profile
+//! closes with a C0 corner, so the wall is creased along its own seam and the
+//! rim has a corner at its closing point.
 //!
 //! The general closed-edge march anchors its first station ON that seam
 //! meridian (`stations.rs::solve_anchored_start`), where the wall has two
@@ -37,12 +37,14 @@
 //! rim on a cylinder keeps its tangent across the seam and is untouched; a
 //! rim between two wall faces is not closed.
 
-//! Promoted by lane R (2026-10-28). Each rim piece carries the OPEN sub-curve
+//! Promoted (2026-10-28).  Each rim piece carries the OPEN sub-curve
 //! over its own range: kept on the closed rim's curve, a piece's extension
 //! wrapped round the crease (closed curves wrap in `derivatives_extended`),
-//! the stripe's overshoot followed the far side of lCount_12's 48° corner and
-//! folded back over its own wall, and the crease miter refused at its seam fit
-//! (1.08e-4 against 2e-6).
+//! the stripe's overshoot followed the far side of a 48° corner and
+//! folded back over its own wall, and the crease miter refused at its seam
+//! fit (1.08e-4 against 2e-6).  With open pieces that case builds with
+//! 7/13/8 faces, edges and vertices inside the Pappus band, validate and soundness clean (refusal census
+//! 2026-10-26 row 2).
 
 use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, LoopRecord, VertexRecord};
 use crate::{KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, OrRefuse, Vec3, Vec4};
@@ -357,7 +359,7 @@ pub fn split_creased_rims(
             // splitter keeps the closed rim's curve, and a closed curve's
             // extension WRAPS (`NurbsCurve::derivatives_extended`): the
             // stripe's march past the crease end then followed the rim round
-            // the corner onto the far side, and on lCount_12's 48° corner its
+            // the corner onto the far side, and on a 48° corner its
             // overshoot folded back over its own wall (a seam point 1.4e-7 off
             // the stripe at u 0.20 and again on it, reversed, at u 0.25).  An
             // open piece extends along its end tangent, as every open edge
@@ -492,18 +494,10 @@ pub fn split_creased_rims(
             sub[1]
         } else if on == sub[1] {
             sub[0]
-        } else if !crate::blend::network::tilted_horn_on() {
-            // Before the tilted horn (`BREP_TILTED_HORN`, default off) the
-            // split rim could not close at the crease anyway: keep declining.
-            continue;
         } else {
-            // The caller's point sits ON the split: an edge's midpoint is the
-            // meridian crossing whenever its pcurve runs evenly across the
-            // periodic domain, and the nearest edge there is the new chord,
-            // not either piece. The selection is the rim, so both pieces are
-            // selected by their own midpoints (2026-11-05).
-            points[index] = piece_midpoint(sub[0])?;
-            sub[1]
+            // The caller's point sits on the split: the split rim cannot
+            // close at the crease, so keep declining.
+            continue;
         };
         points.push(piece_midpoint(other)?);
         if let Some(names) = names.as_mut() {

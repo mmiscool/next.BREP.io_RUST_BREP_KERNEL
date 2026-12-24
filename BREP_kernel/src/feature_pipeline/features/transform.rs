@@ -3,7 +3,12 @@
 //!
 //! Solids are stored in world coordinates. The transform preserves face and edge
 //! names. Replacement keeps the source solid's name; copy mode keeps the source
-//! and adds `${sourceName}_${id}`. Invalid transforms are rejected by the kernel.
+//! and adds `${sourceName}_${id}`. A reflecting transform (an odd number of
+//! negative scales) reverses the solid's orientation, so its faces still face
+//! outward. Invalid transforms are rejected by the kernel. With
+//! `emptyOperands: "empty-set"` (never drawn; written by the OpenSCAD import)
+//! a source an earlier feature left empty is the empty set, whose transform
+//! is empty, instead of a reference refused by name.
 
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
@@ -42,6 +47,10 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     }
 
     let resolved = common::resolve_solid_names(ctx.scene, &names, &mut result.unresolved);
+    // `emptyOperands: "empty-set"`: the transform of an emptied solid is empty.
+    if common::empty_operands_as_empty_set(ctx)? {
+        common::drop_emptied(ctx, &mut result.unresolved);
+    }
     if resolved.is_empty() {
         // No source resolved: return without a solid; `unresolved` signals repair.
         return Ok(result);
@@ -73,7 +82,8 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             };
             let matrix = common::compose_trs_matrix(translate, rotate_rad, scale, pivot);
             let transform = AffineTransform::new(matrix)?;
-            transform_brep(solid, transform, false)
+            let reflection = transform.determinant3() < 0.0;
+            transform_brep(solid, transform, reflection)
         })?;
 
         // `replace = !copy`: replace keeps the SOURCE name (in-place
@@ -193,8 +203,15 @@ pub fn schema() -> serde_json::Value {
             "default_value": false,
             "label": "Copy",
             "hint": "Create a new transformed copy; keep the original"
-        }
+        },
+        "emptyOperands": common::empty_operands_schema()
     }
 })
+}
+
+/// The form-visibility hook ([`crate::feature_pipeline::feature_hidden_params`]):
+/// `emptyOperands` is written by the OpenSCAD import, never drawn.
+pub fn hidden_params(_values: &serde_json::Value) -> Vec<&'static str> {
+    vec!["emptyOperands"]
 }
 

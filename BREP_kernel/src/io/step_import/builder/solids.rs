@@ -47,6 +47,7 @@ fn build_shell_faces_in_namespace(
     }
     builder.close_vertex_loop_tori(&mut pending)?;
     builder.bound_tori_outside_their_loops(&mut pending)?;
+    builder.open_tori_at_their_equator(&mut pending)?;
     builder.relocate_periodic_rim_seams(&pending)?;
     builder.split_seam_crossing_edges(&mut pending)?;
     // Phase 1.75: a planar face whose straight boundary sits off its plane
@@ -56,6 +57,7 @@ fn build_shell_faces_in_namespace(
     builder.seat_vertices_on_conic_ends()?;
     builder.reconcile_edges_onto_surfaces(&pending)?;
     builder.cover_reconciled_trim_extents(&mut pending);
+    super::path_head_to_tail::check(builder, &pending)?;
     let mut faces = Vec::with_capacity(pending.len());
     // The planar split can have minted more pending faces than STEP faces, so
     // each pending face carries its own source reference.
@@ -204,8 +206,8 @@ pub(in crate::step_import) fn certify_brep_with_voids_containment(solid: &BrepSo
     // void vertex on the inner side of every face plane is inside. A body with any
     // curved face or edge takes the sampled lane below, ray-classifying void
     // samples against the true outer shell — sound for an arbitrary closed outer,
-    // just costlier. (OCC performs no containment check here at all; this keeps a
-    // real one while no longer rejecting the many valid curved BREP_WITH_VOIDS.)
+    // just costlier. (This keeps a
+    // real containment check while no longer rejecting the many valid curved BREP_WITH_VOIDS.)
     let all_faces_planar = solid.shells.iter().all(|shell| {
         shell.faces.iter().all(|face| {
             matches!(
@@ -379,7 +381,7 @@ pub(in crate::step_import) fn certify_brep_with_voids_containment(solid: &BrepSo
     }
     // Void-void disjointness via vertex bboxes — again exact only for polyhedra,
     // so it stays in the polyhedral lane. Overlapping voids are a pathological
-    // authoring error OCC does not screen for either; the per-void containment
+    // authoring error that is not screened for; the per-void containment
     // above is the substantive curved-lane guarantee.
     if polyhedral {
         for first in 0..void_bounds.len() {
@@ -491,7 +493,7 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
         readings: capture.then(readings::TrimCapture::default),
         face_refs: HashMap::default(),
         reconciled_edges: HashSet::default(),
-        body_faces: all_face_refs.len(),
+        two_face: Default::default(),
         open_shell: false,
     };
     let mut shells = Vec::with_capacity(face_lists.len());
@@ -628,6 +630,21 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     shell_ref: usize,
     capture: bool,
 ) -> Result<(BrepSolid, Option<readings::TrimCapture>, readings::BodyReadings), StepBodyError> {
+    two_face::select(|review| build_shell_once(resolver, shell_ref, capture, review, false))
+        .or_else(|failure| {
+            chord_section::recover(failure, || {
+                build_shell_once(resolver, shell_ref, capture, &mut two_face::Review::Off, true)
+            })
+        })
+}
+
+fn build_shell_once(
+    resolver: &Resolver,
+    shell_ref: usize,
+    capture: bool,
+    review: &mut two_face::Review,
+    repair_chords: bool,
+) -> Result<(BrepSolid, Option<readings::TrimCapture>, readings::BodyReadings), StepBodyError> {
     let shell_entity = resolver.get(shell_ref)?;
     let open_shell = shell_entity.find("CLOSED_SHELL").is_none();
     let face_refs = shell_entity
@@ -654,12 +671,12 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
         readings: capture.then(readings::TrimCapture::default),
         face_refs: HashMap::default(),
         reconciled_edges: HashSet::default(),
-        body_faces: face_refs.len(),
+        two_face: Default::default(),
         open_shell,
     };
 
     // Phase 1: resolve every face's surface + coedge bounds (this also builds
-    // and caches all shared edges/vertices). Phase 1.5: re-seat OCC
+    // and caches all shared edges/vertices). Phase 1.5: re-seat
     // full-cylinder rim circles onto the surface seam meridian — a mutation of
     // shared edges/vertices that must precede any pcurve derivation. Phase 2:
     // assemble each face's loops/pcurves from the (now consistent) topology.
@@ -687,6 +704,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     lap("collect_faces", &mut lap_started, &mut laps);
     builder.close_vertex_loop_tori(&mut pending)?;
     builder.bound_tori_outside_their_loops(&mut pending)?;
+    builder.open_tori_at_their_equator(&mut pending)?;
     builder.relocate_periodic_rim_seams(&pending)?;
     builder.split_seam_crossing_edges(&mut pending)?;
     lap("seams", &mut lap_started, &mut laps);
@@ -696,10 +714,17 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     builder.split_off_plane_planar_faces(&mut pending)?;
     lap("planar_split", &mut lap_started, &mut laps);
     builder.seat_vertices_on_conic_ends()?;
+    builder.two_face = std::mem::take(review);
+    builder.two_face.begin(open_shell, &builder.vertices);
     builder.reconcile_edges_onto_surfaces(&pending)?;
+    if repair_chords {
+        builder.repair_chords(&pending)?;
+    }
     builder.cover_reconciled_trim_extents(&mut pending);
+    super::path_head_to_tail::check(&builder, &pending)?;
+    super::reciprocal_vertex::repair(&mut builder, &pending);
     lap("reconcile", &mut lap_started, &mut laps);
-    // `BREP_STEP_PREFIT`: a large body's projection fits start on idle
+    // A large body's projection fits start on idle
     // threads; the loop below takes the finished ones (`builder/prefit.rs`).
     let mut prefits = builder.spawn_prefits(&pending)?;
     if prefits.is_some() {
@@ -756,6 +781,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     alias_verdicts.report(shell_ref);
     drop(alias_verdicts);
 
+    *review = std::mem::take(&mut builder.two_face);
     builder.report_supplied_pcurves();
     let shell_id = builder.fresh();
     let solid_id = builder.fresh();
@@ -780,7 +806,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     solid.genus = euler_genus(&solid);
     lap("finalize", &mut lap_started, &mut laps);
 
-    // A face of no area (read only under `BREP_VALIDATE_ZERO_AREA_FACE`) is
+    // A face of no area (`IssueKind::ZeroAreaFace`) is
     // kept here: the import feature folds it once its faces are named
     // (`import3d.rs`), so no positional face name shifts.
     let issues: Vec<_> = solid.validate().into_iter().filter(|issue| issue.kind != crate::IssueKind::ZeroAreaFace).collect();
@@ -810,8 +836,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     // validated), so the sense is the file's slip. SolidWorks wrote one face
     // of a keycap `.F.` with its loop counter-clockwise about its carrier's
     // own normal, which points out of the solid; read as given, its volume
-    // term had the wrong sign (the part 3% large; OpenCASCADE's reader heals
-    // the face the same way).
+    // term had the wrong sign (the part 3% large).
     resense_faces_by_winding(&mut solid);
     // Vendor face senses can leave the whole shell pointing inward; a closed
     // shell's material side is defined by its signed volume, so restore the

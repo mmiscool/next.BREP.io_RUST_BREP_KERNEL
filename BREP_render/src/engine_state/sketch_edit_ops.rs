@@ -555,6 +555,10 @@ impl EngineState {
             return false;
         };
         if edit.session.doc.geometry(&geo_id).is_some_and(|g| g.extra.contains_key("textFrame") || g.geom_type == "text") { return false; }
+        if edit.session.doc.geometry(&geo_id).is_some_and(|g| g.geom_type == "ellipseArc") {
+            self.push_notice("Trim does not cut an ellipse arc yet: it is fixed geometry; delete it instead".to_string());
+            return false;
+        }
         if edit.session.doc.is_reference_geometry_id(&geo_id) {
             if let Some(message) = self.sketch_reference_refusal("geometry", &geo_id) {
                 self.push_notice(message);

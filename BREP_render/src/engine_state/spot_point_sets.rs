@@ -14,15 +14,50 @@ pub struct SpotPointSet {
     pub coordinate_space: String,
     pub id: String,
     pub points: Vec<SpotReviewPoint>,
+    #[serde(default, skip_serializing_if = "SpotReviewLimits::is_empty")]
+    pub review_limits: SpotReviewLimits,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SpotReviewLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_edge_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_mm: Option<f64>,
+}
+
+impl SpotReviewLimits {
+    pub(super) fn is_empty(&self) -> bool {
+        self.min_edge_mm.is_none() && self.max_gap_mm.is_none()
+    }
+
+    pub(super) fn with_fallback(self, fallback: Self) -> Self {
+        Self {
+            min_edge_mm: self.min_edge_mm.or(fallback.min_edge_mm),
+            max_gap_mm: self.max_gap_mm.or(fallback.max_gap_mm),
+        }
+    }
+
+    fn validate(self) -> Result<(), String> {
+        for (field, limit) in [("minEdgeMm", self.min_edge_mm), ("maxGapMm", self.max_gap_mm)] {
+            if limit.is_some_and(|value| !value.is_finite() || value < 0.0) {
+                return Err(format!("Review limit {field} must be a finite, nonnegative length"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SpotReviewPoint {
     pub id: String,
     pub point: [f64; 3],
     pub inward: [f64; 3],
     pub attachment: Option<SpotStockAttachment>,
+    #[serde(default, skip_serializing_if = "SpotReviewLimits::is_empty")]
+    pub review_limits: SpotReviewLimits,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -41,6 +76,7 @@ impl SpotPointSet {
             coordinate_space: "DOCUMENT_WORLD".into(),
             id,
             points: Vec::new(),
+            review_limits: SpotReviewLimits::default(),
         }
     }
 
@@ -57,6 +93,7 @@ impl SpotPointSet {
         if !valid_name(&self.id) {
             return Err("Enter a point set ID".into());
         }
+        self.review_limits.validate()?;
         let mut ids = BTreeSet::new();
         for row in &self.points {
             if !valid_name(&row.id) {
@@ -65,6 +102,7 @@ impl SpotPointSet {
             if !ids.insert(&row.id) {
                 return Err(format!("Duplicate spot review point ID {}", row.id));
             }
+            row.review_limits.validate().map_err(|error| format!("Point {}: {error}", row.id))?;
             if !row.point.iter().all(|n| n.is_finite()) || row.unit_inward().is_none() {
                 return Err(format!(
                     "Point {} needs a finite position and nonzero finite inward normal",

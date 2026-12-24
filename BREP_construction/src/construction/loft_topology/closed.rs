@@ -68,6 +68,16 @@ fn loft_profile_brep_closed_core(
     shift: usize,
     breaks: Option<&[usize]>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    crate::profile_bands::repair::loft(input_sections, false, |input_sections| {
+        loft_profile_brep_closed_core_original(input_sections, shift, breaks)
+    })
+}
+
+fn loft_profile_brep_closed_core_original(
+    input_sections: &[Vec<NurbsCurve>],
+    shift: usize,
+    breaks: Option<&[usize]>,
+) -> Result<BrepSolid, KernelRefusal> {
     let tolerance = 1e-6;
     let section_count = input_sections.len();
     if section_count < 4 {

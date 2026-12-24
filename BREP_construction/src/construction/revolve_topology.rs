@@ -4,6 +4,29 @@ use crate::topology::{
 };
 use crate::{make_line, make_plane, make_revolution, NurbsCurve, NurbsSurface, Vec3, Vec4};
 
+#[path = "curved_ring.rs"]
+mod curved_ring;
+#[path = "level_sweep.rs"]
+mod level_sweep;
+#[path = "partial_resolution.rs"]
+mod partial_resolution;
+
+/// The revolve and offset paths can both expose a rounded support with
+/// open corner trims. Share one switch with the downstream blend solver.
+pub fn octant_exact_enabled() -> bool {
+    crate::switch!("BREP_BLEND_OCTANT_EXACT", true)
+}
+
+/// Small circular lands require the exact sector setback, closed support
+/// trims and an imprint that preserves their sections at Boolean assembly.
+pub fn profile_scale_enabled() -> bool {
+    crate::switch!("BREP_REVOLVE_PROFILE_SCALE", true)
+        && crate::switch!("BREP_CHAMFER_SECTOR_ANGLE", true)
+        && brep_boolean::imprint::loopback_scale_enabled()
+        && octant_exact_enabled()
+}
+
+
 const TOLERANCE: f64 = 1e-5;
 
 fn next_id(counter: &mut u64) -> u64 {
@@ -67,10 +90,12 @@ struct RevolveProfile {
     curves: Vec<NurbsCurve>,
     points: Vec<Vec3>,
     axis_points: Vec<bool>,
+    axis_band: f64,
     /// The axis points that lay ON the axis before the snap above (to 1e-12
     /// of the profile's size): only these may be built as a pinch. A point
     /// snapped from off the axis is a generatrix the revolve cannot hold that
-    /// close, and stays refused.
+    /// close, and stays refused (`suite_fillet_dependability::
+    /// a_near_full_round_never_returns_a_body_off_its_closed_form`).
     exact_axis_points: Vec<bool>,
     axis_curves: Vec<bool>,
     /// For each entry of `curves`, true when it is a straight segment lying
@@ -231,16 +256,74 @@ fn flatten_radial_generatrices(
     Ok(moved)
 }
 
+const LEGACY_AXIS_BAND: f64 = TOLERANCE * 100.0;
+
+/// Rule C. A full-turn ring at or above the bounded profile's resolution
+/// must survive or get a named refusal. Preserve any tighter existing limit.
+/// Sample the finite generatrices, excluding control hulls and the axis origin.
+fn axis_band(curves: &[NurbsCurve], scaled: bool) -> Result<f64, String> {
+    if !scaled {
+        return Ok(LEGACY_AXIS_BAND);
+    }
+    let resolution = profile_resolution(curves)?;
+    let tight = (resolution.diagonal * 1e-9).max(brep_geometry::tolerance::DEFAULT_MODEL);
+    Ok(tight.min(LEGACY_AXIS_BAND).min(resolution.r.next_down()))
+}
+
+fn profile_resolution(curves: &[NurbsCurve]) -> Result<crate::Resolution, String> {
+    let mut samples = Vec::new();
+    for curve in curves {
+        let [lo, hi] = curve.domain()?;
+        // A segment reaches every coordinate extremum at an endpoint.
+        let spans = if is_segment(curve) { 1 } else { 16 };
+        for i in 0..=spans {
+            let t = if i == spans { hi } else { lo + (hi - lo) * i as f64 / spans as f64 };
+            samples.push(curve.evaluate(t)?);
+        }
+    }
+    crate::Resolution::of_points(samples)
+        .filter(|resolution| resolution.r.is_finite() && resolution.r > 0.)
+        .ok_or_else(|| "revolveSolid: profile touches the axis".into())
+}
+
 fn prepare_profile(
     input: &[NurbsCurve],
     axis_point: Vec3,
     axis_direction: Vec3,
+    partial_turn: bool,
+    source_r: Option<f64>,
+    drawn: bool,
+) -> Result<RevolveProfile, String> {
+    // Full turns have their own compatibility guard for fitted cutters.
+    let scaled = !partial_turn && profile_scale_enabled();
+    let prepared = prepare_with_band(input, axis_point, axis_direction, partial_turn, scaled, source_r, drawn);
+    // A fitted cutter's intended pole can land just across its fitted
+    // axis. If the smaller band rejects the profile, retain a successful
+    // legacy preparation, including all its crossing and pinch checks.
+    if scaled && prepared.is_err() {
+        if let Ok(previous) = prepare_with_band(input, axis_point, axis_direction, partial_turn, false, source_r, drawn) {
+            if crate::debug_flag!("BREP_REVOLVE_SCALE_TRACE") {
+                eprintln!("revolve profile retained original preparation");
+            }
+            return Ok(previous);
+        }
+    }
+    prepared
+}
+
+fn prepare_with_band(
+    input: &[NurbsCurve],
+    axis_point: Vec3,
+    axis_direction: Vec3,
     flatten_radial: bool,
+    scaled: bool,
+    source_r: Option<f64>,
+    drawn: bool,
 ) -> Result<RevolveProfile, String> {
     // one closed curve (an ellipse, a periodic spline) is a loop: cut in two, it is a profile
     if let [closed] = input {
         if let Some(halves) = crate::closed_curves::closed_curve_halves(closed)? {
-            return prepare_profile(&halves, axis_point, axis_direction, flatten_radial);
+            return prepare_with_band(&halves, axis_point, axis_direction, flatten_radial, scaled, source_r, drawn);
         }
     }
     if input.len() < 2 {
@@ -281,6 +364,26 @@ fn prepare_profile(
         let delta = point.sub(axis_point);
         delta.sub(axis.scale(delta.dot(axis))).length()
     };
+    // Rule C. A radius exactly at resolution must still produce a ring.
+    // The input closure contract above is shared with full turns.
+    let partial = flatten_radial && !scaled && partial_resolution::enabled();
+    let resolution = if partial { Some(profile_resolution(&curves)?.r) } else { None };
+    // A cutter derived from a blend inherits its stock's axis resolution.
+    // Keep the profile's own plane and radial-line fit tests.
+    let band = match resolution {
+        Some(r) => source_r.filter(|v| v.is_finite() && *v > 0.).unwrap_or(r).next_down(),
+        None => axis_band(&curves, scaled)?,
+    };
+    if crate::debug_flag!("BREP_REVOLVE_SCALE_TRACE") {
+        let near = curves.iter().any(|curve| {
+            let Ok([a, b]) = curve.domain() else { return false };
+            (0..=24).any(|k| curve.evaluate(a + (b-a) * k as f64 / 24.0).is_ok_and(|p| {
+                let r = radial_distance(p);
+                r > band && r <= LEGACY_AXIS_BAND
+            }))
+        });
+        eprintln!("revolve profile near={near}");
+    }
     let mut radial = None;
     'outer: for curve in &curves {
         let [start, end] = curve.domain()?;
@@ -288,7 +391,7 @@ fn prepare_profile(
             let point = curve.evaluate(start + (end - start) * index as f64 / 24.0)?;
             let delta = point.sub(axis_point);
             let candidate = delta.sub(axis.scale(delta.dot(axis)));
-            if candidate.length() > TOLERANCE * 100.0 {
+            if candidate.length() > band {
                 radial = Some(candidate.normalized()?);
                 break 'outer;
             }
@@ -299,7 +402,7 @@ fn prepare_profile(
         let [start, end] = curve.domain()?;
         for index in 0..=8 {
             if radial_distance(curve.evaluate(start + (end - start) * index as f64 / 8.0)?)
-                > TOLERANCE * 100.0
+                > band
             {
                 return Ok(false);
             }
@@ -321,7 +424,15 @@ fn prepare_profile(
             let step = (end - start) / 24.0;
             for index in 1..24 {
                 let t = start + step * index as f64;
-                if radial_distance(curve.evaluate(t)?) < TOLERANCE * 100.0 {
+                // Keep the full search window. An interior tangency between
+                // samples can be farther than the axis band at both samples.
+                // Only the refined minimum decides whether to split.
+                let candidate = if partial {
+                    partial_resolution::minimum(&curve, t, step, radial_distance)?
+                } else {
+                    radial_distance(curve.evaluate(t)?) < LEGACY_AXIS_BAND
+                };
+                if candidate {
                     // Golden-section search for the nearest approach within a step either side.
                     let (mut lo, mut hi) = ((t - step).max(start), (t + step).min(end));
                     let ratio = 0.5 * (5f64.sqrt() - 1.0);
@@ -335,10 +446,12 @@ fn prepare_profile(
                     }
                     let at = 0.5 * (lo + hi);
                     let margin = 1e-9 * (end - start);
-                    if at > start + margin && at < end - margin && radial_distance(curve.evaluate(at)?) <= TOLERANCE * 100.0 {
+                    if at > start + margin && at < end - margin && radial_distance(curve.evaluate(at)?) <= band {
                         touch = Some(at);
                     }
-                    break;
+                    if !partial || touch.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -368,13 +481,13 @@ fn prepare_profile(
                 .sub(axis.scale(delta.dot(axis)))
                 .sub(radial.scale(in_plane_radial))
                 .length();
-            if off_plane > TOLERANCE * 100.0 {
+            if off_plane > resolution.unwrap_or(LEGACY_AXIS_BAND) {
                 return Err("revolveSolid: profile not in a half-plane containing the axis".into());
             }
-            if in_plane_radial < -TOLERANCE * 100.0 {
+            if in_plane_radial < -band {
                 return Err("revolveSolid: profile crosses the revolve axis".into());
             }
-            if in_plane_radial < TOLERANCE * 100.0 && index != 0 && index != 24 && !on_axis {
+            if in_plane_radial < band && index != 0 && index != 24 && !on_axis {
                 return Err(
                     "revolveSolid: profile may only touch the axis at boundary vertices or axis edges"
                         .into(),
@@ -394,7 +507,7 @@ fn prepare_profile(
     }
     let mut axis_points: Vec<bool> = points
         .iter()
-        .map(|point| radial_distance(*point) <= TOLERANCE * 100.0)
+        .map(|point| radial_distance(*point) <= band)
         .collect();
     let profile_size = points
         .iter()
@@ -439,7 +552,7 @@ fn prepare_profile(
         points = closure_points(&curves)?;
         axis_points = points
             .iter()
-            .map(|point| radial_distance(*point) <= TOLERANCE * 100.0)
+            .map(|point| radial_distance(*point) <= band)
             .collect();
     }
     // The closure test accepts a junction within TOLERANCE, and every builder
@@ -466,21 +579,36 @@ fn prepare_profile(
                 if axis_curves[index] {
                     return Ok(false);
                 }
-                Ok(is_straight_radial(curve, axis)?)
+                Ok(is_straight_radial(curve, axis, resolution.unwrap_or(TOLERANCE))?)
             })
             .collect::<Result<Vec<_>, String>>()
     };
-    let mut radial_curves = radial_of(&curves)?;
+    let by_r = flatten_radial && level_sweep::enabled();
+    let mut radial_curves = if by_r {
+        // A derived cutter is no finer than the stock it was read from.
+        let mut r = profile_resolution(&curves)?.r;
+        if drawn {
+            r = level_sweep::drawn_precision(r);
+        }
+        let r = source_r.filter(|v| v.is_finite()).map_or(r, |stock| stock.max(r));
+        level_sweep::level_curves(&curves, &axis_curves, axis_point, axis, r)?
+    } else {
+        radial_of(&curves)?
+    };
     // Hatch: `BREP_REVOLVE_FLAT_RADIAL=0`.
     let flatten_radial = flatten_radial && brep_geometry::env_read::var("BREP_REVOLVE_FLAT_RADIAL").as_deref() != Ok("0");
     if flatten_radial && flatten_radial_generatrices(&mut curves, &radial_curves, axis_point, axis)? {
         points = closure_points(&curves)?;
-        radial_curves = radial_of(&curves)?;
+        // By r, the edges found level are the ones just levelled.
+        if !by_r {
+            radial_curves = radial_of(&curves)?;
+        }
     }
     Ok(RevolveProfile {
         curves,
         points,
         axis_points,
+        axis_band: band,
         exact_axis_points,
         axis_curves,
         radial_curves,
@@ -494,7 +622,7 @@ fn prepare_profile(
 /// perpendicular to `axis` (a radial generatrix).  The threshold is a small
 /// relative slope (~0.057 deg from perpendicular): it captures sketch-solver
 /// noise on an intended flat cap without swallowing a genuine shallow cone.
-fn is_straight_radial(curve: &NurbsCurve, axis: Vec3) -> Result<bool, String> {
+fn is_straight_radial(curve: &NurbsCurve, axis: Vec3, tolerance: f64) -> Result<bool, String> {
     if curve.degree != 1 || curve.control_points.len() != 2 {
         return Ok(false);
     }
@@ -503,7 +631,7 @@ fn is_straight_radial(curve: &NurbsCurve, axis: Vec3) -> Result<bool, String> {
     let p1 = curve.evaluate(end)?;
     let direction = p1.sub(p0);
     let length = direction.length();
-    if length <= TOLERANCE {
+    if length <= tolerance {
         return Ok(false);
     }
     Ok(direction.dot(axis).abs() <= 1e-3 * length)
@@ -623,17 +751,15 @@ fn radial_plane_face(
 ///
 /// A profile segment straight and perpendicular to the axis sweeps a flat
 /// face, and that face is a plane in the body: on a full turn a plane with no
-/// seam, its loops its rim circles (`BREP_REVOLVE_FULL_FLAT_CAP`, default on;
-/// `=0` restores the revolution carrier with a seam).
+/// seam, its loops its rim circles.
 ///
 /// Bodies of a saved feature history are NOT built by this entry but by
 /// [`revolve_profile_brep_seamed`]: the application's revolve feature, and
 /// every kernel operation a feature reaches, keep the flat face of a full turn
-/// on its revolution carrier whatever the switch says, because the seam edge
-/// that carrier has is an edge a saved reference may name and a plane has
-/// none. So with the switch on the same profile gives a plane here and a
-/// seamed rational face in a replayed model; the two bodies are the same
-/// solid.
+/// on its revolution carrier, because the seam edge that carrier has is an
+/// edge a saved reference may name and a plane has none. So the same profile
+/// gives a plane here and a seamed rational face in a replayed model; the two
+/// bodies are the same solid.
 pub fn revolve_profile_brep(
     input: &[NurbsCurve],
     axis_point: Vec3,
@@ -643,7 +769,7 @@ pub fn revolve_profile_brep(
     if let Some(message) = crate::profile_crossing::crossing_refusal("revolveSolid", input) {
         return Err(message);
     }
-    revolve_profile_brep_named(input, axis_point, axis_direction, angle, &[], &[])
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, &[], &[], true, None, false)
 }
 
 /// Revolve with caller-supplied names.  `side_names` is aligned with the
@@ -651,6 +777,11 @@ pub fn revolve_profile_brep(
 /// axis-curve skips, which the caller cannot reconstruct from the emitted
 /// face order.  `cap_names` is `[start_cap, end_cap]` for partial
 /// revolutions.  Empty slices leave faces unnamed.
+///
+/// The profile is taken as DRAWN: known no better than the joints a sketch may
+/// leave open, so on a partial turn an edge that close to square to the axis
+/// sweeps a plane (`level_sweep::drawn_precision`). [`revolve_profile_brep`]
+/// holds the profile to the kernel's own resolution.
 pub fn revolve_profile_brep_named(
     input: &[NurbsCurve],
     axis_point: Vec3,
@@ -659,7 +790,7 @@ pub fn revolve_profile_brep_named(
     side_names: &[Option<String>],
     cap_names: &[Option<String>],
 ) -> Result<BrepSolid, String> {
-    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, side_names, cap_names, full_turn_flat_caps())
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, side_names, cap_names, true, None, true)
 }
 
 /// [`revolve_profile_brep`] with a full turn's flat faces on the revolution
@@ -669,7 +800,7 @@ pub fn revolve_profile_brep_named(
 /// edge of the scene (`{face}|BOUNDARY[0]`) that a saved reference may name,
 /// and a plane has none, so a replayed history must keep it. The feature
 /// pipeline and every kernel operation a feature reaches build through this,
-/// so `BREP_REVOLVE_FULL_FLAT_CAP` never reaches them; call
+/// so the plane flat face never reaches them; call
 /// [`revolve_profile_brep`] instead unless a body must keep that edge.
 /// A partial turn is the same body through either entry.
 pub fn revolve_profile_brep_seamed(
@@ -678,7 +809,19 @@ pub fn revolve_profile_brep_seamed(
     axis_direction: Vec3,
     angle: f64,
 ) -> Result<BrepSolid, String> {
-    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, &[], &[], false)
+    revolve_cutter_seamed(input, axis_point, axis_direction, angle, None)
+}
+
+/// A derived cutter inherits the source solid's resolution on partial turns.
+#[doc(hidden)]
+pub fn revolve_cutter_seamed(
+    input: &[NurbsCurve],
+    axis_point: Vec3,
+    axis_direction: Vec3,
+    angle: f64,
+    source_r: Option<f64>,
+) -> Result<BrepSolid, String> {
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, &[], &[], false, source_r, false)
 }
 
 /// [`revolve_profile_brep_named`] as [`revolve_profile_brep_seamed`] builds.
@@ -690,7 +833,7 @@ pub fn revolve_profile_brep_named_seamed(
     side_names: &[Option<String>],
     cap_names: &[Option<String>],
 ) -> Result<BrepSolid, String> {
-    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, side_names, cap_names, false)
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, side_names, cap_names, false, None, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,6 +845,8 @@ fn revolve_profile_brep_named_with(
     side_names: &[Option<String>],
     cap_names: &[Option<String>],
     flat_caps: bool,
+    source_r: Option<f64>,
+    drawn: bool,
 ) -> Result<BrepSolid, String> {
     if angle <= 1e-9 || angle > std::f64::consts::TAU + 1e-9 {
         return Err("revolveSolid: angle must be in (0, 2*PI]".into());
@@ -715,7 +860,7 @@ fn revolve_profile_brep_named_with(
     }
     let full_turn = angle > std::f64::consts::TAU - 1e-9;
     let mut timing = crate::loft_topology::ConstructionProfile::new("revolve");
-    let prepared = prepare_profile(input, axis_point, axis_direction, !full_turn);
+    let prepared = prepare_profile(input, axis_point, axis_direction, !full_turn, source_r, drawn);
     timing.lap("profile");
     let built = prepared.and_then(|profile| {
         if full_turn {
@@ -769,14 +914,6 @@ fn side_name(
         .and_then(|input_index| side_names.get(*input_index))
         .cloned()
         .flatten()
-}
-
-/// `BREP_REVOLVE_FULL_FLAT_CAP` (default on: the plane; `=0` restores the
-/// revolution carrier): [`full_turn_flat_cap`]. The lanes that read the
-/// revolution carrier's seam (the asymmetric chamfer, the revolved offset
-/// erosion, the soundness certificate) take the plane.
-fn full_turn_flat_caps() -> bool {
-    crate::switch!("BREP_REVOLVE_FULL_FLAT_CAP", true)
 }
 
 fn edges_by_id(edges: &[EdgeRecord], id: u64) -> Result<&EdgeRecord, String> {
@@ -894,7 +1031,29 @@ fn revolve_full(
             if profile.axis_curves[index] {
                 Ok(None)
             } else {
-                make_revolution(origin, profile.axis, curve, std::f64::consts::TAU).map(Some)
+                let built = make_revolution(origin, profile.axis, curve, std::f64::consts::TAU);
+                // A straight side between two resolved rings is a frustum.
+                // Curves also need the entire control hull clear of the axis
+                // and a downstream imprint that preserves resolved rings.
+                if built.is_err() && profile.axis_band < LEGACY_AXIS_BAND
+                    && (is_segment(curve) || curved_ring::enabled())
+                    && !profile.axis_points[index] && !profile.axis_points[(index + 1) % count]
+                {
+                    let bound = 2.0 * profile.axis_band;
+                    if let Some(surface) = brep_geometry::surface::revolve_clear_of_axis(origin, profile.axis, curve, bound) {
+                        return Ok(Some(surface));
+                    }
+                }
+                // A side that ends on the axis and leaves it almost square to it.
+                if built.is_err()
+                    && (profile.axis_points[index] || profile.axis_points[(index + 1) % count])
+                    && brep_geometry::surface::tangent_pole_on()
+                {
+                    if let Some(surface) = brep_geometry::surface::revolve_from_exact_pole(origin, profile.axis, curve) {
+                        return Ok(Some(surface));
+                    }
+                }
+                built.map(Some)
             }
         })
         .collect::<Result<_, String>>()?;
@@ -1103,7 +1262,9 @@ fn revolve_partial(
             if profile.axis_curves[index] {
                 Ok(None)
             } else {
-                make_revolution(origin, profile.axis, curve, angle).map(Some)
+                make_revolution(origin, profile.axis, curve, angle)
+                    .or_else(|error| partial_resolution::clear_surface(&profile, index, origin, angle).ok_or(error))
+                    .map(Some)
             }
         })
         .collect::<Result<_, String>>()?;

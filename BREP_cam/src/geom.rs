@@ -76,3 +76,53 @@ pub fn point_segment_distance_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) ->
 pub(crate) fn canonical_bits(value: f64) -> u64 {
     if value == 0.0 { 0 } else { value.to_bits() }
 }
+
+/// Distance to a triangle, including a triangle collapsed to an edge or point.
+pub(crate) fn triangle_distance_to_point(p: Point3, t: [Point3; 3]) -> f64 {
+    let [a, b, c] = t;
+    if b.sub(a).cross(c.sub(a)).length_squared() < 1e-24 {
+        point_segment_distance(p, a, b)
+            .min(point_segment_distance(p, b, c))
+            .min(point_segment_distance(p, c, a))
+    } else {
+        point_triangle_distance_squared(p, a, b, c).max(0.0).sqrt()
+    }
+}
+
+fn segment_distance(a: Point3, b: Point3, c: Point3, d: Point3) -> f64 {
+    let u = b.sub(a);
+    let v = d.sub(c);
+    let w = a.sub(c);
+    let (aa, bb, cc, dd, ee) = (u.dot(u), u.dot(v), v.dot(v), u.dot(w), v.dot(w));
+    let determinant = aa * cc - bb * bb;
+    let mut best = point_segment_distance(a, c, d)
+        .min(point_segment_distance(b, c, d))
+        .min(point_segment_distance(c, a, b))
+        .min(point_segment_distance(d, a, b));
+    if determinant > f64::EPSILON * aa * cc {
+        let s = (bb * ee - cc * dd) / determinant;
+        let t = (aa * ee - bb * dd) / determinant;
+        if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+            best = best.min(a.add(u.scale(s)).distance(c.add(v.scale(t))));
+        }
+    }
+    best
+}
+
+/// Minimum distance over the whole closed segment and triangular face.
+pub(crate) fn segment_triangle_distance(a: Point3, b: Point3, triangle: [Point3; 3]) -> f64 {
+    let mut best = triangle_distance_to_point(a, triangle).min(triangle_distance_to_point(b, triangle));
+    for i in 0..3 {
+        best = best.min(segment_distance(a, b, triangle[i], triangle[(i + 1) % 3]));
+    }
+    let [p, q, r] = triangle;
+    let normal = q.sub(p).cross(r.sub(p));
+    let denominator = normal.dot(b.sub(a));
+    if denominator != 0.0 {
+        let t = normal.dot(p.sub(a)) / denominator;
+        if (0.0..=1.0).contains(&t) {
+            best = best.min(triangle_distance_to_point(a.lerp(b, t), triangle));
+        }
+    }
+    best
+}

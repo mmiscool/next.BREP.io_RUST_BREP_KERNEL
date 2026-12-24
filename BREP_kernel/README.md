@@ -4,7 +4,7 @@ Part of the [next.BREP.io](https://next.brep.io) Rust B-rep kernel: `cargo add B
 
 A native/WASM B-rep geometry kernel for building CAD applications, written in
 Rust. Published on crates.io as **`BREP_kernel`** with library name
-`brep_kernel`; this is version **0.40.0**.
+`brep_kernel`; this is version **0.41.0**.
 It is the authoritative geometry engine behind the BREP CAD application
 (`BREP_app` + `BREP_render` in this repository, re-exported as `brep::kernel` by
 the umbrella `BREP` crate), and is usable standalone as a
@@ -37,6 +37,11 @@ re-exports their public API at its root and adds the feature-history pipeline,
 the WebAssembly boundary and the STEP, IGES, Parasolid (import), 3MF, GLB, STL
 and OBJ exchange. Depend on `BREP_kernel`; the implementation crates come with
 it.
+
+A native program selects its global allocator in its executable. To use
+`rusty_alloc`, depend on `rusty_alloc-api` and declare a `RustyAlloc` static
+with `#[global_allocator]` in the binary. The kernel's `native-rusty-alloc`
+feature selects RustyAlloc for its native benchmark and test executables.
 
 Current port coverage is intentionally capability-gated:
 
@@ -151,9 +156,7 @@ numerical resolution fail explicitly. The safety limits are 65,536 spans per
 edge, degree 64, and 65,536 control points. Face interiors retain their existing
 refinement limits.
 
-The existing string-error APIs enforce these boundary checks by default.
-`BREP_TESS_CHORD_BUDGET=0` restores legacy sampling for comparison; the checked
-APIs always enforce the checks independently of the switch.
+The existing string-error APIs enforce these boundary checks too.
 
 ### Interop and infrastructure
 
@@ -189,7 +192,7 @@ is `BREP_kernel`, the Rust library is the idiomatic lowercase `brep_kernel`:
 
 ```toml
 [dependencies]
-brep_kernel = { package = "BREP_kernel", version = "0.40" }
+brep_kernel = { package = "BREP_kernel", version = "0.41" }
 ```
 
 ```rust

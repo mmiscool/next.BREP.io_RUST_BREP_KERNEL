@@ -105,7 +105,7 @@ impl WireHarnessPanel {
         let mut bundles = harness.build_bundles;
         let mut bundles_changed = false;
         // Wrapped, so a narrow dock breaks the counts onto a second line
-        // instead of clipping them (lane U audit item 5).
+        // instead of clipping them.
         ui.horizontal_wrapped(|ui| {
             let add = ui
                 .button("Add wire")

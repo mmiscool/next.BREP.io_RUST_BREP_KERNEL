@@ -876,6 +876,10 @@ fn callout_label(
 /// an IMPORT3D feature `feature_name` will stamp. `Ok(None)` when the file
 /// carries no PMI.
 pub fn read_step_pmi(text: &str, feature_name: &str) -> Result<Option<PmiState>, String> {
+    super::args::boundary(|| read_step_pmi_inner(text, feature_name))
+}
+
+fn read_step_pmi_inner(text: &str, feature_name: &str) -> Result<Option<PmiState>, String> {
     if !file_mentions_pmi(text) {
         return Ok(None);
     }

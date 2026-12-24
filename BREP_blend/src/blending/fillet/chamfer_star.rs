@@ -1,10 +1,9 @@
-//! The chamfer MIXED STAR (refusal census 2026-10-26 row 1, lane R
-//! 2026-10-28): one selected CONCAVE edge Q between two walls and two selected
-//! CONVEX edges A and B, each on one of those walls and on the cap they share,
-//! meeting at one vertex. The stripe network has a fillet closure for this
-//! class at planar orthogonal corners (`VertexKind::MixedStar`, the ball
-//! riding Q's rim as a torus sector) and none for chamfers; it refuses ("the
-//! stripes at vertex N disagree on which side of face M the ball sits").
+//! The chamfer MIXED STAR (2026-10-28): one selected CONCAVE edge Q between two walls and two
+//! selected CONVEX edges A and B, each on one of those walls and on the cap
+//! they share, meeting at one vertex.  The stripe network has a fillet closure
+//! for this class at planar orthogonal corners (`VertexKind::MixedStar`, the
+//! ball riding Q's rim as a torus sector) and none for chamfers; it refuses
+//! ("the stripes at vertex N disagree on which side of face M the ball sits").
 //!
 //! The chamfer closure is the fillet's read with straight sections: the
 //! convex chamfers continue round the top of Q's chamfer strip.  Built as a
@@ -18,14 +17,18 @@
 //!    corners whose third edge (the strip's edge with the wall) stays sharp,
 //!    which the network closes with its own corner construction.
 //!
-//! No tolerance of its own: each phase is an ordinary network build. Where the
-//! strip meets each wall the bevel chain turns a REFLEX corner, which the
+//! No tolerance of its own: each phase is an ordinary network build.  Where
+//! the strip meets each wall the bevel chain turns a REFLEX corner, which the
 //! network closes with the chamfer section turned about the corner's vertical
-//! edge (a cone sector). On lane L's L prism the result is the closed form 750
-//! + 5d² − (10 − 2d + d√2)·d²/2 − 2·(π/4)·d³/6 to 1e-9.
+//! edge (a cone sector).  On the L prism the result is the closed form
+//! 750 + 5d² − (10 − 2d + d√2)·d²/2 − 2·(π/4)·d³/6 to 1e-9.  The
+//! same corner can be closed differently (the strip stops d below the cap under one corner
+//! patch: 750 + d³/3 on that prism), so on the census case the volumes
+//! differ by that construction: ours 222.718590, the suite's 222.723362 / 222.725490.
 //!
-//! Promoted by lane R (2026-10-29, owner decision: this corner). A phase that refuses
-//! hands the selection back to the ordinary path unchanged.
+//! Promoted (2026-10-29, owner decision: this corner, not the
+//! vertex patch).  A phase that refuses hands the selection back to the ordinary path
+//! unchanged.
 
 use crate::topology::BrepSolid;
 use crate::{KernelRefusal, Vec3};
@@ -49,7 +52,7 @@ fn faces_of(solid: &BrepSolid, edge_id: u64) -> Vec<u64> {
 
 /// Concavity of a selected edge by its dihedral scan: `Some(true)` convex
 /// along its whole length, `Some(false)` concave, `None` mixed or unreadable.
-fn convexity(solid: &BrepSolid, edge_id: u64) -> Option<bool> {
+pub(super) fn convexity(solid: &BrepSolid, edge_id: u64) -> Option<bool> {
     let profile = super::analyze::scan_dihedral(solid, edge_id).ok()?;
     match (profile.any_convex, profile.any_concave) {
         (true, false) => Some(true),

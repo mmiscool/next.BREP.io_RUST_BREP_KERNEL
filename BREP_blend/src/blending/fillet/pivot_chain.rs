@@ -10,17 +10,11 @@
 use super::*;
 use super::edges::{per_edge_name, refuse_invalid_result, resolve_edge_by_point};
 
-/// `BREP_FILLET_PIVOT_CHAIN` (default on, `=0` leaves such a chain to the
-/// march and its relief as before).
-fn pivot_chain_on() -> bool {
-    switch!("BREP_FILLET_PIVOT_CHAIN", true)
-}
-
 /// The round of `edge_points`' edges by per-edge exact cutters, or `None`
 /// where the selection is not that (see the module).
 pub(super) fn pivot_chain(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[String]>, radius: f64, chamfer: bool, name: Option<&str>) -> Option<Result<BrepSolid, KernelRefusal>> {
     // One boolean takes the body and every cutter (at most 255 operands).
-    if !pivot_chain_on() || chamfer || edge_points.len() < 2 || edge_points.len() > 254 || !(radius > 0.0 && radius.is_finite()) {
+    if chamfer || edge_points.len() < 2 || edge_points.len() > 254 || !(radius > 0.0 && radius.is_finite()) {
         return None;
     }
     let ids: Vec<u64> = edge_points.iter().map(|p| resolve_edge_by_point(solid, *p).ok()).collect::<Option<_>>()?;

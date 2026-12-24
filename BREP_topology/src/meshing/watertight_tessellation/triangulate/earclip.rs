@@ -268,12 +268,21 @@ pub fn ear_clip(
                         .collect::<Vec<_>>()
                 );
             }
-            // A stalled ring is usually pinched by near-collinear rows (e.g.
-            // an outer-arc sample 1e-13 in v from a hole edge): every convex
-            // ear is either near-zero area or "contains" an on-edge vertex.
-            // Split the ring on a VALIDATED interior diagonal and recurse —
-            // region-respecting by construction, unlike the fan fallback,
-            // which sprays triangles across concavities.
+            // A stalled ring is usually pinched by near-collinear rows (e.g. an outer-arc
+            // sample 1e-13 in v from a hole edge): every convex ear is either near-zero area
+            // or "contains" an on-edge vertex. Split the ring on a VALIDATED interior
+            // diagonal and recurse — region-respecting by construction, unlike the fan
+            // fallback, which sprays triangles across concavities.
+            // `BREP_EARCLIP_ZERO_AREA_FAN` (default on): a ring proven doubled back has no
+            // interior diagonal; fan it now instead of the cubic search (`zero_area_fan.rs`).
+            if super::zero_area_fan::fans(vertices, indices) {
+                super::zero_area_fan::counted();
+                for offset in 1..indices.len() - 1 {
+                    triangles.push([indices[0], indices[offset], indices[offset + 1]]);
+                }
+                indices.clear();
+                return triangles;
+            }
             if let Some((oa, ob)) = find_split_diagonal(&vertices, indices, epsilon, region) {
                 let mut first: Vec<usize> = indices[oa..=ob].to_vec();
                 let mut second: Vec<usize> = indices[ob..].to_vec();

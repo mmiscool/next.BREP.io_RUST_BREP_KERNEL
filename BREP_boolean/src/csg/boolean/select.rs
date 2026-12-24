@@ -62,7 +62,8 @@ pub(super) fn classify_fragment_traced(
         let mut in_votes = 0usize;
         let mut out_votes = 0usize;
         let mut on_votes = 0usize;
-        for &point in &fragment.extra_test_points {
+        let readings = on_readings(fragment)?;
+        for &point in &readings {
             match classifier.classify(point).or_refuse(KernelStage::Select, "classify")?.class {
                 PointClass::On => on_votes += 1,
                 PointClass::In => in_votes += 1,
@@ -74,6 +75,10 @@ pub(super) fn classify_fragment_traced(
         // overlapping part of a face): a region stays On just off the
         // primary, a tangency leaves the band immediately. Probe a short
         // step from the primary toward each extra before overturning.
+        // The readings `on_readings` adds are already such steps (a hundredth
+        // of the parameter box); stepping a twentieth of the way toward them
+        // lands inside the band beside a line contact, so only the fragment's
+        // own extras are stepped toward.
         if on_votes == 0 && (in_votes >= 2 || out_votes >= 2) {
             for &extra in &fragment.extra_test_points {
                 let step = fragment
@@ -110,7 +115,7 @@ pub(super) fn classify_fragment_traced(
             }, "on_to_in"));
         }
         if debug {
-            eprintln!("frag src_face={} On kept: votes in {in_votes} out {out_votes} on {on_votes}; extras {:?}", fragment.source_face_id, fragment.extra_test_points);
+            eprintln!("frag src_face={} On kept: votes in {in_votes} out {out_votes} on {on_votes}; readings {readings:?}", fragment.source_face_id);
         }
         return Ok((primary, if fragment.extra_test_points.is_empty() { "primary" } else { "on_kept" }));
     }
@@ -124,7 +129,7 @@ pub(super) fn classify_fragment_traced(
         // coincidence: a thin transverse strip can lie entirely inside the
         // noise band beside a cylinder. Only parallel tangent planes admit
         // the broader On rescue; otherwise preserve the tight classification.
-        if face_normal(fragment)?.cross(on_normal).length() <= 1e-4 {
+        if face_normal(fragment)?.cross(on_normal).length() <= 1e-4 && !tangent_rescue::declines(classifier, fragment, debug)? {
             if debug {
                 eprintln!(
                     "frag src_face={} coincident-On rescue {:?} -> On",
@@ -166,6 +171,48 @@ pub(super) fn classify_fragment_traced(
         }, "overturned"));
     }
     Ok((primary, "primary"))
+}
+
+/// The points an On primary is put to the vote with: the fragment's extra
+/// test points, and when it has fewer than two, points of the fragment itself
+/// around its test point. The fragment builder takes an untouched face's extras
+/// on its parameter box's diagonal, at 0.35 and 0.65; a trimmed face can hold
+/// its centre and neither (measured on a model: a deboss floor
+/// whose centre lies on the line where it touches a bore had one, (7, 7) fell
+/// outside the profile; a smaller profile has none). Without two votes the On
+/// was kept and the floor read as lying on the bore. The added points step from
+/// the test point in three directions at 37, 157 and 277 degrees, so a contact
+/// line through it holds none of them, by a hundredth (then a thousandth, then
+/// a ten-thousandth) of the parameter box's diagonal, and only points inside the
+/// fragment's trim count. A face that really lies on the other body reads On at
+/// them, so it stays On.
+fn on_readings(fragment: &FaceFragmentRecord) -> Result<Vec<Vec3>, KernelRefusal> {
+    let mut readings = fragment.extra_test_points.clone();
+    if readings.len() >= 2 {
+        return Ok(readings);
+    }
+    let surface = &fragment.surface;
+    let u = crate::KnotVector::new(surface.knots_u.clone(), surface.degree_u).or_refuse(KernelStage::Select, "knots")?.domain();
+    let v = crate::KnotVector::new(surface.knots_v.clone(), surface.degree_v).or_refuse(KernelStage::Select, "knots")?.domain();
+    let diagonal = ((u[1] - u[0]).powi(2) + (v[1] - v[0]).powi(2)).sqrt();
+    if !(diagonal > 0.0) || !diagonal.is_finite() {
+        return Ok(readings);
+    }
+    for degrees in [37.0f64, 157.0, 277.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        for scale in [1e-2, 1e-3, 1e-4] {
+            let step = diagonal * scale;
+            let candidate = Vec2 { x: fragment.test_uv.x + cos * step, y: fragment.test_uv.y + sin * step };
+            if candidate.x < u[0] || candidate.x > u[1] || candidate.y < v[0] || candidate.y > v[1] {
+                continue;
+            }
+            if crate::fragment::loop_split::record_contains(fragment, candidate)? {
+                readings.push(surface.evaluate(candidate.x, candidate.y).or_refuse(KernelStage::Select, "evaluate")?);
+                break;
+            }
+        }
+    }
+    Ok(readings)
 }
 
 /// Adjacency key of a boundary coedge: the ORIGINAL edge id paired with
@@ -267,6 +314,7 @@ fn cosurface_on(
 /// midpoints; conflicting inheritance aborts loudly, and components with
 /// no decided member classify one representative.
 fn side_keep_decisions(
+    source: &BrepSolid,
     fragments: &[FaceFragmentRecord],
     classifier: &SolidClassifier,
     first_operand: bool,
@@ -472,6 +520,24 @@ fn side_keep_decisions(
         }
     }
 
+    // A degenerate edge at a pole is a point in space. Even when
+    // two chart boundaries use its ID, they have no common open arc
+    // across which an inside/outside decision can propagate.
+    if crate::imprint::sections::section_barrier_enabled() {
+        let poles: HashSet<_> = source.edges.iter()
+            .filter(|edge| crate::imprint::sections::pole(edge))
+            .map(|edge| edge.id).collect();
+        if !poles.is_empty() {
+            edge_fragments.retain(|(id, _), adjacent| {
+                let crossing = adjacent.len() > 1 && poles.contains(id);
+                if crossing && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("section barrier: pole adjacency");
+                }
+                !crossing
+            });
+        }
+    }
+
     // Fate flips along On-region boundaries: neighbors of On fragments
     // classify directly instead of inheriting.
     let mut on_adjacent: Vec<bool> = vec![false; fragments.len()];
@@ -606,19 +672,18 @@ pub(super) fn select_fragments(
     }
     let classifier_b = SolidClassifier::new(pristine_b, tolerance).or_refuse(KernelStage::Select, "new")?;
     let classifier_a = SolidClassifier::new(pristine_a, tolerance).or_refuse(KernelStage::Select, "new")?;
-    // FEATURE SCALE B6 (`BREP_FEATURE_SCALE_SELECT`, default on, `=0` off): the
+    // FEATURE SCALE B6: the
     // coincident-On rescue's band (7e-6 on the wedge's 69-diagonal block)
     // reaches across a sliver between almost parallel faces and rescued the
     // wedge's top to On, so it is capped at a quarter of the sliver there.
-    let (classifier_a, classifier_b) = if crate::feature_scale::select_switch() {
+    let (classifier_a, classifier_b) = {
         let caps = crate::feature_scale::FeatureScale::between(pristine_a, pristine_b, tolerance)
             .or_refuse(KernelStage::Select, "feature_scale")?
             .regions();
         (classifier_a.with_coincident_caps(caps.clone()), classifier_b.with_coincident_caps(caps))
-    } else {
-        (classifier_a, classifier_b)
     };
     let keep_a = side_keep_decisions(
+        pristine_a,
         &fragments_a,
         &classifier_b,
         true,
@@ -637,6 +702,7 @@ pub(super) fn select_fragments(
         }
     }
     let keep_b = side_keep_decisions(
+        pristine_b,
         &fragments_b,
         &classifier_a,
         false,
@@ -668,6 +734,12 @@ pub(super) fn select_fragments(
     Ok(selected)
 }
 
+#[path = "nary_pair_sector.rs"]
+pub(super) mod pair_sector;
+
+#[path = "tangent_rescue.rs"]
+mod tangent_rescue;
+
 /// The verdict for one fragment in the n-ary selection.
 enum NaryKeep {
     Drop,
@@ -678,7 +750,7 @@ enum NaryKeep {
 /// Generalized per-fragment keep decision: "vs the SET of other solids".
 ///
 /// `classifiers[k]` classifies a point against pristine operand `k`; `owner` is
-/// the fragment's own operand index.  Every classification uses the shared
+/// the fragment's own operand index.  Except for certified transverse pairs, use the shared
 /// `classify_fragment` helper (coincident-On rescue + interior-vote), so a
 /// coincident shared wall reads `On` with the other solid's outward normal.
 /// The rules below reduce EXACTLY to the binary `side_keep_decisions` `decide`
@@ -691,8 +763,12 @@ fn nary_keep(
     fragment: &FaceFragmentRecord,
     operation: BooleanOperation,
     debug: bool,
+    pair: Option<&pair_sector::Pair<'_>>,
 ) -> Result<NaryKeep, KernelRefusal> {
     let n = classifiers.len();
+    let classify = |other: usize| {
+        pair_sector::classify(pair, other, fragment, || classify_fragment(&classifiers[other], fragment, debug))
+    };
     // Cached outward normal for the On (coincident) orientation tests.
     let outward = |fragment: &FaceFragmentRecord| face_normal(fragment);
 
@@ -705,7 +781,7 @@ fn nary_keep(
                 if other == owner {
                     continue;
                 }
-                let class = classify_fragment(&classifiers[other], fragment, debug)?;
+                let class = classify(other)?;
                 match class.class {
                     PointClass::In => return Ok(NaryKeep::Drop),
                     PointClass::On => {
@@ -735,7 +811,7 @@ fn nary_keep(
                 if other == owner {
                     continue;
                 }
-                let class = classify_fragment(&classifiers[other], fragment, debug)?;
+                let class = classify(other)?;
                 match class.class {
                     PointClass::Out => return Ok(NaryKeep::Drop),
                     PointClass::On => {
@@ -765,7 +841,7 @@ fn nary_keep(
                 // coincident with a cutter is kept only when the normals oppose
                 // (the cutter lies on the far side), matching binary A-Subtract.
                 for cutter in 1..n {
-                    let class = classify_fragment(&classifiers[cutter], fragment, debug)?;
+                    let class = classify(cutter)?;
                     match class.class {
                         PointClass::In => return Ok(NaryKeep::Drop),
                         PointClass::On => {
@@ -787,7 +863,7 @@ fn nary_keep(
             } else {
                 // A cutter contributes its INWARD-facing wall where it lies
                 // inside the base AND outside every OTHER cutter, reversed.
-                let base = classify_fragment(&classifiers[0], fragment, debug)?;
+                let base = classify(0)?;
                 match base.class {
                     // Outside the base cuts nothing; a wall coincident with the
                     // base boundary is owned by the base fragment (binary B-On
@@ -799,7 +875,7 @@ fn nary_keep(
                     if other == owner {
                         continue;
                     }
-                    let class = classify_fragment(&classifiers[other], fragment, debug)?;
+                    let class = classify(other)?;
                     match class.class {
                         PointClass::In => return Ok(NaryKeep::Drop),
                         PointClass::On => {
@@ -836,6 +912,7 @@ pub(super) fn select_fragments_nary(
     operation: BooleanOperation,
     tolerance: f64,
     debug: bool,
+    pair: Option<&pair_sector::Pair<'_>>,
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
     let classifiers = pristine
         .iter()
@@ -844,7 +921,7 @@ pub(super) fn select_fragments_nary(
     let mut selected = Vec::new();
     for (owner, owner_fragments) in fragments.iter().enumerate() {
         for fragment in owner_fragments {
-            match nary_keep(&classifiers, owner, fragment, operation, debug)? {
+            match nary_keep(&classifiers, owner, fragment, operation, debug, pair)? {
                 NaryKeep::Drop => {}
                 NaryKeep::AsIs => selected.push(fragment.clone()),
                 NaryKeep::Reversed => {

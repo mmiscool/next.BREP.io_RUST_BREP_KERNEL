@@ -26,11 +26,9 @@ pub fn exact_single_sphere(solid: &BrepSolid) -> bool {
     )
 }
 
-/// Enabled by default; `BREP_OFFSET_SPHERE_ACCEPT=0` / `off` restores the full scan.
+/// The acceptance with the sphere certificate.
 pub(super) fn accept_offset_result(solid: BrepSolid) -> Result<BrepSolid, KernelRefusal> {
-    let enabled = brep_geometry::env_read::var("BREP_OFFSET_SPHERE_ACCEPT")
-        .map_or(true, |value| value == "1" || value == "on");
-    accept_offset_result_with_certificate(solid, enabled)
+    accept_offset_result_with_certificate(solid, true)
 }
 
 pub fn accept_offset_result_with_certificate(

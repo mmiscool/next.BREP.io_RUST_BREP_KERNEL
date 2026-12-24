@@ -4,7 +4,8 @@
 //! (`Body::Whole`): every face is retained, there is no opening and no wall,
 //! the source's own faces are not assembled, and the body is the offset
 //! carriers alone, closed at every sharp junction by the extend-and-intersect
-//! the pipeline already does for a shell's retained faces.
+//! the pipeline already does for a shell's retained faces. The join between two
+//! offset faces is their carriers' section, the same section a shell builds.
 //!
 //! The sign is the natural one: a positive distance grows the body along its
 //! outward normals, a negative one shrinks it. `offset_shell` takes the
@@ -33,6 +34,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OffsetCorners {
+    /// Extend and intersect: a sharp edge stays sharp, the body is
+    /// bounded by the extended offset carriers alone.
     #[default]
     Sharp,
     /// The exact parallel body: convex joins (outward) or concave joins
@@ -47,10 +50,91 @@ pub fn offset_solid(
     distance: f64,
     corners: OffsetCorners,
 ) -> Result<OffsetShellResultRecord, KernelRefusal> {
+    // LOOPBACK preserves small bores that would otherwise disappear during
+    // subtraction. Their closed mouths need the same growth proof.
+    let resolution = if (crate::switch!("BREP_OFFSET_SUBRESOLUTION_DIMPLE", true)
+        || brep_boolean::imprint::loopback_scale_enabled())
+        && corners == OffsetCorners::Rounded && distance > 0.0
+        && source.shells.iter().flat_map(|s| &s.faces).any(|f| f.loops.len() == 2)
+    {
+        brep_topology::Resolution::of(&[source])
+    } else {
+        None
+    };
+    offset_in_frame(source, distance, corners, resolution, 1.0)
+}
+
+fn offset_in_frame(
+    source: &BrepSolid,
+    distance: f64,
+    corners: OffsetCorners,
+    resolution: Option<brep_topology::Resolution>,
+    factor: f64,
+) -> Result<OffsetShellResultRecord, KernelRefusal> {
     if let Some(scaled) = crate::rescale::ScaledOffset::of(source, distance, "offset_solid")? {
-        let mut record = offset_solid(&scaled.source, scaled.distance, corners).map_err(|error| scaled.refusal(error))?;
+        let mut record = offset_in_frame(&scaled.source, scaled.distance, corners, resolution, factor * scaled.factor)
+            .map_err(|error| scaled.refusal(error))?;
         record.solid = scaled.back(&record.solid, "offset_solid")?;
         return Ok(record);
+    }
+    if corners == OffsetCorners::Rounded && distance > 0.0 {
+        if let Some(resolution) = resolution {
+            let r = resolution.in_working(factor);
+            if let Some((solid, sag)) = super::bore_dimples::subresolution_dimple::grow(source, distance, r) {
+                if super::rim_witness::rim_witness_refusal(source, &solid, distance).is_none() {
+                    if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                        eprintln!("offset dimple sag={sag:e} r={r:e} ratio={:e}", sag / r);
+                    }
+                    return Ok(piece_growth_record(solid));
+                }
+            }
+        }
+        if crate::switch!("BREP_OFFSET_ROLLED_POCKET", true)
+            && brep_construction::revolve_topology::octant_exact_enabled()
+        {
+            if let Some(solid) = super::bore_dimples::rolled_pocket(source, distance) {
+                if super::rim_witness::rim_witness_refusal(source, &solid, distance).is_none() {
+                    if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                        eprintln!("rolled pocket: retained the exact rim");
+                    }
+                    return Ok(piece_growth_record(solid));
+                }
+            }
+        }
+        if crate::switch!("BREP_OFFSET_RESOLVED_RIM", true) {
+            if let Some(solid) = super::bore_dimples::grow_rounded_bore(source, distance) {
+                if super::rim_witness::rim_witness_refusal(source, &solid, distance).is_none() {
+                    os_debug!("blind bore: rounded support growth");
+                    return Ok(piece_growth_record(solid));
+                }
+            }
+        }
+        if crate::switch!("BREP_OFFSET_BLIND_FLOOR", true) {
+            if let Some(solid) = super::bore_dimples::grow_to_floor(source, distance) {
+                if super::rim_witness::rim_witness_refusal(source, &solid, distance).is_none() {
+                    os_debug!("blind bore: rolled to raised floor");
+                    return Ok(piece_growth_record(solid));
+                }
+            }
+        }
+        if crate::switch!("BREP_OFFSET_BLIND_DIMPLE", true) {
+            if let Some(solid) = super::bore_dimples::grow_blind_bore(source, distance) {
+                if super::rim_witness::rim_witness_refusal(source, &solid, distance).is_none() {
+                    os_debug!("blind bore: carved the convex growth");
+                    return Ok(piece_growth_record(solid));
+                }
+            }
+        }
+        if let Some(grown) = super::layered_growth::try_build(source, distance) {
+            if super::rim_witness::rim_witness_refusal(source, &grown.solid, distance).is_none() {
+                return Ok(grown);
+            }
+        }
+        if let Some(solid) = direct_growth(source, distance) {
+            if super::rim_witness::rim_witness_refusal(source, &solid, distance).is_none() {
+                return Ok(piece_growth_record(solid));
+            }
+        }
     }
     let built = offset_solid_unread(source, distance, corners)?;
     if corners == OffsetCorners::Rounded {
@@ -155,11 +239,31 @@ fn offset_solid_joined_rest(
     // A solid of revolution over a polygon
     // section likewise has its section eroded and revolved.
     if corners == OffsetCorners::Rounded && distance < 0.0 {
+        if let Some(eroded) = super::revolved_curved_erosion::eroded_to_axis_points(source, -distance) {
+            return Ok(eroded);
+        }
+        if crate::switch!("BREP_REVOLVED_TIP_EROSION", true) {
+            if let Some(eroded) = super::revolved_parallel::tip_cavity(source, -distance) {
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("revolved tip erosion: shrunk past the spherical cap");
+                }
+                return Ok(eroded);
+            }
+        }
         if let Some(eroded) = super::prism_erosion::prism_erosion(source, distance, true) {
             return Ok(eroded);
         }
         if let Some(eroded) = super::revolved_erosion::revolved_erosion(source, distance, true) {
             return Ok(eroded);
+        }
+    }
+    if distance < 0.0 || corners == OffsetCorners::Sharp {
+        let rounded = corners == OffsetCorners::Rounded;
+        if let Some(section) = super::planar_shell::sections::try_build(source, &[], -distance, rounded) {
+            // For a convex shrink no reflex join needs a rolling ball.
+            if !rounded || super::rim_witness::rim_witness_refusal(source, &section.solid, distance).is_none() {
+                return Ok(section);
+            }
         }
     }
     let widened_before = super::outward_side_widen::widened_count();
@@ -217,12 +321,31 @@ fn offset_solid_joined_rest(
                     return Ok(shrunk);
                 }
             }
+            if crate::switch!("BREP_OFFSET_THIN_SKIN_BAND", true) && corners == OffsetCorners::Sharp {
+                if let Some(grown) = super::prism_erosion::outward_open_loop::sharp(source, distance, &error) {
+                    return Ok(grown);
+                }
+            }
             return Err(error);
         }
     };
     match corners {
-        OffsetCorners::Sharp => Ok(sharp),
-        OffsetCorners::Rounded => match round_offset_joins(sharp, distance, Some(source)) {
+        OffsetCorners::Sharp => {
+            if crate::switch!("BREP_OFFSET_SHARP_WITNESS", true) {
+                if let Some(departure) = super::sharp_witness::departure(source, &sharp.solid, distance) {
+                    return Err(KernelRefusal::unsupported(
+                        KernelStage::Validate,
+                        "offset_sharp_departure",
+                        format!(
+                            "offset_solid: the sharp offset by {distance} is bounded by the moved faces alone, and in the body \
+                             built {departure}; refusing rather than returning it"
+                        ),
+                    ));
+                }
+            }
+            Ok(sharp)
+        }
+        OffsetCorners::Rounded => match round_offset_joins(sharp, distance, JoinSource::Body(source)) {
             Ok(rounded) => Ok(rounded),
             // A shrink whose rounds the blend cannot build: the exact erosion
             // lanes the pipeline’s refusal is offered.
@@ -318,6 +441,16 @@ fn grown_by_pieces_impl(source: &BrepSolid, distance: f64) -> Result<Option<Offs
     Ok(Some(OffsetShellResultRecord { solid, face_images }))
 }
 
+#[path = "reflex_crease.rs"]
+mod reflex_crease;
+
+#[derive(Clone, Copy)]
+enum JoinSource<'a> {
+    Body(&'a BrepSolid),
+    Piece,
+    ComplementPiece,
+}
+
 /// Roll the sharp body's joins that the ball of radius `|distance|` rounds:
 /// the convex edges of an outward offset, the concave edges of an inward one.
 /// A body with no such edge is already the parallel body and is returned as
@@ -336,18 +469,32 @@ fn grown_by_pieces_impl(source: &BrepSolid, distance: f64) -> Result<Option<Offs
 fn round_offset_joins(
     sharp: OffsetShellResultRecord,
     distance: f64,
-    source: Option<&BrepSolid>,
+    input: JoinSource<'_>,
 ) -> Result<OffsetShellResultRecord, KernelRefusal> {
+    let source = match input {
+        JoinSource::Body(body) => Some(body),
+        JoinSource::Piece | JoinSource::ComplementPiece => None,
+    };
     let wanted_convex = distance > 0.0;
     let rims = match source {
         Some(source) if wanted_convex => super::bore_dimples::wide_bore_rims(source, distance),
         _ => Vec::new(),
     };
-    let tolerance = 1e-7 * crate::solid_scale(&sharp.solid).max(1.0);
-    let midpoints: Vec<Vec3> = sharp_join_midpoints(&sharp.solid, wanted_convex)?
-        .into_iter()
-        .filter(|point| !rims.iter().any(|rim| rim.holds(*point, distance, tolerance)))
-        .collect();
+    let scale = crate::solid_scale(&sharp.solid).max(1.0);
+    let tolerance = 1e-7 * scale;
+    // A shrink also grows pieces, but those pieces are cutters. Their
+    // frame and cut edges need not survive subtraction. A reflex corner
+    // there is insufficient evidence of a crease on the requested body.
+    let mut corners = (wanted_convex && !matches!(input, JoinSource::ComplementPiece) && crate::switch!("BREP_OFFSET_REFLEX_CREASE", true))
+        .then(|| reflex_crease::Corners::new(scale));
+    let midpoints = sharp_join_midpoints(&sharp.solid, wanted_convex, corners.as_mut(), |point| {
+        !rims.iter().any(|rim| rim.holds(point, distance, tolerance))
+    })?;
+    if let Some(vertex) = corners.as_ref().and_then(reflex_crease::Corners::at_risk) {
+        if reflex_crease::needs_crease(source)? {
+            return reflex_crease::recover(source, distance, vertex);
+        }
+    }
     if midpoints.is_empty() && rims.is_empty() {
         return Ok(sharp);
     }
@@ -406,6 +553,14 @@ pub(super) fn provenance_by_surface(
     operands: &[(&FaceRecord, OffsetShellFaceImageRecord)],
     unmatched: Option<&OffsetShellFaceImageRecord>,
 ) -> Result<Vec<OffsetShellFaceImageRecord>, KernelRefusal> {
+    provenance_or(result, operands, |_| unmatched.cloned())
+}
+
+fn provenance_or(
+    result: &BrepSolid,
+    operands: &[(&FaceRecord, OffsetShellFaceImageRecord)],
+    unmatched: impl Fn(&FaceRecord) -> Option<OffsetShellFaceImageRecord>,
+) -> Result<Vec<OffsetShellFaceImageRecord>, KernelRefusal> {
     let band = 1e-6 * crate::solid_scale(result).max(1.0);
     let mut images = Vec::new();
     for face in result.shells.iter().flat_map(|shell| &shell.faces) {
@@ -425,7 +580,7 @@ pub(super) fn provenance_by_surface(
                 break;
             }
         }
-        match found.or_else(|| unmatched.cloned()) {
+        match found.or_else(|| unmatched(face)) {
             Some(image) => images.push(image),
             None => {
                 return Err(KernelRefusal::internal(
@@ -446,7 +601,12 @@ pub(super) fn provenance_by_surface(
 /// edge bordering two different faces whose outward normals differ there, read
 /// at the edge midpoint. Tangent junctions (a blend face meeting its support)
 /// and face-local seams are not joins and are skipped.
-fn sharp_join_midpoints(solid: &BrepSolid, convex: bool) -> Result<Vec<Vec3>, KernelRefusal> {
+fn sharp_join_midpoints(
+    solid: &BrepSolid,
+    convex: bool,
+    mut corners: Option<&mut reflex_crease::Corners>,
+    selected: impl Fn(Vec3) -> bool,
+) -> Result<Vec<Vec3>, KernelRefusal> {
     // Cosine of the dihedral angle above which two faces read as tangent.
     const TANGENT_COSINE: f64 = 1.0 - 1e-6;
     let faces = solid
@@ -469,8 +629,17 @@ fn sharp_join_midpoints(solid: &BrepSolid, convex: bool) -> Result<Vec<Vec3>, Ke
         if pair.len() != 2 || pair[0].0.id == pair[1].0.id {
             continue;
         }
-        if edge_is_convex_join(edge, pair[0], pair[1].0, TANGENT_COSINE)? == Some(convex) {
-            midpoints.push(edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).or_refuse(KernelStage::Classify, "evaluate")?);
+        let Some(is_convex) = edge_is_convex_join(edge, pair[0], pair[1].0, TANGENT_COSINE)? else { continue };
+        if is_convex == convex {
+            let point = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).or_refuse(KernelStage::Classify, "evaluate")?;
+            if selected(point) {
+                midpoints.push(point);
+                if let Some(corners) = corners.as_deref_mut() {
+                    corners.round(edge);
+                }
+            }
+        } else if let Some(corners) = corners.as_deref_mut() {
+            corners.reflex(edge, pair[0].0, pair[1].0)?;
         }
     }
     Ok(midpoints)
@@ -578,18 +747,32 @@ pub fn offset_shell_by_boolean(
             },
         )
     }));
-    let face_images = provenance_by_surface(&solid, &operands, None)?;
+    let face_images = if crate::switch!("BREP_SHELL_ANNULUS_OWNER", true)
+        && distance < 0.0 && super::pipeline::trim_bore_seam_on()
+    {
+        provenance_or(&solid, &operands, |face| {
+            annulus_owner::identify(&solid, face, source, opening_face_ids, &body, -distance)
+        })?
+    } else {
+        provenance_by_surface(&solid, &operands, None)?
+    };
     Ok(OffsetShellResultRecord { solid, face_images })
 }
 
-/// Lane O row 34: the CLOSED hollow, a shell with no openings. The offset
-/// body, the whole source grown or shrunk with sharp joins, against the
-/// source: `source − body` inward and `body − source` outward, so the result
-/// is the outer shell and the inner void's shell, with the walls of the band
-/// between them. `distance` carries `offset_shell`'s sign (positive inward).
-/// `face_images` are read back from the operands by surface as in
-/// [`offset_shell_by_boolean`]: `Offset` for the body's faces, `Source` for
-/// the source's.
+#[path = "annulus_owner.rs"]
+mod annulus_owner;
+
+#[path = "torus_band.rs"]
+mod torus_band;
+
+/// The CLOSED hollow, a shell with no openings (an
+/// empty face list). The offset body, the whole source grown or shrunk
+/// with sharp joins, against the source: `source − body` inward and
+/// `body − source` outward, so the result is the outer shell and the inner
+/// void's shell, with the walls of the band between them. `distance` carries
+/// `offset_shell`'s sign (positive inward). `face_images` are read back from
+/// the operands by surface as in [`offset_shell_by_boolean`]: `Offset` for the
+/// body's faces, `Source` for the source's.
 ///
 /// The construction checks itself: the result is exactly two shells and its
 /// volume is the difference of the operands' volumes.
@@ -599,29 +782,53 @@ pub fn offset_shell_closed(source: &BrepSolid, distance: f64) -> Result<OffsetSh
         record.solid = scaled.back(&record.solid, "offset_shell_closed")?;
         return Ok(record);
     }
+    if super::planar_shell::extended_inward() && distance > super::MINIMUM_DISTANCE {
+        if let Some(record) = super::planar_shell::closed::try_build(source, distance) {
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("inward planar extension openings=0");
+            }
+            return Ok(record);
+        }
+    }
+    if crate::switch!("BREP_SHELL_TORUS_BAND", true) {
+        if let Some(record) = torus_band::try_build(source, distance) {
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("closed torus band built");
+            }
+            return Ok(record);
+        }
+    }
+    if crate::switch!("BREP_REVOLVED_TIP_CAVITY", true) {
+        let trial = super::revolved_parallel::tip_cavity(source, distance)
+            .and_then(|inner| closed_band(source, distance, inner).ok())
+            .filter(|record| record.solid.validate().is_empty());
+        if let Some(record) = trial {
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("revolved tip cavity: hollowed beyond the spherical cap");
+            }
+            return Ok(record);
+        }
+    }
+    if let Some(record) = super::revolved_curved_erosion::eroded_to_axis_points(source, distance)
+        .and_then(|inner| closed_band(source, distance, inner).ok())
+        .filter(|record| record.solid.validate().is_empty())
+    {
+        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+            eprintln!("closed hollow ending in points on the axis");
+        }
+        return Ok(record);
+    }
     let body = offset_body(source, &[], distance, Body::Whole, "offset_shell_closed")?;
+    closed_band(source, distance, body)
+}
+
+fn closed_band(source: &BrepSolid, distance: f64, body: OffsetShellResultRecord) -> Result<OffsetShellResultRecord, KernelRefusal> {
     let (kept, removed) = if distance > 0.0 { (source, &body.solid) } else { (&body.solid, source) };
     let solid = boolean_operation(kept, removed, BooleanOperation::Subtract, &BooleanOptions::default())
         .map_err(|error| {
             error.with_message(|message| format!("offset_shell: the closed hollow's difference could not be built: {message}"))
         })?;
-    let volume = |solid: &BrepSolid| {
-        crate::solid_mass_properties(solid)
-            .map(|properties| properties.volume)
-            .or_refuse(KernelStage::Validate, "solid_mass_properties")
-    };
-    let expected = volume(kept)? - volume(removed)?;
-    let measured = volume(&solid)?;
-    if solid.shells.len() != 2 || !(expected > 0.0) || !((measured - expected).abs() <= 1e-9 * expected) {
-        return Err(KernelRefusal::internal(
-            KernelStage::Validate,
-            "offset_shell_closed_hollow",
-            format!(
-                "offset_shell: the closed hollow is not the band between its operands ({} shells, volume {measured} against {expected})",
-                solid.shells.len()
-            ),
-        ));
-    }
+    check_closed_volume(kept, removed, &solid)?;
     let mut operands = body
         .solid
         .shells
@@ -635,6 +842,27 @@ pub fn offset_shell_closed(source: &BrepSolid, distance: f64) -> Result<OffsetSh
     }));
     let face_images = provenance_by_surface(&solid, &operands, None)?;
     Ok(OffsetShellResultRecord { solid, face_images })
+}
+
+pub(super) fn check_closed_volume(kept: &BrepSolid, removed: &BrepSolid, solid: &BrepSolid) -> Result<(), KernelRefusal> {
+    let volume = |solid: &BrepSolid| {
+        crate::solid_mass_properties(solid)
+            .map(|properties| properties.volume)
+            .or_refuse(KernelStage::Validate, "solid_mass_properties")
+    };
+    let expected = volume(kept)? - volume(removed)?;
+    let measured = volume(solid)?;
+    if solid.shells.len() != 2 || !(expected > 0.0) || !((measured - expected).abs() <= 1e-9 * expected) {
+        return Err(KernelRefusal::internal(
+            KernelStage::Validate,
+            "offset_shell_closed_hollow",
+            format!(
+                "offset_shell: the closed hollow is not the band between its operands ({} shells, volume {measured} against {expected})",
+                solid.shells.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a refusal of the direct pipeline is one of its OWN named
@@ -791,7 +1019,7 @@ fn shrunk_by_pieces(source: &BrepSolid, amount: f64) -> Result<Option<OffsetShel
     // piece), and the subtraction reads exactly the pieces the union did.
     let mut grown_sets: Vec<Result<Option<Vec<BrepSolid>>, KernelRefusal>> = Vec::with_capacity(sets.len());
     for planes in &sets {
-        let grown = grown_pieces(&outside, planes, amount);
+        let grown = grown_pieces(&outside, planes, amount, JoinSource::ComplementPiece);
         let attempt = match &grown {
             Ok(Some(grown)) => union_of_grown(grown),
             Ok(None) => Ok(None),
@@ -848,7 +1076,7 @@ fn shrunk_by_pieces(source: &BrepSolid, amount: f64) -> Result<Option<OffsetShel
 /// and the growths' union; `None` when the planes leave one piece or the
 /// union does not validate.
 fn grown_union(solid: &BrepSolid, planes: &[(Vec3, Vec3)], amount: f64) -> Result<Option<BrepSolid>, KernelRefusal> {
-    let Some(grown) = grown_pieces(solid, planes, amount)? else {
+    let Some(grown) = grown_pieces(solid, planes, amount, JoinSource::Piece)? else {
         return Ok(None);
     };
     union_of_grown(&grown)
@@ -862,7 +1090,12 @@ fn union_of_grown(grown: &[BrepSolid]) -> Result<Option<BrepSolid>, KernelRefusa
 
 /// `solid` cut at `planes`, each piece grown by `amount` with rounded joins;
 /// `None` when the planes leave one piece.
-fn grown_pieces(solid: &BrepSolid, planes: &[(Vec3, Vec3)], amount: f64) -> Result<Option<Vec<BrepSolid>>, KernelRefusal> {
+fn grown_pieces(
+    solid: &BrepSolid,
+    planes: &[(Vec3, Vec3)],
+    amount: f64,
+    input: JoinSource<'_>,
+) -> Result<Option<Vec<BrepSolid>>, KernelRefusal> {
     let pieces = cut_by_planes(solid, planes);
     if pieces.len() < 2 {
         return Ok(None);
@@ -872,7 +1105,7 @@ fn grown_pieces(solid: &BrepSolid, planes: &[(Vec3, Vec3)], amount: f64) -> Resu
     for (index, piece) in pieces.iter().enumerate() {
         let sharp = offset_body(piece, &[], -amount, Body::Whole, "offset_solid_piece")
             .map_err(|error| error.with_message(|message| format!("piece {index}: {message}")))?;
-        grown.push(round_offset_joins(sharp, amount, None)?.solid);
+        grown.push(round_offset_joins(sharp, amount, input)?.solid);
     }
     Ok(Some(grown))
 }
@@ -906,23 +1139,107 @@ fn subtracted_one_by_one(source: &BrepSolid, grown: Option<Vec<BrepSolid>>) -> R
 /// boxes; each grows to a rounded box exactly, and their union carries the
 /// crease as the two rounds' own intersection.
 fn grown_across_reflex_edges(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-
     match reflex_growth(source, distance, REFLEX_DEPTH) {
-        Ok(Some(solid)) => {
-            let face_images = solid
-                .shells
-                .iter()
-                .flat_map(|shell| &shell.faces)
-                .map(|_| OffsetShellFaceImageRecord { role: OffsetFaceRole::Offset, source_face_id: 0 })
-                .collect();
-            Some(OffsetShellResultRecord { solid, face_images })
-        }
+        Ok(Some(solid)) => Some(piece_growth_record(solid)),
         Ok(None) => None,
         Err(error) => {
             os_debug!("reflex by pieces declined: {error}");
             None
         }
     }
+}
+
+fn piece_growth_record(solid: BrepSolid) -> OffsetShellResultRecord {
+    let face_images = solid
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .map(|_| OffsetShellFaceImageRecord { role: OffsetFaceRole::Offset, source_face_id: 0 })
+        .collect();
+    OffsetShellResultRecord { solid, face_images }
+}
+
+#[path = "overlapping_pieces.rs"]
+mod overlapping_pieces;
+
+/// Try the first decomposition of a polyhedron directly. Every leaf must
+/// be convex and every union must validate. Keep the ordinary search and
+/// its full budget available if any level or a subsequent corner join fails.
+pub(super) fn direct_growth(source: &BrepSolid, distance: f64) -> Option<BrepSolid> {
+    if crate::switch!("BREP_OFFSET_OVERLAPPING_PIECES", true) {
+        if let Some(body) = overlapping_pieces::grow(source, distance) {
+            return Some(body);
+        }
+    }
+    if !crate::switch!("BREP_OFFSET_DIRECT_PIECES", true)
+        || source.shells.len() != 1
+        || !source.shells[0].faces.iter()
+            .all(|f| matches!(f.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })))
+    {
+        return None;
+    }
+    let planes = direct_cut_planes(source)?;
+    let mut budget = REFLEX_BUDGET;
+    let solid = reflex_growth_whole(source, &planes, distance, REFLEX_DEPTH, &mut budget, true).ok()??;
+    // The unions can leave a cut across a flat cap. Do not trade a
+    // simpler build for an extra face on the user's model.
+    let solid = if split_plane(&solid)? {
+        let merged = crate::merge_same_surface_faces(&solid, 1e-7).ok()?;
+        if split_plane(&merged)? || !merged.validate().is_empty() {
+            return None;
+        }
+        merged
+    } else {
+        solid
+    };
+    os_debug!("reflex by pieces: direct convex growth");
+    Some(solid)
+}
+
+/// When the first cut extends two separate walls, the join between them
+/// can leave a seam across both caps. Skip the speculative build in that
+/// case. A repeated wall plane elsewhere need not participate in the cut.
+pub(super) fn direct_cut_planes(source: &BrepSolid) -> Option<Vec<(Vec3, Vec3)>> {
+    let planes = reflex_planes(source).ok()?;
+    let &(point, normal) = planes.first()?;
+    let band = 1e-9 * crate::solid_scale(source);
+    let mut seen = false;
+    for face in &source.shells.first()?.faces {
+        let crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. } = face.surface.analytic()? else {
+            return None;
+        };
+        if origin.sub(point).dot(normal).abs() <= band
+            && u_dir.cross(*v_dir).normalized().ok()?.cross(normal).length() <= 1e-9
+        {
+            if seen {
+                os_debug!("reflex by pieces: first cut extends multiple walls");
+                return None;
+            }
+            seen = true;
+        }
+    }
+    Some(planes)
+}
+
+/// A distinct pair of planar faces sharing an edge and a support plane.
+/// Repeated use of a seam on a single face does not count.
+fn split_plane(solid: &BrepSolid) -> Option<bool> {
+    let mut uses = HashMap::default();
+    let band = 1e-9 * crate::solid_scale(solid).max(1.0);
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        let Some(crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) = face.surface.analytic() else {
+            continue;
+        };
+        let normal = u_dir.cross(*v_dir).normalized().ok()?;
+        for coedge in face.loops.iter().flat_map(|ring| &ring.coedges) {
+            if let Some((id, point, axis)) = uses.insert(coedge.edge_id, (face.id, *origin, normal)) {
+                if id != face.id && normal.cross(axis).length() <= 1e-9 && origin.sub(point).dot(normal).abs() <= band {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    Some(false)
 }
 
 /// How many times [`reflex_growth`] cuts a piece that still has reflex
@@ -979,7 +1296,7 @@ fn reflex_growth(source: &BrepSolid, distance: f64, depth: usize) -> Result<Opti
     }
     {
         let mut budget = REFLEX_BUDGET;
-        if let Some(solid) = reflex_growth_whole(source, &planes, distance, depth, &mut budget)? {
+        if let Some(solid) = reflex_growth_whole(source, &planes, distance, depth, &mut budget, false)? {
             return Ok(Some(solid));
         }
         os_debug!("reflex by pieces: no set leaves every piece free of reflex edges ({} set(s) tried)", REFLEX_BUDGET - budget);
@@ -1019,17 +1336,18 @@ fn plane_sets(planes: &[(Vec3, Vec3)]) -> Vec<Vec<(Vec3, Vec3)>> {
 /// planes of its own grown again, `depth` more levels), or `None`; never a
 /// piece rounded by the fillet across a reflex edge beside a planar face (one
 /// between curved faces is rounded as before).
-fn reflex_growth_whole(source: &BrepSolid, planes: &[(Vec3, Vec3)], distance: f64, depth: usize, budget: &mut usize) -> Result<Option<BrepSolid>, KernelRefusal> {
+fn reflex_growth_whole(source: &BrepSolid, planes: &[(Vec3, Vec3)], distance: f64, depth: usize, budget: &mut usize, direct: bool) -> Result<Option<BrepSolid>, KernelRefusal> {
     for set in &plane_sets(planes) {
         if *budget == 0 {
             return Ok(None);
         }
         *budget -= 1;
-        match reflex_union(source, set, distance, depth, budget) {
+        match reflex_union(source, set, distance, depth, budget, direct) {
             Ok(Some(solid)) => {
                 os_debug!("reflex by pieces: {} plane(s), depth {depth}", set.len());
                 return Ok(Some(solid));
             }
+            _ if direct => return Ok(None),
             Ok(None) => {}
             Err(error) => os_debug!("reflex by pieces: {} plane(s) declined: {error}", set.len()),
         }
@@ -1041,7 +1359,7 @@ fn reflex_growth_whole(source: &BrepSolid, planes: &[(Vec3, Vec3)], distance: f6
 /// each disjoint lump of each piece grown on its own, a lump with reflex
 /// planes by [`reflex_growth_whole`]; `None` when one of those finds nothing
 /// or `depth` is spent.
-fn reflex_union(source: &BrepSolid, planes: &[(Vec3, Vec3)], distance: f64, depth: usize, budget: &mut usize) -> Result<Option<BrepSolid>, KernelRefusal> {
+fn reflex_union(source: &BrepSolid, planes: &[(Vec3, Vec3)], distance: f64, depth: usize, budget: &mut usize, direct: bool) -> Result<Option<BrepSolid>, KernelRefusal> {
     let pieces = cut_by_planes(source, planes);
     if pieces.len() < 2 {
         return Ok(None);
@@ -1055,10 +1373,24 @@ fn reflex_union(source: &BrepSolid, planes: &[(Vec3, Vec3)], distance: f64, dept
     let mut grown = Vec::with_capacity(lumps.len());
     for (index, (lump, inner)) in lumps.iter().zip(&inners).enumerate() {
         if !inner.is_empty() {
-            match reflex_growth_whole(lump, inner, distance, depth - 1, budget)? {
+            match reflex_growth_whole(lump, inner, distance, depth - 1, budget, direct)? {
                 Some(solid) => grown.push(solid),
                 None => return Ok(None),
             }
+            continue;
+        }
+        // On a convex polyhedron the moved planes, edge cylinders and
+        // vertex spheres are known from the original vertices and normals.
+        // Building them directly avoids a mitred offset and a fillet solve,
+        // and gives the following unions exact rails at the tangent joins.
+        if direct {
+            let Some((solid, _)) = crate::blend::convex_parallel::convex_polyhedron_parallel(lump, distance)? else {
+                return Ok(None);
+            };
+            if !solid.validate().is_empty() {
+                return Ok(None);
+            }
+            grown.push(solid);
             continue;
         }
         // A lump free of reflex planes with a curved face grows by the whole
@@ -1080,7 +1412,7 @@ fn reflex_union(source: &BrepSolid, planes: &[(Vec3, Vec3)], distance: f64, dept
         }
         let sharp = offset_body(lump, &[], -distance, Body::Whole, "offset_solid_piece")
             .map_err(|error| error.with_message(|message| format!("lump {index}: {message}")))?;
-        grown.push(round_offset_joins(sharp, distance, None)?.solid);
+        grown.push(round_offset_joins(sharp, distance, JoinSource::Piece)?.solid);
     }
     union_of_grown(&grown)
 }

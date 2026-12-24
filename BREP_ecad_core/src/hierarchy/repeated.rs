@@ -18,6 +18,13 @@ mod page;
 pub struct SymbolSlot {
     pub at: Point,
     pub rotation: u8,
+    /// As [`crate::Component::mirror`]. Omitted when off.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub mirror: bool,
+    /// As [`crate::Component::fitting`], the part every placement shares
+    /// ([`crate::Fitting::shared`]). Omitted when fitted as usual.
+    #[serde(default, skip_serializing_if = "crate::Fitting::is_fitted")]
+    pub fitting: crate::Fitting,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,6 +43,10 @@ pub struct SharedChild {
     pub no_connects: Vec<Terminal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub power_flags: Vec<Terminal>,
+    /// The shared drawing's notes, drawn on every sheet it is placed on
+    /// ([`crate::note`]). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<crate::note::Note>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -74,6 +85,15 @@ pub struct SheetFile {
 
 impl RepeatedHierarchy {
     /// Every child file with the sheets that place it, the first file first.
+    /// Whether a symbol slot of any shared drawing is not fitted as usual.
+    pub fn has_fitting(&self) -> bool {
+        self.files().any(|(child, _)| child.slots.values().any(|slot| !slot.fitting.is_fitted()))
+    }
+
+    /// Whether a symbol slot of any shared drawing is mirrored.
+    pub fn has_mirror(&self) -> bool {
+        self.files().any(|(child, _)| child.slots.values().any(|slot| slot.mirror))
+    }
     pub fn files(&self) -> impl Iterator<Item = (&SharedChild, &[ChildInstance])> {
         std::iter::once((&self.child, self.instances.as_slice())).chain(
             self.other_files
@@ -218,8 +238,12 @@ impl RepeatedHierarchy {
                             component.reference
                         ));
                     }
-                    if occurrence(component).and_then(|key| occurrence_counts.get(key))
-                        != Some(&1)
+                    // A power symbol names a net and is no part: it fills its
+                    // slot with no assembly occurrence, as it does on any sheet.
+                    let power = component.symbol.power_net.is_some() && component.part.is_none();
+                    if !power
+                        && occurrence(component).and_then(|key| occurrence_counts.get(key))
+                            != Some(&1)
                     {
                         return Err(format!(
                             "Sheet '{name}' needs a unique assembly occurrence for {}",
@@ -227,7 +251,11 @@ impl RepeatedHierarchy {
                         ));
                     }
                     let pose = &child.slots[slot];
-                    if component.at != pose.at || component.rotation != pose.rotation {
+                    if component.at != pose.at
+                        || component.rotation != pose.rotation
+                        || component.mirror != pose.mirror
+                        || component.fitting.shared() != pose.fitting
+                    {
                         return Err(format!(
                             "Sheet '{name}' component {} differs from its shared schematic pose",
                             component.reference

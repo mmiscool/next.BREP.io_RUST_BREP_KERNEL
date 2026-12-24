@@ -1,23 +1,24 @@
 use super::Expr;
-use crate::board::stackup::{Dielectric, DielectricKind, Layers, Stackup};
+use crate::board::stackup::{
+    CopperLayerType, Dielectric, DielectricKind, EdgeConnector, Layers, Settings, Stackup,
+};
 use crate::board::{COPPER_THICKNESS, MASK_OVER_COPPER, SUBSTRATE_THICKNESS, layer_name};
 use std::collections::BTreeSet;
 
-/// The physical stack, and a warning for each part of the stackup the native
-/// stack has no place for (named, never dropped silently).
+/// The physical stack, with its manufacturing settings and any inferred masks.
 pub(super) fn read(
     setup: &Expr,
     thickness: f64,
     copper_count: u8,
-) -> Result<(Option<Stackup>, Vec<String>), String> {
+) -> Result<(Option<Stackup>, Settings, Vec<String>), String> {
     let Some(stackup) = setup.child("stackup") else {
         if super::um(thickness) != SUBSTRATE_THICKNESS || copper_count != 2 {
             return Err("a non-default PCB needs its explicit physical stackup".into());
         }
-        return Ok((None, Vec::new()));
+        return Ok((None, Settings::default(), Vec::new()));
     };
     let mut warnings = Vec::new();
-    let mut unheld = Vec::new();
+    let mut settings = Settings::default();
     if setup
         .list()
         .iter()
@@ -47,7 +48,7 @@ pub(super) fn read(
         ("B.SilkS".into(), Some("Bottom Silk Screen"), false),
     ]);
     let mut expected = expected.into_iter().peekable();
-    let mut settings = BTreeSet::new();
+    let mut seen_settings = BTreeSet::new();
     let mut mask_listed = [false; 2];
     let mut layers = Layers {
         copper_nm: Vec::new(),
@@ -57,37 +58,11 @@ pub(super) fn read(
     for item in stackup.list().iter().skip(1) {
         let kind = item.head();
         if kind != "layer" {
-            let value = item.arg(1);
-            if item.list().len() != 2 || !settings.insert(kind) {
+            if item.list().len() != 2 || !seen_settings.insert(kind) {
                 return Err(format!("ambiguous PCB stackup setting '{kind}'"));
             }
-            match (kind, value) {
-                ("copper_finish", "None" | "Not specified")
-                | (
-                    "dielectric_constraints"
-                    | "edge_connector"
-                    | "castellated_pads"
-                    | "edge_plating",
-                    "no",
-                ) => continue,
-                // Fabrication notes the native stack does not hold yet.
-                (
-                    "copper_finish"
-                    | "dielectric_constraints"
-                    | "edge_connector"
-                    | "castellated_pads"
-                    | "edge_plating",
-                    _,
-                ) => {
-                    unheld.push(format!("{kind} '{value}'"));
-                    continue;
-                }
-                _ => {
-                    return Err(format!(
-                        "unsupported PCB stackup setting '{kind}' ({value})"
-                    ));
-                }
-            }
+            read_setting(&mut settings, kind, item.arg(1))?;
+            continue;
         }
         let name = item.arg(1);
         while expected
@@ -174,12 +149,6 @@ pub(super) fn read(
     if let Some((layer, _, _)) = expected.find(|(_, _, required)| *required) {
         return Err(format!("PCB stackup is missing layer '{layer}'"));
     }
-    if !unheld.is_empty() {
-        warnings.push(format!(
-            "KiCad stackup settings were not imported: {}",
-            unheld.join(", ")
-        ));
-    }
     let missing: Vec<_> = (0..2).filter(|&side| !mask_listed[side]).collect();
     if !missing.is_empty() {
         // The board's declared thickness is kept: what the listed layers leave
@@ -218,7 +187,49 @@ pub(super) fn read(
             stack.finished_nm() as f64 / 1e6
         ));
     }
-    Ok(((!matches_implicit_stack(&stack)).then_some(stack), warnings))
+    Ok(((!matches_implicit_stack(&stack)).then_some(stack), settings, warnings))
+}
+
+fn read_setting(settings: &mut Settings, name: &str, value: &str) -> Result<(), String> {
+    let unsupported = || format!("unsupported PCB stackup setting '{name}' ({value})");
+    let enabled = || match value {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err(unsupported()),
+    };
+    match name {
+        "copper_finish" => match value {
+            "None" | "Not specified" => settings.copper_finish = None,
+            finish if !finish.trim().is_empty() && !finish.chars().any(char::is_control) => {
+                settings.copper_finish = Some(finish.to_owned());
+            }
+            _ => return Err(unsupported()),
+        },
+        "dielectric_constraints" => settings.dielectric_constraints = enabled()?,
+        "edge_plating" => settings.edge_plating = enabled()?,
+        "castellated_pads" => settings.castellated_pads = enabled()?,
+        "edge_connector" => {
+            settings.edge_connector = match value {
+                "no" => EdgeConnector::None,
+                "yes" => EdgeConnector::Yes,
+                "bevelled" => EdgeConnector::Bevelled,
+                _ => return Err(unsupported()),
+            };
+        }
+        _ => return Err(unsupported()),
+    }
+    Ok(())
+}
+
+pub(super) fn copper_type(entry: &Expr) -> Result<CopperLayerType, String> {
+    let kind = entry.arg(2);
+    match kind {
+        "signal" => Ok(CopperLayerType::Signal),
+        "power" => Ok(CopperLayerType::Power),
+        "mixed" => Ok(CopperLayerType::Mixed),
+        "jumper" => Ok(CopperLayerType::Jumper),
+        _ => Err(format!("unsupported copper layer type '{kind}' on '{}'", entry.arg(1))),
+    }
 }
 
 fn mask_names(sides: &[usize]) -> String {

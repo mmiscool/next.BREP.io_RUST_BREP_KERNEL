@@ -43,10 +43,8 @@
 //!
 //! - **SIMPLE** — a plain cylinder cutter (`make_cylinder_brep`, radius = d/2,
 //!   height = depth).
-//! - **THREADED** — SYMBOLIC only. Per the audit, `effectiveThreadMode` is
-//!   hardcoded `SYMBOLIC`, so a modeled helix is NEVER built: the cutter is a
-//!   plain cylinder core of the crest diameter, identical to SIMPLE. (NPT taper
-//!   is not modeled.)
+//! - **THREADED** — symbolic. The cutter is a cylinder at the selected
+//!   thread's tap-drill diameter or the custom diameter.
 //! - **COUNTERSINK / COUNTERBORE** — a revolved profile (`revolve_profile_brep_named_seamed`,
 //!   full turn about `+Y`), the exact hole-tool profiles.
 //!
@@ -67,6 +65,67 @@ use crate::{
     boolean_operation, make_cylinder_brep, make_line, revolve_profile_brep_named_seamed, transform_brep,
     AffineTransform, BooleanOperation, BooleanOptions, BrepSolid, NurbsCurve, Vec3,
 };
+use brep_engineering::{
+    holes::{metric_clearance, ClearanceSeries, METRIC_CLEARANCE_SIZES},
+    threads::{thread_size, ThreadSize, THREAD_SIZES},
+};
+
+const CUSTOM: &str = "CUSTOM";
+
+/// The dimension driving a standards-sized hole.
+#[derive(Clone, Copy, Debug)]
+pub enum StandardHoleSize {
+    Clearance(f64),
+    Thread(&'static ThreadSize),
+}
+
+impl StandardHoleSize {
+    pub fn bore_diameter_mm(self) -> f64 {
+        match self {
+            Self::Clearance(diameter) => diameter,
+            Self::Thread(thread) => thread.cut_tap_drill_mm,
+        }
+    }
+}
+
+fn is_threaded(params: &serde_json::Value) -> bool {
+    params.get("holeType").and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("THREADED"))
+}
+
+fn option<'a>(params: &'a serde_json::Value, key: &str, default: &'static str) -> Result<&'a str, String> {
+    match params.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(value) => value.as_str().ok_or_else(|| format!("hole: `{key}` must be a string")),
+    }
+}
+
+/// Resolve the active standards selection. `None` means the custom diameter
+/// drives the cutter. Used by the feature, dimensions and hole callouts.
+pub fn standard_hole_size(params: &serde_json::Value) -> Result<Option<StandardHoleSize>, String> {
+    if is_threaded(params) {
+        let name = option(params, "threadSize", CUSTOM)?;
+        if name == CUSTOM {
+            return Ok(None);
+        }
+        return thread_size(name)
+            .map(|thread| Some(StandardHoleSize::Thread(thread)))
+            .ok_or_else(|| format!("hole: unknown thread size `{name}`"));
+    }
+
+    let name = option(params, "clearanceSize", CUSTOM)?;
+    if name == CUSTOM {
+        return Ok(None);
+    }
+    let size = metric_clearance(name).ok_or_else(|| format!("hole: unknown ISO 273 fastener size `{name}`"))?;
+    let series = match option(params, "clearanceSeries", "MEDIUM")? {
+        "FINE" => ClearanceSeries::Fine,
+        "MEDIUM" => ClearanceSeries::Medium,
+        "COARSE" => ClearanceSeries::Coarse,
+        other => return Err(format!("hole: unknown ISO 273 clearance series `{other}`")),
+    };
+    Ok(Some(StandardHoleSize::Clearance(size.diameter_mm(series))))
+}
 
 /// The back-offset: pull the cutter base slightly back
 /// along `-normal` so the entry cut is a clean through-intersection, not tangent.
@@ -152,15 +211,18 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 
     // Target bbox: drives the into-target normal flip AND the through-all reach.
     let target_bbox = with_solid_bbox(target_handle)?;
-    let normal = drill_direction(sketch_normal, &placements, target_handle, target_bbox)?;
+    let (normal, back) = drill_direction(sketch_normal, &placements, target_handle, target_bbox)?;
 
     // --- Sizes (numeric params may be expression strings) ---
     let hole_type = ctx
         .string("holeType")
         .unwrap_or_else(|| "SIMPLE".to_string())
         .to_uppercase();
-    let diameter = ctx.number("diameter").unwrap_or(0.0).abs();
-    let radius = (diameter * 0.5).max(1e-4);
+    let diameter = match standard_hole_size(ctx.params)? {
+        Some(size) => Ok(size.bore_diameter_mm()),
+        None => ctx.number("diameter"),
+    };
+    let radius = super::hole_offset::radius(diameter.as_ref().copied().unwrap_or(0.0).abs())?;
     let depth_input = ctx.number("depth").unwrap_or(0.0).abs();
     let through_all = ctx
         .param("throughAll")
@@ -188,12 +250,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     } else {
         format!("{}_MASTER_HOLE", ctx.id)
     };
-    let master = build_master_cutter(&hole_type, radius, straight_depth, ctx, &master_prefix)?;
+    let master = build_master_cutter(&hole_type, radius, straight_depth, ctx, &master_prefix, back)?;
 
     // --- Place a cutter at every point, oriented so +Y -> normal ---
     let mut cutters: Vec<BrepSolid> = Vec::with_capacity(placements.len());
     for placement in &placements {
-        let origin = placement.position.sub(normal.scale(BACK_OFFSET));
+        let origin = placement.position.sub(normal.scale(back));
         let transform = AffineTransform::new(placement_matrix(normal, origin)?)?;
         let mut placed = transform_brep(&master, transform, false)?;
         // Re-prefix faces master_prefix -> the point's name.
@@ -210,7 +272,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     };
     let solid = subtract_cutters(target_handle, cutters, &options)?;
     if sketch_name.ends_with(":Mount") && ctx.scene.points.contains_key(&format!("{sketch_name}:Limit")) {
-        super::frame_plate::check_drill(ctx, &sketch_name, &target_name, &solid)?;
+        super::frame_plate::check_drill(ctx, &sketch_name, &target_name, diameter, &solid)?;
     }
 
     // Names already propagated by `boolean_operation` — collect, do NOT re-stamp.
@@ -286,14 +348,15 @@ fn drill_direction(
     placements: &[Placement],
     target: u32,
     bbox: Option<(Vec3, Vec3)>,
-) -> Result<Vec3, String> {
+) -> Result<(Vec3, f64), String> {
     let Some((min, max)) = bbox else {
-        return Ok(normal);
+        return Ok((normal, BACK_OFFSET));
     };
     let reach = max.sub(min).length();
     if !(reach > 0.0) || !reach.is_finite() {
-        return Ok(normal);
+        return Ok((normal, BACK_OFFSET));
     }
+    let mut adjacent = (0, 0);
     let decided = crate::with_registered_solid_str(target, |solid| {
         // A classifier that cannot be built, or a point it cannot class, decides
         // nothing: the box rule stands in.
@@ -306,6 +369,7 @@ fn drill_direction(
         //    stays far thinner than any wall worth drilling.
         let step = (reach * 1e-5).max(1e-4);
         let (ahead, behind) = (count(step), count(-step));
+        adjacent = (ahead, behind);
         if ahead != behind {
             return Ok(Some(ahead > behind));
         }
@@ -320,11 +384,14 @@ fn drill_direction(
         }
         Ok(None)
     })?;
-    Ok(match decided {
+    let direction = match decided {
         Some(true) => normal,
         Some(false) => normal.scale(-1.0),
         None => flip_into_target(normal, placements, bbox),
-    })
+    };
+    // The chosen direction can be opposite the sketch normal.
+    let behind = if direction.dot(normal) > 0. { adjacent.1 } else { adjacent.0 };
+    Ok((direction, super::hole_offset::back(reach, behind == placements.len(), BACK_OFFSET)))
 }
 
 /// Flip `normal` so it points INTO the target: clamp
@@ -399,14 +466,15 @@ fn build_master_cutter(
     straight_depth: f64,
     ctx: &FeatureContext,
     master_prefix: &str,
+    back: f64,
 ) -> Result<BrepSolid, String> {
-    // The cutter's base sits BACK_OFFSET behind the sketch plane (see `build`),
+    // The cutter's base may sit behind the sketch plane (see `build`),
     // but every depth the user typed is measured FROM the sketch plane. So each
-    // axial length grows by BACK_OFFSET, and the countersink cone is extended
+    // axial length grows by back, and the countersink cone is extended
     // back along its own slope, which leaves its diameter at the plane unchanged.
-    // Without this a blind hole stopped BACK_OFFSET short. A 6 deep hole in a
+    // Without this a blind hole stopped short by the offset. A 6 deep hole in a
     // 6 thick tab then left a 0.001 skin over its exit and never broke through.
-    let straight_depth = straight_depth + BACK_OFFSET;
+    let straight_depth = straight_depth + back;
     match hole_type {
         // THREADED is SYMBOLIC (plain cylinder core) — identical build to SIMPLE.
         "SIMPLE" | "THREADED" => build_simple_cutter(radius, straight_depth, master_prefix),
@@ -415,7 +483,7 @@ fn build_master_cutter(
             let sink_angle = ctx.number("countersinkAngle").unwrap_or(82.0).clamp(1.0, 179.0);
             let half_angle = sink_angle * std::f64::consts::PI / 360.0;
             let sink_dia = if sink_dia * 0.5 > radius {
-                sink_dia + 2.0 * BACK_OFFSET * half_angle.tan()
+                sink_dia + 2.0 * back * half_angle.tan()
             } else {
                 sink_dia
             };
@@ -424,7 +492,7 @@ fn build_master_cutter(
         "COUNTERBORE" => {
             let bore_dia = ctx.number("counterboreDiameter").unwrap_or(0.0).abs();
             let bore_depth = ctx.number("counterboreDepth").unwrap_or(0.0).abs();
-            let bore_depth = if bore_depth > 0.0 { bore_depth + BACK_OFFSET } else { bore_depth };
+            let bore_depth = if bore_depth > 0.0 { bore_depth + back } else { bore_depth };
             build_counterbore_cutter(radius, straight_depth, bore_dia, bore_depth, master_prefix)
         }
         other => Err(format!("hole: unknown holeType '{other}'")),
@@ -712,12 +780,23 @@ pub fn hidden_params(values: &serde_json::Value) -> Vec<&'static str> {
     let countersink = ["countersinkDiameter", "countersinkAngle"];
     let counterbore = ["counterboreDiameter", "counterboreDepth"];
     let hole_type = values.get("holeType").and_then(serde_json::Value::as_str).unwrap_or("SIMPLE");
-    let mut hidden: Vec<&'static str> = match hole_type {
+    let mut hidden: Vec<&'static str> = match hole_type.to_ascii_uppercase().as_str() {
         "COUNTERSINK" => counterbore.to_vec(),
         "COUNTERBORE" => countersink.to_vec(),
         // SIMPLE, THREADED, or anything unrecognized: no recess at all.
         _ => countersink.into_iter().chain(counterbore).collect(),
     };
+    if is_threaded(values) {
+        hidden.extend(["clearanceSize", "clearanceSeries"]);
+    } else {
+        hidden.push("threadSize");
+        if matches!(option(values, "clearanceSize", CUSTOM), Ok(CUSTOM)) {
+            hidden.push("clearanceSeries");
+        }
+    }
+    if matches!(standard_hole_size(values), Ok(Some(_))) {
+        hidden.push("diameter");
+    }
     // The straight depth is ignored when the hole goes through all (its own hint
     // says so) — hide it rather than let the user dial in a value that does nothing.
     if values.get("throughAll").and_then(serde_json::Value::as_bool).unwrap_or(false) {
@@ -727,6 +806,12 @@ pub fn hidden_params(values: &serde_json::Value) -> Vec<&'static str> {
 }
 
 pub fn schema() -> serde_json::Value {
+    let thread_sizes: Vec<_> = std::iter::once(CUSTOM)
+        .chain(THREAD_SIZES.iter().map(|thread| thread.designation))
+        .collect();
+    let clearance_sizes: Vec<_> = std::iter::once(CUSTOM)
+        .chain(METRIC_CLEARANCE_SIZES.iter().map(|size| size.designation))
+        .collect();
     serde_json::json!({
     "type": "H",
     "shortName": "H",
@@ -762,6 +847,30 @@ pub fn schema() -> serde_json::Value {
             ],
             "default_value": "SIMPLE",
             "hint": "Choose the hole style"
+        },
+        "threadSize": {
+            "type": "options",
+            "label": "Thread size",
+            "options": thread_sizes,
+            "optionLabels": { "CUSTOM": "Custom bore diameter" },
+            "default_value": CUSTOM,
+            "hint": "ISO metric coarse, UNC or UNF. The selected size sets the cutting tap drill diameter."
+        },
+        "clearanceSize": {
+            "type": "options",
+            "label": "Fastener clearance",
+            "options": clearance_sizes,
+            "optionLabels": { "CUSTOM": "Custom bore diameter" },
+            "default_value": CUSTOM,
+            "hint": "Select a metric fastener size to use its ISO 273 clearance diameter."
+        },
+        "clearanceSeries": {
+            "type": "options",
+            "label": "Clearance series",
+            "options": ["FINE", "MEDIUM", "COARSE"],
+            "optionLabels": { "FINE": "Fine", "MEDIUM": "Medium", "COARSE": "Coarse" },
+            "default_value": "MEDIUM",
+            "hint": "ISO 273 fine, medium or coarse clearance for the selected fastener."
         },
         "diameter": {
             "type": "number",

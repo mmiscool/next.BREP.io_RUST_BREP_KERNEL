@@ -1,5 +1,4 @@
-//! Charts of K where its (σ, ψ) chart fails (`BREP_SWEEP_TORUS_TUBE`, default
-//! off): the pinch chart at a true root of `across`.
+//! Charts of K where its (σ, ψ) chart fails: the pinch chart at a true root of `across`.
 //!
 //! `across` is Σ_t's part square to the core circle's tangent, as (a, b) in
 //! the circle's normal plane (e1 the pose's ring axis, e2 = tangent × e1).

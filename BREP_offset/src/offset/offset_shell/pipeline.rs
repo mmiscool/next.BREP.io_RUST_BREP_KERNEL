@@ -1,6 +1,17 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+#[path = "bore_seam.rs"]
+mod bore_seam;
+#[path = "folded_trim.rs"]
+mod folded_trim;
+#[path = "fold_remnant.rs"]
+mod fold_remnant;
+
+pub(super) fn trim_bore_seam_on() -> bool {
+    crate::switch!("BREP_SHELL_TRIM_BORE_SEAM", true)
+}
+
 thread_local! {
     static ONE_CALL_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -236,7 +247,14 @@ pub fn offset_shell(
         Some(forced) => Err(forced),
         None => offset_body(source, opening_face_ids, distance, Body::Shell, "offset_shell"),
     };
-    let mut shelled = offset_shell_lanes(source, opening_face_ids, distance, direct)?;
+    let mut shelled = match offset_shell_lanes(source, opening_face_ids, distance, direct) {
+        // An outward shell through flat faces that run on smoothly into their
+        // neighbours (`smooth_opening`).
+        Err(refusal) if super::smooth_opening::switch_on() && distance < 0.0 => {
+            super::smooth_opening::build(source, opening_face_ids, distance).ok_or(refusal)?
+        }
+        lanes => lanes?,
+    };
     {
         // An unchanged body keeps the membrane reading taken on it (one mass
         // pass instead of two: ~75 ms of shell/rounded-tray's 0.19 s).
@@ -284,6 +302,19 @@ fn face_is_folded(face: &FaceRecord, edges: &HashMap<u64, &EdgeRecord>) -> bool 
     !balance.is_empty() && balance.values().all(|&(forward, reversed)| forward == 1 && reversed == 1)
 }
 
+// Certify a complete spherical domain by its two independent measures.
+// A cropped sphere or a doubled-back trim must still go through cleanup.
+fn whole_ball_boundary(shell: &ShellRecord, volume: f64, area: f64) -> bool {
+    let [face] = shell.faces.as_slice() else { return false };
+    let Some(crate::AnalyticSurface::Sphere { radius, .. }) = face.surface.analytic() else {
+        return false;
+    };
+    let surface = 4.0 * std::f64::consts::PI * radius.powi(2);
+    let ball = surface * radius / 3.0;
+    *radius > 0.0 && ball.is_finite() && (volume - ball).abs() <= 1e-9 * ball
+        && (area - surface).abs() <= 1e-9 * surface
+}
+
 /// Whether every face of `shell` shares its whole set of non-degenerate edges
 /// with exactly one other face of it: two-sided sheets with nothing between.
 fn shell_is_bag(shell: &ShellRecord, edges: &HashMap<u64, &EdgeRecord>) -> bool {
@@ -327,7 +358,22 @@ pub(crate) fn drop_folded_shells_reading(solid: &mut BrepSolid, distance: f64) -
             empty.contains(&index)
                 || ((shell.faces.iter().all(|face| face_is_folded(face, &edges)) || shell_is_bag(shell, &edges))
                     && shell_volume_and_area(solid, index)
-                        .is_some_and(|(volume, area)| volume.abs() <= 1e-2 * distance.abs() * area))
+                        .is_some_and(|(volume, area)| {
+                            if !(volume.abs() <= 1e-2 * distance.abs() * area) {
+                                return false;
+                            }
+                            // A ball also uses its seam twice. A small cavity
+                            // has V/A = radius/3, however thick the outer wall.
+                            if crate::switch!("BREP_SHELL_KEEP_SPHERE", true)
+                                && whole_ball_boundary(shell, volume.abs(), area)
+                            {
+                                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                    eprintln!("whole sphere: retained shell {}", shell.id);
+                                }
+                                return false;
+                            }
+                            true
+                        }))
         })
         .collect();
     if folded.is_empty() || folded.len() == solid.shells.len() {
@@ -487,6 +533,24 @@ fn shell_encloses_more_than(alone: &BrepSolid, thickness: f64) -> bool {
 }
 
 
+fn outward_open_loop_on() -> bool {
+    crate::switch!("BREP_SHELL_OUTWARD_OPEN_LOOP", true)
+}
+
+// On a plane there is no periodic seam. Two loops using the same
+// edges in reverse order bound zero signed area, even when their
+// coedge lists start at different vertices.
+fn doubled_wall_boundary(face: &FaceRecord) -> bool {
+    let [outer, inner] = face.loops.as_slice() else { return false };
+    let (a, b) = (&outer.coedges, &inner.coedges);
+    if a.is_empty() || a.len() != b.len() || !face.surface.is_affine().unwrap_or(false) {
+        return false;
+    }
+    let Some(first) = b.iter().position(|c| c.edge_id == a[0].edge_id) else { return false };
+    let reversed = b[..=first].iter().rev().chain(b[first + 1..].iter().rev());
+    a.iter().zip(reversed).all(|(x, y)| x.edge_id == y.edge_id && x.forward != y.forward)
+}
+
 fn offset_shell_lanes(
     source: &BrepSolid,
     opening_face_ids: &[u64],
@@ -516,6 +580,9 @@ fn offset_shell_lanes(
                     Err(direct)
                 }
             }
+        }
+        Err(direct) if outward_open_loop_on() => {
+            super::prism_erosion::outward_open_loop::retry(source, opening_face_ids, distance, &direct).ok_or(direct)
         }
         Err(direct) => Err(direct),
     }
@@ -693,19 +760,16 @@ fn collapse_micro_pieces(imprint: &mut ImprintResultRecord, carriers: &[Carrier]
     Ok(())
 }
 
+/// The offset pipeline's imprints ask for the planar-iso
+/// lane's exact pcurves (`ImprintOptions::exact_iso_pcurves`, parity slice
+/// 1): a section the lane answers is an iso-curve of the ruled carrier and an
+/// affine image on the plane, so its pcurves are written down instead of
+/// fitted. Booleans keep their own default; `BREP_EXACT_ISO_PCURVES` still
+/// overrides every imprint.
+const OFFSET_EXACT_ISO_PCURVES: bool = true;
+
 /// The pipeline's one timed entry: `offset_shell` and `offset_solid` both run
 /// through it, so the `timing.*` split and the acceptance step are the same.
-/// Lane O row 38's switch, default on since batch 17 (`0`/`off` restores the fit): it asks the offset pipeline's
-/// imprints for the planar-iso lane's exact pcurves (`ImprintOptions::
-/// exact_iso_pcurves`, parity slice 1): a section the lane answers is an
-/// iso-curve of the ruled carrier and an affine image on the plane, so its
-/// pcurves are written down instead of fitted. Booleans keep their own
-/// default; `BREP_EXACT_ISO_PCURVES` still overrides every imprint.
-fn offset_exact_iso_pcurves_on() -> bool {
-    switch!("BREP_OFFSET_EXACT_ISO_PCURVES", true)
-}
-
-
 pub(super) fn offset_body(
     source: &BrepSolid,
     opening_face_ids: &[u64],
@@ -795,7 +859,7 @@ fn offset_shell_any_lane(
     // The revolved-wedge lane answers a SHELL question (the material between
     // a revolve and its grown image); the offset body takes the pipeline.
     if body == Body::Whole {
-        // Row 36 (`BREP_OFFSET_SPHERE_BODY`, default off): the offset body of a
+        // Row 36: the offset body of a
         // ball is the ball scaled about its centre (`sphere_body.rs`); it
         // declines to the pipeline on anything else.
         if opening_face_ids.is_empty() {
@@ -855,6 +919,11 @@ fn offset_shell_any_lane(
     if let Some(result) = planar_shell::planar_shell(source, opening_face_ids, distance) {
         return Ok(result);
     }
+    if !opening_face_ids.is_empty() {
+        if let Some(result) = planar_shell::sections::try_build(source, opening_face_ids, distance, false) {
+            return Ok(result);
+        }
+    }
     imprint_attempts(source, opening_face_ids, distance, body)
 }
 
@@ -869,14 +938,14 @@ fn imprint_attempts(
     // more with it continued round its arc; the
     // first refusal stands if that fails too.
     let held = super::outward_side_widen::concave_held();
-    let first = imprint_attempts_once(source, opening_face_ids, distance, body);
+    let first = imprint_attempts_once(source, opening_face_ids, distance, body, false);
     match first {
         Err(error) if distance < 0.0 || body == Body::Whole => {
             if super::outward_side_widen::concave_held() == held {
                 return Err(error);
             }
             os_debug!("outward pass refused with concave sides held back ({error}); retrying with them continued round their arc");
-            match super::outward_side_widen::with_concave_arc(|| imprint_attempts_once(source, opening_face_ids, distance, body)) {
+            match super::outward_side_widen::with_concave_arc(|| imprint_attempts_once(source, opening_face_ids, distance, body, false)) {
                 Ok(result) => Ok(result),
                 Err(_) => Err(error),
             }
@@ -885,11 +954,16 @@ fn imprint_attempts(
     }
 }
 
+pub(super) fn thin_sharp_body(source: &BrepSolid, growth: f64) -> Result<OffsetShellResultRecord, KernelRefusal> {
+    imprint_attempts_once(source, &[], -growth, Body::Whole, true)
+}
+
 fn imprint_attempts_once(
     source: &BrepSolid,
     opening_face_ids: &[u64],
     distance: f64,
     body: Body,
+    thin_sharp: bool,
 ) -> Result<OffsetShellResultRecord, KernelRefusal> {
     // First try with oblique hole-wall carriers extended past their opening
     // planes (the lane that closes tilted/conical through-holes). If that
@@ -917,6 +991,7 @@ fn imprint_attempts_once(
         &mut shadowed_points,
         &mut omitted,
         &mut vacated_notes,
+        thin_sharp,
     ) {
         Ok(result) => {
             // Attribution marker: which pipeline produced this result. A
@@ -951,6 +1026,7 @@ fn imprint_attempts_once(
                 &mut shadowed_points,
                 &mut omitted,
                 &mut vacated_notes,
+                thin_sharp,
             );
             os_debug!(
                 "offset_shell result: RETRY without extension ({}, reflex-rebuilt {retry_reflex})",
@@ -1101,6 +1177,7 @@ fn offset_shell_impl(
     shadowed_points: &mut Vec<(Vec3, u64)>,
     omitted_supports: &mut HashSet<u64>,
     vacated_notes: &mut Vec<String>,
+    thin_sharp: bool,
 ) -> Result<OffsetShellResultRecord, KernelRefusal> {
     let _pass = PassDepth::enter()?;
     profile::attempt();
@@ -1136,7 +1213,7 @@ fn offset_shell_impl(
     }
     let mut carriers = Vec::new();
     let mut open_section_reach = false;
-    if distance < 0.0 && brep_geometry::env_read::var("BREP_OFFSET_OPEN_SECTION_REACH").as_deref() != Ok("0") {
+    if distance < 0.0 {
         for face in &source_faces {
             if retained.contains(&face.id) && open_profile_has_construction_headroom(face)? {
                 open_section_reach = true;
@@ -1148,9 +1225,6 @@ fn offset_shell_impl(
     // that read a retained face's TRIM — the apex-cap scan below is the one —
     // must read the carved trim, not the one the source still carries.
     let mut carved_supports = HashMap::<u64, FaceRecord>::default();
-    // Lane O item 705: (neighbour face, opening face, rim edge) of every
-    // tangent junction with a curved opening the neighbour cannot reach.
-    let mut tangent_rim_rounds: Vec<(u64, u64, u64)> = Vec::new();
     // Supports omitted because their offset collapsed (`planar_rim_tube`).
     let mut collapsed_supports: Vec<u64> = Vec::new();
     // The carriers that are such tubes, by index, with the opening each
@@ -1219,8 +1293,12 @@ fn offset_shell_impl(
         let mut curved_reach = None;
         let planar_reach = planar_opening_reach(face, &source_faces, &opening_set, distance)?;
         let mut thin_padded = false;
+        let mut corners_past_pad = false;
         let extension = if distance < 0.0 {
-            outward_carrier_extension(source, face, &source_faces, &opening_set, distance.abs())?
+            let pads = outward_carrier_extension(source, face, &source_faces, &opening_set, distance.abs())?;
+            let reach = if opening_set.is_empty() { super::outward_miter::corner_reach(source, face, &source_faces, distance.abs(), &pads)? } else { None };
+            corners_past_pad = reach.is_some();
+            reach.unwrap_or(pads)
         } else {
             let mut inward = crate::CarrierExtension::uniform(reflex_extension.unwrap_or(0.0));
             // Only a carrier that becomes its trim box's full rectangle (an
@@ -1305,9 +1383,7 @@ fn offset_shell_impl(
             if let Some((opening, gap)) =
                 offset_falls_short_of_curved_opening(source, face, &source_faces, &opening_set, distance)?
             {
-                if brep_geometry::env_read::var("BREP_OFFSET_CURVED_REACH").as_deref() != Ok("0") {
-                    curved_reach = curved_opening_reach_source(source, face, distance)?;
-                }
+                curved_reach = curved_opening_reach_source(source, face, distance)?;
                 // Where the
                 // rectangle continuation declines (a u-closed band, a tangent
                 // junction), a v-ruled carrier is grown along its rulings
@@ -1331,26 +1407,7 @@ fn offset_shell_impl(
                         );
                     }
                 }
-                // Lane O item 705 (`BREP_OFFSET_TANGENT_RIM_ROUND`, default off):
-                // a face that meets its curved opening TANGENTIALLY never
-                // reaches it — its skin runs parallel to the opening at
-                // exactly d — and the wall there is a round of radius d about
-                // the rim (`rim_round.rs`). Record the rim; the round carrier
-                // is emitted beside the apex caps, and this face's carrier is
-                // built as it is.
-                if curved_reach.is_none() && !ruled_reach && super::rim_round::tangent_rim_round_enabled() {
-                    for coedge in face.loops.iter().flat_map(|loop_record| &loop_record.coedges) {
-                        let Some((mate, mate_use)) = junction_mate(&source_faces, face, coedge.edge_id) else {
-                            continue;
-                        };
-                        if mate.id != opening || !uses_are_tangent(face, coedge, mate, mate_use)? {
-                            continue;
-                        }
-                        os_debug!("tangent rim round: source face {face_id} meets opening {opening} tangentially along edge {}", coedge.edge_id);
-                        tangent_rim_rounds.push((*face_id, opening, coedge.edge_id));
-                    }
-                }
-                if curved_reach.is_none() && !ruled_reach && !tangent_rim_rounds.iter().any(|(id, _, _)| id == face_id) {
+                if curved_reach.is_none() && !ruled_reach {
                     return Err(KernelRefusal::unsupported(KernelStage::Refine, "offset_shell_curved_opening_short", format!(
                         "offset_shell: the offset skin of source face {face_id} stops {gap:.3e} short of \
                          curved opening face {opening}; only a planar opening's skin is grown to meet it"
@@ -1563,6 +1620,12 @@ fn offset_shell_impl(
         {
             carrier = full_rectangle_face(&carrier, &carrier.shells[0].faces[0])?;
         }
+        if corners_past_pad {
+            // The trim slid out to its box still cuts its corners short.
+            carrier = full_rectangle_face(&carrier, &carrier.shells[0].faces[0])?;
+            super::outward_side_widen::keep_used_edges(&mut carrier);
+            os_debug!("carrier for src face {face_id}: corners past the pad, full rectangle");
+        }
         if planar_reach.is_some() {
             // A chamfer's trimmed polygon can cut diagonally across its
             // patch. Scaling that polygon with the net can still clip the
@@ -1713,34 +1776,6 @@ fn offset_shell_impl(
                     source_face_id: carriers[index].source_face_id,
                     kind: OffsetFaceRole::Offset,
                 });
-            }
-        }
-    }
-    // Lane O item 705: the ROUND carriers about tangent opening rims, emitted
-    // as the apex caps are (an extra Offset carrier of the neighbour face) and
-    // handled by the same exemptions and coincident-edge splits for now.
-    if !tangent_rim_rounds.is_empty() {
-        let tolerance = 1e-7f64.max(crate::solid_scale(source) * 1e-9);
-        for (neighbour_id, opening_id, edge_id) in &tangent_rim_rounds {
-            let Some(neighbour_index) = carriers.iter().position(|carrier| carrier.source_face_id == *neighbour_id && matches!(carrier.kind, OffsetFaceRole::Offset)) else {
-                continue;
-            };
-            let Some(edge) = source.edges.iter().find(|edge| edge.id == *edge_id) else { continue };
-            let Some(opening_face) = source_by_id_lookup(&source_faces, *opening_id) else { continue };
-            match super::rim_round::circular_rim_round(edge, opening_face, distance, tolerance)? {
-                Some(round) => {
-                    os_debug!("tangent rim round: torus about edge {edge_id} (neighbour {neighbour_id}, opening {opening_id}) as carrier {}", carriers.len());
-                    apex_cap_sources.insert(neighbour_index);
-                    apex_cap_sources.insert(carriers.len());
-                    apex_cap_pairs.push((neighbour_index, carriers.len()));
-                    carriers.push(Carrier { solid: round, source_face_id: *neighbour_id, kind: OffsetFaceRole::Offset });
-                }
-                None => {
-                    return Err(KernelRefusal::unsupported(KernelStage::Refine, "offset_shell_tangent_rim_round", format!(
-                        "offset_shell: the round about the tangent rim (edge {edge_id}) between source face {neighbour_id} and \
-                         curved opening face {opening_id} is built only for a circular rim inside its own circle"
-                    )));
-                }
             }
         }
     }
@@ -2095,6 +2130,29 @@ fn offset_shell_impl(
             .fold(1.0, f64::max)
     });
     let smooth = synchronize_smooth_offset_boundaries(&mut carriers, &source_faces, scale)?;
+    let tolerance = 1e-7f64.max(scale * 1e-9);
+    // The imprint registry applies its own size factor. Give it the
+    // unscaled model base, leaving the larger budget for fitting. Keeping
+    // rim corners distinct can expose a thin open loop, so require the
+    // checked Boolean recovery for that case.
+    let mut merge_tolerance = tolerance;
+    if tolerance > 1e-7 && crate::switch!("BREP_OFFSET_IMPRINT_TOL_ONCE", true) && outward_open_loop_on() {
+        // Separate pieces of a folded face can still need a mutual
+        // section. A missing section leaves free ends that the assembly
+        // weld can bridge into a plausible but incorrect wall. Keep the
+        // original policy throughout this pass, including the remap.
+        if band_pieces.is_empty() {
+            merge_tolerance = 1e-7;
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("offset imprint: base tolerance at scale {scale}");
+            }
+        } else if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+            eprintln!("offset imprint: retained folded band of {} pieces", band_pieces.len());
+        }
+    }
+    let bound_rulings = merge_tolerance < tolerance && body == Body::Whole
+        && crate::switch!("BREP_OFFSET_BOUND_RULING", true);
+    let mut bounded = HashMap::default();
     // Reflex-rim rebuilds run on BOTH attempts: the fallback for a broken
     // extension is an honest refusal, but the fallback for a skipped reflex
     // rebuild is a silently WRONG (membrane-capped) shell.
@@ -2105,7 +2163,13 @@ fn offset_shell_impl(
         &smooth.pairs,
         scale,
         distance,
+        bound_rulings.then_some(&mut bounded),
     )?;
+    // The registry multiplies its base by 10 * merge_scale. Leave
+    // disjoint neighbourhoods on the two translated end planes.
+    for band in bounded.values() {
+        merge_tolerance = merge_tolerance.min(0.25 * band.gap / (10. * crate::tolerance::merge_scale(scale)));
+    }
     *reflex_rebuilds = reflex_rebuilt.len();
     if extend_oblique_carriers {
         let oblique_extended = extend_offset_carriers_past_open_hole_rims(
@@ -2135,7 +2199,7 @@ fn offset_shell_impl(
         );
     }
     profile::lap(&mut clock, profile::EXTENSION);
-    let tolerance = 1e-7f64.max(scale * 1e-9);
+    let merge_band = carrier_merge_band(tolerance, merge_tolerance, scale);
     let pair_tolerance = (scale * 1e-8).max(2e-6);
     let reach = distance.abs() * 4.0 + pair_tolerance;
     // Only after the cascade has omitted a shadowed carrier: until then that
@@ -2406,7 +2470,7 @@ fn offset_shell_impl(
             admitted.insert((a.min(b), a.max(b)));
         }
         split_lap(0, &mut split_clock);
-        match crate::imprint::build_carrier_imprints_within(
+        match crate::imprint::build_carrier_imprints_within_with_merge_tolerance(
             &composite.solid,
             &|first, second| admitted.contains(&(first, second)),
             &ImprintOptions {
@@ -2418,7 +2482,7 @@ fn offset_shell_impl(
                 span_budget: None,
                 hermite_sections: false,
                 tangent_curve_lane: false,
-                exact_iso_pcurves: offset_exact_iso_pcurves_on(),
+                exact_iso_pcurves: OFFSET_EXACT_ISO_PCURVES,
                 march_starts: false,
                 two_radius_junctions: false,
                 tangent_curve_imprint: false,
@@ -2426,10 +2490,11 @@ fn offset_shell_impl(
                 section_area_pierces: None,
             },
             !shielded_cusps.is_empty(),
+            merge_tolerance,
         ) {
             Ok(record) => {
                 split_lap(1, &mut split_clock);
-                imprint = translate_composite_imprint(record, &composite, tolerance, scale)?;
+                imprint = translate_composite_imprint(record, &composite, merge_band)?;
                 next_piece_id = imprint.pieces.iter().map(|piece| piece.id).max().unwrap_or(0) + 1;
                 next_vertex_id = imprint.vertices.iter().map(|vertex| vertex.id).max().unwrap_or(0) + 1;
                 one_call_done = true;
@@ -2456,7 +2521,7 @@ fn offset_shell_impl(
                 continue;
             }
             split_lap(0, &mut split_clock);
-            let pair = match crate::imprint::build_carrier_imprints(
+            let pair = match crate::imprint::build_carrier_imprints_with_merge_tolerance(
                 &carriers[first].solid,
                 &carriers[second].solid,
                 &ImprintOptions {
@@ -2485,7 +2550,7 @@ fn offset_shell_impl(
                     span_budget: None,
                     hermite_sections: false,
                     tangent_curve_lane: false,
-                    exact_iso_pcurves: offset_exact_iso_pcurves_on(),
+                    exact_iso_pcurves: OFFSET_EXACT_ISO_PCURVES,
                     march_starts: false,
                     two_radius_junctions: false,
                     tangent_curve_imprint: false,
@@ -2493,6 +2558,7 @@ fn offset_shell_impl(
                     section_area_pierces: None,
                 },
                 !shielded_cusps.is_empty(),
+                merge_tolerance,
             ) {
                 Ok(pair) => pair,
                 // A failed pair imprint (e.g. the marching SSI exhausting its
@@ -2516,8 +2582,7 @@ fn offset_shell_impl(
                 second as u8,
                 &mut next_piece_id,
                 &mut next_vertex_id,
-                tolerance,
-                scale,
+                merge_band,
             );
             split_lap(2, &mut split_clock);
             os_debug!(
@@ -2558,7 +2623,7 @@ fn offset_shell_impl(
                 split_lap(0, &mut split_clock);
                 let neighbor = standalone_face(source, *retained_id)?;
                 split_lap(3, &mut split_clock);
-                let pair = match build_imprints(
+                let pair = match crate::imprint::build_imprints_with_merge_tolerance(
                     &carriers[index].solid,
                     &neighbor,
                     &ImprintOptions {
@@ -2571,13 +2636,14 @@ fn offset_shell_impl(
                         span_budget: None,
                         hermite_sections: false,
                         tangent_curve_lane: false,
-                        exact_iso_pcurves: offset_exact_iso_pcurves_on(),
+                        exact_iso_pcurves: OFFSET_EXACT_ISO_PCURVES,
                         march_starts: false,
                         two_radius_junctions: false,
                         tangent_curve_imprint: false,
                         shared_rim_tangency_band: None,
                         section_area_pierces: None,
                     },
+                    merge_tolerance,
                 ) {
                     Ok(pair) => pair,
                     Err(error) => {
@@ -2596,8 +2662,7 @@ fn offset_shell_impl(
                     SOURCE_OPERAND,
                     &mut next_piece_id,
                     &mut next_vertex_id,
-                    tolerance,
-                    scale,
+                    merge_band,
                 );
                 split_lap(5, &mut split_clock);
                 os_debug!(
@@ -2696,6 +2761,10 @@ fn offset_shell_impl(
             }
         }
     }
+    let check_folded_trim = crate::switch!("BREP_OFFSET_FOLDED_TRIM", true);
+    if check_folded_trim && !carved_supports.is_empty() {
+        folded_trim::restore(&mut imprint, &carriers, &carved_supports, pair_tolerance);
+    }
     os_debug!("tangent rim cuts imprinted: {}", tangent_rim_cuts.len());
     super::tangent_rim_cuts::drop_marched_rim_noise(&mut imprint, &tangent_rim_cuts, distance)?;
     let rim_cut_pieces = super::tangent_rim_cuts::imprint_tangent_rim_cuts(
@@ -2707,6 +2776,7 @@ fn offset_shell_impl(
         distance,
         tolerance,
         scale,
+        merge_band,
     )?;
     split_lap(6, &mut split_clock);
     synchronize_smooth_edge_splits(&mut imprint, &smooth.edge_pairs);
@@ -2928,7 +2998,10 @@ fn offset_shell_impl(
     // shadowed (`separation < d - 2e-3` cannot hold), so the opening's 1e-3
     // corner squares, holding no wall seed, read as the void and were left
     // out of the rim. A thin shell's band is held to a quarter of it.
-    if distance > 0.0 {
+    // Apply the same cap to the checked sharp-prism retry. A reading
+    // within d/4 of an offset at d is separated by at least d/2 from
+    // one within d/4 of the original plane. Leave the weld unchanged.
+    if distance > 0.0 || thin_sharp {
         offset_skin_tolerance = offset_skin_tolerance.min(0.25 * distance.abs());
     }
     // OUTWARD shells: a wall fragment lying IN FRONT of another opening —
@@ -3011,6 +3084,7 @@ fn offset_shell_impl(
         Ok(false)
     };
 
+    let mut ruling_weld = f64::INFINITY;
     let mut chosen_offsets = Vec::new();
     let mut chosen_walls = Vec::new();
     let mut newly_shadowed = HashSet::<u64>::default();
@@ -3162,21 +3236,6 @@ fn offset_shell_impl(
             for (fragment, reading) in fragments_by_carrier[index].iter().zip(&readings) {
                 if let SkinReading::Unmeasured { face, reason } = reading {
                     return Err(unmeasured_skin_refusal(fragment.test_point, *face, reason));
-                }
-            }
-            if mixed_fragment_report_on() {
-                let mut omitted = shadowed_supports.iter().copied().collect::<Vec<_>>();
-                omitted.sort_unstable();
-                for (fragment_index, (fragment, reading)) in fragments_by_carrier[index].iter().zip(&readings).enumerate() {
-                    let Some(mixed) = mixed_fragment_reading(fragment, source, &retained_faces_with_edges, distance, offset_skin_tolerance)? else { continue };
-                    if mixed.mixed() {
-                        eprintln!(
-                            "MIXED-FRAGMENT d={distance} omitted={omitted:?} src={} fragment={fragment_index} skin={} shadowed={} of {} shadowing={:?} test_reading={} test=({:.4},{:.4},{:.4})",
-                            carrier.source_face_id, mixed.skin, mixed.shadowed, mixed.inside, mixed.shadowing,
-                            match reading { SkinReading::On => "On", SkinReading::Shadowed { .. } => "Shadowed", SkinReading::Unmeasured { .. } => "Unmeasured" },
-                            fragment.test_point.x, fragment.test_point.y, fragment.test_point.z,
-                        );
-                    }
                 }
             }
             // EVERY fragment measured nearer than the distance to some other
@@ -3499,6 +3558,18 @@ fn offset_shell_impl(
                     by_area.into_iter().next().map(|entry| entry.0)
                 } else {
                     let mut candidates = if seeded.is_empty() { viable.clone() } else { seeded };
+                    // The original seed can be on the discarded side of both
+                    // moved planes. Only a verified pair of sections takes
+                    // precedence over the nearest UV test point.
+                    if let Some(band) = bounded.get(&index) {
+                        if let [a, b] = candidates.as_slice() {
+                            match (band.spacing(a, &imprint), band.spacing(b, &imprint)) {
+                                (Some(_), None) => { candidates.pop(); }
+                                (None, Some(_)) => { candidates.remove(0); }
+                                _ => {}
+                            }
+                        }
+                    }
                     candidates.sort_by(|a, b| {
                         a.test_uv
                             .sub(seed)
@@ -3509,6 +3580,11 @@ fn offset_shell_impl(
                 };
                 let mut drop_debris = false;
                 if let Some(fragment) = &selected {
+                    if let Some(gap) = bounded.get(&index).and_then(|band| band.spacing(fragment, &imprint)) {
+                        // Keep the two weld neighbourhoods disjoint even
+                        // after both endpoints move by the weld budget.
+                        ruling_weld = ruling_weld.min(0.25 * gap);
+                    }
                     os_debug!(
                         "  select[{index}] src={} chosen test point departs its own face's offset \
                          distance by {:?}",
@@ -3998,6 +4074,7 @@ fn offset_shell_impl(
             shadowed_points,
             omitted_supports,
             vacated_notes,
+            thin_sharp,
         );
         let rebuilt = rebuilt?;
         if cascaded {
@@ -4036,6 +4113,7 @@ fn offset_shell_impl(
                         shadowed_points,
                         omitted_supports,
                         vacated_notes,
+                        thin_sharp,
                     );
                 }
                 return Err(KernelRefusal::unsupported(KernelStage::Select, "offset_shell_cavity_unbuilt", format!(
@@ -4220,13 +4298,29 @@ fn offset_shell_impl(
                 source_face_id: carriers[fragment.operand as usize].source_face_id,
             }),
     );
+    if trim_bore_seam_on()
+        && body == Body::Whole && distance < 0.0 && opening_face_ids.len() == 2
+    {
+        for fragment in &mut chosen_offsets {
+            let _ = bore_seam::trim(fragment, &chosen_walls, &imprint, -distance);
+        }
+    }
     selected.extend(chosen_offsets);
     selected.extend(chosen_walls);
     // The same fixed 2e-3 floor as the skin band
     // welded the 1e-3 rim of box-paper-thin into points (every rim edge
     // degenerate, the rim eight one-face shells, the volume short by the
     // rim's 0.072); a thin inward shell's weld is held to a quarter of it.
-    let mut assembly_weld = 2e-3f64.max(scale * 5e-5);
+    let ordinary_weld = 2e-3f64.max(scale * 5e-5);
+    if bound_rulings && crate::switch!("BREP_OFFSET_RADIAL_SPACING", true) {
+        if let Some(limit) = bound_ruling::radial_weld(source, &selected, &imprint, ordinary_weld.min(ruling_weld)) {
+            ruling_weld = limit;
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("radial spacing: assembly weld {limit}");
+            }
+        }
+    }
+    let mut assembly_weld = ordinary_weld.min(ruling_weld);
     if distance > 0.0 {
         assembly_weld = assembly_weld.min(0.25 * distance.abs());
     }
@@ -4239,6 +4333,25 @@ fn offset_shell_impl(
     os_debug!("stage: assembled open fragments {:.3}s", stage_clock.elapsed().as_secs_f64());
     profile::detail("orient_open_solid_faces", || orient_open_solid_faces(&mut solid))?;
     os_debug!("stage: oriented {:.3}s", stage_clock.elapsed().as_secs_f64());
+    // At a narrow opening, the assembly weld can identify the inner
+    // and outer rim of a planar wall. If the same cycle runs both ways
+    // it encloses no material. Use the existing Boolean recovery for a
+    // zero-area wall before asking the skin checks to integrate it.
+    // At ordinary scale the twin-loop validator can reject the same
+    // intermediate wall before the empty-shell check requests recovery.
+    if body == Body::Shell && distance < 0.0
+        && (merge_tolerance < tolerance || brep_topology::topology::twin_loops::enabled())
+    {
+        for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+            let role = face_images.get(face.id.saturating_sub(1) as usize).map(|image| image.role);
+            if role == Some(OffsetFaceRole::Wall) && doubled_wall_boundary(face) {
+                return Err(KernelRefusal::unsupported(KernelStage::Sew, refusals::ZERO_AREA_FACE, format!(
+                    "offset_shell: the two rims of planar wall {} traverse the same edges in opposite directions",
+                    face.id
+                )));
+            }
+        }
+    }
     let connector_images = profile::detail("complete_sharp_offset_connectors", || complete_sharp_offset_connectors(
         &mut solid,
         source,
@@ -4397,6 +4510,7 @@ fn offset_shell_impl(
                     shadowed_points,
                     omitted_supports,
                     vacated_notes,
+                    thin_sharp,
                 );
                 if retried.is_ok() {
                     return retried;
@@ -4449,6 +4563,11 @@ fn offset_shell_impl(
         // shell reports its exact wall volume (coplanar-only shells keep
         // their assembled sense).
         profile::detail("coheres_face_normals", || coheres_face_normals(&mut solid))?;
+    }
+    if check_folded_trim && crate::switch!("BREP_OFFSET_FOLD_REMNANT", true) {
+        fold_remnant::reconnect(
+            &mut solid, &face_images, &carved_supports, boundary_coincidence_tolerance, assembly_tolerance,
+        );
     }
     let solid = solid;
     profile::lap(&mut clock, profile::ASSEMBLY);
@@ -4516,9 +4635,23 @@ fn offset_shell_impl(
         }
     }
     for edge in &solid.edges {
-        if rim_use_counts.get(&edge.id).copied().unwrap_or(0) != 1
-            || edge.start_vertex_id != edge.end_vertex_id
-        {
+        if rim_use_counts.get(&edge.id).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        if edge.start_vertex_id != edge.end_vertex_id {
+            // A short open span cannot be a pole. Validation exempts
+            // degenerate edges from the ordinary two-use requirement.
+            if check_folded_trim && edge.degenerate {
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("folded trim: open edge {}", edge.id);
+                }
+                return Err(KernelRefusal::unsupported(
+                    KernelStage::Sew,
+                    "offset_shell_open_short_edge",
+                    format!("offset_shell: short edge {} between distinct vertices {} and {} has no second face",
+                        edge.id, edge.start_vertex_id, edge.end_vertex_id),
+                ).into());
+            }
             continue;
         }
         let anchor = edge.curve.evaluate(edge.t0).or_refuse(KernelStage::Sew, "evaluate")?;
@@ -4591,6 +4724,7 @@ fn offset_shell_impl(
                     shadowed_points,
                     omitted_supports,
                     vacated_notes,
+                    thin_sharp,
                 );
                 if retried.is_ok() {
                     return retried;

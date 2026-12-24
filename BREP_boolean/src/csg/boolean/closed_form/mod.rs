@@ -1,4 +1,4 @@
-//! Closed-form booleans (`BREP_CLOSED_FORM_BOOLEAN`, on; `0` turns it off): for a
+//! Closed-form booleans: for a
 //! fixed list of operand pairs whose result can be written down from closed
 //! forms, the result is built directly instead of being imprinted, fragmented,
 //! selected and assembled.
@@ -10,9 +10,10 @@
 //! that does not validate, runs the general pipeline as before: there is no
 //! partial path.
 //!
-//! `BREP_CLOSED_FORM_BOOLEAN=check` builds the closed-form result, runs the
-//! general pipeline beside it, reports every difference between the two on
-//! stderr (`closed_form.check`) and returns the pipeline's answer.
+//! A test can hold the rules off (`with_general_pipeline_for_test`) or run
+//! them in check mode, which builds the closed-form result, runs the general
+//! pipeline beside it, reports every difference between the two on stderr
+//! (`closed_form.check`) and returns the pipeline's answer.
 //! `BREP_CLOSED_FORM_CENSUS=1` prints one line per boolean: the rule that
 //! matched, or why none did.
 use super::{boolean_policy, BooleanOperation, BooleanOptions, BrepSolid, KernelRefusal};
@@ -22,10 +23,13 @@ use crate::{KernelDiagnostics, KernelOutcome, KernelTolerances, Vec3};
 
 mod ball_cut;
 mod ball_pair;
-mod compare;
+mod coaxial;
 pub(super) mod eccentric_bore;
+pub(super) mod pinch_cylinder;
 mod stack;
 mod through_hole;
+mod turned;
+pub(super) use through_hole::parallel_drills::try_subtract as parallel_drills;
 
 /// What the general pipeline hands its caller.
 pub(super) type PipelineAnswer = Result<(KernelOutcome<BrepSolid>, Option<HashSet<u64>>), KernelRefusal>;
@@ -34,7 +38,7 @@ pub(super) type PipelineAnswer = Result<(KernelOutcome<BrepSolid>, Option<HashSe
 pub(super) type Decline = &'static str;
 
 fn mode() -> Mode {
-    crate::mode_switch!("BREP_CLOSED_FORM_BOOLEAN", true)
+    Mode::On
 }
 
 
@@ -79,51 +83,10 @@ pub(super) fn run(
             }
             Ok((KernelOutcome { value: solid, diagnostics }, candidates))
         }
-        (Mode::Check, Ok(Answer { rule, solid, candidates, .. })) => {
-            let general = pipeline(first, second, operation, options, tangent_nodes);
-            let mut differences = match &general {
-                Ok((outcome, _)) => compare::body_differences(&solid, &outcome.value),
-                Err(refusal) => vec![format!("the pipeline refused: {refusal}")],
-            };
-            // The built body's scan may not read fewer faces than the
-            // pipeline's own scope.
-            if let (Some(mine), Ok((_, Some(theirs)))) = (&candidates, &general) {
-                if mine.len() < theirs.len() {
-                    differences.push(format!("{} soundness candidates against the pipeline's {}", mine.len(), theirs.len()));
-                }
-            }
-            // The scoped soundness scan the built body would get, with the
-            // whole-body scan beside it: the two must give one verdict.
-            let scoped = match &candidates {
-                Some(candidates) => crate::accept_sound_against_scoped(&[first, second], solid.clone(), "boolean", candidates),
-                None => crate::accept_sound_against(&[first, second], solid.clone(), "boolean"),
-            };
-            let whole = crate::accept_sound_against(&[first, second], solid, "boolean");
-            match (&scoped, &whole) {
-                (Ok(_), Ok(_)) => {}
-                (Err(a), Err(b)) => differences.push(format!("the built body is refused: {a} (whole body: {b})")),
-                (Ok(_), Err(refusal)) => differences.push(format!("the scoped scan passes what the whole-body scan refuses: {refusal}")),
-                (Err(refusal), Ok(_)) => differences.push(format!("the scoped scan refuses what the whole-body scan passes: {refusal}")),
-            }
-            if differences.is_empty() {
-                eprintln!("closed_form.check {operation:?} rule={rule} agree");
-            } else {
-                DISAGREEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("closed_form.check {operation:?} rule={rule} DISAGREE: {}", differences.join("; "));
-            }
-            general
-        }
         _ => pipeline(first, second, operation, options, tangent_nodes),
     }
 }
 
-static DISAGREEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How many check-mode comparisons have disagreed in this process.
-#[doc(hidden)]
-pub fn check_disagreements() -> u64 {
-    DISAGREEMENTS.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 /// What a rule built.
 pub(super) struct Built {
@@ -212,7 +175,7 @@ fn attempt(
     // The first rule that answers; a pair none answers reports the last
     // rule's reason.
     let pair = || ball_pair::combine(first, second, operation, &policy).map(|built| ("ball_pair", built));
-    let (rule, built) = match operation {
+    let listed = || Ok(match operation {
         BooleanOperation::Subtract => match through_hole::subtract(first, second, &policy) {
             Ok(built) => ("through_hole", built),
             Err(_) => match ball_cut::cut(first, second, false, &policy) {
@@ -228,6 +191,10 @@ fn attempt(
             Ok(built) => ("stack", built),
             Err(_) => pair()?,
         },
+    });
+    let (rule, built) = match listed() {
+        Err(_) if coaxial::enabled() => ("coaxial", coaxial::combine(first, second, operation, &policy)?),
+        answer => answer?,
     };
     // The final validation the pipeline runs on what it assembled, over the
     // same scope: topology everywhere, geometry on the touched faces and

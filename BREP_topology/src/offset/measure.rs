@@ -11,17 +11,14 @@
 //!   `max_t ‖C_3d(t) − S(p(t))‖`. This is the number that makes the offset
 //!   family's tolerance measured rather than predicted — the size-derived band
 //!   stays the acceptance bar the caller gates on, and this observed deviation
-//!   is what gets recorded — and the analogue of OCCT's
-//!   `BRepOffset_SimpleOffset::FillEdgeData`
-//!   (`BRepOffset_SimpleOffset.cxx:296-310`), which sets the edge tolerance to
-//!   exactly this distance measured with `BRepLib_ValidateEdge`.
+//!   is what gets recorded.
 //! * [`measure_surface_fit_against_pointwise_offset`] — for a carrier built by
 //!   collocation: `max_{u,v} ‖S_fit(u,v) − offset(u,v)‖`. Nothing in this tree
 //!   has ever measured our Greville fit against the pointwise offset it
 //!   interpolates; this does.
 //!
 //! Plus [`vertex_endpoint_gap`], the endpoint half of the edge → vertex
-//! propagation whose rule (and whose verdict on OCCT's 1.001 factor) lives on
+//! propagation whose rule (and whose verdict on a 1.001 factor) lives on
 //! [`crate::vertex_tolerance_from_edges`].
 //!
 //! # Why the edge measurement is `adaptive_coedge_error` PLUS a span pass

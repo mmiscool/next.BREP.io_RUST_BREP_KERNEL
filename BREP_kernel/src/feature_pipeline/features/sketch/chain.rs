@@ -86,6 +86,13 @@ pub(super) fn plan_length(plan: &[(usize, bool)], segments: &[Segment]) -> f64 {
                     .windows(2)
                     .map(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]))
                     .sum(),
+                SegKind::EllipseArc { center, major, minor, start, sweep } => (0..16)
+                    .map(|step| {
+                        let p0 = ellipse_point(*center, *major, *minor, start + sweep * (step as f64 / 16.0));
+                        let p1 = ellipse_point(*center, *major, *minor, start + sweep * ((step + 1) as f64 / 16.0));
+                        (p1[0] - p0[0]).hypot(p1[1] - p0[1])
+                    })
+                    .sum(),
                 SegKind::EllipseHalf {
                     center,
                     major,

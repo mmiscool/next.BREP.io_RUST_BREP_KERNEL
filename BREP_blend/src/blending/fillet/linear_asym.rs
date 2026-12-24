@@ -63,7 +63,7 @@ pub fn chamfer_edges_asymmetric_linear(
             format!("{ENTRY}: the chamfer built a solid that fails validation (first: {}); refused rather than returned", first.message),
         ));
     }
-    Ok(result)
+    super::edges::accept_chamfer(result, ENTRY)
 }
 
 fn chamfer_one(solid: &BrepSolid, edge_id: u64, start_at: Vec3, start: [f64; 2], end: [f64; 2], name: Option<&str>) -> Result<BrepSolid, KernelRefusal> {

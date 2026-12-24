@@ -563,8 +563,8 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
         match result {
             // An OPPORTUNISTIC (SHELL_BASED_SURFACE_MODEL) body that closes into a
             // SINGLE face is a full untrimmed primitive the author declared as a
-            // surface model — reference/construction geometry, not a part (OCC
-            // imports it as a non-solid sheet). Skip it so it isn't solidified into
+            // surface model — reference/construction geometry, not a part (it
+            // reads as a non-solid sheet). Skip it so it isn't solidified into
             // a phantom body (e.g. 00012039's three full-torus sheets -> phantom
             // toroidal solids). Genuine multi-face sewn surface-model solids and all
             // MANIFOLD_SOLID_BREP parts (>= 2 faces) are unaffected.

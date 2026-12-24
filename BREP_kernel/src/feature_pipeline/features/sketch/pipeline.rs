@@ -2,7 +2,7 @@ use super::*;
 use crate::feature_pipeline::ScenePoint;
 use super::chain::{chain_segments, emit_chain, plan_length};
 use super::frame::{pre_evaluate_expressions, resolve_frame};
-use super::geometry::{circle_loop, ellipse_loop, Loop, SegKind, Segment, SegmentIds};
+use super::geometry::{circle_loop, ellipse_axes, ellipse_loop, ellipse_parameter, ellipse_point, Loop, SegKind, Segment, SegmentIds};
 use super::project::projected_reference_paths;
 use super::regions::{assemble_loops, classify_regions, emit_loop};
 
@@ -372,30 +372,40 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
                     else {
                         continue;
                     };
-                    let mut ux = major_end[0] - center[0];
-                    let mut uy = major_end[1] - center[1];
-                    let a = ux.hypot(uy);
-                    if a <= JOIN_TOL {
-                        return Err("sketch: degenerate ellipse (zero-length major axis)".into());
+                    let (major, minor) = ellipse_axes(center, major_end, minor_end)?;
+                    whole_loops.push(ellipse_loop(center, major, minor, edge_name, segment_ids));
+                }
+                ("ellipseArc", Some(ids)) if ids.len() == 5 => {
+                    // Points: [center, majorAxisEnd, minorAxisEnd, start, end],
+                    // the axes read as an ellipse's; the arc runs
+                    // counter-clockwise from start to end, both on the ellipse.
+                    let [Some(center), Some(major_end), Some(minor_end), Some(start), Some(end)] =
+                        [0, 1, 2, 3, 4].map(|k| point_of(&ids[k]))
+                    else {
+                        continue;
+                    };
+                    let (major, minor) = ellipse_axes(center, major_end, minor_end)?;
+                    let (t0, t1) = (
+                        ellipse_parameter(center, major, minor, start),
+                        ellipse_parameter(center, major, minor, end),
+                    );
+                    for (p, t) in [(start, t0), (end, t1)] {
+                        let on = ellipse_point(center, major, minor, t);
+                        if (on[0] - p[0]).hypot(on[1] - p[1]) > JOIN_TOL {
+                            return Err("sketch: an ellipse arc's start or end is not on its ellipse".into());
+                        }
                     }
-                    ux /= a;
-                    uy /= a;
-                    let (px, py) = (-uy, ux);
-                    let b = ((minor_end[0] - center[0]) * px + (minor_end[1] - center[1]) * py)
-                        .abs();
-                    if b <= JOIN_TOL {
-                        return Err(
-                            "sketch: degenerate ellipse (minor axis end collinear with the major axis)"
-                                .into(),
-                        );
+                    let sweep = (t1 - t0).rem_euclid(TAU);
+                    if sweep < 1e-9 || sweep > TAU - 1e-9 {
+                        return Err("sketch: an ellipse arc's start and end coincide (draw a whole ellipse instead)".into());
                     }
-                    whole_loops.push(ellipse_loop(
-                        center,
-                        [a * ux, a * uy],
-                        [b * px, b * py],
-                        edge_name,
-                        segment_ids,
-                    ));
+                    segments.push(Segment {
+                        a: start,
+                        b: end,
+                        kind: SegKind::EllipseArc { center, major, minor, start: t0, sweep },
+                        name: edge_name,
+                        ids: segment_ids,
+                    });
                 }
                 ("bezier", Some(ids)) if ids.len() >= 4 && (ids.len() - 1) % 3 == 0 => {
                     let mut controls = Vec::with_capacity(ids.len());
@@ -415,7 +425,7 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
                         ids: segment_ids,
                     });
                 }
-                ("line" | "arc" | "circle" | "bezier" | "ellipse", _) => {
+                ("line" | "arc" | "circle" | "bezier" | "ellipse" | "ellipseArc", _) => {
                     // Right type, wrong point count — a corrupt geometry.
                     return Err(format!("sketch: malformed '{geom_type}' geometry"));
                 }
@@ -548,11 +558,12 @@ fn face_output(
     points: Vec<(String, ScenePoint)>,
     face_chart: Option<crate::feature_pipeline::FaceChart>,
 ) -> Result<SketchOutput, String> {
+    let band = super::face_band::Band::new(map, &segments, &whole_loops);
     let mut per_geometry: Vec<(String, Vec<NurbsCurve>)> = Vec::new();
     let mut curves: Vec<NurbsCurve> = Vec::with_capacity(segments.len());
     for segment in &segments {
         let curve = super::face::segment_curve(map, segment, false)?;
-        super::face::check_on_face(face, segment.name.as_deref(), std::slice::from_ref(&curve))
+        super::face::check_on_face(face, segment.name.as_deref(), band.as_ref(), [(&curve, segment, false)])
             .map_err(|error| name_letter(ctx, segment.name.as_deref(), error))?;
         if let Some(name) = &segment.name {
             per_geometry.push((name.clone(), vec![curve.clone()]));
@@ -567,7 +578,9 @@ fn face_output(
         }
         super::chain::weld_chain(&mut halves, true);
         let whole_name = loop_data.entries.first().and_then(|(segment, _)| segment.name.clone());
-        super::face::check_on_face(face, whole_name.as_deref(), &halves)
+        let mapped = halves.iter().zip(&loop_data.entries)
+            .map(|(curve, (segment, reversed))| (curve, segment, *reversed));
+        super::face::check_on_face(face, whole_name.as_deref(), band.as_ref(), mapped)
             .map_err(|error| name_letter(ctx, whole_name.as_deref(), error))?;
         if let Some(name) = loop_data.entries.first().and_then(|(segment, _)| segment.name.clone()) {
             per_geometry.push((name, halves));

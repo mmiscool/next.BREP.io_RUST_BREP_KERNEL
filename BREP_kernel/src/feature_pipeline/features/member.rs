@@ -129,7 +129,15 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     let (w,h,t) = (first.width,first.height,first.wall);
     let mut modes = [choice("startCut","AUTO")?,choice("endCut","AUTO")?];
     let cope = choice("cope","NONE")?;
-    let tools = match cope { "NONE"=>0,"START"|"END"=>1,"BOTH"=>2,_=>return Err("invalid cope end".into()) };
+    let compound: Option<[String;2]> = ctx.param("compoundSources").filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()).map_err(|_| "Choose two compound cope neighbours"))
+        .transpose()?;
+    let tools = match (cope, compound.is_some()) {
+        ("START"|"END", true) | ("BOTH", false) => 2,
+        ("START"|"END", false) => 1,
+        ("NONE", false) => 0,
+        _ => return Err("invalid cope end".into()),
+    };
     let source = if tools == 0 { "SOLID" } else { choice("copeSource", "SOLID")? };
     let profile_cope = match source {
         "SOLID" => None,
@@ -255,23 +263,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     if !expected.is_finite() || !volume.is_finite() || (volume-expected).abs() > expected*1e-7 {
         return Err("member volume disagrees with the profile and length".into());
     }
-    // Cope the physical body after measuring the saw blank. A tool must
-    // remove positive volume at the requested end, never the opposite one.
-    for (j,name) in cutters.iter().enumerate() {
-        let end = if cope=="END" { 1 } else { j };
-        let tool = if let Some((depth, clearance)) = profile_cope {
-            cope_profile::from_face(ctx, name, depth, clearance)?
-        } else {
-            let handle = ctx.scene.resolve_solid(name).ok_or_else(|| format!("missing cope tool {name}"))?;
-            crate::registered_solid_clone(handle)?
-        };
-        let before = brep_topology::solid_mass_properties(&body)?.volume.abs();
-        let removed = common::intersect_solid(body.clone(),tool.clone())
-            .map_err(|e|format!("could not establish the cope at {name}: {e}"))?;
-        let volume = brep_topology::solid_mass_properties(&removed)?.volume.abs();
-        if !volume.is_finite() || !(volume>1e-9 && volume<before) {
-            return Err("cope must remove only part of the blank".into());
-        }
+    let end_hits = |removed:&crate::BrepSolid| -> Result<[bool;2],String> {
         let mut hits = [false;2];
         for face in removed.shells.iter().flat_map(|s|&s.faces) {
             let surface = &face.surface;
@@ -287,12 +279,37 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 }
             }
         }
-        if !hits[end] || hits[1-end] { return Err("cope tool must reach only the selected end".into()); }
-        body = common::subtract_solid(body,tool).map_err(|e|format!("cope to {name} failed: {e}"))?;
-        let after = brep_topology::solid_mass_properties(&body)?.volume.abs();
-        if body.shells.len()!=1 || !body.validate().is_empty() || !after.is_finite() || after<=0.
-            || (before-after-volume).abs()>before*1e-7 {
-            return Err("cope did not leave one sound member of the expected volume".into());
+        Ok(hits)
+    };
+    // Cope the physical body after measuring the saw blank. A tool must
+    // remove positive volume at the requested end, never the opposite one.
+    if let Some(names) = compound {
+        if profile_cope.is_some() { return Err("A compound cope needs two linked bodies".into()); }
+        body = cope_profile::compound(ctx,body,cutters,&names,usize::from(cope=="END"),end_hits)?;
+    } else {
+        for (j,name) in cutters.iter().enumerate() {
+            let end = if cope=="END" { 1 } else { j };
+            let tool = if let Some((depth, clearance)) = profile_cope {
+                cope_profile::from_face(ctx, name, depth, clearance)?
+            } else {
+                let handle = ctx.scene.resolve_solid(name).ok_or_else(|| format!("missing cope tool {name}"))?;
+                crate::registered_solid_clone(handle)?
+            };
+            let before = brep_topology::solid_mass_properties(&body)?.volume.abs();
+            let removed = common::intersect_solid(body.clone(),tool.clone())
+                .map_err(|e|format!("could not establish the cope at {name}: {e}"))?;
+            let volume = brep_topology::solid_mass_properties(&removed)?.volume.abs();
+            if !volume.is_finite() || !(volume>1e-9 && volume<before) {
+                return Err("cope must remove only part of the blank".into());
+            }
+            let hits = end_hits(&removed)?;
+            if !hits[end] || hits[1-end] { return Err("cope tool must reach only the selected end".into()); }
+            body = common::subtract_solid(body,tool).map_err(|e|format!("cope to {name} failed: {e}"))?;
+            let after = brep_topology::solid_mass_properties(&body)?.volume.abs();
+            if body.shells.len()!=1 || !body.validate().is_empty() || !after.is_finite() || after<=0.
+                || (before-after-volume).abs()>before*1e-7 {
+                return Err("cope did not leave one sound member of the expected volume".into());
+            }
         }
     }
     super::weld::member_clear(ctx.scene, &body, &ctx.id)?;

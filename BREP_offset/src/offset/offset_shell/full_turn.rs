@@ -6,7 +6,7 @@
 //! (`AnalyticSurface::RuledRevolution`): there it is offset exactly and,
 //! past a reflex junction, extended round its whole period to reach the mitre
 //! with its neighbour. A partial-turn carrier, the one a seam-split cylinder's
-//! two pieces are joined on (`BREP_FACE_MERGE_RESEAM`), is fitted instead and
+//! two pieces are joined on (the boolean's seam rejoin), is fitted instead and
 //! cannot be extended past its own ends, so the same boss under a rim fillet
 //! shelled through its bottom refused or built depending only on where the
 //! cylinder's seam sat. Re-carried on the full turn seamed in the middle of

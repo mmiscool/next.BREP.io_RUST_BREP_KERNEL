@@ -345,6 +345,7 @@ pub fn pages(block: &Instructions, layout: &[Page], pictures: &HashMap<PictureAt
                 dimensions: Vec::new(),
                 ordinates: Vec::new(),
                 frame: Some(FrameDrawing { lines, texts, revision_table: None }),
+                weld_traveler: None,
             }
         })
         .collect()
@@ -371,6 +372,7 @@ pub fn step_image(block: &Instructions, step_id: &str, picture: Option<ViewDrawi
         dimensions: Vec::new(),
         ordinates: Vec::new(),
         frame: Some(FrameDrawing { lines: Vec::new(), texts, revision_table: None }),
+        weld_traveler: None,
     })
 }
 

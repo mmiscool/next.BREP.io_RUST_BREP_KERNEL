@@ -145,6 +145,9 @@ pub struct PartsLibraryEntry {
 /// rebuilds once, as before; an older build ignores the field.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedRows {
+    /// Warnings about stale descendants baked into this same snapshot.
+    #[serde(default, rename = "snapshotWarnings", skip_serializing_if = "Vec::is_empty")]
+    pub snapshot_warnings: Vec<String>,
     pub producer: String,
     pub document: String,
     #[serde(default)]
@@ -164,7 +167,14 @@ fn document_stamp(document: &serde_json::Value) -> String {
 impl PartsLibraryEntry {
     /// The rows of the run that just made this entry's snapshot, to save.
     pub(super) fn save_rows(&mut self) {
+        // A metadata-only refresh keeps the same snapshot and its warnings.
+        let warnings = self.nested_rows.take().map(|rows| rows.snapshot_warnings).unwrap_or_default();
+        self.save_rebuilt_rows(warnings);
+    }
+
+    pub(super) fn save_rebuilt_rows(&mut self, snapshot_warnings: Vec<String>) {
         self.nested_rows = self.nested_constraints.as_ref().map(|constraints| SavedRows {
+            snapshot_warnings,
             producer: self.snapshot_producer.clone(),
             document: document_stamp(&self.document),
             constraints: constraints.clone(),
@@ -405,7 +415,7 @@ pub(crate) fn heal_entry(part_name: &str, rebuilt: &RebuiltPart) {
             entry.ports = rebuilt.ports.clone();
             entry.nested_constraints = Some(rebuilt.nested_constraints.clone());
             entry.nested_poses = rebuilt.nested_poses.clone();
-            entry.save_rows();
+            entry.save_rebuilt_rows(rebuilt.snapshot_warnings.clone());
             entry.dirty = false;
         }
     };
@@ -634,6 +644,13 @@ pub(super) fn linked_library() -> Option<PartsLibraryMap> {
     })
 }
 
+pub(super) fn preparation_library() -> Option<PartsLibraryMap> {
+    ROOT.with(|root| {
+        let root = root.borrow();
+        root.values().any(|entry| super::links::preparations::is_prepared_part(&entry.document)).then(|| root.clone())
+    })
+}
+
 pub(super) fn commit_links(updates: PartsLibraryMap) {
     ROOT.with(|root| root.borrow_mut().extend(updates));
     bump_revision();
@@ -742,7 +759,7 @@ pub(crate) fn gc_after_rebuild(request: &HistoryRequest) {
     let dropped = ROOT.with(|root| {
         let mut root = root.borrow_mut();
         let before = root.len();
-        root.retain(|name, _| referenced.contains(name));
+        root.retain(|name, entry| referenced.contains(name) || super::links::preparations::is_prepared_part(&entry.document));
         before != root.len()
     });
     if dropped {
@@ -844,6 +861,7 @@ type IsolatedRun = (
     BTreeMap<String, crate::AffineTransform>,
     Option<crate::feature_pipeline::ports::PortsReport>,
     Vec<super::MemberCut>,
+    Vec<String>,
 );
 
 fn run_isolated_features(
@@ -896,7 +914,7 @@ fn run_isolated_features(
 
     // A sub-assembly is RIGID to its parent: its own constraints solve here,
     // inside its own run, so the snapshot bakes the solved poses and the
-    // parent's mates then place it as one body (the NX / SolidWorks default).
+    // parent's mates then place it as one body.
     // Same lifecycle `execute_history` runs, NOT its `finish_history_run`,
     // which would replace the live assembly session in the middle of the
     // parent's run. It re-poses members under their existing handles, so it
@@ -1018,7 +1036,8 @@ fn run_isolated_features(
         None if members.is_empty() && !allow_empty =>
             Err("embedded part document produced no solids".into()),
         None => Ok((members, ports, nested_constraints, nested_poses, ports_report,
-            results.into_iter().filter_map(|r| r.member_cut).collect())),
+            results.iter_mut().filter_map(|r| r.member_cut.take()).collect(),
+            results.into_iter().flat_map(|r| r.snapshot_warnings).collect())),
     }
 }
 
@@ -1037,6 +1056,7 @@ pub(crate) fn rebuild_snapshot(
 /// the constraint rows of the one run, which the library entry keeps together.
 #[derive(Debug, Clone)]
 pub(crate) struct RebuiltPart {
+    pub snapshot_warnings: Vec<String>,
     pub member_cuts: Vec<super::MemberCut>,
     pub snapshot: String,
     pub ports: BTreeMap<String, PortRecord>,
@@ -1096,7 +1116,7 @@ pub(crate) fn rebuild_part(document: &serde_json::Value) -> Result<RebuiltPart, 
 
 fn rebuild_part_uncached(document: &serde_json::Value) -> Result<RebuiltPart, String> {
     let saved = scene_metadata::take_store();
-    let outcome = run_isolated_document(document, None).and_then(|(members, ports, nested_constraints, nested_poses, _, member_cuts)| {
+    let outcome = run_isolated_document(document, None).and_then(|(members, ports, nested_constraints, nested_poses, _, member_cuts, snapshot_warnings)| {
         // A Pattern or Mirror copy among the part's solids carries what it
         // copies in its snapshot record (the store here is the isolated run's,
         // put back below), so a component of the part shows the copy in its
@@ -1117,6 +1137,7 @@ fn rebuild_part_uncached(document: &serde_json::Value) -> Result<RebuiltPart, St
             .collect();
         crate::snapshot_solids(&refs).map(|snapshot| RebuiltPart {
             member_cuts,
+            snapshot_warnings,
             snapshot,
             ports,
             nested_constraints,
@@ -1152,7 +1173,7 @@ pub fn part_pin_geometry(document: &serde_json::Value, lod_factor: f64) -> Resul
     let saved = scene_metadata::take_store();
     let outcome = run_isolated_document(document, None);
     scene_metadata::restore_store(saved);
-    let (members, _, _, _, ports, _) = outcome?;
+    let (members, _, _, _, ports, _, _) = outcome?;
     let solids = members
         .iter()
         .map(|(name, solid)| crate::display_payload_of_solid(solid, lod_factor).map(|payload| (name.clone(), payload)))
@@ -1291,7 +1312,7 @@ pub fn add_part_to_library_impl(
     // Stamp BEFORE the hash and the snapshot so both describe the stored form —
     // a later re-stamp then finds nothing to change and cannot dirty the entry.
     stamp_document_loop_ids(&mut document);
-    let RebuiltPart { snapshot, ports, nested_constraints, nested_poses, .. } = rebuild_part(&document)
+    let RebuiltPart { snapshot, ports, nested_constraints, nested_poses, snapshot_warnings, .. } = rebuild_part(&document)
         .map_err(|error| format!("add_part_to_library: {error}"))?;
     let mut entry = PartsLibraryEntry {
         source_key: source_key.to_string(),
@@ -1306,7 +1327,7 @@ pub fn add_part_to_library_impl(
         nested_poses,
         nested_rows: None,
     };
-    entry.save_rows();
+    entry.save_rebuilt_rows(snapshot_warnings);
     let final_name = ROOT.with(|root| {
         let mut root = root.borrow_mut();
         let final_name = unique_name(&root, requested);

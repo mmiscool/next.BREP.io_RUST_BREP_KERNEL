@@ -61,14 +61,14 @@ pub mod stock;
 pub mod stock_sim;
 pub mod verify;
 pub mod weld;
-// Lane C2: drop cutter and parallel finishing.
+// Drop cutter and parallel finishing.
 pub mod drop;
 #[path = "strategy/parallel.rs"]
 pub mod parallel;
-// Lane C3: push cutter, waterline and contour finishing.
+// Push cutter, waterline and contour finishing.
 pub mod push;
 pub mod waterline;
-// Lane C2 (C9 rows): drop-cutter finishing strategies.
+// Drop-cutter finishing strategies.
 #[path = "strategy/project.rs"]
 pub mod project;
 #[path = "strategy/radial.rs"]
@@ -81,28 +81,28 @@ pub mod morphed_spiral;
 pub mod pencil;
 #[path = "strategy/scallop.rs"]
 pub mod scallop;
-// Lane C4: filtering, arc fitting, linking, program assembly and post-processing.
+// Filtering, arc fitting, linking, program assembly and post-processing.
 pub mod arcfit;
 pub mod filter;
 pub mod link;
 pub mod post;
 pub mod program;
-// Lane C8: drilling cycles, hole recognition and ordering.
+// Drilling cycles, hole recognition and ordering.
 pub mod drill;
 pub mod holes;
-// Lane C11: turning.
+// Turning.
 pub mod turning;
-// Lane C12: tool library, feeds & speeds, templates.
+// Tool library, feeds & speeds, templates.
 pub mod feeds;
 pub mod library;
 pub mod template;
-// Lane C10: machine kinematics and multi-axis strategies.
+// Machine kinematics and multi-axis strategies.
 pub mod kinematics;
-// Lane C5: the 2D geometry engine and the 2.5D operations.
+// The 2D geometry engine and the 2.5D operations.
 pub mod planar;
 #[cfg(feature = "parallel")]
 pub(crate) mod par;
-// Lane C13: 2.5D feature recognition and automatic programming.
+// 2.5D feature recognition and automatic programming.
 pub mod features;
 pub mod autoprogram;
 #[path = "strategy/face.rs"]
@@ -134,7 +134,7 @@ pub mod swarf;
 pub mod multiaxis_contour;
 #[path = "strategy/multiaxis_finish.rs"]
 pub mod multiaxis_finish;
-// Lane C6: adaptive clearing, 3D pocket clearing and rest roughing.
+// Adaptive clearing, 3D pocket clearing and rest roughing.
 pub mod adaptive;
 #[path = "strategy/pocket3d.rs"]
 pub mod pocket3d;
@@ -188,7 +188,7 @@ pub mod probe_wcs;
 #[path="strategy/probe_geometry.rs"]
 pub mod probe_geometry;
 
-// Lane C1: one generator entry point over every strategy, for the application's worker.
+// One generator entry point over every strategy, for the application's worker.
 pub mod dispatch;
 
 // Operation patterns and explicit manual NC entries.

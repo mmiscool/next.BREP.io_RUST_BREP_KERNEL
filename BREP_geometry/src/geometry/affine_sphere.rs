@@ -1,5 +1,6 @@
-//! AFFINE SPHERES (2026-11-02): a sphere net under an affine map that is not a
-//! similarity is an ellipsoid (27, 17], its ears and the orca's eyes are
+//! AFFINE SPHERES (2026-11-02): a sphere net under an affine
+//! map that is not a similarity is an ellipsoid (the sample package's elephant
+//! body is a unit sphere scaled [20, 27, 17]; its ears and the orca's eyes are
 //! scaled too). The net is not a recognized analytic carrier, so every
 //! projection and inversion on it ran the general grid-seeded Newton
 //! (`projection.rs`), 27,825 of them in the elephant's one boolean fold. This
@@ -8,15 +9,12 @@
 //! and answers point projection exactly: the foot of a point on an ellipsoid
 //! is Eberly's one-dimensional root in the ellipsoid's principal frame
 //! (bracketed bisection to machine precision; the foot is unique off the
-//! medial axis of a convex quadric), and the parameters follow from the sphere
-//! chart of the foot's preimage, because the net's parameterization IS the
-//! canonical sphere's under the map. A plane section is an ellipse: the plane
-//! pulled back through the map meets the unit sphere in a circle, whose
-//! rational arcs map forward exactly.
+//! medial axis of a convex quadric), and the parameters follow from the
+//! sphere chart of the foot's preimage, because the net's parameterization
+//! IS the canonical sphere's under the map. A plane section is an ellipse:
+//! the plane pulled back through the map meets the unit sphere in a circle,
+//! whose rational arcs map forward exactly.
 //!
-//! Switch `BREP_AFFINE_SPHERE` (on by default since the 2026-11-02 promotion;
-//! `BREP_AFFINE_SPHERE=0` for a same-binary A/B): off, no surface recognizes
-//! an affine sphere and every path is byte-identical to before this module.
 //! The carrier lives in its own per-surface cache
 //! ([`NurbsSurface::affine_sphere`]), not in [`crate::AnalyticSurface`], so
 //! the 300-odd consumers of the analytic carrier never see it; only the
@@ -28,13 +26,6 @@ use crate::{circle_angle_to_parameter, make_arc, NurbsCurve, NurbsSurface, Surfa
 /// Same reconstruction tolerance as the analytic recognizers, relative to
 /// the net's coordinate scale.
 const RECOGNITION_TOLERANCE: f64 = 1e-9;
-
-/// `BREP_AFFINE_SPHERE=0` reads every ellipsoid as a general patch again
-/// (the reading before the 2026-11-02 promotion). Read once per process.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn affine_sphere_enabled() -> bool {
-    crate::switch!("BREP_AFFINE_SPHERE", true)
-}
 
 /// Whether `surface` has the full sphere net's shape: degree (2, 2), nine
 /// control rows (four 90° spans about the axis) of five points (two 90° spans

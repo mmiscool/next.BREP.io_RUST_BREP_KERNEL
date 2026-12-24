@@ -1,9 +1,13 @@
-//! The exact planar ellipse arcs of a certified complete cylinder lens.
+//! Area of a cylinder lens from its two source walls or a certified complete cap.
 
 use crate::{BrepSolid, Vec3};
 use brep_boolean::split::{complete_section_lens, SectionLensCylinder};
 use brep_topology::mass_properties::{GAUSS_W, GAUSS_X};
 use std::f64::consts::TAU;
+
+pub(super) fn mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_SECTION_CYLINDER_LENS_AREA", true)
+}
 
 struct Ellipse {
     center: Vec3,
@@ -135,37 +139,65 @@ pub(super) struct Section {
     unit: Vec3,
 }
 
+/// Read the source before a split can identify two distinct seam pierces.
+/// Each pierce must lie strictly inside the other cylinder, on the arc
+/// retained by the two transverse intersections of the ellipses.
+pub(super) fn source(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Option<Section> {
+    let unit = normal.normalized().ok()?;
+    let (cylinders, pierces) = brep_boolean::split::source_section_lens(solid, origin, unit)?;
+    let samples = [(0, pierces[0]), (1, pierces[1])];
+    for (owner, point) in samples {
+        let other = cylinders[1 - owner];
+        let radial = other.axis.cross(point.sub(other.origin)).length();
+        if radial >= other.radius || !radial.is_finite() {
+            return None;
+        }
+    }
+    integrate(cylinders, origin, unit, &samples, None)
+}
+
 pub(super) fn section(solid: &BrepSolid, origin: Vec3, normal: Vec3, cut: &BrepSolid, cap: usize) -> Option<Section> {
     let unit = normal.normalized().ok()?;
     let proof = complete_section_lens(solid, origin, unit, cut, cap)?;
-    let [first, second] = proof.cylinders;
+    integrate(proof.cylinders, origin, unit, &proof.samples, Some((proof.junctions, proof.band)))
+}
+
+fn integrate(
+    cylinders: [SectionLensCylinder; 2],
+    origin: Vec3,
+    unit: Vec3,
+    samples: &[(usize, Vec3)],
+    cap: Option<([Vec3; 2], f64)>,
+) -> Option<Section> {
+    let [first, second] = cylinders;
     let a = Ellipse::section(first, origin, unit)?;
     let b = Ellipse::section(second, origin, unit)?;
     let extent = a.center.sub(origin).length().max(b.center.sub(origin).length()).max(a.semi_major).max(b.semi_major).max(1.0);
     let roundoff = 512.0 * f64::EPSILON * extent;
     let hits = intersections(&a, &b, roundoff)?;
 
-    let [p, q] = proof.junctions;
-    let [x, y] = hits;
-    // At a shallow crossing, the two carrier distances bound an incidence,
-    // while the cap junction can be displaced along the rails. Limit that
-    // displacement separately and require disjoint matching neighborhoods.
-    let pairing_limit = 2.0 * proof.band;
-    if x.sub(y).length() <= 2.0 * pairing_limit {
-        return None;
-    }
-    let near = |point: Vec3, root: Vec3| {
-        point.sub(root).length() <= pairing_limit
-            && [first, second].iter().all(|cylinder| {
-                let radial = cylinder.axis.cross(point.sub(cylinder.origin)).length();
-                (radial - cylinder.radius).abs() <= proof.band
-            })
-    };
-    if !((near(p, x) && near(q, y)) || (near(p, y) && near(q, x))) {
-        return None;
+    if let Some(([p, q], band)) = cap {
+        let [x, y] = hits;
+        // At a shallow crossing, the two carrier distances bound an incidence,
+        // while the cap junction can be displaced along the rails. Limit that
+        // displacement separately and require disjoint matching neighborhoods.
+        let pairing_limit = 2.0 * band;
+        if x.sub(y).length() <= 2.0 * pairing_limit {
+            return None;
+        }
+        let near = |point: Vec3, root: Vec3| {
+            point.sub(root).length() <= pairing_limit
+                && [first, second].iter().all(|cylinder| {
+                    let radial = cylinder.axis.cross(point.sub(cylinder.origin)).length();
+                    (radial - cylinder.radius).abs() <= band
+                })
+        };
+        if !((near(p, x) && near(q, y)) || (near(p, y) && near(q, x))) {
+            return None;
+        }
     }
     let ellipses = [a, b];
-    for (owner, point) in proof.samples {
+    for &(owner, point) in samples {
         let source = &ellipses[owner];
         let other = &ellipses[1 - owner];
         let uv = other.coordinates(source.at(source.angle(point)));
@@ -178,16 +210,21 @@ pub(super) fn section(solid: &BrepSolid, origin: Vec3, normal: Vec3, cut: &BrepS
     if left.end.sub(right.start).length() > roundoff || right.end.sub(left.start).length() > roundoff {
         return None;
     }
-    let center = x.add(y).scale(0.5);
-    let read = |ellipse: &Ellipse, arc: &Arc| {
-        let turn = ellipse.semi_major * ellipse.semi_minor * arc.angle;
-        let shift = ellipse.center.sub(center).cross(arc.end.sub(arc.start)).dot(unit);
-        (0.5 * (turn + shift), turn.abs() + shift.abs())
+    // Both arcs share a chord. Their areas are affine images of circular
+    // segments. Evaluate theta - sin(theta) without losing the cubic term
+    // in a shallow lens.
+    let segment = |ellipse: &Ellipse, arc: &Arc| {
+        let t = arc.angle;
+        let t2 = t * t;
+        let delta = if t < 0.1 {
+            t * t2 * (1.0/6.0 - t2 * (1.0/120.0 - t2 * (1.0/5040.0 - t2/362880.0)))
+        } else {
+            t - t.sin()
+        };
+        0.5 * ellipse.semi_major * ellipse.semi_minor * delta
     };
-    let (left, left_scale) = read(a, &left);
-    let (right, right_scale) = read(b, &right);
-    let area = left + right;
-    let noise = 512.0 * f64::EPSILON * (left_scale + right_scale);
+    let area = segment(a, &left) + segment(b, &right);
+    let noise = roundoff * hits[0].sub(hits[1]).length();
     (area.is_finite() && area > 16.0 * noise && noise <= 0.125 * 1e-10_f64.max(1e-7 * area))
         .then_some(Section { area, ellipses, hits, unit })
 }

@@ -1,5 +1,4 @@
-//! The "CAM" workbench — Fusion 360's Manufacture workspace and SOLIDWORKS
-//! CAM in this app: setups, tools and operations that machine the modelled
+//! The "CAM" workbench: setups, tools and operations that machine the modelled
 //! part, generated into toolpaths and posted to NC programs.
 //!
 //! CAM is NOT feature creation: the `includes` predicate rejects every

@@ -197,7 +197,7 @@ impl EngineState {
 
     /// Per-constraint overlay rows (world anchors/directions/status/value) —
     /// the constraints panel reads the evaluated value/unit for the
-    /// distance/angle label suffix; lane G's viewport graphics read the rest.
+    /// distance/angle label suffix; the viewport graphics read the rest.
     pub fn assembly_overlay_value(&mut self) -> Value {
         match &self.assembly_sync().overlay {
             Value::Null => Value::Array(Vec::new()),
@@ -241,13 +241,16 @@ impl EngineState {
             // history, not on the run: the run executes the rolled-to PREFIX,
             // so rolling back behind the first ACOMP ships no tail while the
             // document's components — and therefore its library — are still
-            // very much there.
+            // very much there. The store on this side keeps the entries (a
+            // background runner GCs its own), so the history remembers them.
             if !self.history_has_assembly() {
-                self.history
-                    .set_parts_library(Value::Object(serde_json::Map::new()));
+                self.history.drop_unplaced_parts(|entry| {
+                    brep_kernel::feature_pipeline::links::preparations::is_prepared_part(&entry["document"])
+                });
             }
             return;
         };
+        self.history.forget_unplaced_parts();
         self.assembly_components = sync.components.clone();
         let state = sync.state.clone();
         // Legacy Fixed rows this run turned into the instance setting (the
@@ -1062,6 +1065,48 @@ impl EngineState {
             "{solid_name}@{},{},{}",
             local[0], local[1], local[2]
         ))
+    }
+}
+
+impl EngineState {
+    fn prepared_variant_request(&self) -> Result<brep_kernel::HistoryRequest, String> {
+        if self.run_pending() || self.expression_preview().is_some() {
+            return Err("Finish rebuilding and close the expression preview before reviewing preparations".into());
+        }
+        if self.history.rollback() != self.history.len().saturating_sub(1)
+            || self.weldment_state().view != brep_kernel::feature_pipeline::weldment::View::AsMachined {
+            return Err("Roll to the end and choose As machined before reviewing preparations".into());
+        }
+        let request = serde_json::from_value(self.history.request_value()).map_err(|e| e.to_string())?;
+        self.execute_plugin_history(&request);
+        Ok(request)
+    }
+
+    pub fn review_prepared_variant(&self, member: &str) -> Result<Value, String> {
+        let request = self.prepared_variant_request()?;
+        brep_kernel::feature_pipeline::links::preparations::review(&request, member)
+    }
+
+    pub fn create_prepared_variant(&mut self, context: &str, name: &str, member: &str, welds: &[String], key: &str) -> Result<(), String> {
+        if let Some(reason) = self.history.locked() { return Err(reason.into()); }
+        let request = self.prepared_variant_request()?;
+        let mut document = self.history.request_value();
+        brep_kernel::feature_pipeline::links::preparations::create(&mut document, &request, context, name, member, welds, key)?;
+        self.edit_document_through_end(document)?;
+        Ok(())
+    }
+
+    pub fn prepared_parts(&self) -> Vec<String> {
+        let placed: std::collections::BTreeSet<_> = self.history.features().iter()
+            .filter(|f| matches!(f["type"].as_str(), Some("ACOMP" | "ASSEMBLY COMPONENT")))
+            .filter_map(|f| f["inputParams"]["partName"].as_str()).collect();
+        self.history.parts_library().as_object().into_iter().flatten()
+            .filter(|(name, entry)| !placed.contains(name.as_str()) && brep_kernel::feature_pipeline::links::preparations::is_prepared_part(&entry["document"]))
+            .map(|(name, _)| name.clone()).collect()
+    }
+
+    pub fn link_rows(&self) -> Result<Vec<Value>, String> {
+        brep_kernel::feature_pipeline::links::list_in_context(&self.history.request_value(), self.preparation_owner_available)
     }
 }
 

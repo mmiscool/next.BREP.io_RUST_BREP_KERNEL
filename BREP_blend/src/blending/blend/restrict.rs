@@ -1615,7 +1615,7 @@ fn solve_trim_curve(
 /// are tangent at an end (the cross product too short to orient) or the
 /// piece is too short for the cubic end-derivative interpolant, the free fit
 /// is kept.  The interpolant is the shared Piegl–Tiller §9.2.2 form,
-/// `fit::interpolate_curve_with_end_tangents` (its knots fixed by lane Y).
+/// `fit::interpolate_curve_with_end_tangents`.
 fn interpolate_traced(
     spatial: &[Vec3],
     degree: usize,

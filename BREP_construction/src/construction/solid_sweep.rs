@@ -516,72 +516,11 @@ const WHOLE_LEVEL: &str = "the sweep covers every angle at level";
 /// time, since readings over a face cost the square of its length.
 const TURNS_PER_ROW: f64 = 2.0;
 
-/// `BREP_SWEEP_EXTREMUM_JET` (default on; `=0` differences it): a face's extremum Newton
-/// reads the residual's gradients of the reduced coordinates exactly (from the
-/// source's own derivatives) instead of by central differences. The differenced
-/// residual costs five points and carries noise at its own stopping bar, so the
-/// Newton ran on into failed line searches; the exact one settles.
-pub(crate) fn extremum_jet_on() -> bool {
-    crate::switch!("BREP_SWEEP_EXTREMUM_JET", true)
-}
-
-/// `BREP_SWEEP_EXTREMUM_JET_CHECK` (default off): every level read both
-/// ways and compared, the differenced reading kept; the tally is this
-/// thread's [`extremum_jet_check_take`].
-fn extremum_jet_check_on() -> bool {
-    crate::switch!("BREP_SWEEP_EXTREMUM_JET_CHECK", false)
-}
-
-/// `BREP_SWEEP_CRITICAL_EVENTS` (on by default; `=0` restores the plain
-/// bisection): a scan interval whose two ends
-/// differ, with one source's critical level inside it, first reads just
-/// below and just above that level (`CRITICAL_EVENT_STEP` of the scale). If
-/// the structure changes across the pair, the event is the critical level
-/// itself (only where the count of intervals changes across it, a birth or
-/// death): the break the bisection's event is snapped to anyway (within
-/// `1e-5` of the scale, no other critical nearer). The two outer parts are
-/// searched as before. A tip's event no longer bisects to `1e-13` of the
-/// scale through some forty cold reads (the 0.27.0 torus-screwed row: about
-/// 40% of its build).
-pub(crate) fn critical_events_on() -> bool {
-    crate::switch!("BREP_SWEEP_CRITICAL_EVENTS", true)
-}
-
-/// `BREP_SWEEP_CRITICAL_EVENTS_CHECK` (default off): the scan's events found
-/// both ways, the snapped breaks compared, the bisection's kept; the tally
-/// is this thread's [`critical_events_check_take`].
-fn critical_events_check_on() -> bool {
-    crate::switch!("BREP_SWEEP_CRITICAL_EVENTS_CHECK", false)
-}
-
 /// How far either side of a critical level the shortcut reads, to the scale:
 /// a tenth of the snap's reach, so the event it names is the one the snap
 /// would give.
 const CRITICAL_EVENT_STEP: f64 = 1e-6;
 
-thread_local! {
-    static CRITICAL_EVENTS_CHECK: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
-}
-
-/// (scans compared, scans whose snapped breaks differed or whose shortcut
-/// refused, events the shortcut named) on this thread since the last call.
-pub fn critical_events_check_take() -> (u64, u64, u64) {
-    CRITICAL_EVENTS_CHECK.with(|cell| cell.replace((0, 0, 0)))
-}
-
-fn critical_events_record(compared: u64, differed: u64, named: u64) {
-    CRITICAL_EVENTS_CHECK.with(|cell| {
-        let (a, b, c) = cell.get();
-        cell.set((a + compared, b + differed, c + named));
-    });
-}
-
-/// How far (to the scale) the two readings of a level's ends may part: the
-/// differenced reading's own error where a contour grazes (a disc carried by
-/// two turns, near its start pose's farthest reach, read its ends 1.7e-9 and
-/// 2.1e-9 rad off an independent 40-digit solve of the extremum, the exact
-/// reading 1e-12 and 1e-15).
-const JET_CHECK_BAR: f64 = 2e-8;
 
 /// The level's gradient (to the scale, per unit of a source's parameter)
 /// below which the extremum Newton keeps the differenced residual: about a
@@ -591,108 +530,14 @@ const JET_CHECK_BAR: f64 = 2e-8;
 /// its Pappus volume 7x closer differenced).
 const JET_GRADIENT_FLOOR: f64 = 1e-3;
 
-/// How near (to the scale) a critical level a reading counts as at a tip.
-/// There the differenced reading is the one that strays: the rod less a
-/// screwed torus, 1e-5 and 6e-5 above its tip level, read its ends 2.7e-8 and
-/// 1.6e-9 off an independent extremum of the contour (40 digits), the exact
-/// reading 5e-14 and 7e-13.
-const JET_CHECK_TIP: f64 = 1e-4;
 
-/// The check mode's tally on one thread.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct JetCheck {
-    /// Levels read both ways.
-    pub levels: usize,
-    /// Levels whose readings differ (another count of intervals, an end past
-    /// the bar, or one refusing), away from every tip.
-    pub mismatches: usize,
-    /// Those within `JET_CHECK_TIP` of a critical level.
-    pub near_tip: usize,
-    /// The largest end difference there, to the scale, where both read as
-    /// many intervals.
-    pub worst_tip: f64,
-    /// Levels there read with another count of intervals. A ball turned about
-    /// an axis through its centre's circle: the plain reading holds nothing at
-    /// levels 1e-6 about its centre's, where its poles sit and its whole
-    /// diameter lies; the exact one holds the diameter.
-    pub tip_counts: usize,
-    /// Levels read alike but whose ends two sources name differently (a tie).
-    pub relabelled: usize,
-    /// The largest end difference away from the tips, to the scale.
-    pub worst_end: f64,
-    /// Residuals compared at a Newton's seed, and the largest difference of
-    /// the extremum condition between the two (the differenced one's own error
-    /// included).
-    pub residuals: usize,
-    pub worst_residual: f64,
-}
-
-thread_local! {
-    static JET_CHECK: std::cell::Cell<JetCheck> = std::cell::Cell::new(JetCheck::default());
-}
-
-fn jet_check_record(update: impl FnOnce(&mut JetCheck)) {
-    JET_CHECK.with(|cell| {
-        let mut stats = cell.get();
-        update(&mut stats);
-        cell.set(stats);
-    });
-}
-
-/// This thread's check tally, reset.
-#[allow(dead_code)]
-pub(crate) fn extremum_jet_check_take() -> JetCheck {
-    JET_CHECK.with(|cell| cell.replace(JetCheck::default()))
-}
-
-/// The check mode at a Newton's seed: the exact residual's extremum
-/// condition against the differenced one's.
-fn jet_check_residual(engine: &Engine, source: Source, level: f64, u: f64, v: f64, hu: f64, hv: f64) {
-    let Some((_, (lu, ou), (lv, ov))) = engine.source_reduced_jet(source, u, v) else { return };
-    // About a tip the exact residual is not read (below).
-    if lu.hypot(lv) < JET_GRADIENT_FLOOR * engine.scale {
-        return;
-    }
-    // Where the differences would read past a domain's end (a bar's side clamps there, a closed
-    // section's seam included, so they read half the slope) there is no fair reading to compare with.
-    let (ur, vr, v_periodic) = engine.domain(source);
-    let u_periodic = engine.u_periodic(source) && !matches!(source, Source::BarSide { .. });
-    if (!u_periodic && (u - hu < ur[0] || u + hu > ur[1])) || (!v_periodic && (v - hv < vr[0] || v + hv > vr[1])) {
-        return;
-    }
-    let _ = level;
-    let (lu1, ou1) = engine.source_reduced(source, u + hu, v);
-    let (lu0, ou0) = engine.source_reduced(source, u - hu, v);
-    let (lv1, ov1) = engine.source_reduced(source, u, v + hv);
-    let (lv0, ov0) = engine.source_reduced(source, u, v - hv);
-    let (dlu, dlv) = ((lu1 - lu0) / (2.0 * hu), (lv1 - lv0) / (2.0 * hv));
-    let dou = engine.o_difference(ou1, ou0) / (2.0 * hu);
-    let dov = engine.o_difference(ov1, ov0) / (2.0 * hv);
-    let exact = (ou * lv - ov * lu) / lu.hypot(lv).max(1e-300);
-    let plain = (dou * dlv - dov * dlu) / dlu.hypot(dlv).max(1e-300);
-    // Relative to the condition's own size (that of ∇o).
-    let size = ou.hypot(ov).max(1e-12);
-    jet_check_record(|stats| {
-        stats.residuals += 1;
-        stats.worst_residual = stats.worst_residual.max((exact - plain).abs() / size);
-    });
-}
-
-
-/// `BREP_SWEEP_LEAN_WALLS` (default on; `=0` restores the quintic through 48
-/// sections a turn and the cubic through every sample): a carried screw
-/// sweep's walls in few spans. Along the screw, the carry is of degree 2·`LEAN_CARRY_ORDER` + 1
-/// through that many derivatives, `LEAN_CARRY_PER_TURN` spans a turn, instead
-/// of the quintic through 48 (over a crest, 12 spans a turn of degree
+/// A carried screw sweep's walls are in few spans. Along the screw, the carry
+/// is of degree 2·`LEAN_CARRY_ORDER` + 1 through that many derivatives,
+/// `LEAN_CARRY_PER_TURN` spans a turn (over a crest, 12 spans a turn of degree
 /// 2·`LEAN_CREST_CARRY_ORDER` + 1). Across it, each boundary piece is a quintic
 /// fitted to its exact envelope samples and checked against the exact envelope
-/// between them (`lean_fit_piece`), instead of the cubic through all of them.
-/// Off, a wall has some 100 by 84 spans: a reader that integrates over its
-/// spans pays their product.
-fn lean_walls_on() -> bool {
-    crate::switch!("BREP_SWEEP_LEAN_WALLS", true)
-}
-
+/// between them (`lean_fit_piece`).
+///
 /// Derivatives the lean carry matches at each span's ends (degree 2m + 1, C^m
 /// at the joints). Its error is r·(h/2)^(2m+2)/(2m+2)!: at m = 4 and eight
 /// spans a turn, 2.4e-11·r.
@@ -846,10 +691,6 @@ struct Engine<'a> {
     /// Debug counters: (levels evaluated, oracle calls, oracle steps, seconds in
     /// candidates, seconds in the oracle).
     counters: std::cell::Cell<(usize, usize, usize, f64, f64)>,
-    /// The extremum Newton reads its residual exactly ([`extremum_jet_on`]).
-    /// Under the check mode it starts off, so every reading answers as the
-    /// plain one, and is flipped only to read a level the second way.
-    jet: std::cell::Cell<bool>,
     /// The tool's own frame, as [`tool_frame`] reads it once.
     tool_frame: [Vec3; 3],
 }
@@ -948,14 +789,6 @@ struct Interval {
     hi: f64,
     lo_source: usize,
     hi_source: usize,
-}
-
-/// Always true: the level engine's walk speed is read about the one line
-/// every step turns about and slides along, where there is one. This was a
-/// switch, on by default since 0.27.0; it no longer reads one.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn line_speed_on() -> bool {
-    true
 }
 
 /// The frame a tool's points are read in: a solid of revolution's axis and
@@ -1245,17 +1078,11 @@ impl<'a> Engine<'a> {
         let (ur, vr, periodic) = self.domain(source);
         let hu = 1e-6 * (ur[1] - ur[0]).max(1e-3);
         let hv = 1e-6 * (vr[1] - vr[0]).max(1e-3);
-        let jet = self.jet.get();
-        if extremum_jet_check_on() {
-            jet_check_residual(self, source, level, u, v, hu, hv);
-        }
         let residual = |u: f64, v: f64| -> [f64; 2] {
-            if jet {
-                if let Some((l, (lu, ou), (lv, ov))) = self.source_reduced_jet(source, u, v) {
-                    let norm = lu.hypot(lv);
-                    if norm >= JET_GRADIENT_FLOOR * self.scale {
-                        return [l - level, (ou * lv - ov * lu) / norm];
-                    }
+            if let Some((l, (lu, ou), (lv, ov))) = self.source_reduced_jet(source, u, v) {
+                let norm = lu.hypot(lv);
+                if norm >= JET_GRADIENT_FLOOR * self.scale {
+                    return [l - level, (ou * lv - ov * lu) / norm];
                 }
             }
             let (l, o) = self.source_reduced(source, u, v);
@@ -1683,7 +1510,7 @@ impl<'a> Engine<'a> {
         }
         let clock = web_time::Instant::now();
         let before = self.counters.get();
-        let intervals = if extremum_jet_check_on() { self.intervals_checked(level)? } else { self.intervals_uncached(level)? };
+        let intervals = self.intervals_uncached(level)?;
         if clock.elapsed().as_secs_f64() > 0.5 && brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
             let after = self.counters.get();
             eprintln!(
@@ -1698,78 +1525,6 @@ impl<'a> Engine<'a> {
         }
         self.cache.borrow_mut().insert(level.to_bits(), intervals.clone());
         Ok(intervals)
-    }
-
-    /// The check mode of [`extremum_jet_on`]: the level read both ways, the
-    /// two compared (same intervals from the same sources, ends within
-    /// `JET_CHECK_BAR` of the scale), the differenced reading answered.
-    fn intervals_checked(&self, level: f64) -> Result<Vec<Interval>, KernelRefusal> {
-        let kept = self.jet.get();
-        self.jet.set(false);
-        let plain = self.intervals_uncached(level);
-        self.jet.set(true);
-        let exact = self.intervals_uncached(level);
-        self.jet.set(kept);
-        let (plain, exact) = match (plain, exact) {
-            (Ok(a), Ok(b)) => (a, b),
-            (plain, exact) => {
-                if plain.is_ok() != exact.is_ok() {
-                    jet_check_record(|stats| stats.mismatches += 1);
-                    if brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
-                        eprintln!("extremum jet check: level {level}: refusal differs ({} / {})", plain.is_ok(), exact.is_ok());
-                    }
-                }
-                return plain;
-            }
-        };
-        let length = |d: f64| if self.angular { d.abs() * level } else { d.abs() };
-        // An interval narrower than the bar is a reading of the region's edge
-        // (the rim of a cone 6e-13 inside its reach holds one 1.2e-12 wide): both
-        // readings agree with it there or not.
-        let wide = |list: &[Interval]| -> Vec<Interval> {
-            list.iter().copied().filter(|x| length(self.o_difference(x.hi, x.lo)) > JET_CHECK_BAR * self.scale).collect()
-        };
-        let (plain_wide, exact_wide) = (wide(&plain), wide(&exact));
-        // Ends compared by value: two sources meeting at one end (a tie the
-        // sort settles either way) name it differently and are the same end.
-        let worst = if plain_wide.len() == exact_wide.len() {
-            plain_wide
-                .iter()
-                .zip(&exact_wide)
-                .map(|(a, b)| length(self.o_difference(a.lo, b.lo)).max(length(self.o_difference(a.hi, b.hi))))
-                .fold(0.0, f64::max)
-        } else {
-            f64::INFINITY
-        };
-        let bad = worst > JET_CHECK_BAR * self.scale;
-        // The same ends, named by other sources (the events read the names).
-        let relabelled = !bad && plain_wide.iter().zip(&exact_wide).any(|(a, b)| a.lo_source != b.lo_source || a.hi_source != b.hi_source);
-        // Within a hair of a source's critical level a contour closes on its
-        // tip: its ends move as the root of the level's distance there, and the
-        // two readings part by far more than their residuals do.
-        let near_tip = self.critical.iter().flatten().any(|c| (c.0 - level).abs() <= JET_CHECK_TIP * self.scale);
-        jet_check_record(|stats| {
-            stats.levels += 1;
-            stats.relabelled += relabelled as usize;
-            if bad {
-                if near_tip {
-                    stats.near_tip += 1;
-                } else {
-                    stats.mismatches += 1;
-                }
-            }
-            if near_tip && worst.is_finite() {
-                stats.worst_tip = stats.worst_tip.max(worst / self.scale);
-            } else if near_tip {
-                stats.tip_counts += 1;
-            } else if worst.is_finite() {
-                stats.worst_end = stats.worst_end.max(worst / self.scale);
-            }
-        });
-        if bad && brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
-            eprintln!("extremum jet check: level {level} (near a tip: {near_tip}): {plain:?} vs {exact:?}");
-        }
-        Ok(plain)
     }
 
     fn intervals_uncached(&self, level: f64) -> Result<Vec<Interval>, KernelRefusal> {
@@ -2302,16 +2057,6 @@ pub fn sweep_solid_within(
     motion: &SolidMotion,
     clip: &SweepClip,
 ) -> Result<Vec<BrepSolid>, KernelRefusal> {
-    sweep_solid_within_routes(tool, motion, clip, true)
-}
-
-/// [`sweep_solid_within`]'s routes, the turned shadow tried when `shadow`.
-fn sweep_solid_within_routes(
-    tool: &SweptTool,
-    motion: &SolidMotion,
-    clip: &SweepClip,
-    shadow: bool,
-) -> Result<Vec<BrepSolid>, KernelRefusal> {
     // A convex polygon's prism carried round a closed planar motion (turns
     // about axes along its own, ending where it starts: a planet on its
     // carrier): the plane region its section covers, found exactly and
@@ -2326,21 +2071,10 @@ fn sweep_solid_within_routes(
     }
     // A solid of revolution turned about an axis crossing its own at right
     // angles, its ends clear of the clip's wedge: its exact turned shadow
-    // (`solid_sweep_turn_shadow`, `BREP_SWEEP_REVOLVED_TURN_SHADOW`, default on).
-    {
-        use crate::solid_sweep_turn_shadow as shadow;
-        let (on, check) = (shadow::revolved_turn_shadow_on(), shadow::revolved_turn_shadow_check_on());
-        if shadow && (on || check) {
-            if let Some(body) = shadow::revolved_turn_shadow(tool, motion, clip)? {
-                if !check {
-                    return Ok(vec![body]);
-                }
-                let shadow_body = body;
-                let parts = sweep_solid_within_routes(tool, motion, clip, false)?;
-                let within = |b: &BrepSolid| crate::solid_mass_properties(&clip_region(b, clip)?).ok().map(|m| m.volume);
-                shadow::record_check(&shadow_body, &parts, within);
-                return Ok(parts);
-            }
+    // (`solid_sweep_turn_shadow`).
+    if crate::solid_sweep_turn_shadow::revolved_turn_shadow_on() {
+        if let Some(body) = crate::solid_sweep_turn_shadow::revolved_turn_shadow(tool, motion, clip)? {
+            return Ok(vec![body]);
         }
     }
     // A disc's prism turned partway about an axis along it, held whole by the
@@ -2350,11 +2084,9 @@ fn sweep_solid_within_routes(
         return Ok(parts);
     }
     // A straight-sided prism turned about axes along it: its exact planar
-    // region, extruded (default off).
-    if crate::planar_region::planar_region_on_switch() {
-        if let Some(bodies) = crate::planar_region::sweep_prism_planar_region(tool, motion, clip)? {
-            return Ok(bodies);
-        }
+    // region, extruded.
+    if let Some(bodies) = crate::planar_region::sweep_prism_planar_region(tool, motion, clip)? {
+        return Ok(bodies);
     }
     // A prism standing along the clip's axis, turned partway about it, one end of the turn clear
     // of the clip's angle window: the band it passes over and its pose at the other end, exactly
@@ -2384,13 +2116,6 @@ pub fn sweep_clip_less(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip)
         return Ok(None);
     }
     Ok(level_sweep(tool, motion, clip, true).unwrap_or(None))
-}
-
-/// Always true: [`sweep_clip_less`] builds the clip less the sweep where it
-/// can. This was a switch, on by default since 0.27.0; it no longer reads one.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn clip_less_on() -> bool {
-    true
 }
 
 /// Whether a closed loop of curves is shown simple: no two of its pieces meet
@@ -2571,15 +2296,6 @@ fn segment_distance(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> f64 {
         }
     }
     a0.add(u.scale(s)).sub(b0.add(v.scale(t))).length()
-}
-
-/// Always true: [`sweep_clip_less`] answers over a screw whose turns meet at
-/// a crest (above the crest the sweep takes all the clip holds, so the clip
-/// less the sweep is what stays below it, which the engine builds anyway).
-/// This was a switch, on by default since 0.27.0; it no longer reads one.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn clip_less_crest_on() -> bool {
-    true
 }
 
 /// The level engine: the sweep within the clip, or (`complement`) the clip
@@ -2765,7 +2481,6 @@ pub(crate) fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepCl
                         edge_samples: std::cell::RefCell::new(std::collections::HashMap::new()),
                 wrap: None,
                 counters: std::cell::Cell::new((0, 0, 0, 0.0, 0.0)),
-                jet: std::cell::Cell::new(extremum_jet_on() && !extremum_jet_check_on()),
                 tool_frame: tool_frame(tool),
             };
             let n = normal.normalized_or(*normal);
@@ -2864,7 +2579,6 @@ pub(crate) fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepCl
         edge_samples: std::cell::RefCell::new(std::collections::HashMap::new()),
         wrap,
         counters: std::cell::Cell::new((0, 0, 0, 0.0, 0.0)),
-        jet: std::cell::Cell::new(extremum_jet_on() && !extremum_jet_check_on()),
         tool_frame: tool_frame(tool),
     };
     engine.grids = engine
@@ -2933,9 +2647,11 @@ pub(crate) fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepCl
     let complement = complement && !kept_only;
 
     // --- A straight-sided prism along a screw's axis: its reduced section
-    //     exactly (default off), built as the levels' pieces would be.
+    //     exactly, built as the levels' pieces would be: the region its
+    //     outline covers turned by −z/c over its height (each slice at height
+    //     z lands on the reduced plane turned back by z/c), a planar region.
     if let (Class::Screw(c), None, None, true, SweptTool::Prism { origin, normal, x_axis, outline, from, to }) =
-        (class, crest, engine.bar.as_ref(), crate::planar_region::screw_section_on_switch() && !complement, tool)
+        (class, crest, engine.bar.as_ref(), !complement, tool)
     {
         let n = normal.normalized_or(*normal);
         let xa = x_axis.sub(n.scale(x_axis.dot(n))).normalized_or(*x_axis);
@@ -2995,11 +2711,11 @@ pub(crate) fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepCl
         structure.push(engine.intervals_at(level)?);
     }
     let debug = brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok();
-    let scan_events = |shortcut: bool| -> Result<Vec<f64>, KernelRefusal> {
+    let scan_events = || -> Result<Vec<f64>, KernelRefusal> {
         let mut breaks = vec![l0];
         for k in 0..scan {
             let (a, b) = (levels[k], levels[k + 1]);
-            if shortcut && !compatible(&engine, &structure[k], &structure[k + 1]) {
+            if !compatible(&engine, &structure[k], &structure[k + 1]) {
                 if let Some(c) = lone_critical_inside(&engine, a, b, scale) {
                     let step = CRITICAL_EVENT_STEP * scale;
                     let (below, above) = (c - step, c + step);
@@ -3012,7 +2728,6 @@ pub(crate) fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepCl
                         if s_below.len() != s_above.len() {
                             find_events(&engine, a, &structure[k], below, &s_below, &mut breaks, 0)?;
                             breaks.push(c);
-                            critical_events_record(0, 0, 1);
                             find_events(&engine, above, &s_above, b, &structure[k + 1], &mut breaks, 0)?;
                             continue;
                         }
@@ -3040,23 +2755,7 @@ pub(crate) fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepCl
         }
         Ok(breaks)
     };
-    let mut breaks = if critical_events_check_on() {
-        // The bisection's answer is kept; a shortcut that refuses where it
-        // answered counts as a difference.
-        let plain = scan_events(false)?;
-        let short = scan_events(true);
-        let same = match &short {
-            Ok(short) => plain.len() == short.len() && plain.iter().zip(short).all(|(x, y)| (x - y).abs() <= 1e-12 * scale),
-            Err(_) => false,
-        };
-        critical_events_record(1, u64::from(!same), 0);
-        if !same && debug {
-            eprintln!("critical events check: bisection {plain:?} against shortcut {:?}", short.as_ref().map_err(|e| e.to_string()));
-        }
-        plain
-    } else {
-        scan_events(critical_events_on())?
-    };
+    let mut breaks = scan_events()?;
     // An apex's level is a break even where no source hands over there: the
     // face's own contour turns a corner at the apex, and one band through it
     // could not be fitted (an upright cone turned in a window was refused).
@@ -3444,7 +3143,7 @@ pub fn screw_profile_brep(profile: &[NurbsCurve], axis_origin: Vec3, axis_direct
         return Err(bad("screw_turns_collide", "the profile meets its own next turn: it is at least as tall as the rise of one turn"));
     }
     let axis = ScrewAxis { origin: axis_origin, ez, scale, order: LEAN_CARRY_ORDER, meridian: Some((radial_dir.expect("checked above"), [h0, h1])) };
-    let per_turn = if lean_walls_on() { LEAN_CARRY_PER_TURN } else { 48.0 };
+    let per_turn = LEAN_CARRY_PER_TURN;
     let rows = (angle / TAU / TURNS_PER_ROW).round().max(1.0) as usize;
     let span = angle / rows as f64;
     let sections = ((span / TAU * per_turn).ceil() as usize).max(8) + 1;
@@ -3486,12 +3185,14 @@ pub(crate) fn sweep_level_screw(
     angle: f64,
     reach: f64,
     wall_budget: f64,
+    single_row: bool,
 ) -> Option<LevelScrew> {
     let turns = angle.abs() / TAU;
     if turns > 1e4 || !(reach > 0.0 && wall_budget > 0.0) {
         return None;
     }
-    let rows = (turns / TURNS_PER_ROW).ceil() as usize;
+    // Rigid discs below the station cap retain one wall per input arc.
+    let rows = if single_row { 1 } else { (turns / TURNS_PER_ROW).ceil() as usize };
     let span = angle.abs() / rows as f64;
     let rise = length / angle;
     let axis = ScrewAxis {
@@ -3501,7 +3202,7 @@ pub(crate) fn sweep_level_screw(
         order: LEAN_CARRY_ORDER,
         meridian: None,
     };
-    let order = if lean_walls_on() { axis.order } else { 2 };
+    let order = axis.order;
     // The endpoint Hermite remainder for a unit radius is bounded by
     // (step/2)^(2m+2)/(2m+2)!. The next derivative of a rotation has unit
     // norm, including after projection onto the direction of the error.
@@ -3525,7 +3226,12 @@ pub(crate) fn sweep_level_screw(
     let mut row = crate::loft_topology::loft_profile_brep_unscanned(&sections).ok()?;
     carry_along_screw(&mut row, &axis, rise, span, segments).ok()?;
     row.mass_properties_cache = Default::default();
-    let volume = crate::mass_properties::solid_signed_volume(&row).ok()?.abs() * rows as f64;
+    let read = || crate::screw_volume::of_level_screw(&row, profile, origin, direction);
+    let ordinary = || crate::mass_properties::solid_signed_volume(&row).ok().map(f64::abs);
+    if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+        eprintln!("twist volume: ordinary {:?} read {:?}", ordinary(), read());
+    }
+    let volume = crate::screw_volume::enabled().then(read).flatten().or_else(ordinary)? * rows as f64;
     let solid = stack_screw_rows(&row, &axis, rise, span, segments, rows).ok()?;
     Some(LevelScrew { solid, stations: rows * segments + 1, unit_error, volume })
 }
@@ -3553,101 +3259,7 @@ fn carried_edge(axis: &ScrewAxis, c: f64, span: f64, from: Vec3, to: Vec3, rise:
 }
 
 fn carry_along_screw(body: &mut BrepSolid, axis: &ScrewAxis, c: f64, span: f64, segments: usize) -> Result<(), KernelRefusal> {
-    if lean_walls_on() {
-        return carry_along_screw_to_order(body, axis, c, span, segments, axis.order);
-    }
-    let origin = axis.origin;
-    let ez = axis.ez;
-    // The six Bézier points of each span collapse to three a span, C² at the joints.
-    let carry = |start: Vec3| -> Vec<Vec3> {
-        let h = span / segments as f64;
-        let axial = ez.scale(start.sub(origin).dot(ez));
-        let radial = start.sub(origin).sub(axial);
-        let at = |k: usize| {
-            let angle = h * k as f64;
-            let r = radial.rotate_about(ez, angle);
-            let value = origin.add(axial).add(r).add(ez.scale(c * angle));
-            (value, ez.cross(r).add(ez.scale(c)), r.scale(-1.0))
-        };
-        let piece = |k: usize| {
-            let ((f0, d0, a0), (f1, d1, a1)) = (at(k), at(k + 1));
-            [
-                f0,
-                f0.add(d0.scale(h / 5.0)),
-                f0.add(d0.scale(2.0 * h / 5.0)).add(a0.scale(h * h / 20.0)),
-                f1.sub(d1.scale(2.0 * h / 5.0)).add(a1.scale(h * h / 20.0)),
-                f1.sub(d1.scale(h / 5.0)),
-                f1,
-            ]
-        };
-        let mut points = Vec::with_capacity(3 * segments + 3);
-        let first = piece(0);
-        points.extend_from_slice(&first[..3]);
-        for k in 0..segments - 1 {
-            let (here, next) = (piece(k), piece(k + 1));
-            points.push(here[3]);
-            points.push(here[4].scale(2.0).sub(here[3]));
-            points.push(next[2]);
-        }
-        let last = piece(segments - 1);
-        points.extend_from_slice(&last[3..]);
-        points
-    };
-    let knots = |lo: f64, hi: f64| -> Vec<f64> {
-        let mut knots = vec![lo; 6];
-        for k in 1..segments {
-            knots.extend([lo + (hi - lo) * k as f64 / segments as f64; 3]);
-        }
-        knots.extend([hi; 6]);
-        knots
-    };
-    let point = |p: &crate::Vec4| Vec3::new(p.x / p.w, p.y / p.w, p.z / p.w);
-    let moved = |p: &crate::Vec4, angle: f64| -> Vec3 {
-        rotate(point(p), origin, ez, angle).add(ez.scale(c * angle))
-    };
-    let tolerance = 1e-7 * axis.scale;
-    for face in body.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
-        let rows = &face.surface.control_points;
-        if rows[0].len() != segments + 1 {
-            continue; // a cap
-        }
-        // The loft's columns must already be this screw, from section to section.
-        if rows.iter().any(|row| moved(&row[0], span).sub(point(&row[segments])).length() > tolerance) {
-            return Err(refuse("screw_loft", "a lofted wall does not follow the screw".into()));
-        }
-        let lifted: Vec<Vec<crate::Vec4>> = rows
-            .iter()
-            .map(|row| {
-                let w = row[0].w;
-                carry(point(&row[0])).into_iter().map(|q| crate::Vec4::from_point(q, w)).collect()
-            })
-            .collect();
-        let v = &face.surface.knots_v;
-        let (lo, hi) = (v[0], *v.last().expect("knots"));
-        face.surface = crate::NurbsSurface::new(face.surface.degree_u, 5, face.surface.knots_u.clone(), knots(lo, hi), lifted)
-            .or_refuse(KernelStage::Fragment, "screw_surface")?;
-    }
-    let height = c * span;
-    let points: rustc_hash::FxHashMap<u64, Vec3> = body.vertices.iter().map(|vertex| (vertex.id, vertex.point)).collect();
-    for edge in &mut body.edges {
-        let (from, to) = (points[&edge.start_vertex_id], points[&edge.end_vertex_id]);
-        let rise = to.sub(from).dot(ez);
-        // An edge in a cap rises nothing, a carried one the whole height: told apart
-        // well inside the height itself, however short the clip against its radius.
-        // A meridian profile's cap can rise the whole height too: there a carried edge is
-        // the one whose end is its start carried the whole span.
-        let Some(forward) = carried_edge(axis, c, span, from, to, rise, height, tolerance) else {
-            continue; // lies in a cap
-        };
-        let domain = edge.curve.domain().or_refuse(KernelStage::Fragment, "domain")?;
-        let mut path = carry(if forward { from } else { to });
-        if !forward {
-            path.reverse();
-        }
-        edge.curve = NurbsCurve::new(5, knots(domain[0], domain[1]), path.into_iter().map(|q| crate::Vec4::from_point(q, 1.0)).collect())
-            .or_refuse(KernelStage::Fragment, "screw_edge")?;
-    }
-    Ok(())
+    carry_along_screw_to_order(body, axis, c, span, segments, axis.order)
 }
 
 /// `rows` copies of `row` along the screw, each the image of the last, sharing
@@ -3797,11 +3409,7 @@ fn carry_along_screw_to_order(body: &mut BrepSolid, axis: &ScrewAxis, c: f64, sp
 
 /// Control points a carried wall has along the screw, in `segments` spans.
 fn carried_columns(axis: &ScrewAxis, segments: usize) -> usize {
-    if lean_walls_on() {
-        (axis.order + 1) * (segments + 1)
-    } else {
-        3 * segments + 3
-    }
+    (axis.order + 1) * (segments + 1)
 }
 
 fn stack_screw_rows(
@@ -4832,7 +4440,7 @@ fn build_body(engine: &Engine, pieces: &[Piece]) -> Result<BrepSolid, KernelRefu
         points[0] = start;
         let last = points.len() - 1;
         points[last] = end;
-        profile.push(if lean_walls_on() && matches!(engine.class, Class::Screw(_)) {
+        profile.push(if matches!(engine.class, Class::Screw(_)) {
             lean_fit_piece(engine, &piece.points, &points)?
         } else {
             fit_piece(&points)?
@@ -4847,10 +4455,8 @@ fn build_body(engine: &Engine, pieces: &[Piece]) -> Result<BrepSolid, KernelRefu
             // Over a crest they are re-carried below, so 12 a turn is enough.
             let per_turn = if engine.crest_gap {
                 12.0
-            } else if lean_walls_on() {
-                LEAN_CARRY_PER_TURN
             } else {
-                48.0
+                LEAN_CARRY_PER_TURN
             };
             // Every turn is the screw image of the first: build one and stack
             // copies, so no surface or edge runs the thread's whole length.
@@ -4965,20 +4571,4 @@ fn check_ends_clear(engine: &Engine) -> Result<(), KernelRefusal> {
 }
 
 
-
-/// `body` within `clip`'s region (its wedge between its radii and heights),
-/// for comparing two answers on what the caller keeps of them.
-fn clip_region(body: &BrepSolid, clip: &SweepClip) -> Option<BrepSolid> {
-    let ez = clip.axis_direction.normalized().ok()?;
-    let ex = clip.reference.sub(ez.scale(clip.reference.dot(ez))).normalized().ok()?;
-    let ey = ez.cross(ex);
-    let wedge = clip.angle?;
-    let ex_w = ex.scale(wedge[0].cos()).add(ey.scale(wedge[0].sin()));
-    let at = |rho: f64, z: f64| clip.axis_origin.add(ez.scale(z)).add(ex_w.scale(rho));
-    let ([r0, r1], [z0, z1]) = (clip.radius, clip.axial);
-    let corners = [at(r0, z0), at(r1, z0), at(r1, z1), at(r0, z1)];
-    let profile: Vec<NurbsCurve> = (0..4).map(|k| crate::make_line(corners[k], corners[(k + 1) % 4]).ok()).collect::<Option<_>>()?;
-    let region = crate::revolve_profile_brep_seamed(&profile, clip.axis_origin, ez, wedge[1] - wedge[0]).ok()?;
-    crate::boolean_operation(body, &region, crate::BooleanOperation::Intersect, &crate::BooleanOptions::default()).ok()
-}
 

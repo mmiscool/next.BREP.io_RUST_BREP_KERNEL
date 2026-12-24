@@ -397,11 +397,47 @@ pub struct DesktopLoop<H> {
     last_pass: Option<Instant>,
     /// When the window last drew a frame of its own ([`UNDRAWN`]).
     drawn_at: Option<Instant>,
+    turns: Turns,
+}
+
+/// Tells since when the events of one turn of the loop may have been waiting.
+/// winit gives an event no time, and one that came while a pass was running is
+/// read only after it.
+#[derive(Default)]
+struct Turns {
+    /// When the loop last began to read events.
+    read: Option<Instant>,
+    /// When it last went to wait for one.
+    waited: Option<Instant>,
+    /// The earliest the events now being read can have happened.
+    since: Option<Instant>,
+}
+
+impl Turns {
+    /// A wait shorter than this found its events already there.
+    const NO_WAIT: Duration = Duration::from_millis(5);
+
+    fn begin(&mut self, now: Instant) {
+        let slept = self.waited.is_some_and(|at| now.saturating_duration_since(at) >= Self::NO_WAIT);
+        self.since = if slept { Some(now) } else { self.read };
+        self.read = Some(now);
+    }
+
+    fn end(&mut self, now: Instant) {
+        self.waited = Some(now);
+    }
+
+    /// When a finger that is read as going down, or up, at `now` did so. A
+    /// press counts from the earliest it can have been and a release from the
+    /// latest, so a tap that waited behind a pass is never read as slow.
+    fn finger(&self, down: bool, now: Instant) -> Instant {
+        if down { self.since.unwrap_or(now) } else { now }
+    }
 }
 
 impl<H: ApplicationHandler<UserEvent>> DesktopLoop<H> {
     pub fn new(inner: H, slot: Slot) -> Self {
-        DesktopLoop { inner, slot, busy: false, paced: None, polled: false, redrawn: false, last_pass: None, drawn_at: None }
+        DesktopLoop { inner, slot, busy: false, paced: None, polled: false, redrawn: false, last_pass: None, drawn_at: None, turns: Turns::default() }
     }
 
     fn with_pass(&self, f: impl FnOnce(&mut PassInput)) {
@@ -496,6 +532,7 @@ impl<H: ApplicationHandler<UserEvent>> DesktopLoop<H> {
 
 impl<H: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for DesktopLoop<H> {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+        self.turns.begin(Instant::now());
         self.inner.new_events(event_loop, cause);
     }
 
@@ -519,6 +556,13 @@ impl<H: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Desktop
             self.redrawn = true;
             self.drawn_at = Some(Instant::now());
             *DRAWN_AT.lock().unwrap_or_else(|e| e.into_inner()) = self.drawn_at;
+        }
+        if let winit::event::WindowEvent::Touch(touch) = &event {
+            use winit::event::TouchPhase::{Ended, Started};
+            if let down @ (Started | Ended) = touch.phase {
+                let down = down == Started;
+                crate::viewport::touch::note_finger(down, self.turns.finger(down, Instant::now()));
+            }
         }
         // The window's size and scale, for an on-demand pass (eframe keeps
         // its own copy where the loop cannot read it).
@@ -560,6 +604,7 @@ impl<H: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Desktop
         if !event_loop.exiting() {
             self.service(event_loop);
         }
+        self.turns.end(Instant::now());
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
@@ -640,3 +685,4 @@ fn trace_repaints(ctx: &egui::Context) {
         *state = Some((Instant::now(), 0));
     }
 }
+

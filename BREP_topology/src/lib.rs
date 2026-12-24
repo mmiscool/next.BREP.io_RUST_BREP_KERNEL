@@ -72,6 +72,7 @@ pub use topology::{
     make_box_brep, make_cylinder_brep, make_pyramid_brep, topology_kind, BodyKind, BrepSolid, CellRecord, CoedgeRecord,
     FaceRecord, IssueKind, KindReport, LoopRecord, TopologyKind, ValidationReport,
     edge_runs_along, zero_area_faces, zero_area_faces_through_poles, ZeroAreaFace,
+    twin_loop_faces, TwinLoopFace,
 };
 #[path = "brep/soundness.rs"]
 #[doc(hidden)]
@@ -79,7 +80,7 @@ pub mod soundness;
 pub use soundness::{
     face_self_intersections, loop_self_crossings, shell_vector_areas, solid_connectivity,
     solid_euler, solid_self_intersections, ConnectivityReport, CrossingConfirmation, EulerReport,
-    CertificateScope, CertifiedFacePair, FaceCrossing, FaceFold, FaceVectorArea,
+    FaceCrossing, FaceFold, FaceVectorArea,
     LoopCrossing, LoopCrossingReport, SelfIntersectionOptions, SelfIntersectionReport,
     ClosureReading, ShellConnectivity, ShellVectorArea, VectorAreaReport, CrossingUndecidedCause, UndecidedCrossing,
     MAX_LISTED_UNDECIDED,
@@ -107,16 +108,24 @@ pub mod transform_topology;
 #[path = "brep/recentre.rs"]
 #[doc(hidden)]
 pub mod recentre;
+#[path = "brep/band_hygiene.rs"]
+#[doc(hidden)]
+pub mod band_hygiene;
 #[path = "brep/boundary_query.rs"]
 pub mod boundary_query;
 pub use boundary_query::{
-    nearest_boundary_point, solid_closest_points, solid_gap, solid_least_box, solid_outward_normals, solid_principal_curvatures, BoundaryFoot,
-    BoundaryPlace,
+    nearest_boundary_point, solid_closest_points, solid_gap, solid_least_box, solid_outward_normals, solid_principal_curvatures, solid_separation, BoundaryFoot,
+    BoundaryPlace, Separation,
 };
 #[path = "brep/rescale.rs"]
 #[doc(hidden)]
 pub mod rescale;
+#[path = "brep/resolution.rs"]
+pub mod resolution;
+pub use resolution::Resolution;
 pub use transform_topology::{mirror_brep, transform_brep, AffineTransform};
+#[doc(hidden)]
+pub use transform_topology::affine_relative_singular_enabled;
 #[path = "props/mass_properties.rs"]
 #[doc(hidden)]
 pub mod mass_properties;
@@ -148,14 +157,10 @@ pub use watertight_tessellation::{
 #[path = "brep/classification.rs"]
 #[doc(hidden)]
 pub mod classification;
-// The five `*_SWITCH` names are deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
 pub use classification::{
     classify_point, containment_lane, horizon_cross_frame, parameter_point_in_face,
     trim_sample_count, trim_station, ContainmentLane, PointClass, PointClassification,
-    PolygonClass, SolidClassifier, COVERING_RIM_STRIP_SWITCH, HORIZON_CONTAINMENT_SWITCH,
-    HORIZON_CROSS_FRAME_SWITCH, HORIZON_SINGLE_LOOP_SWITCH, NO_SPHERE_CHART_TRIM_SWITCH,
-    SEAM_BAND_MERGED_SWITCH,
+    PolygonClass, SolidClassifier, NO_SPHERE_CHART_TRIM_SWITCH,
 };
 #[doc(hidden)]
 pub use classification::parameter_point_in_face_scan;
@@ -198,9 +203,7 @@ pub const SOURCE_HASH: Option<&str> = option_env!("BREP_KERNEL_SOURCE_HASH");
 #[doc(hidden)]
 #[path = "brep/canonical_carriers.rs"]
 pub mod canonical_carriers;
-// `canonical_carriers_enabled` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use canonical_carriers::{canonical_carriers_enabled, canonicalise_carriers};
+pub use canonical_carriers::canonicalise_carriers;
 #[doc(hidden)]
 #[path = "brep/edge_subcurve.rs"]
 pub mod edge_subcurve;

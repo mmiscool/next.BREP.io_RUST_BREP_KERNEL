@@ -214,6 +214,19 @@ static SHEET: &[Action<Editor>] = &[
     .keys(&[key(Key::P)])
     .offered_when(net_tools)
     .pressed_when(|e| e.tool == Tool::Power),
+    // Notes: drawing only, so a wiring diagram, which holds none, offers neither.
+    sheet_action("sheet.tool.text", "Add text", ActionGroup::Tool, |e| {
+        e.set_tool(Tool::Text)
+    })
+    .keys(&[key(Key::T)])
+    .offered_when(net_tools)
+    .pressed_when(|e| e.tool == Tool::Text),
+    sheet_action("sheet.tool.line", "Add line", ActionGroup::Tool, |e| {
+        e.set_tool(Tool::Line)
+    })
+    .keys(&[key(Key::I)])
+    .offered_when(net_tools)
+    .pressed_when(|e| e.tool == Tool::Line),
     sheet_action(
         "sheet.place.rotate",
         "Rotate 90°",
@@ -261,6 +274,29 @@ static SHEET: &[Action<Editor>] = &[
     )
     .offered_when(|e| sheet_tool(e, Tool::Wire)),
     sheet_action(
+        "sheet.text.done",
+        "Done adding text",
+        ActionGroup::Context,
+        Editor::cancel,
+    )
+    .offered_when(|e| sheet_tool(e, Tool::Text)),
+    sheet_action(
+        "sheet.line.finish",
+        "Finish line",
+        ActionGroup::Context,
+        Editor::finish_line,
+    )
+    .keys(&[key(Key::Enter)])
+    .offered_when(|e| sheet_tool(e, Tool::Line))
+    .enabled_when(Editor::line_can_finish),
+    sheet_action(
+        "sheet.line.done",
+        "Done drawing lines",
+        ActionGroup::Context,
+        Editor::cancel,
+    )
+    .offered_when(|e| sheet_tool(e, Tool::Line)),
+    sheet_action(
         "sheet.label.done",
         "Done labeling",
         ActionGroup::Context,
@@ -282,6 +318,22 @@ static SHEET: &[Action<Editor>] = &[
     )
     .offered_when(|e| sheet_tool(e, Tool::Junction)),
     sheet_action(
+        "sheet.mirror",
+        "Mirror",
+        ActionGroup::Selection,
+        Editor::mirror,
+    )
+    .keys(&[key(Key::X)])
+    .offered_when(sheet)
+    .enabled_when(|e| {
+        e.selected_count() > 1
+            || matches!(
+                e.selected,
+                Some(Selection::Component(_) | Selection::Label(_))
+            )
+            || e.note_turns()
+    }),
+    sheet_action(
         "sheet.rotate",
         "Rotate 90°",
         ActionGroup::Selection,
@@ -296,6 +348,7 @@ static SHEET: &[Action<Editor>] = &[
                 e.selected,
                 Some(Selection::Component(_) | Selection::Label(_))
             )
+            || e.note_turns()
     }),
     // A sheet's board zone: the selected part onto the board, or off it. A drag
     // across the zone's edge does the same.
@@ -323,7 +376,7 @@ static SHEET: &[Action<Editor>] = &[
     )
     .keys(&[command(Key::D)])
     .offered_when(sheet)
-    .enabled_when(|e| matches!(e.selected, Some(Selection::Component(_)))),
+    .enabled_when(|e| matches!(e.selected, Some(Selection::Component(_) | Selection::Note(_)))),
     sheet_action(
         "sheet.delete",
         "Delete selection",

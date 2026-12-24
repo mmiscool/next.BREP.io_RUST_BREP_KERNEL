@@ -1,6 +1,12 @@
 use crate::{project_point_to_surface, KnotVector, NurbsSurface, Vec3};
 use serde::{Deserialize, Serialize};
 
+#[path = "pair_classification/hull_separation.rs"]
+mod hull_separation;
+/// Share the classification switch with the Boolean trim identity check.
+#[doc(hidden)]
+pub use hull_separation::enabled as hull_separation_enabled;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfacePairRelation {
@@ -63,24 +69,7 @@ fn planar_support(surface: &NurbsSurface, tolerance: f64) -> Result<Option<(Vec3
     let u = KnotVector::new(surface.knots_u.clone(), surface.degree_u)?.domain();
     let v = KnotVector::new(surface.knots_v.clone(), surface.degree_v)?.domain();
     let origin = surface.evaluate((u[0] + u[1]) / 2.0, (v[0] + v[1]) / 2.0)?;
-    // A carrier with no normal at its domain centre (a cusp or pinch line
-    // through it) is no plane. `BREP_SINGULAR_CENTRE_NOT_PLANAR` (default
-    // off; `check` reports each surface) answers "not planar" instead of
-    // failing the whole pair classification.
-    let normal = match surface.normal((u[0] + u[1]) / 2.0, (v[0] + v[1]) / 2.0) {
-        Ok(normal) => normal,
-        Err(error) => {
-            let on = crate::switch!("BREP_SINGULAR_CENTRE_NOT_PLANAR", false);
-            let check = !on && env_read!("BREP_SINGULAR_CENTRE_NOT_PLANAR").as_deref() == Some("check");
-            if check {
-                eprintln!("SINGULAR_CENTRE_NOT_PLANAR: planar_support: no normal at the carrier's domain centre ({error}); the switch reads it as not planar");
-            }
-            if on {
-                return Ok(None);
-            }
-            return Err(error);
-        }
-    };
+    let normal = surface.normal((u[0] + u[1]) / 2.0, (v[0] + v[1]) / 2.0)?;
     let controls = surface
         .control_points
         .iter()
@@ -100,8 +89,11 @@ fn planar_support(surface: &NurbsSurface, tolerance: f64) -> Result<Option<(Vec3
 
 
 
-/// PLANE PAIR STRADDLE (2026-11-06; `BREP_PLANE_PAIR_STRADDLE`,
-/// default on, `=0` restores the parallel reading). Two planes within the angular tolerance of parallel are
+/// Whether the planar patches `first` (through `first_origin`, normal
+/// `first_normal`) and `second` (likewise) cross each other by more than
+/// `band` on both sides.
+///
+/// PLANE PAIR STRADDLE (2026-11-06). Two planes within the angular tolerance of parallel are
 /// still two planes when one crosses the other inside the patches: the
 /// hair-turned cube (brep-bench `tangent/cube-turned-a-hair`, 0.001 deg =
 /// 1.7e-5 rad) has side pairs whose `|n x n'|` reads 1.7e-5 <= 1e-4 and whose
@@ -111,18 +103,6 @@ fn planar_support(surface: &NurbsSurface, tolerance: f64) -> Result<Option<(Vec3
 /// more than `band` on each side of the other's plane (a degree-1 patch lies
 /// in its control hull, so the crossing line passes through it). A pair
 /// within the band on one side keeps the parallel reading.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn plane_pair_straddle_enabled() -> bool {
-    plane_pair_straddle_switch()
-}
-
-pub(crate) fn plane_pair_straddle_switch() -> bool {
-    crate::switch!("BREP_PLANE_PAIR_STRADDLE", true)
-}
-
-/// Whether the planar patches `first` (through `first_origin`, normal
-/// `first_normal`) and `second` (likewise) cross each other by more than
-/// `band` on both sides: see [`plane_pair_straddle_enabled`].
 pub fn planar_patches_straddle(
     first: &NurbsSurface,
     first_origin: Vec3,
@@ -164,6 +144,7 @@ fn surface_samples(surface: &NurbsSurface) -> Result<Vec<(f64, f64, Vec3)>, Stri
 /// and reused across every pair that face participates in.
 pub struct SurfaceClassifyData {
     bounds: Bounds,
+    hull_valid: std::sync::OnceLock<bool>,
     planar: Option<(Vec3, Vec3)>,
     /// (u, v, point, normal); normal is None where the surface is singular
     /// (poles) — the classifier treats close singular samples specially.
@@ -214,6 +195,7 @@ impl SurfaceClassifyData {
             .collect();
         Ok(Self {
             bounds: Bounds::from_surface_controls(surface)?,
+            hull_valid: std::sync::OnceLock::new(),
             planar: planar_support(surface, model_tolerance)?,
             samples,
         })
@@ -259,6 +241,9 @@ pub fn classify_surface_pair_cached(
     let scale = first_bounds.pair_scale(second_bounds);
     let contact = (model_tolerance * 100.0).max(scale * 1e-7);
     if hull_separation > contact {
+        if hull_separation::enabled() && !hull_separation::valid(first, first_data, second, second_data) {
+            return sampled_classification(first, first_data, second, second_data, hull_separation, contact, angular_tolerance, true);
+        }
         return Ok(SurfacePairClassification {
             relation: SurfacePairRelation::Disjoint,
             minimum_separation: hull_separation,
@@ -279,10 +264,15 @@ pub fn classify_surface_pair_cached(
     {
         let normal_cross = first_normal.cross(second_normal).length();
         let crossing = normal_cross <= angular_tolerance
-            && plane_pair_straddle_switch()
             && planar_patches_straddle(first, first_origin, first_normal, second, second_origin, second_normal, contact);
         if normal_cross <= angular_tolerance && !crossing {
             let separation = second_origin.sub(first_origin).dot(first_normal).abs();
+            if separation > contact && hull_separation::enabled() {
+                let valid = hull_separation::valid(first, first_data, second, second_data);
+                if !valid || !hull_separation::separated(first, second, [first_normal, second_normal], contact) {
+                    return sampled_classification(first, first_data, second, second_data, hull_separation, contact, angular_tolerance, true);
+                }
+            }
             return Ok(SurfacePairClassification {
                 relation: if separation <= contact {
                     SurfacePairRelation::Cosurface
@@ -302,13 +292,7 @@ pub fn classify_surface_pair_cached(
         });
     }
 
-    let cull = classify_sample_cull_switch();
-    let reading = sampled_classification(first, first_data, second, second_data, hull_separation, contact, angular_tolerance, cull);
-    if cull && classify_sample_cull_check() {
-        let fresh = sampled_classification(first, first_data, second, second_data, hull_separation, contact, angular_tolerance, false);
-        assert!(same_reading(&reading, &fresh), "pair sample cull check: culled {reading:?} vs fresh {fresh:?}");
-    }
-    reading
+    sampled_classification(first, first_data, second, second_data, hull_separation, contact, angular_tolerance, true)
 }
 
 /// The sampled reading of a pair whose control boxes meet within `contact`:
@@ -321,7 +305,11 @@ pub fn classify_surface_pair_cached(
 /// when no sample is close (`Candidate`): it is then the least of the projected
 /// distances and the culled samples' box bounds, a lower bound of the sampled
 /// reading, which the imprint reads only for grazing pairs (that always have a
-/// close sample, so there it is the same reading).
+/// close sample, so there it is the same reading). A sample the whole box keeps
+/// is also bounded by the target's knot spans' local control boxes
+/// ([`brep_geometry::spatial::SurfaceSpanBoxes`]): a long ruled or swept
+/// carrier's whole box holds most of the other face; its span boxes hug the
+/// surface.
 #[allow(clippy::too_many_arguments)]
 fn sampled_classification(
     first: &NurbsSurface,
@@ -340,7 +328,7 @@ fn sampled_classification(
     let mut singular_close_sample = false;
     for (source_data, target, target_bounds) in [(first_data, second, second_data.bounds), (second_data, first, first_data.bounds)] {
         let hull_holds = cull && controls_bound_the_surface(target);
-        let spans = if hull_holds && classify_span_cull_switch() { target.span_boxes() } else { None };
+        let spans = if hull_holds { target.span_boxes() } else { None };
         for &(_, _, point, source_normal) in &source_data.samples {
             if hull_holds {
                 if let Some(reach) = provably_beyond(point, target_bounds, contact) {
@@ -416,53 +404,5 @@ fn provably_beyond(point: Vec3, bounds: Bounds, contact: f64) -> Option<f64> {
     (reach.is_finite() && reach > contact).then_some(reach)
 }
 
-/// `BREP_CLASSIFY_SAMPLE_CULL` (default on; =0 projects every sample): the pair classifier does not
-/// project a sample its box bound already places beyond the contact band
-/// ([`sampled_classification`]); every field the kernel reads is the same.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn classify_sample_cull_enabled() -> bool {
-    classify_sample_cull_switch()
-}
-
-fn classify_sample_cull_switch() -> bool {
-    crate::switch!("BREP_CLASSIFY_SAMPLE_CULL", true)
-}
-
-/// `BREP_CLASSIFY_SPAN_CULL` (default on; =0 bounds a sample by the whole
-/// control box only): a sample the whole box keeps is also bounded by the
-/// target's knot spans' local control boxes
-/// ([`brep_geometry::spatial::SurfaceSpanBoxes`]). A long ruled or
-/// swept carrier's whole box holds most of the other face; its span boxes
-/// hug the surface. Culled samples are beyond the contact band, so, as with
-/// the whole box, only a `Candidate` pair's `minimum_separation` can read
-/// lower; a pair with a close sample reads the same.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn classify_span_cull_enabled() -> bool {
-    classify_span_cull_switch()
-}
-
-fn classify_span_cull_switch() -> bool {
-    crate::switch!("BREP_CLASSIFY_SPAN_CULL", true)
-}
-
-/// `BREP_CLASSIFY_SAMPLE_CULL_CHECK=1`: classify both ways and stop on any
-/// difference in the relation, `tangential_only` or `minimum_normal_cross`,
-/// or in `minimum_separation` of a pair that is not a `Candidate`.
-fn classify_sample_cull_check() -> bool {
-    crate::switch!("BREP_CLASSIFY_SAMPLE_CULL_CHECK", false)
-}
-
-fn same_reading(culled: &Result<SurfacePairClassification, String>, fresh: &Result<SurfacePairClassification, String>) -> bool {
-    match (culled, fresh) {
-        (Ok(a), Ok(b)) => {
-            a.relation == b.relation
-                && a.tangential_only == b.tangential_only
-                && a.minimum_normal_cross.to_bits() == b.minimum_normal_cross.to_bits()
-                && (a.relation == SurfacePairRelation::Candidate || a.minimum_separation.to_bits() == b.minimum_separation.to_bits())
-        }
-        (Err(a), Err(b)) => a == b,
-        _ => false,
-    }
-}
 
 

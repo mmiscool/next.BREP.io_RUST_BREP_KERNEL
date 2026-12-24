@@ -1,5 +1,5 @@
-//! The pieces of the split stripe (`rollover::march_pieces`) are sewn
-//! into the solid directly, the §6.9 way, with no tool solid and no
+//! The tangent rollover's SURGERY. The pieces of the split stripe (`rollover::march_pieces`) are
+//! sewn into the solid directly, the §6.9 way, with no tool solid and no
 //! boolean:
 //!
 //! * the THROUGH mate (the side whose track never left its face) swaps the

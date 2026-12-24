@@ -67,11 +67,6 @@ impl RenderCore {
 
         // Refresh emphasis boundary buffers.
         let has_emphasis = !params.emphasis.is_empty();
-        // A see-through solid (a `transparency` attribute, or a motion study's
-        // clip) draws in the blended pass; one with both kinds of face draws
-        // its opaque faces here and the rest there.
-        let all_translucent = |gpu_solid: &GpuSolid| gpu_solid.base_translucent && !gpu_solid.mixed_translucency;
-        let any_translucent = |gpu_solid: &GpuSolid| gpu_solid.base_translucent || gpu_solid.mixed_translucency;
         for solid in scene.solids() {
             if let Some(gpu_solid) = gpu_scene.solids.get_mut(&solid.name) {
                 self.sync_boundary(gpu_solid, solid, params.emphasis);
@@ -83,6 +78,34 @@ impl RenderCore {
             Some(_) => crate::thumbnail::line_art::BACKGROUND,
             None => params.settings.background,
         };
+        let visible_solids: Vec<(&SolidDisplay, &GpuSolid)> = gpu_scene
+            .order
+            .iter()
+            .filter_map(|name| {
+                let solid = scene.solid(name)?;
+                if !solid.visible {
+                    return None;
+                }
+                Some((solid, gpu_scene.solids.get(name)?))
+            })
+            .collect();
+
+        let translucent_solids: Vec<_> = visible_solids
+            .iter()
+            .copied()
+            .filter(|(_, gpu)| {
+                params.settings.show_faces
+                    && !params.settings.wireframe
+                    && gpu.index_count != 0
+                    && gpu.any_translucent()
+                    // Line art draws a part-opaque solid whole, in its flat style.
+                    && (scene.line_art.is_none() || gpu.all_translucent())
+            })
+            .collect();
+        if let Some(transparency) = self.transparency.as_mut().filter(|_| !translucent_solids.is_empty()) {
+            transparency.ensure_targets(&self.device, width, height);
+        }
+        let transparency = self.transparency.as_ref().filter(|_| !translucent_solids.is_empty());
         let targets = self.targets.as_ref().expect("targets ensured");
         let mut encoder = self
             .device
@@ -95,7 +118,7 @@ impl RenderCore {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.msaa_view,
                     depth_slice: None,
-                    resolve_target: Some(resolve_view),
+                    resolve_target: transparency.is_none().then_some(resolve_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: bg[0] as f64,
@@ -110,7 +133,11 @@ impl RenderCore {
                     view: &targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: if transparency.is_some() {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -122,18 +149,6 @@ impl RenderCore {
             // The solid pipelines' group 2: a solid's pose, set beside each
             // solid's buffers; identity for anything else they draw.
             pass.set_bind_group(2, &self.identity_model.bind, &[0]);
-
-            let visible_solids: Vec<(&SolidDisplay, &GpuSolid)> = gpu_scene
-                .order
-                .iter()
-                .filter_map(|name| {
-                    let solid = scene.solid(name)?;
-                    if !solid.visible {
-                        return None;
-                    }
-                    Some((solid, gpu_scene.solids.get(name)?))
-                })
-                .collect();
 
             // 1a. Wireframe view: draw each solid's tessellated triangle mesh as
             //     a line list (base color, no fill), so the face triangles read
@@ -207,7 +222,7 @@ impl RenderCore {
                 pass.set_pipeline(&self.mesh_pipeline);
                 for (solid, gpu_solid) in &visible_solids {
                     // A wholly see-through solid has nothing for this pass.
-                    if gpu_solid.index_count == 0 || all_translucent(gpu_solid) {
+                    if gpu_solid.index_count == 0 || gpu_solid.all_translucent() {
                         continue;
                     }
                     bind_pose(&mut pass, gpu_scene.models.as_ref(), &self.identity_model, gpu_solid.model_slot);
@@ -248,7 +263,7 @@ impl RenderCore {
                     // to walk its faces to bind the right style per run.
                     let any_face_hidden = solid.visibility.any_face_hidden();
                     let any_face_colored = !gpu_solid.face_styles.is_empty();
-                    if !has_emphasis && !any_face_hidden && !any_face_colored && !any_translucent(gpu_solid) {
+                    if !has_emphasis && !any_face_hidden && !any_face_colored && !gpu_solid.any_translucent() {
                         pass.set_bind_group(1, &gpu_solid.base_style.bind, &[]);
                         pass.draw_indexed(0..gpu_solid.index_count, 0, 0..1);
                         continue;
@@ -330,7 +345,7 @@ impl RenderCore {
             if let (Some(look), false) = (&scene.line_art, params.settings.wireframe) {
                 pass.set_pipeline(&self.hull_pipeline);
                 for (solid, gpu_solid) in &visible_solids {
-                    if gpu_solid.index_count == 0 || all_translucent(gpu_solid) {
+                    if gpu_solid.index_count == 0 || gpu_solid.all_translucent() {
                         continue;
                     }
                     let style = if look.placed.contains(&solid.name) { &self.styles.line_art_placed_outline } else { &self.styles.line_art_adding_outline };
@@ -632,110 +647,46 @@ impl RenderCore {
                     }
                 }
             }
-            // See-through faces (a `transparency` attribute, or a motion
-            // study's clip): after every opaque thing, through the blended
-            // context pipeline (depth test on, depth write off), each in its
-            // own style, whose alpha is the face's opacity. A picked or
-            // hovered one keeps its own look; its outline marks it.
-            if !params.settings.wireframe && params.settings.show_faces {
-                let mut any = false;
-                for (solid, gpu_solid) in visible_solids.iter().filter(|(_, gpu_solid)| any_translucent(gpu_solid) && gpu_solid.index_count != 0) {
-                    // A Line art step drew a part-opaque solid whole, flat.
-                    if scene.line_art.is_some() && !all_translucent(gpu_solid) {
-                        continue;
-                    }
-                    if !any {
-                        pass.set_pipeline(&self.context_pipeline);
-                        any = true;
-                    }
-                    bind_pose(&mut pass, gpu_scene.models.as_ref(), &self.identity_model, gpu_solid.model_slot);
-                    pass.set_vertex_buffer(0, gpu_solid.vertex_buf.slice(..));
-                    pass.set_index_buffer(gpu_solid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    // One style, nothing to leave out: the whole mesh (or its
-                    // visible faces) in one go.
-                    if all_translucent(gpu_solid) && gpu_solid.face_styles.is_empty() {
-                        pass.set_bind_group(1, &gpu_solid.base_style.bind, &[]);
-                        draw_visible_faces(&mut pass, solid, gpu_solid);
-                        continue;
-                    }
-                    // Otherwise walk the faces, coalescing contiguous ones
-                    // that share a style.
-                    type Run = (Option<u32>, u32, u32); // slot, first, count
-                    let mut run: Option<Run> = None;
-                    let flush = |pass: &mut wgpu::RenderPass, run: &mut Option<Run>| {
-                        if let Some((slot, first, count)) = run.take() {
-                            let style = slot.and_then(|s| gpu_solid.face_styles.get(s as usize)).unwrap_or(&gpu_solid.base_style);
-                            pass.set_bind_group(1, &style.bind, &[]);
-                            pass.draw_indexed(first..first + count, 0, 0..1);
-                        }
-                    };
-                    for (index, range) in gpu_solid.faces.iter().enumerate() {
-                        if range.index_count == 0 {
-                            continue;
-                        }
-                        if !range.translucent || !solid.visibility.is_face_visible(index) {
-                            flush(&mut pass, &mut run);
-                            continue;
-                        }
-                        match &mut run {
-                            Some((slot, first, count)) if *slot == range.style && *first + *count == range.first_index => {
-                                *count += range.index_count;
-                            }
-                            _ => {
-                                flush(&mut pass, &mut run);
-                                run = Some((range.style, range.first_index, range.index_count));
-                            }
-                        }
-                    }
-                    flush(&mut pass, &mut run);
+            if transparency.is_none() {
+                // Downlevel GL keeps the direct alpha pass.
+                if !translucent_solids.is_empty() {
+                    pass.set_pipeline(&self.context_pipeline);
+                    self.draw_translucent_faces(&mut pass, gpu_scene, &translucent_solids);
                 }
+                self.draw_context(&mut pass, context);
             }
-            if let Some((gpu_context, context_scene)) = context {
-                // Blend without depth writes: surroundings must not hide the
-                // editable geometry. Keep the work part's depth buffer intact.
-                self.context_style.write(&self.queue, context_scene.tint.unwrap_or(super::WORK_PART_CONTEXT_RGBA), [0.0; 4]);
-                pass.set_pipeline(&self.context_pipeline);
-                pass.set_bind_group(1, &self.context_style.bind, &[]);
-                for solid in context_scene.solids().iter().filter(|solid| solid.visible) {
-                    let Some(gpu) = gpu_context.solids.get(&solid.name) else { continue };
-                    bind_pose(&mut pass, gpu_context.models.as_ref(), &self.identity_model, gpu.model_slot);
-                    pass.set_vertex_buffer(0, gpu.vertex_buf.slice(..));
-                    pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    if !solid.visibility.any_face_hidden() {
-                        pass.draw_indexed(0..gpu.index_count, 0, 0..1);
-                        continue;
-                    }
-                    for (index, face) in gpu.faces.iter().enumerate() {
-                        if solid.visibility.is_face_visible(index) {
-                            pass.draw_indexed(face.first_index..face.first_index + face.index_count, 0, 0..1);
-                        }
-                    }
-                }
-                // The context face picked or hovered, over its translucent self;
-                // or the context edge a sketch would copy, as a lit edge.
-                for (solid_name, face_name, selected) in &context_scene.highlight {
-                    let Some(solid) = context_scene.solid(solid_name) else { continue };
-                    let Some(gpu) = gpu_context.solids.get(solid_name) else { continue };
-                    let Some(index) = solid.faces.iter().position(|face| &face.name == face_name) else {
-                        let edge = solid.edges.iter().position(|edge| &edge.name == face_name);
-                        let (Some(index), Some(edge_buf)) = (edge, &gpu.edge_buf) else { continue };
-                        let Some(range) = gpu.edges.get(index) else { continue };
-                        pass.set_pipeline(&self.edge_visible_pipeline);
-                        pass.set_bind_group(1, if *selected { &self.styles.edge_selected.bind } else { &self.styles.edge_hovered.bind }, &[]);
-                        bind_pose(&mut pass, gpu_context.models.as_ref(), &self.identity_model, gpu.model_slot);
-                        pass.set_vertex_buffer(0, edge_buf.slice(..));
-                        pass.draw(0..6, range.first_instance..range.first_instance + range.instance_count);
-                        pass.set_pipeline(&self.context_pipeline);
-                        continue;
-                    };
-                    let Some(range) = gpu.faces.get(index) else { continue };
-                    pass.set_bind_group(1, if *selected { &self.context_selected.bind } else { &self.context_hovered.bind }, &[]);
-                    bind_pose(&mut pass, gpu_context.models.as_ref(), &self.identity_model, gpu.model_slot);
-                    pass.set_vertex_buffer(0, gpu.vertex_buf.slice(..));
-                    pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(range.first_index..range.first_index + range.index_count, 0, 0..1);
-                }
+        }
+
+        if let Some(transparency) = transparency {
+            {
+                let mut pass = transparency.begin_accumulation(&mut encoder, &targets.depth_view);
+                pass.set_bind_group(0, &self.globals_bind, &[]);
+                self.draw_translucent_faces(&mut pass, gpu_scene, &translucent_solids);
             }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("composite transparent faces and context"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.msaa_view,
+                    depth_slice: None,
+                    resolve_target: Some(resolve_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            transparency.composite(&mut pass);
+            pass.set_bind_group(0, &self.globals_bind, &[]);
+            self.draw_context(&mut pass, context);
         }
 
         // --- Overlay-widget passes: the brep-gizmos overlay drawn
@@ -884,6 +835,109 @@ impl RenderCore {
         }
 
         self.queue.submit([encoder.finish()]);
+    }
+
+    fn draw_context(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        context: Option<(&GpuScene, &RenderScene)>,
+    ) {
+        if let Some((gpu_context, context_scene)) = context {
+            // Blend without depth writes: surroundings must not hide the
+            // editable geometry. Keep the work part's depth buffer intact.
+            self.context_style.write(&self.queue, context_scene.tint.unwrap_or(super::WORK_PART_CONTEXT_RGBA), [0.0; 4]);
+            pass.set_pipeline(&self.context_pipeline);
+            pass.set_bind_group(1, &self.context_style.bind, &[]);
+            for solid in context_scene.solids().iter().filter(|solid| solid.visible) {
+                let Some(gpu) = gpu_context.solids.get(&solid.name) else { continue };
+                bind_pose(pass, gpu_context.models.as_ref(), &self.identity_model, gpu.model_slot);
+                pass.set_vertex_buffer(0, gpu.vertex_buf.slice(..));
+                pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                if !solid.visibility.any_face_hidden() {
+                    pass.draw_indexed(0..gpu.index_count, 0, 0..1);
+                    continue;
+                }
+                for (index, face) in gpu.faces.iter().enumerate() {
+                    if solid.visibility.is_face_visible(index) {
+                        pass.draw_indexed(face.first_index..face.first_index + face.index_count, 0, 0..1);
+                    }
+                }
+            }
+            // The context face picked or hovered, over its translucent self;
+            // or the context edge a sketch would copy, as a lit edge.
+            for (solid_name, face_name, selected) in &context_scene.highlight {
+                let Some(solid) = context_scene.solid(solid_name) else { continue };
+                let Some(gpu) = gpu_context.solids.get(solid_name) else { continue };
+                let Some(index) = solid.faces.iter().position(|face| &face.name == face_name) else {
+                    let edge = solid.edges.iter().position(|edge| &edge.name == face_name);
+                    let (Some(index), Some(edge_buf)) = (edge, &gpu.edge_buf) else { continue };
+                    let Some(range) = gpu.edges.get(index) else { continue };
+                    pass.set_pipeline(&self.edge_visible_pipeline);
+                    pass.set_bind_group(1, if *selected { &self.styles.edge_selected.bind } else { &self.styles.edge_hovered.bind }, &[]);
+                    bind_pose(pass, gpu_context.models.as_ref(), &self.identity_model, gpu.model_slot);
+                    pass.set_vertex_buffer(0, edge_buf.slice(..));
+                    pass.draw(0..6, range.first_instance..range.first_instance + range.instance_count);
+                    pass.set_pipeline(&self.context_pipeline);
+                    continue;
+                };
+                let Some(range) = gpu.faces.get(index) else { continue };
+                pass.set_bind_group(1, if *selected { &self.context_selected.bind } else { &self.context_hovered.bind }, &[]);
+                bind_pose(pass, gpu_context.models.as_ref(), &self.identity_model, gpu.model_slot);
+                pass.set_vertex_buffer(0, gpu.vertex_buf.slice(..));
+                pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(range.first_index..range.first_index + range.index_count, 0, 0..1);
+            }
+        }
+    }
+
+    fn draw_translucent_faces(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        gpu_scene: &GpuScene,
+        solids: &[(&SolidDisplay, &GpuSolid)],
+    ) {
+        for (solid, gpu_solid) in solids {
+            bind_pose(pass, gpu_scene.models.as_ref(), &self.identity_model, gpu_solid.model_slot);
+            pass.set_vertex_buffer(0, gpu_solid.vertex_buf.slice(..));
+            pass.set_index_buffer(gpu_solid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+            // One style, nothing to leave out: the whole mesh (or its
+            // visible faces) in one go.
+            if gpu_solid.all_translucent() && gpu_solid.face_styles.is_empty() {
+                pass.set_bind_group(1, &gpu_solid.base_style.bind, &[]);
+                draw_visible_faces(pass, solid, gpu_solid);
+                continue;
+            }
+            // Otherwise walk the faces, coalescing contiguous ones
+            // that share a style.
+            type Run = (Option<u32>, u32, u32); // slot, first, count
+            let mut run: Option<Run> = None;
+            let flush = |pass: &mut wgpu::RenderPass, run: &mut Option<Run>| {
+                if let Some((slot, first, count)) = run.take() {
+                    let style = slot.and_then(|s| gpu_solid.face_styles.get(s as usize)).unwrap_or(&gpu_solid.base_style);
+                    pass.set_bind_group(1, &style.bind, &[]);
+                    pass.draw_indexed(first..first + count, 0, 0..1);
+                }
+            };
+            for (index, range) in gpu_solid.faces.iter().enumerate() {
+                if range.index_count == 0 {
+                    continue;
+                }
+                if !range.translucent || !solid.visibility.is_face_visible(index) {
+                    flush(pass, &mut run);
+                    continue;
+                }
+                match &mut run {
+                    Some((slot, first, count)) if *slot == range.style && *first + *count == range.first_index => {
+                        *count += range.index_count;
+                    }
+                    _ => {
+                        flush(pass, &mut run);
+                        run = Some((range.style, range.first_index, range.index_count));
+                    }
+                }
+            }
+            flush(pass, &mut run);
+        }
     }
 
     /// Headless capture (R32/R34): render the scene and return PNG bytes

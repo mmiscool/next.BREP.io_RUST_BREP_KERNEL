@@ -1,7 +1,7 @@
 //! The USER tool library of the CAM workbench: the tools a user keeps across
 //! documents, beside the document's own library (the `cam` block's `tools`).
 //!
-//! It is lane C12's `LibraryDocument` (the interchange format the import and
+//! It is `LibraryDocument` (the interchange format the import and
 //! export use), persisted whole under one LOCAL key of the model store
 //! ([`CAM_TOOL_LIBRARY_KEY`], a `@` key the explorer never lists and that
 //! stays on this machine — see `store::LOCAL_KEYS` for why it is not a

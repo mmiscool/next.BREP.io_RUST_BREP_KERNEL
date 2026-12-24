@@ -114,7 +114,7 @@ pub enum IssueKind {
     /// The Euler formula does not close.
     GenusMismatch,
     /// A face whose only loop is two edges on one curve bounds no area
-    /// (`zero_area_faces`; reported under `BREP_VALIDATE_ZERO_AREA_FACE`).
+    /// (`zero_area_faces`; reported as `IssueKind::ZeroAreaFace`).
     /// A repair pass folds these, so a gate ahead of it can tell them apart.
     ZeroAreaFace,
     #[default]
@@ -166,8 +166,18 @@ pub use queries::{nearest_edge, edge_endpoint_alignment, coedge_neighbor_endpoin
 mod seam;
 #[path = "topology/validate.rs"]
 pub mod validate;
+#[path = "topology/uv_unwrap.rs"]
+#[doc(hidden)]
+pub mod uv_unwrap;
 #[path = "topology/zero_area.rs"]
 pub mod zero_area;
+#[path = "topology/twin_loops.rs"]
+pub mod twin_loops;
+#[path = "topology/degenerate_reach.rs"]
+pub mod degenerate_reach;
+#[path = "topology/shell_edges.rs"]
+mod shell_edges;
+pub use twin_loops::{twin_loop_faces, TwinLoopFace};
 pub use zero_area::{edge_runs_along, zero_area_faces, zero_area_faces_through_poles, ZeroAreaFace};
 #[path = "topology/primitives.rs"]
 mod primitives;

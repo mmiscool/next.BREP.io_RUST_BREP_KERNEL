@@ -1,10 +1,10 @@
-//! 2.5D feature recognition (lane C13 row 1).
+//! 2.5D feature recognition.
 //!
 //! Recognition is kernel-free: it reads the machine-space mesh snapshot for
 //! adjacency, convexity and extents, the exact analytic carriers the kernel
 //! adapter reports per face ([`FaceCarrier`], `kernel_adapter::features::
 //! face_carriers`), the exact planar regions of horizontal faces
-//! (`kernel_adapter::planar::horizontal_faces`) and lane C8's recognised
+//! (`kernel_adapter::planar::horizontal_faces`) and the recognised
 //! holes. Every feature is reported in machine space with its machining
 //! direction; a feature the setup cannot machine along `+Z` stays in the
 //! result with `machinable: false` and the reason.
@@ -25,7 +25,7 @@
 //!   cylinder (any revolution with a straight generatrix parallel to its
 //!   axis) in the same position; a vertical concave cylinder beside a floor
 //!   is that pocket's corner radius instead.
-//! - *Hole*: lane C8's recognition; a floor whose walls all belong to one
+//! - *Hole*: the recognition; a floor whose walls all belong to one
 //!   recognised hole is that hole's bottom, not a pocket.
 
 use crate::model::Point3;

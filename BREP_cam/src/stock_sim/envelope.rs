@@ -75,7 +75,7 @@ impl StockEnvelope {
     /// A copy keeping only the columns `keep` accepts; `keep` gets each
     /// column's top (link Z) and its cell footprint's four corners in the
     /// link frame (Z 0). Used to reduce the stock to the material above the
-    /// part (lane C16's shank and holder certification of finishing cuts).
+    /// part (the shank and holder certification of finishing cuts).
     pub fn filtered(&self, mut keep: impl FnMut(f64, [Point3; 4]) -> bool) -> Self {
         let to_link = self.to_stock.inverse();
         let mut out = self.clone();

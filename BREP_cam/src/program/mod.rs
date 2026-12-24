@@ -1,4 +1,4 @@
-//! Program assembly (lane C4, row 4): one NC program from ordered operations
+//! Program assembly (row 4): one NC program from ordered operations
 //! across setups.
 //!
 //! The [`Program`] is the single stream simulation and the post-processors
@@ -79,7 +79,7 @@ pub struct ProgramInput {
     #[serde(default = "default_tool_change_seconds")]
     pub tool_change_seconds: f64,
     /// The complete protected mesh of each setup (part, fixtures, clamps) in
-    /// that setup's linked-path coordinates: what lane C18's polish hook
+    /// that setup's linked-path coordinates: what the polish hook
     /// certifies smoothed arcs against. Only read for operations whose
     /// `Operation::polish` enables something; such an operation in a setup
     /// without a mesh is refused.
@@ -103,11 +103,11 @@ pub struct Polish {
     pub points_removed: usize,
     /// Arcs fitted (each replaces a run of straight cuts).
     pub arcs_fitted: usize,
-    /// Lane C18's feed optimisation ran (corner and small-radius windows at
+    /// The feed optimisation ran (corner and small-radius windows at
     /// the reduced ratio) before the filter and the fitter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub feed_optimization: bool,
-    /// Lane C18's certified smoothing ran at this tolerance; it is the last
+    /// The certified smoothing ran at this tolerance; it is the last
     /// geometry-changing step, so the line filter and the arc fitter above
     /// were skipped (`smoothingTolerance` and `arcTolerance` stay 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,7 +287,7 @@ pub fn assemble(input: &ProgramInput) -> Result<Program, CamError> {
     assemble_with(input, &mut crate::Runner::detached(&mut sink))
 }
 
-/// `assemble` with the caller's runner: lane C18's polish hook (feed
+/// `assemble` with the caller's runner: the polish hook (feed
 /// optimisation, certified smoothing) reports progress and honours
 /// cancellation through it; nothing else in assembly does work worth a token.
 pub fn assemble_with(input: &ProgramInput, runner: &mut crate::Runner<'_>) -> Result<Program, CamError> {
@@ -354,7 +354,7 @@ pub fn assemble_with(input: &ProgramInput, runner: &mut crate::Runner<'_>) -> Re
             }
             let feeds = op.feeds.as_ref().unwrap_or(&tool.feeds);
             if matches!(op.strategy, Strategy::ManualNc(_)) {
-                // Lane C15's manual NC entries: exactly the toolpath's own
+                // The manual NC entries: exactly the toolpath's own
                 // entries, in order. No section comment, no implicit tool,
                 // spindle or coolant state, no polish. An explicit tool change
                 // is tracked like a machine would see it (it stops the
@@ -444,7 +444,7 @@ pub fn assemble_with(input: &ProgramInput, runner: &mut crate::Runner<'_>) -> Re
             if !op.tolerance.is_finite() || op.tolerance <= 0.0 {
                 return Err(invalid(format!("program: operation {}: tolerance must be finite and positive", op.id)));
             }
-            // Lane C18's hook first (feed optimisation, then certified
+            // The hook first (feed optimisation, then certified
             // smoothing), on the relinked path, once; then this crate's
             // line filter and arc fitter, unless certified smoothing ran:
             // it is the last geometry-changing step and nothing unchecked

@@ -382,7 +382,7 @@ pub fn write_3mf_bambu(solids: &[ThreeMfSolid], document_name: &str) -> Result<(
 
     let model = model_xml(&parts, &groups, &palette, document_name, first_slot);
     let settings = model_settings_xml(&parts, &groups);
-    let mut zip = ZipWriter::new();
+    let mut zip = ZipWriter::new("write_3mf");
     zip.add(CONTENT_TYPES_PART, CONTENT_TYPES_XML.as_bytes())?;
     zip.add(RELATIONSHIPS_PART, RELATIONSHIPS_XML.as_bytes())?;
     zip.add(MODEL_PART, model.as_bytes())?;

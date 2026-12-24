@@ -35,6 +35,8 @@ pub(in crate::watertight_tessellation) struct TessProfile {
     pub host_visits: u64,
     pub refine_passes: u64,
     pub splits: u64,
+    /// Generic interior refinement calls that used every allowed split pass.
+    pub refine_pass_limit_hits: u64,
     /// Lawson flipping, from both the seed and the refinement.
     pub flip_ms: f64,
     pub flip_rounds: u64,
@@ -44,7 +46,7 @@ pub(in crate::watertight_tessellation) struct TessProfile {
     /// Protected-segment crossing tests a candidate flip performed.
     pub boundary_cross_tests: u64,
     /// The stages the planar multi-hole path spends its time in, which the
-    /// seed/refine/flip split left out (the acceptance lane):
+    /// seed/refine/flip split left out:
     /// `bridge_holes`, `surface_cdt`, `ear_clip` (outermost call), the
     /// planar certification and its direct CDT, and `polygon_is_simple`
     /// (called per candidate bridge) with its call count.
@@ -66,12 +68,12 @@ pub(in crate::watertight_tessellation) struct TessProfile {
     pub flip_scan_ms: f64,
     pub flip_apply_ms: f64,
     pub flip_edges_visited: u64,
-    /// The per-face split (`tess.face`). `route` is the dispatch branch that
-    /// built the face's boundary triangulation (`Route`), `cdt_used` whether
-    /// `surface_cdt` owned it; the seed's directional curvatures, its grid
-    /// after the budget clamp and whether the diagonal correction fired;
-    /// `valid_planar_pslg` (inside `cdt_ms`) with its segment-pair tests; the
-    /// planar certification's calls and centroid containment tests.
+    /// The per-face split (`tess.face`). `route` is the dispatch branch that built the face's
+    /// boundary triangulation (`Route`), `cdt_used` whether `surface_cdt`
+    /// owned it; the seed's directional curvatures, its grid after the budget
+    /// clamp and whether the diagonal correction fired; `valid_planar_pslg`
+    /// (inside `cdt_ms`) with its segment-pair tests; the planar
+    /// certification's calls and centroid containment tests.
     pub route: u64,
     pub cdt_used: u64,
     pub seed_suu: f64,
@@ -159,7 +161,7 @@ thread_local! {
         enabled: false, faces: 0, edge_sampling_ms: 0.0,
         encode_ms: 0.0, decode_ms: 0.0, cdt_insert_ms: 0.0, cdt_constraint_ms: 0.0, validation_ms: 0.0, seed_ms: 0.0, refine_ms: 0.0,
         stations: 0, stations_placed: 0, margin_tests: 0, parity_tests: 0, host_visits: 0,
-        refine_passes: 0, splits: 0, flip_ms: 0.0, flip_rounds: 0, flips: 0, host_ms: 0.0,
+        refine_passes: 0, splits: 0, refine_pass_limit_hits: 0, flip_ms: 0.0, flip_rounds: 0, flips: 0, host_ms: 0.0,
         boundary_cross_tests: 0, bridge_ms: 0.0, cdt_ms: 0.0, earclip_ms: 0.0, certify_ms: 0.0,
         simple_ms: 0.0, simple_tests: 0, flip_calls: 0, flip_sag_evals: 0, angle_gate_ms: 0.0,
         angle_gate_tests: 0, flip_build_ms: 0.0, flip_scan_ms: 0.0, flip_apply_ms: 0.0,
@@ -268,7 +270,7 @@ pub(in crate::watertight_tessellation) fn report_face(
          ms={wall_ms:.3} route={} cdt={} | seed_ms={:.3} refine_ms={:.3} flip_ms={:.3} bridge_ms={:.3} \
          cdt_ms={:.3} pslg_ms={:.3} earclip_ms={:.3} certify_ms={:.3} simple_ms={:.3} angle_gate_ms={:.3} \
          | suu={:.3e} svv={:.3e} suv={:.3e} grid={}x{} diagonal_shrunk={} stations={} placed={} \
-         refine_passes={} splits={} flip_calls={} flip_rounds={} flips={} flip_edges_visited={} \
+         refine_passes={} splits={} refine_pass_limit_hits={} flip_calls={} flip_rounds={} flips={} flip_edges_visited={} \
          flip_sag_evals={} angle_gate_tests={} simple_tests={} pslg_tests={} certify_calls={} \
          certify_centroid_tests={} cdt_build_ms={:.3} cdt_flood_ms={:.3} cdt_check_ms={:.3} rectangle_ms={:.3} rectangle_faces={} rectangle_vertices={} rectangle_declines={} encode_ms={:.6} decode_ms={:.6} cdt_insert_ms={:.6} cdt_constraint_ms={:.6} validation_ms={:.6}",
         face.id,
@@ -297,6 +299,7 @@ pub(in crate::watertight_tessellation) fn report_face(
         now.stations_placed - before.stations_placed,
         now.refine_passes - before.refine_passes,
         now.splits - before.splits,
+        now.refine_pass_limit_hits - before.refine_pass_limit_hits,
         now.flip_calls - before.flip_calls,
         now.flip_rounds - before.flip_rounds,
         now.flips - before.flips,
@@ -332,7 +335,7 @@ pub(in crate::watertight_tessellation) fn end(started: Option<Instant>, chord: f
         "tess.profile ms={:.2} chord={chord:.3e} faces={} tris={triangles} | \
          edge_sampling_ms={:.2} seed_ms={:.2} refine_ms={:.2} | stations={} placed={} \
          margin_tests={} parity_tests={} host_ms={:.2} host_visits={} \
-         flip_ms={:.2} flip_rounds={} flips={} cross_tests={} refine_passes={} splits={} | \
+         flip_ms={:.2} flip_rounds={} flips={} cross_tests={} refine_passes={} splits={} refine_pass_limit_hits={} | \
          bridge_ms={:.2} cdt_ms={:.2} earclip_ms={:.2} certify_ms={:.2} simple_ms={:.2} simple_tests={} \
          flip_calls={} flip_sag_evals={} angle_gate_ms={:.2} angle_gate_tests={} \
          flip_build_ms={:.2} flip_scan_ms={:.2} flip_apply_ms={:.2} flip_edges_visited={} \
@@ -355,6 +358,7 @@ pub(in crate::watertight_tessellation) fn end(started: Option<Instant>, chord: f
         p.boundary_cross_tests,
         p.refine_passes,
         p.splits,
+        p.refine_pass_limit_hits,
         p.bridge_ms,
         p.cdt_ms,
         p.earclip_ms,

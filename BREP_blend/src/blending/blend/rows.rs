@@ -1,5 +1,8 @@
 use crate::{KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, OrRefuse};
 
+#[path = "seam_knot.rs"]
+mod seam_knot;
+
 pub(super) fn cross_section_basis(chamfer: bool) -> (usize, Vec<f64>) {
     if chamfer {
         (1, vec![0.0, 0.0, 1.0, 1.0])
@@ -35,7 +38,13 @@ pub fn surface_from_rows(
         }
     }
     let (degree_v, knots_v) = cross_section_basis(middle.is_none());
-    NurbsSurface::new(degree, degree_v, first.knots.clone(), knots_v, control)
-        .or_refuse(KernelStage::Refine, "surface_new")
+    let surface = NurbsSurface::new(degree, degree_v, first.knots.clone(), knots_v, control)
+        .or_refuse(KernelStage::Refine, "surface_new")?;
+    if crate::switch!("BREP_BLEND_SEAM_KNOT", true) && closed && degree == 3 && middle.is_some() {
+        if let Some(reduced) = seam_knot::simplify(&surface) {
+            return Ok(reduced);
+        }
+    }
+    Ok(surface)
 }
 

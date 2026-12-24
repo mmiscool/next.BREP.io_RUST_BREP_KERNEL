@@ -1,4 +1,4 @@
-//! Cutter-location line filter (lane C4, row 1).
+//! Cutter-location line filter (row 1).
 //!
 //! Sampled passes carry many nearly collinear points. The filter removes the
 //! redundant ones so every kept chord stays within `tolerance` of every point

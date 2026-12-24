@@ -1,60 +1,12 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
-/// Search another projection basin only when it can recover an on-section
-/// pierce. The sampled bracket supplies a candidate, not a global minimum
-/// certificate; the existing weld tolerance certifies the accepted residual.
-fn project_section_pierce(curve: &NurbsCurve, point: Vec3, tolerance: f64,
-    rescue: bool, check: bool) -> Result<crate::CurveProjection, String>
-{
-    let original = project_point_to_curve(curve, point)?;
-    let weld = assembler_weld(tolerance);
-    // Preserve the existing coarse pierce rejection gate, including its
-    // origin-relative scale; farther projections keep the older rescue path.
-    if !(rescue || check) || original.distance <= weld
-        || original.distance > 2e-3 * (1.0 + point.length()) {
-        return Ok(original);
-    }
-    let candidate = sampled_pierce_foot(curve, point).ok().filter(|foot| {
-        foot.distance <= weld && foot.distance < original.distance
-    });
-    if check {
-        eprintln!("pierce branch projection: original_u={} original_distance={} candidate={:?} applied={}",
-            original.u, original.distance, candidate.map(|foot| (foot.u, foot.distance)),
-            rescue && candidate.is_some());
-    }
-    Ok(if rescue { candidate.unwrap_or(original) } else { original })
-}
-
-fn sampled_pierce_foot(curve: &NurbsCurve, point: Vec3) -> Result<crate::CurveProjection, String> {
-    let [start, end] = curve.domain()?;
-    const STATIONS: usize = 512;
-    let (mut best_u, mut best) = (start, f64::INFINITY);
-    for index in 0..=STATIONS {
-        let u = start + (end - start) * index as f64 / STATIONS as f64;
-        let distance = curve.evaluate(u)?.sub(point).length_squared();
-        if distance < best { best = distance; best_u = u; }
-    }
-    let step = (end - start) / STATIONS as f64;
-    let (mut low, mut high) = ((best_u - step).max(start), (best_u + step).min(end));
-    for _ in 0..64 {
-        let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
-        if curve.evaluate(a)?.sub(point).length_squared() < curve.evaluate(b)?.sub(point).length_squared() {
-            high = b;
-        } else { low = a; }
-    }
-    let u = 0.5 * (low + high);
-    let foot = curve.evaluate(u)?;
-    Ok(crate::CurveProjection { u, point: foot, distance: foot.sub(point).length() })
-}
-
 fn distinct_projected_pierces(a: crate::CurveProjection, b: crate::CurveProjection,
     apart: f64, on_section: f64, overlap: f64) -> bool
 {
     a.distance <= on_section && b.distance <= on_section && apart > overlap
         && a.point.sub(b.point).length() >= 0.5 * apart
 }
-
 
 thread_local! {
     pub(super) static PIERCE_CULLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -131,8 +83,8 @@ pub(super) fn push_edge_split(
     weld_cap: f64,
 ) -> Result<(), KernelRefusal> {
     let span = edge.t1 - edge.t0;
-    // `weld_cap` (B1″ of the feature-scale design; infinite unless
-    // `BREP_FEATURE_SCALE_IMPRINT`) keeps a split a sliver's width from the
+    // `weld_cap` (B1″ of the feature-scale design; infinite where no
+    // sliver is measured) keeps a split a sliver's width from the
     // edge's end apart from that end.
     let weld_distance = assembler_weld(model_tolerance).min(weld_cap);
     let tolerance = (KNOT_IDENTITY_TOL * span).max(parameter_tolerance(
@@ -200,9 +152,6 @@ fn section_endpoint_parameters<'p>(curve: &NurbsCurve, supports: [FaceKey; 2],
                         *id != piece.id && other.sub(point).length() <= tolerance
                     });
                 if unanchored_overlap {
-                    if switch!("BREP_PLANAR_SECTION_END_DISCOVERY_CHECK", false) {
-                        eprintln!("planar local discovery: free overlap end piece={} vertex={} pair={supports:?} rejected=true", piece.id, vertex);
-                    }
                     continue;
                 }
                 parameters.push(foot.u);
@@ -246,14 +195,20 @@ pub(super) struct PlanarSectionReplay {
 
 #[derive(Clone)]
 pub(super) struct ImprintBuilder<'a> {
+    pub(super) inputs: [&'a BrepSolid; 2],
     pub(super) open_carriers: bool,
     pub(super) edges: HashMap<(u8, u64), &'a EdgeRecord>,
     pub(super) tolerance: f64,
+    /// Base for registry distances that already multiply by model extent.
+    pub(super) merge_tolerance: f64,
     /// Combined bbox extent of the two operands ([`solid_scale`]); the merge
     /// bands scale with part SIZE via [`merge_scale`], not distance from origin.
     pub(super) scale: f64,
     pub(super) vertices: Vec<ImprintVertex>,
     pub(super) vertex_radii: HashMap<u64, f64>,
+    /// Vertex pairs the registry kept apart under rule A.1 (`registry_resolution::separate`): the
+    /// residual merge must not reunite them (`residual_merge_resolution`).
+    pub(super) registry_apart: HashSet<(u64, u64)>,
     /// What minted each vertex: an operand edge's crossing or pierce, or
     /// a section end polished onto its two carriers. The lowest
     /// dimension any mint reported wins.
@@ -265,12 +220,10 @@ pub(super) struct ImprintBuilder<'a> {
     pub(super) record_planar_sections: bool,
     pub(super) planar_sections: Vec<PlanarSectionReplay>,
     pub(super) marched_section: bool,
-    /// `BREP_MARCH_RIDES_EXCHANGED_SPAN`: while a marched run of a pair is
-    /// processed, the pieces that pair's lies-on exchange minted (curve and
-    /// range), and the switch's mode; a sub-piece lying along one is that piece
-    /// again and is not minted (`check` reports it and mints it).
+    /// While a marched run of a pair is processed, the pieces that pair's
+    /// lies-on exchange minted (curve and range); a sub-piece lying along one
+    /// is that piece again and is not minted ([`piece_rides_exchanged`]).
     pub(super) exchanged_rides: Vec<(NurbsCurve, f64, f64)>,
-    pub(super) exchanged_rides_mode: crate::env_read::Mode,
     pub(super) by_face: HashMap<FaceKey, Vec<u64>>,
     /// Edge-on-edge stretches and the end of each that lies inside both
     /// edges ([`edge_ride_boundary_enabled`]).
@@ -302,8 +255,7 @@ pub(super) struct ImprintBuilder<'a> {
     /// it is EXTERNAL, the section and a curved edge bending away from each
     /// other. See TANGENT TOUCH in `process_curve`.
     pub(super) external_touch_only: bool,
-    /// The operands' local feature sizes (`BREP_FEATURE_SCALE_IMPRINT`; empty
-    /// without it): see `crate::feature_scale`.
+    /// The operands' local feature sizes: see `crate::feature_scale`.
     pub(super) feature_scale: crate::feature_scale::FeatureScale,
     /// `(piece id, face)` of every pcurve the Hermite lane EMITTED rather
     /// than fitted: the junction passes move its ends instead of re-marching
@@ -380,46 +332,11 @@ fn pcurve_images_apart(
 }
 
 impl<'a> ImprintBuilder<'a> {
-    fn vertex(&mut self, point: Vec3, merge_radius: f64) -> (u64, Vec3) {
-        self.vertex_apart_from(point, merge_radius, None)
-    }
-
-    /// Both ends of one section through the registry. SECTION ENDS DISTINCT
-    /// (`BREP_IMPRINT_SECTION_ENDS_DISTINCT`, default off; lane O's 705
-    /// hand-off, 2026-11-03): a registry radius GROWS with every merge, so a
-    /// junction whose fuzzy pierce left a radius of a few 1e-3 can later take
-    /// BOTH ends of a genuinely distinct short section (the offset band across
-    /// the 705 cap skin: its start merges 6.308e-3 into the vertex a wall
-    /// skin's section left at its end with radius 7.570e-3, its end lands on
-    /// that vertex), which then reads as a loopback and yields no piece. With
-    /// the switch, when both ends take one vertex while lying farther apart
-    /// than the base radius and their own fuzzy radii, the end farther from
-    /// that vertex is resolved again without it: a grown radius may absorb a
-    /// near-duplicate of its junction, not the other end of a section this
-    /// pair separates from it. Every other merge is as before.
-    fn section_vertices(&mut self, start: Vec3, start_radius: f64, end: Vec3, end_radius: f64) -> ((u64, Vec3), (u64, Vec3)) {
-        let first = self.vertex(start, start_radius);
-        let second = self.vertex(end, end_radius);
-        if first.0 != second.0 || !switch!(live "BREP_IMPRINT_SECTION_ENDS_DISTINCT", false) {
-            return (first, second);
-        }
-        let base = self.tolerance * 10.0 * merge_scale(self.scale);
-        if start.sub(end).length() <= base.max(start_radius).max(end_radius) {
-            return (first, second);
-        }
-        let Some(shared) = self.vertices.iter().find(|vertex| vertex.id == first.0).map(|vertex| vertex.point) else {
-            return (first, second);
-        };
-        if start.sub(shared).length() >= end.sub(shared).length() {
-            (self.vertex_apart_from(start, start_radius, Some(first.0)), second)
-        } else {
-            (first, self.vertex_apart_from(end, end_radius, Some(first.0)))
-        }
-    }
-
-    fn vertex_apart_from(&mut self, point: Vec3, merge_radius: f64, apart_from: Option<u64>) -> (u64, Vec3) {
-        let base = self.tolerance * 10.0 * merge_scale(self.scale);
-        // FEATURE SCALE B1 (`BREP_FEATURE_SCALE_IMPRINT`, default on, `=0` off): the
+    fn vertex(
+        &mut self, point: Vec3, merge_radius: f64, end: Option<registry_resolution::anchor::MarchEnd<'_>>,
+    ) -> (u64, Vec3) {
+        let base = self.merge_tolerance * 10.0 * merge_scale(self.scale);
+        // FEATURE SCALE B1: the
         // registry's bands (1.8e-5 base, 2e-5 fuzzy radii on a 10 mm part)
         // reach past a feature far thinner than the part: the hairline saw's
         // two walls 1e-6 apart minted one vertex per corner. Beside such a
@@ -430,15 +347,29 @@ impl<'a> ImprintBuilder<'a> {
             self.feature_scale.cap(point, base.max(merge_radius))
         };
         let (base, merge_radius) = (base.min(cap), merge_radius.min(cap));
+        let mut declined: Vec<u64> = Vec::new();
         for vertex in &self.vertices {
             let existing_radius = self.vertex_radii.get(&vertex.id).copied().unwrap_or(0.0).min(cap);
             let distance = vertex.point.sub(point).length();
-            if apart_from == Some(vertex.id) && distance > base.max(merge_radius) {
-                continue;
-            }
             if distance <= base.max(existing_radius).max(merge_radius) {
+                if super::distinct_crossings::separate(self.inputs, point, vertex.point, "registry") {
+                    continue;
+                }
                 if self.feature_scale.section_area_pierces.is_some_and(|proof| proof.separate(point, vertex.point)) {
                     continue;
+                }
+                // Only the base band substitutes the stored point below.
+                // A wider fuzzy nomination keeps both positions for the
+                // junction solve, which must locate their common point.
+                if distance <= base && super::registry_resolution::separate(distance) {
+                    let same = end.as_ref().is_some_and(|e| e.proves_contact(self, vertex, point, base));
+                    if self.marched_section && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                        eprintln!("registry march accepted={same} original={} gap={distance:e} id={}", end.is_some(), vertex.id);
+                    }
+                    if !same {
+                        declined.push(vertex.id);
+                        continue;
+                    }
                 }
                 if distance > self.tolerance && env_read!("BREP_DEBUG_PROCESS_CURVE").is_some() {
                     eprintln!(
@@ -448,6 +379,8 @@ impl<'a> ImprintBuilder<'a> {
                 }
                 self.vertex_radii
                     .insert(vertex.id, existing_radius.max(merge_radius));
+                let kept = vertex.id;
+                self.registry_apart.extend(declined.iter().filter(|&&other| other != kept).map(|&other| (other.min(kept), other.max(kept))));
                 // The registry point is canonical.  Returning the caller's
                 // near-duplicate here would give one topological vertex ID
                 // several geometric positions on its incident curves.
@@ -467,6 +400,7 @@ impl<'a> ImprintBuilder<'a> {
         }
         let id = self.next_id;
         self.next_id += 1;
+        self.registry_apart.extend(declined.iter().map(|&other| (other.min(id), other.max(id))));
         self.vertices.push(ImprintVertex { id, point });
         self.vertex_radii.insert(id, merge_radius);
         (id, point)
@@ -479,7 +413,7 @@ impl<'a> ImprintBuilder<'a> {
         parameter: f64,
     ) -> Result<(), KernelRefusal> {
         let tolerance = self.tolerance;
-        // FEATURE SCALE B1″ (`BREP_FEATURE_SCALE_IMPRINT`, default on, `=0` off): the
+        // FEATURE SCALE B1″: the
         // endpoint guard reaches the assembler weld (1e-5) from the edge's
         // ends; beside a sliver that is wider than the sliver itself (the
         // wedge's corner edges split 5e-6 below the cube's top), so it is
@@ -530,12 +464,6 @@ impl<'a> ImprintBuilder<'a> {
         }
         if dropped.is_empty() {
             return;
-        }
-        if edge_ride_boundary_trace() {
-            for piece in self.pieces.iter().filter(|piece| dropped.contains(&piece.id)) {
-                let ends = [piece.curve.evaluate(piece.t0), piece.curve.evaluate(piece.t1)].map(|point| point.unwrap_or_default());
-                eprintln!("imprint edge ride boundary: dropped the stretch of {:?} from {:?} to {:?}, an end no other piece reaches", piece.support_faces, ends[0], ends[1]);
-            }
         }
         self.pieces.retain(|piece| !dropped.contains(&piece.id));
         // A split only a stretch's inside end claimed leaves with it, unless
@@ -717,11 +645,7 @@ impl<'a> ImprintBuilder<'a> {
     /// gate (`intersect_surfaces`: 100 × tolerance) and 1e-4 of the part
     /// (3.5e-3 there), so a fitted curve's fallback noise stays inside it
     /// while a section wrapped around a conic (5 to 7 off there) does not.
-    /// `BREP_IMPRINT_RECOVER_ON_SHEET=0` restores the unchecked recovery.
     fn rides_sheet_surface(&self, face: TaggedFace<'_>, point: Vec3) -> Result<bool, KernelRefusal> {
-        if !switch!("BREP_IMPRINT_RECOVER_ON_SHEET", true) {
-            return Ok(true);
-        }
         let projection = project_point_to_surface(&face.face.surface, point)
             .or_refuse(KernelStage::Intersect, "project_point_to_surface")?;
         Ok(projection.distance <= (self.tolerance * 100.0).max(self.scale * 1e-4))
@@ -862,10 +786,6 @@ impl<'a> ImprintBuilder<'a> {
         let ruling = self.pending_ruling.take().filter(|r| {
             let curve_matches = brep_geometry::certified_planar::ruling::same_curve(&curve, r.curve());
             let charts_match = r.matches_surfaces(first.chart(), second.chart());
-            if crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE_CHECK", false) {
-                eprintln!("RULING_SOURCE pair={:?} curve={} charts={}",
-                    [first.key(),second.key()], curve_matches, charts_match);
-            }
             curve_matches && charts_match
         });
         let before = self.pieces.len();
@@ -880,7 +800,7 @@ impl<'a> ImprintBuilder<'a> {
 
     /// Reclassify only planar sections that acquire a previously absent junction.
     /// Ordinary pairs, sections and their IDs are left in their original order.
-    pub(super) fn replay_planar_sections(&mut self, faces: &[TaggedFace<'_>], check: bool) -> Result<(), KernelRefusal> {
+    pub(super) fn replay_planar_sections(&mut self, faces: &[TaggedFace<'_>]) -> Result<(), KernelRefusal> {
         self.record_planar_sections = false;
         let records = std::mem::take(&mut self.planar_sections);
         self.section_end_seeds = self.pieces.iter().filter(|piece| {
@@ -904,26 +824,12 @@ impl<'a> ImprintBuilder<'a> {
         }
         let resolve = |key: FaceKey| faces.iter().copied().find(|face| face.key() == key)
             .expect("recorded section carrier remains available");
-        let mut replayed = 0;
-        let recorded = records.len();
         for record in records {
             let candidates = section_endpoint_parameters(&record.curve, record.supports,
                 self.section_end_seeds.iter(), self.tolerance, &self.section_end_evidence)?;
             let missing = missing_section_parameters(&record.curve, &record.accepted, candidates, self.tolerance)?;
             if missing.is_empty() { continue; }
-            if check {
-                eprintln!("planar local discovery: pair={:?} missing={} replaced={}",
-                    record.supports, missing.len(), record.pieces.len());
-            }
             let removed: HashSet<_> = record.pieces.iter().copied().collect();
-            if crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE_CHECK", false) {
-                let certified: Vec<_> = self.pieces.iter().filter(|piece|
-                    removed.contains(&piece.id) && piece.certified_ruling_side.is_some())
-                    .map(|piece|piece.id).collect();
-                if !certified.is_empty() {
-                    eprintln!("RULING_REPLAY dropping={:?} pair={:?}", certified, record.supports);
-                }
-            }
             self.pieces.retain(|piece| !removed.contains(&piece.id));
             self.by_face.retain(|_, ids| { ids.retain(|id| !removed.contains(id)); !ids.is_empty() });
             self.marched_pieces.retain(|id| !removed.contains(id));
@@ -945,10 +851,6 @@ impl<'a> ImprintBuilder<'a> {
             if record.marched {
                 self.marched_pieces.extend(self.pieces[before..].iter().map(|piece| piece.id));
             }
-            replayed += 1;
-        }
-        if check {
-            eprintln!("planar local discovery: recorded={recorded} replayed={replayed} witnesses={}", self.section_end_seeds.len());
         }
         self.section_end_seeds.clear();
         self.section_end_evidence = SectionEndEvidence::default();
@@ -1002,24 +904,13 @@ impl<'a> ImprintBuilder<'a> {
         // A section ending on a later planar section is already a junction
         // of three carriers. Seed it before interval classification, which
         // otherwise may drop an unsplit closed cap from one midpoint reading.
-        let seed_section_ends = switch!("BREP_PLANAR_SECTION_END_JUNCTIONS", false)
-            || !self.section_end_seeds.is_empty();
-        let check_section_ends = switch!("BREP_PLANAR_SECTION_END_JUNCTIONS_CHECK", false)
-            || switch!("BREP_PLANAR_SECTION_END_DISCOVERY_CHECK", false);
+        // The seeds are the sections the section-end discovery found.
         let ends_clock = profile.then(Instant::now);
-        if seed_section_ends || check_section_ends {
-            let on_plane = section_lies_in_plane(&curve, first, second, self.tolerance);
-            if on_plane {
-                let supports = [first.key(), second.key()];
-                let parameters = section_endpoint_parameters(&curve, supports,
-                    self.pieces.iter().filter(|_| self.section_end_seeds.is_empty())
-                        .chain(self.section_end_seeds.iter()), self.tolerance, &self.section_end_evidence)?;
-                if seed_section_ends {
-                    if self.section_end_seeds.is_empty() { split_parameters.extend(parameters); }
-                    else { discovered_end_parameters.extend(parameters); }
-                }
-
-            }
+        if !self.section_end_seeds.is_empty() && section_lies_in_plane(&curve, first, second, self.tolerance) {
+            let supports = [first.key(), second.key()];
+            let parameters = section_endpoint_parameters(&curve, supports, self.section_end_seeds.iter(),
+                self.tolerance, &self.section_end_evidence)?;
+            discovered_end_parameters.extend(parameters);
         }
         if let Some(started) = ends_clock {
             let elapsed = started.elapsed();
@@ -1269,7 +1160,7 @@ impl<'a> ImprintBuilder<'a> {
                     // split while the curve split lands on the vertex. The
                     // band is the imprint's own overlap floor, below which no
                     // distinct topology can survive; no weld band moved.
-                    if hit.tangential || super::support::near_end_snap_enabled() {
+                    if hit.tangential {
                         // Edge side first: the edge's own vertex is the
                         // junction (the slab corner the cap circle touches).
                         // Then the section side: the section ends ON the edge
@@ -1373,10 +1264,9 @@ impl<'a> ImprintBuilder<'a> {
                                 }).unwrap_or(false)
                             })
                         };
-                    // GRAZING CROSSING (`BREP_FEATURE_SCALE_GRAZING_CROSSING`,
-                    // default on, `=0` off): "tangential" is decided by angle,
-                    // but a section can cross an edge at an angle far below that
-                    // and still leave the face there. brep-bench
+                    // GRAZING CROSSING: "tangential" is decided by angle, but a
+                    // section can cross an edge at an angle far below that and
+                    // still leave the face there. brep-bench
                     // tangent/wedge-a-millionth-steep: the half-space's face
                     // crosses the cube's x = ±5 sides along z = 1e-6·y, which
                     // passes through the top edges at (±5, 0, 0); skipping that
@@ -1395,7 +1285,6 @@ impl<'a> ImprintBuilder<'a> {
                     let grazing_crossing = hit.tangential
                         && interior
                         && !exact_touch
-                        && grazing_crossing_enabled()
                         && straight(&curve)
                         && straight(&edge.curve)
                         && edge.curve.evaluate(edge_parameter).ok().is_some_and(|on_edge| {
@@ -1419,6 +1308,18 @@ impl<'a> ImprintBuilder<'a> {
                     if hit.tangential && refine && !ends_on && !exact_touch && !grazing_crossing {
                         continue;
                     }
+                    // Keep the separate edge/surface pierce pass below.
+                    if hit.tangential && ends_on && fuzzy_junction.is_none()
+                        && crate::fragment::snap_resolution::enabled()
+                        && crate::fragment::snap_resolution::detached_seam(
+                            &curve, &edge.curve, whole_start_point, whole_end_point,
+                        )
+                    {
+                        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                            eprintln!("snap clear seam f={} edge={}", face.face.id, edge.id);
+                        }
+                        continue;
+                    }
                     if let Some(junction) = fuzzy_junction {
                         if env_read!("BREP_DEBUG_PROCESS_CURVE").is_some() {
                             eprintln!(
@@ -1438,7 +1339,7 @@ impl<'a> ImprintBuilder<'a> {
                     if interior
                         && !split_parameters
                             .iter()
-                            .any(|value: &f64| (*value - curve_parameter).abs() <= 1e-6)
+                            .any(|value: &f64| super::contact::same_split(&curve, *value, curve_parameter))
                     {
                         split_parameters.push(curve_parameter);
                     }
@@ -1452,25 +1353,22 @@ impl<'a> ImprintBuilder<'a> {
                     imprint_split_add(|split| split.recover_pierces += pierces.len() as u64);
                 }
                 if refine {
-                    // PIERCE PROJECTION CACHE: the projector is a pure
-                    // function of the section and the point, and the
-                    // ambiguity read below projects every pierce within
-                    // `4e-3 * scale` of each pierce again. An edge that runs
-                    // along the other carrier yields a dense cluster of
-                    // pierces and the read went quadratic in projections (12
-                    // s a boolean). Each pierce's projection is computed
-                    // where it was first computed and reused after, so every
-                    // reading is the one the projector returned.
-                    let rescue_branch = switch!("BREP_PIERCE_BRANCH_PROJECTION", false);
-                    let check_branch = switch!("BREP_PIERCE_BRANCH_PROJECTION_CHECK", false);
-                    let pierce_tolerance = self.tolerance;
+                    // PIERCE PROJECTION CACHE: the
+                    // projector is a pure function of the section and the
+                    // point, and the ambiguity read below projects every
+                    // pierce within `4e-3 * scale` of each pierce again. An
+                    // edge that runs along the other carrier yields a dense
+                    // cluster of pierces and the read went quadratic in
+                    // projections (one suite case: 2604 recovered
+                    // pierces, 12 s a boolean). Each pierce's projection is
+                    // computed where it was first computed and reused after,
+                    // so every reading is the one the projector returned.
                     let mut raw_projections: Vec<Option<crate::CurveProjection>> = vec![None; pierces.len()];
                     let mut project_pierce = |index: usize| -> Result<crate::CurveProjection, KernelRefusal> {
                         if let Some(projection) = raw_projections[index] {
                             return Ok(projection);
                         }
-                        let projection = project_section_pierce(&curve, pierces[index].point,
-                            pierce_tolerance, rescue_branch, check_branch)
+                        let projection = project_point_to_curve(&curve, pierces[index].point)
                             .or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
                         raw_projections[index] = Some(projection);
                         Ok(projection)
@@ -1615,7 +1513,7 @@ impl<'a> ImprintBuilder<'a> {
                         if interior
                             && !split_parameters
                                 .iter()
-                                .any(|value: &f64| (*value - projection.u).abs() <= 1e-6)
+                                .any(|value: &f64| super::contact::same_split(&curve, *value, projection.u))
                         {
                             split_parameters.push(projection.u);
                         }
@@ -1800,12 +1698,10 @@ impl<'a> ImprintBuilder<'a> {
         // readings of crossings the ordinary finders already accepted. Keep
         // those parameters exactly; a nearby witness must not replace them.
         let missing = missing_section_parameters(&curve, &split_parameters, discovered_end_parameters, self.tolerance)?;
-        if check_section_ends && !missing.is_empty() {
-            eprintln!("planar section discovered parameters: {:?}x{:?} added={}", first.key(), second.key(), missing.len());
-        }
         split_parameters.extend(missing);
         split_parameters.sort_by(f64::total_cmp);
         split_parameters.dedup_by(|a, b| (*a - *b).abs() <= split_tolerance);
+        super::tangent_departure::keep_crossings(&curve, &mut split_parameters, [first, second], &self.edges, self.tolerance * self.scale.max(1.0));
         if let Some(accepted) = accepted { *accepted = split_parameters.clone(); }
         // OVERLAP-JUNCTION EXCHANGE (rotated equator-tangency): when the
         // section curve RIDES an operand edge (the overlap branch above —
@@ -1918,8 +1814,11 @@ impl<'a> ImprintBuilder<'a> {
                     curve_length_rough(&piece)?
                 );
             }
-            if piece.evaluate(t0).or_refuse(KernelStage::Intersect, "evaluate")?.sub(piece.evaluate(t1).or_refuse(KernelStage::Intersect, "evaluate")?).length() <= self.tolerance * 10.0
+            let ends = [piece.evaluate(t0).or_refuse(KernelStage::Intersect, "evaluate")?,
+                        piece.evaluate(t1).or_refuse(KernelStage::Intersect, "evaluate")?];
+            if ends[0].sub(ends[1]).length() <= self.tolerance * 10.0
                 && curve_length_rough(&piece)? <= self.tolerance * 100.0
+                && !super::distinct_crossings::separate(self.inputs, ends[0], ends[1], "short")
             {
                 if debug_process {
                     let p = piece.evaluate((t0 + t1) / 2.0).or_refuse(KernelStage::Intersect, "evaluate")?;
@@ -2037,29 +1936,17 @@ impl<'a> ImprintBuilder<'a> {
                 }
                 continue;
             }
-            if self.exchanged_rides_mode != crate::env_read::Mode::Off
-                && !self.exchanged_rides.is_empty()
-            {
+            if !self.exchanged_rides.is_empty() {
                 if let Some(worst) = piece_rides_exchanged(&piece, t0, t1, &self.exchanged_rides, assembler_weld(self.tolerance))? {
-                    if self.exchanged_rides_mode == crate::env_read::Mode::Check {
+                    if debug_process {
                         eprintln!(
-                            "MARCH_RIDES_EXCHANGED_SPAN: pair {}x{}: a marched piece of length {:.4e} at ({:.6},{:.6},{:.6}) lies along an exchanged piece within {worst:.3e}; the switch does not mint it",
-                            first.face.id,
-                            second.face.id,
-                            curve_length_rough(&piece)?,
+                            "process_curve[{:?}/{:?}]: sub-seg SKIP rides an exchanged piece within {worst:.3e} mid=({:.5},{:.5},{:.5})",
+                            first.key(),
+                            second.key(),
                             midpoint.x, midpoint.y, midpoint.z
                         );
-                    } else {
-                        if debug_process {
-                            eprintln!(
-                                "process_curve[{:?}/{:?}]: sub-seg SKIP rides an exchanged piece within {worst:.3e} mid=({:.5},{:.5},{:.5})",
-                                first.key(),
-                                second.key(),
-                                midpoint.x, midpoint.y, midpoint.z
-                            );
-                        }
-                        continue;
                     }
+                    continue;
                 }
             }
             let mut start = self.polish_endpoint(
@@ -2077,7 +1964,8 @@ impl<'a> ImprintBuilder<'a> {
                     .iter()
                     .filter_map(|(junction, radius)| {
                         let distance = junction.sub(point).length();
-                        (distance <= radius.max(1e-5)).then_some((*junction, *radius, distance))
+                        (distance <= radius.max(1e-5) && !self.feature_scale.resolved_wedges.separate(distance, "pierce"))
+                            .then_some((*junction, *radius, distance))
                     })
                     .min_by(|a, b| a.2.total_cmp(&b.2))
             };
@@ -2110,7 +1998,7 @@ impl<'a> ImprintBuilder<'a> {
             let seam_end_first = {
                 let apart = start.sub(end).length();
                 let weld = assembler_weld(self.tolerance);
-                if apart > weld && apart <= self.tolerance * 10.0 * merge_scale(self.scale) {
+                if apart > weld && apart <= self.merge_tolerance * 10.0 * merge_scale(self.scale) {
                     let mut on_seam = [false; 2];
                     for (slot, point) in [start, end].into_iter().enumerate() {
                         for face in &attach {
@@ -2125,11 +2013,20 @@ impl<'a> ImprintBuilder<'a> {
                     false
                 }
             };
+            // A split in the interior of a marched curve has independent
+            // crossing evidence. Only a free end can finish short of its node.
+            let march = |at, opposite| registry_resolution::anchor::MarchEnd {
+                faces: [first, second], curve: &piece, at, opposite,
+            };
+            let start_march = (self.marched_section && start_fuzzy.is_none() && t0 == curve_start)
+                .then(|| march(t0, t1));
+            let end_march = (self.marched_section && end_fuzzy.is_none() && t1 == curve_end)
+                .then(|| march(t1, t0));
             let ((start_vertex_id, canonical_start), (end_vertex_id, canonical_end)) = if seam_end_first {
-                let (at_end, at_start) = self.section_vertices(end, end_radius, start, start_radius);
-                (at_start, at_end)
+                let at_end = self.vertex(end, end_radius, end_march);
+                (self.vertex(start, start_radius, start_march), at_end)
             } else {
-                self.section_vertices(start, start_radius, end, end_radius)
+                (self.vertex(start, start_radius, start_march), self.vertex(end, end_radius, end_march))
             };
             if debug_process {
                 eprintln!("process_curve[{:?}/{:?}]: VERTS start=v{start_vertex_id} end=v{end_vertex_id}", first.key(), second.key());
@@ -2141,12 +2038,16 @@ impl<'a> ImprintBuilder<'a> {
             }
             start = canonical_start;
             end = canonical_end;
-            if start_vertex_id == end_vertex_id
-                && curve_length_rough(&piece)?
-                    < (4.0 * piece.evaluate(t0).or_refuse(KernelStage::Intersect, "evaluate")?.sub(piece.evaluate(t1).or_refuse(KernelStage::Intersect, "evaluate")?).length()).max(1e-3)
-                && !(self.exact_section && attach.len() == 2
-                    && super::tiny_analytic_ring::keep(first, second, &piece, self.tolerance))
-            {
+            if start_vertex_id == end_vertex_id && {
+                let length = curve_length_rough(&piece)?;
+                let chord = piece.evaluate(t0).or_refuse(KernelStage::Intersect, "evaluate")?
+                    .sub(piece.evaluate(t1).or_refuse(KernelStage::Intersect, "evaluate")?).length();
+                length < (4.0 * chord).max(1e-3)
+                    && !(self.exact_section && attach.len() == 2
+                        && super::tiny_analytic_ring::keep(first, second, &piece, self.tolerance))
+                    && !(super::loopback::enabled()
+                        && super::loopback::resolved(length, chord, &piece, t0, t1))
+            } {
                 if debug_process {
                     eprintln!(
                         "process_curve[{:?}/{:?}]: sub-seg SKIP loopback v{start_vertex_id} len={:.3e} start=({:.5},{:.5},{:.5}) end=({:.5},{:.5},{:.5}) radii=({start_radius:.3e},{end_radius:.3e})",
@@ -2164,11 +2065,6 @@ impl<'a> ImprintBuilder<'a> {
             // Moving the curve would invalidate its crossing certificate.
             let retain_ruling = ruling.is_some_and(|r| r.retains_endpoints(
                 &piece, [start,end], self.tolerance.min(crate::tolerance::DEFAULT_MODEL)));
-            if ruling.is_some() && crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE_CHECK", false) {
-                eprintln!("RULING_RETAIN pair={:?} piece={} retained={} source_subcurve={}",
-                    [first.key(),second.key()], self.next_id, retain_ruling,
-                    ruling.is_some_and(|r|r.accepts_subcurve(&piece)));
-            }
             let snapped = if retain_ruling { piece.clone() } else { snap_curve_ends(&piece, start, end)? };
             let exact_for = |face: &TaggedFace<'_>| -> Option<&NurbsCurve> {
                 let [on_first, on_second] = piece_pcurves.as_ref()?;
@@ -2259,18 +2155,7 @@ impl<'a> ImprintBuilder<'a> {
             minted_ends.push((t0, t1, start, end, start_radius, end_radius));
             minted_stub_ends.push(edge_stub_ends.map(|inside| inside.then_some(id)));
             super::work_profile::add(|c| c.minted_pieces += 1);
-            let certified_ruling_side = ruling.filter(|r| {
-                let accepted = r.accepts_subcurve(&snapped);
-                if crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE_CHECK", false) {
-                    let xy = r.ruling_xy();
-                    let deltas: Vec<_> = snapped.control_points.iter()
-                        .map(|p| (p.x-xy[0],p.y-xy[1],p.z,p.w)).collect();
-                    let source_z: Vec<_> = r.curve().control_points.iter().map(|p|p.z).collect();
-                    eprintln!("RULING_MINT pair={:?} piece={} accepted={} degree={} xy_delta_z_w={:?} source_z={:?}",
-                        [first.key(),second.key()], id, accepted, snapped.degree, deltas, source_z);
-                }
-                accepted
-            })
+            let certified_ruling_side = ruling.filter(|r| r.accepts_subcurve(&snapped))
                 .map(|r| super::CertifiedRulingPiece {
                     piece_id: id, parameters: [t0,t1], vertices: [start_vertex_id,end_vertex_id],
                     certificate: r.clone(), minted_curve: snapped.clone(), minted_pcurves: pcurves.clone(),
@@ -2297,7 +2182,7 @@ impl<'a> ImprintBuilder<'a> {
         // Commit the splits a minted sub-segment ends at; the rest were
         // crossings of sub-segments the trims rejected (`minted_splits_enabled`).
         let end_parameter_band = 1e-6f64.max(split_tolerance);
-        let merge_base = self.tolerance * 10.0 * merge_scale(self.scale);
+        let merge_base = self.merge_tolerance * 10.0 * merge_scale(self.scale);
         for split in pending_splits {
             let mut claimed = !minted_only;
             let mut stub_claims = Vec::new();
@@ -2347,13 +2232,6 @@ impl<'a> ImprintBuilder<'a> {
 }
 
 
-/// `BREP_FEATURE_SCALE_GRAZING_CROSSING` (default on, `=0` off): a tangential hit
-/// that crosses to the other side of the edge is a junction, however small
-/// the angle. See GRAZING CROSSING in [`ImprintBuilder::process_curve`].
-fn grazing_crossing_enabled() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_GRAZING_CROSSING", true)
-}
-
 /// Whether `section` at `s` and `edge` at `t` (a tangential touch) curve away
 /// from each other: both bend there and their curvature vectors point to
 /// opposite sides. A straight edge says nothing about which side the section
@@ -2376,7 +2254,7 @@ fn external_touch(section: &NurbsCurve, s: f64, edge: &NurbsCurve, t: f64) -> Op
     Some(a.dot(b) < 0.0)
 }
 
-/// `BREP_BOOLEAN_EXACT_REVOLUTION_FOOT` (default on; `=0` restores): while a
+/// While a
 /// section curve that is a circle is imprinted, a point projected onto a
 /// general face of revolution reads the exact foot on the generatrix
 /// (`ExactRevolutionFoot`), so a face of revolution cut along one of its own
@@ -2396,11 +2274,10 @@ fn external_touch(section: &NurbsCurve, s: f64, edge: &NurbsCurve, t: f64) -> Op
 fn section_circle_foot(curve: &NurbsCurve) -> Option<crate::ExactRevolutionFoot> {
     let [t0, t1] = curve.domain().ok()?;
     let circle = curve.degree == 2 && crate::recognize_circle(curve, t0, t1, 1e-9).is_some();
-    crate::ExactRevolutionFoot::open(circle && crate::switch!("BREP_BOOLEAN_EXACT_REVOLUTION_FOOT", true))
+    crate::ExactRevolutionFoot::open(circle)
 }
 
-/// `BREP_IMPRINT_EDGE_RIDE_BOUNDARY` (default on, `=0` off; debug trace
-/// `BREP_IMPRINT_EDGE_RIDE_BOUNDARY_TRACE=1`): a section piece that lies along
+/// `BREP_IMPRINT_EDGE_RIDE_BOUNDARY` (default on, `=0` off): a section piece that lies along
 /// an edge of each of its two support faces ([`ImprintBuilder::rides_face_edge`])
 /// and ends inside both edges where no other piece reaches is dropped
 /// ([`ImprintBuilder::drop_dangling_edge_stubs`]). Off, a marched section that ran past its end along a face edge,
@@ -2410,8 +2287,4 @@ fn section_circle_foot(curve: &NurbsCurve) -> Option<crate::ExactRevolutionFoot>
 /// refused.
 fn edge_ride_boundary_enabled() -> bool {
     crate::switch!("BREP_IMPRINT_EDGE_RIDE_BOUNDARY", true)
-}
-
-fn edge_ride_boundary_trace() -> bool {
-    crate::switch!("BREP_IMPRINT_EDGE_RIDE_BOUNDARY_TRACE", false)
 }

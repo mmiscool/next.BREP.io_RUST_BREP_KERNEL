@@ -342,7 +342,7 @@ pub enum BudgetReason {
     Unread,
     /// The request stopped refining before its rounds were spent: a round's
     /// reading was no better than a set fraction of the best before it, so
-    /// the accepted rung it read ships (`BREP_BLEND_CLOSED_REQUEST_STALL`).
+    /// the accepted rung it read ships (the request stall stop, 2026-11-20).
     Stalled,
 }
 

@@ -118,6 +118,8 @@ pub struct BomOutcome {
     /// place: it belongs to the part's own document (the shell writes it
     /// there, and the live update carries it into the assembly).
     pub work_part_attribute: Option<(String, Value)>,
+    /// A spot review snapshot for the shell's Save-file chooser.
+    pub save_file: Option<super::file::SaveRequest>,
 }
 
 /// One occurrence, flattened out of the engine's projection.
@@ -143,6 +145,9 @@ struct Occurrence {
     /// Read-only nested component rows, from the member name chains. FULL
     /// depth: a sub-assembly inside a sub-assembly renders as such.
     children: Vec<ChainNode>,
+    /// What its eCAD part says about the bill of materials and fitting,
+    /// read at BOM time ([`EngineState::occurrence_fitting`]).
+    fitting: brep_ecad_core::Fitting,
 }
 
 /// The BOM panel's transient UI state. The data lives in the document; the
@@ -292,24 +297,46 @@ struct WeldReview {
     second:f64,
     chosen:std::collections::BTreeSet<String>,
     view:String,
+    face_preview: Option<FacePreview>,
+    review_distance: f64,
 }
 impl Default for WeldReview {
-    fn default() -> Self { Self { leg:2.,second:0.,chosen:Default::default(),view:String::new() } }
+    fn default() -> Self { Self { leg:2.,second:0.,chosen:Default::default(),view:String::new(), face_preview:None, review_distance:0. } }
 }
 
-fn batch_panel(ui:&mut egui::Ui,state:&mut EngineState) {
+#[derive(Clone)]
+struct FacePreview {
+    picks: brep_render::engine_state::WeldFacePicks,
+    stamp: (u64, u64, u64),
+    result: Result<brep_render::engine_state::WeldFaceReview, String>,
+    accepted: std::collections::BTreeSet<usize>,
+}
+
+fn batch_panel(
+    ui: &mut egui::Ui, state: &mut EngineState, document_id: u64, hits: &mut HashMap<String, egui::Rect>,
+) {
     let selection=state.selection_value();
     let picks=|key:&str|selection[key].as_array().map_or(0,Vec::len);
-    if picks("edges")==0 && picks("solids")<2 && !has_welds(state) { return; }
-    ui.collapsing("Weld joints and callouts",|ui| {
-        let id=ui.id().with("weld-joints");
+    state.dialog_hover_end("weld-face-batch");
+    let face_authoring = state.settings.workbench == crate::workbench::welding::WELDING.id;
+    if !face_authoring && picks("edges") == 0 && picks("solids") < 2 && !has_welds(state) { return; }
+    let header = ui.collapsing("Weld joints and callouts",|ui| {
+        let id = ui.id().with(("weld-joints", document_id));
         let mut review=ui.ctx().data_mut(|m|m.get_temp::<WeldReview>(id)).unwrap_or_default();
-        ui.label("Pick seam edges or select two or more bodies. Bounds suggest edges. Fit checks run on Apply.");
         let names=|field:&str|selection[field].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
         let edges=names("edges");
         let members=names("solids");
-        if !edges.is_empty() || members.len()>1 {
-            match state.joint_candidates(&edges,&members) {
+        let faces = names("faces");
+        if face_authoring {
+            weld_batch_legs(ui, &mut review);
+            show_face_batch(ui, state, &mut review, faces, members.clone(), hits);
+        } else {
+            review.face_preview = None;
+            ui.label("Pick seam edges or select two or more bodies. Bounds suggest edges. Fit checks run on Apply.");
+        }
+        if !edges.is_empty() || !face_authoring && members.len() > 1 {
+            let legacy_members = if face_authoring { &[][..] } else { &members[..] };
+            match state.joint_candidates(&edges, legacy_members) {
                 Err(e)=>{ui.label(e);}
                 Ok(rows)=>{
                     let mut accepted=Vec::new();
@@ -328,10 +355,9 @@ fn batch_panel(ui:&mut egui::Ui,state:&mut EngineState) {
                             if chosen { accepted.push(edge.to_owned()); }
                         }
                     });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(egui::DragValue::new(&mut review.leg).range(0.01..=1e6).speed(0.1).prefix("Leg mm "));
-                        ui.add(egui::DragValue::new(&mut review.second).range(0.0..=1e6).speed(0.1).prefix("Second mm ")).on_hover_text("Zero uses equal legs");
-                    });
+                    if !face_authoring {
+                        weld_batch_legs(ui, &mut review);
+                    }
                     if !accepted.is_empty() && ui.button(format!("Apply {} fitted fillets",accepted.len())).clicked() {
                         match state.fit_selected_seams(&accepted,review.leg,Some(review.second)) {
                             Ok(_)=>review.chosen.clear(),
@@ -360,6 +386,96 @@ fn batch_panel(ui:&mut egui::Ui,state:&mut EngineState) {
         } else { ui.label("Capture a PMI view to review callouts."); }
         ui.ctx().data_mut(|m|m.insert_temp(id,review));
     });
+    if face_authoring {
+        hits.insert("bom:weld-face-batch".into(), header.header_response.rect);
+    }
+}
+
+fn weld_batch_legs(ui: &mut egui::Ui, review: &mut WeldReview) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::DragValue::new(&mut review.leg).range(0.01..=1e6).speed(0.1).prefix("Leg mm "));
+        ui.add(egui::DragValue::new(&mut review.second).range(0.0..=1e6).speed(0.1).prefix("Second mm "))
+            .on_hover_text("Zero uses equal legs");
+    });
+}
+
+fn show_face_batch(
+    ui: &mut egui::Ui, state: &mut EngineState, review: &mut WeldReview,
+    faces: Vec<String>, members: Vec<String>, hits: &mut HashMap<String, egui::Rect>,
+) {
+    use brep_render::engine_state::WeldFacePicks;
+    ui.label("Review fitted seams on picked faces or neighbouring members.");
+    ui.add(egui::DragValue::new(&mut review.review_distance).range(0.0..=1e6).speed(0.2)
+        .prefix("Review distance mm "))
+        .on_hover_text("Zero searches within twice the larger leg");
+    let picks = WeldFacePicks {
+        faces, members, leg_size: review.leg, leg_size2: Some(review.second),
+        review_distance_mm: (review.review_distance > 0.0).then_some(review.review_distance),
+    };
+    let stamp = (state.history_revision(), state.applied_generation(), brep_render::brep_kernel::parts_library_revision());
+    let busy = state.run_pending() || state.expression_preview().is_some();
+    if busy || review.face_preview.as_ref().is_some_and(|preview| preview.picks != picks || preview.stamp != stamp) {
+        review.face_preview = None;
+    }
+    let can_review = !busy && (!picks.faces.is_empty() || !picks.members.is_empty());
+    let start = ui.add_enabled(can_review, crate::ui_kit::Button::new("Review fitted seams"));
+    hits.insert("bom:weld-face-batch:review".into(), start.rect);
+    if start.clicked() {
+        let result = state.review_weld_faces(&picks);
+        review.face_preview = Some(FacePreview { picks: picks.clone(), stamp, result, accepted: Default::default() });
+    }
+    let Some(preview) = review.face_preview.as_mut() else { return };
+    let solved = match &preview.result {
+        Ok(solved) => solved,
+        Err(reason) => { ui.label(reason); return; }
+    };
+    if solved.rows.is_empty() {
+        ui.label("No mating seams within the review distance.");
+        return;
+    }
+    if solved.rows.iter().any(|row| row.reason.is_none()) {
+        let all = ui.add(crate::ui_kit::Button::new("Check all fitted seams"));
+        hits.insert("bom:weld-face-batch:all".into(), all.rect);
+        if all.clicked() {
+            preview.accepted = solved.rows.iter().filter(|row| row.reason.is_none()).map(|row| row.index).collect();
+        }
+    }
+    egui::ScrollArea::vertical().id_salt("face-weld-candidates").max_height(240.0).show(ui, |ui| {
+        for row in &solved.rows {
+            ui.push_id(row.index, |ui| {
+                let label = format!("{} ↔ {}", row.faces[0], row.faces[1]);
+                let mut checked = preview.accepted.contains(&row.index);
+                let response = ui.add_enabled_ui(row.reason.is_none(), |ui| {
+                    crate::ui_kit::checkbox(ui, &mut checked, &label)
+                }).inner;
+                let visible = response.rect.intersect(ui.clip_rect());
+                if visible.is_positive() {
+                    hits.insert(format!("bom:weld-face-batch:row:{}", row.index), visible);
+                }
+                if response.changed() {
+                    if checked { preview.accepted.insert(row.index); }
+                    else { preview.accepted.remove(&row.index); }
+                }
+                if let Some(edge) = row.edge.as_deref() {
+                    if response.on_disabled_hover_text(edge).on_hover_text(edge).contains_pointer() {
+                        state.hover_entity_by_name("weld-face-batch", edge);
+                    }
+                }
+                if let Some(reason) = &row.reason {
+                    ui.colored_label(ui.visuals().warn_fg_color, reason);
+                }
+            });
+        }
+    });
+    let apply = ui.add_enabled(!preview.accepted.is_empty(), crate::ui_kit::Button::new("Apply checked seams"));
+    hits.insert("bom:weld-face-batch:apply".into(), apply.rect);
+    if apply.clicked() {
+        let accepted = preview.accepted.iter().copied().collect::<Vec<_>>();
+        match state.apply_weld_faces(&picks, &solved.preview_key, &accepted) {
+            Ok(_) => review.face_preview = None,
+            Err(reason) => state.push_notice(reason),
+        }
+    }
 }
 
 fn has_welds(state:&EngineState) -> bool {
@@ -384,12 +500,16 @@ pub(super) fn weld_schedule(
             Ok(v)=>v,Err(message)=>{ui.label(message);return;}
         };
         let planned=state.history.document_block("weldProcedures").is_some();
+        let show_stations = list["welds"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| row.get("stationRuns").is_some())
+        });
         if ui.button("Copy weld CSV").clicked() {
             ui.ctx().copy_text(list["csv"].as_str().unwrap_or_default().to_owned());
         }
         egui::ScrollArea::both().id_salt("weld-list").max_height(180.).show(ui,|ui| {
             egui::Grid::new("welds").striped(true).show(ui,|ui| {
                 ui.strong("Weld");
+                if show_stations { ui.strong("Solved stations mm"); }
                 if planned {
                     for title in ["Order","Revision","Arc min","Setup min","Deposit kg","Extra kg","Labor","Currency"] { ui.strong(title); }
                 }
@@ -411,6 +531,16 @@ pub(super) fn weld_schedule(
                             ui.data_mut(|d|d.insert_temp(review, (stamp,report)));
                         }
                     });
+                    if show_stations {
+                        let stations = row["stationRuns"].as_array().into_iter().flatten().map(|run| {
+                            let side = run["side"].as_str().unwrap_or_default();
+                            let station = |key: &str| {
+                                brep_render::formatting::compact_decimal(run[key].as_f64().unwrap_or_default(), 4)
+                            };
+                            format!("{side} {}–{}", station("startMm"), station("stopMm"))
+                        }).collect::<Vec<_>>().join("\n");
+                        ui.label(stations);
+                    }
                     if planned {
                         ui.label(row["order"].to_string());
                         ui.label(row["procedure"].as_str().unwrap_or("—"));
@@ -439,7 +569,10 @@ pub(super) fn weld_schedule(
                     Err(reason) => { ui.label(reason); }
                     Ok(data) => {
                         let weld = data["weld"].as_str().unwrap_or_default();
-                        stack_table(ui, &data, &format!("{weld} · stock at welding (mm)"));
+                        let spots = data["spots"].as_array().into_iter().flatten();
+                        stack_table(ui, &data, &format!("{weld} · stock at welding (mm)"), spots, |ui, spot| {
+                            ui.strong(spot["station"].as_str().unwrap_or_default());
+                        });
                     }
                 }
             }
@@ -449,15 +582,48 @@ pub(super) fn weld_schedule(
     if let Some(id) = selected { state.select_weld_joint(&id); }
 }
 
-pub(super) fn stack_table(ui: &mut egui::Ui, data: &Value, caption: &str) -> egui::Rect {
+pub(super) fn stack_table<'a>(
+    ui: &mut egui::Ui,
+    data: &Value,
+    caption: &str,
+    spots: impl Iterator<Item = &'a Value>,
+    mut point_heading: impl FnMut(&mut egui::Ui, &'a Value),
+) -> egui::Rect {
     let heading = ui.strong(caption).rect;
     ui.label("Contact shows touching stock. It does not establish nugget penetration.");
+    let show_limits = |ui: &mut egui::Ui, limits: &Value| {
+        if let Some(minimum) = limits["minEdgeMm"].as_f64() {
+            ui.label(format!("Minimum edge distance {minimum} mm"));
+        }
+        if let Some(maximum) = limits["maxGapMm"].as_f64() {
+            ui.label(format!("Maximum layer gap {maximum} mm"));
+        }
+    };
+    show_limits(ui, &data["reviewLimits"]);
     let measure = |v: &Value| v.as_f64().map(|n|format!("{n:.4}")).unwrap_or_else(||"—".into());
     egui::ScrollArea::both().id_salt("stack-table").max_height(240.).show(ui,|ui| {
-        for spot in data["spots"].as_array().into_iter().flatten() {
-            ui.strong(spot["station"].as_str().unwrap_or_default());
+        for spot in spots {
+            point_heading(ui, spot);
+            if let Some(limits) = spot.get("effectiveReviewLimits") {
+                ui.strong("Point review limits");
+                show_limits(ui, limits);
+            }
             for warning in spot["warnings"].as_array().into_iter().flatten() {
                 ui.colored_label(ui.visuals().warn_fg_color,warning.as_str().unwrap_or_default());
+            }
+            if let Some(findings) = spot["limitFindings"].as_array().filter(|rows| !rows.is_empty()) {
+                ui.strong("Limit findings");
+                for finding in findings {
+                    let body = finding["body"].as_str().unwrap_or_default();
+                    let measured = &finding["measuredMm"];
+                    let limit = &finding["limitMm"];
+                    let label = if let Some(next) = finding["nextBody"].as_str() {
+                        format!("{body} to {next} · gap {measured} mm (maximum {limit} mm)")
+                    } else {
+                        format!("{body} · edge distance {measured} mm (minimum {limit} mm)")
+                    };
+                    ui.colored_label(ui.visuals().warn_fg_color, label);
+                }
             }
             if spot["layers"].as_array().is_none_or(Vec::is_empty) { continue; }
             egui::Grid::new(("stack",spot["station"].as_str())).striped(true).show(ui,|ui| {
@@ -547,7 +713,10 @@ impl BomPanel {
         self.hits.insert("bom:panel:clip".into(), ui.clip_rect());
         let mut outcome = BomOutcome::default();
 
-        if !self.plm.active { process_view(ui,state); batch_panel(ui,state); if has_welds(state) { super::procedures::editor(ui,state); }
+        if !self.plm.active {
+            super::weld_clash::show(ui, state, &mut self.hits);
+        }
+        if !self.plm.active { process_view(ui,state); batch_panel(ui,state,document_id,&mut self.hits); if has_welds(state) { super::procedures::editor(ui,state,document_id); }
             if has_welds(state) || state.history.document_block("weldInspections").is_some() {
                 super::weld_inspections::editor(ui,state);
             }
@@ -555,10 +724,10 @@ impl BomPanel {
                 && (state.settings.workbench == crate::workbench::welding::WELDING.id
                     || state.history.document_block(brep_render::engine_state::SPOT_POINT_SETS_KEY).is_some())
             {
-                super::spot_point_sets::show(ui, state, document_id, &mut self.hits);
+                outcome.save_file = super::spot_point_sets::show(ui, state, document_id, &mut self.hits);
             }
             weld_schedule(ui,state,Some(&mut self.hits)); }
-        if state.has_member_cuts() && !self.plm.active {
+        if (state.has_member_cuts() || state.has_stock_plan()) && !self.plm.active {
             ui.collapsing("Member cut list", |ui| {
                 let list = state.cut_list();
                 ui.horizontal_wrapped(|ui| {
@@ -588,6 +757,7 @@ impl BomPanel {
                         }
                     }
                 });
+                super::stock_plan::show(ui, state, document_id, &mut self.hits);
                 if ui.button("Copy CSV").clicked() {
                     ui.ctx().copy_text(list["csv"].as_str().unwrap_or_default().to_owned());
                 }
@@ -652,7 +822,7 @@ impl BomPanel {
 
         // --- header: the packed/unpacked switch ------------------------------
         // Wrapped: at a narrow dock (384 pt at 1280x800) the row used to run
-        // past the pane and clip "Cut m…" (lane U audit item 5).
+        // past the pane and clip "Cut m…".
         ui.horizontal_wrapped(|ui| {
             let packed = ui
                 .selectable_label(self.packed, "Packed")
@@ -741,6 +911,7 @@ impl BomPanel {
             }
             let bends = state.member_bends();
             if !bends.is_empty() {
+                let mut selected_bend = None;
                 let schedule = ui.collapsing("Bend schedule", |ui| {
                     for bend in bends {
                         use brep_render::brep_kernel::feature_pipeline::{MemberBendProfile, MemberBendSection};
@@ -765,49 +936,66 @@ impl BomPanel {
                                 Some(company_section.insertion.as_str()),
                             ),
                         };
-                        ui.push_id((&bend.id, stations.map(|row| row.bend_number)), |ui| {
-                            ui.collapsing(format!("{} · {} · R{:.2} · {:.2}°", name,
-                                size, bend.radius_mm, bend.angle_deg), |ui| {
-                                ui.label(format!("Centreline  {:.3} mm", bend.centerline_length_mm));
-                                if let Some(roll) = roll {
-                                    ui.label(format!("Section roll  {roll}°"));
+                        let row_id = ui.make_persistent_id((&bend.id, &bend.path));
+                        let header = egui::collapsing_header::CollapsingState::load_with_default_open(
+                            ui.ctx(), row_id, false,
+                        ).show_header(ui, |ui| {
+                            let selectable = state.bend_span_selectable(&bend.id, &bend.path);
+                            let selected = state.bend_span_selected(&bend.id, &bend.path);
+                            let label = format!("{} · {} · R{:.2} · {:.2}°", name,
+                                size, bend.radius_mm, bend.angle_deg);
+                            let response = ui.add_enabled(selectable, egui::Button::selectable(selected, label).wrap());
+                            if selectable {
+                                let number = stations.map_or(1, |row| row.bend_number);
+                                self.hits.insert(format!("bom:bend-row:{}:{number}", bend.id), response.rect);
+                            }
+                            if response.clicked() {
+                                selected_bend = Some((bend.id.clone(), bend.path.clone()));
+                            }
+                        });
+                        header.body(|ui| {
+                            ui.label(format!("Centreline  {:.3} mm", bend.centerline_length_mm));
+                            if let Some(roll) = roll {
+                                ui.label(format!("Section roll  {roll}°"));
+                            }
+                            if let Some(insertion) = insertion {
+                                ui.label(format!("Insertion datum  {insertion}"));
+                            }
+                            if let Some(frame) = bend.company_frame {
+                                ui.label("Rotation-minimising frame (authored roll at path entry)");
+                                ui.label(format!("Bend plane change  {:.2}°", frame.plane_change_deg));
+                            }
+                            if let Some(row) = stations {
+                                ui.label(format!("Stations  {:.3}–{:.3} mm", row.start_mm, row.end_mm));
+                                let label = if bend.end_trim.is_some() || bend.stock_plan.is_some() {
+                                    "Authored centreline"
+                                } else {
+                                    "Member length"
+                                };
+                                ui.label(format!("{label}  {:.3} mm", row.total_length_mm));
+                            }
+                            if let Some(trim) = bend.end_trim {
+                                ui.label(format!("Finished centreline  {:.3} mm", trim.finished_length_mm));
+                                ui.label(format!("Start trim offset  {:.3} mm", trim.start_offset_mm));
+                                ui.label(format!("End trim offset  {:.3} mm", trim.end_offset_mm));
+                            }
+                            if let Some(plan) = bend.stock_plan {
+                                if bend.end_trim.is_none() {
+                                    ui.label(format!("Finished centreline  {:.3} mm", plan.finished_length_mm));
                                 }
-                                if let Some(insertion) = insertion {
-                                    ui.label(format!("Insertion datum  {insertion}"));
-                                }
-                                if let Some(frame) = bend.company_frame {
-                                    ui.label("Rotation-minimising frame (authored roll at path entry)");
-                                    ui.label(format!("Bend plane change  {:.2}°", frame.plane_change_deg));
-                                }
-                                if let Some(row) = stations {
-                                    ui.label(format!("Stations  {:.3}–{:.3} mm", row.start_mm, row.end_mm));
-                                    let label = if bend.end_trim.is_some() || bend.stock_plan.is_some() {
-                                        "Authored centreline"
-                                    } else {
-                                        "Member length"
-                                    };
-                                    ui.label(format!("{label}  {:.3} mm", row.total_length_mm));
-                                }
-                                if let Some(trim) = bend.end_trim {
-                                    ui.label(format!("Finished centreline  {:.3} mm", trim.finished_length_mm));
-                                    ui.label(format!("Start trim offset  {:.3} mm", trim.start_offset_mm));
-                                    ui.label(format!("End trim offset  {:.3} mm", trim.end_offset_mm));
-                                }
-                                if let Some(plan) = bend.stock_plan {
-                                    if bend.end_trim.is_none() {
-                                        ui.label(format!("Finished centreline  {:.3} mm", plan.finished_length_mm));
-                                    }
-                                    ui.label(format!("Shop allowance  {:.3} mm", plan.allowance_mm));
-                                    ui.label(format!("Planned blank length  {:.3} mm", plan.planned_blank_length_mm));
-                                }
-                                ui.label(format!("Start  {} mm", triplet(bend.start_mm)));
-                                ui.label(format!("End  {} mm", triplet(bend.end_mm)));
-                                ui.label(format!("Bend axis  {}", triplet(bend.axis)));
-                            });
+                                ui.label(format!("Shop allowance  {:.3} mm", plan.allowance_mm));
+                                ui.label(format!("Planned blank length  {:.3} mm", plan.planned_blank_length_mm));
+                            }
+                            ui.label(format!("Start  {} mm", triplet(bend.start_mm)));
+                            ui.label(format!("End  {} mm", triplet(bend.end_mm)));
+                            ui.label(format!("Bend axis  {}", triplet(bend.axis)));
                         });
                     }
                 });
                 self.hits.insert("bom:bend-schedule".into(), schedule.header_response.rect);
+                if let Some((member, path)) = selected_bend {
+                    state.select_bend_span(&member, &path);
+                }
             }
         }
         ui.add_space(2.0);
@@ -1703,6 +1891,19 @@ fn badges(group: &Group) -> Vec<Value> {
             "tooltip": freedom_words(turns, slides),
         }));
     }
+    // Set on the eCAD part (its inspector), and read from it: the exports
+    // leave the part out of the quantity, or count it on a DNP row.
+    if group.fitting.exclude_from_bom {
+        out.push(serde_json::json!({
+            "glyph": "\u{2298}",
+            "tooltip": "Excluded from the bill of materials (set on its eCAD part); the exports leave it out",
+        }));
+    } else if group.fitting.do_not_populate {
+        out.push(serde_json::json!({
+            "glyph": "DNP",
+            "tooltip": "Do not populate (set on its eCAD part); the exports count it on a DNP row",
+        }));
+    }
     if let Some(status) = &group.status {
         out.push(serde_json::json!({
             "glyph": "\u{25CF}",
@@ -1778,6 +1979,9 @@ struct Group {
     /// Every member solid the row stands for — what the toggle writes to.
     solids: Vec<String>,
     children: Vec<ChainNode>,
+    /// Alike across the group: a part not fitted, or left out of the bill
+    /// of materials, never rolls up with one that is.
+    fitting: brep_ecad_core::Fitting,
 }
 
 /// Flatten the engine's component projection into occurrences.
@@ -1791,6 +1995,7 @@ fn occurrences_from(state: &mut EngineState, rows: &[ComponentRow]) -> Vec<Occur
     // ONE pass over the history for every component's attributes, not one
     // `index_of` scan per row.
     let mut attributes = state.occurrence_attributes_all();
+    let fitting = state.occurrence_fitting();
     rows.iter()
         .map(|row| Occurrence {
             attributes: attributes
@@ -1804,6 +2009,7 @@ fn occurrences_from(state: &mut EngineState, rows: &[ComponentRow]) -> Vec<Occur
             visible: row.visible,
             solids: row.solids.clone(),
             children: row.children.clone(),
+            fitting: fitting.get(&row.id).copied().unwrap_or_default(),
             part_name: row.part_name.clone(),
             id: row.id.clone(),
         })
@@ -1836,6 +2042,7 @@ fn group(occurrences: &[Occurrence], packed: bool, fields: &[String]) -> Vec<Gro
                 visible: occurrence.visible,
                 solids: occurrence.solids.clone(),
                 children: occurrence.children.clone(),
+                fitting: occurrence.fitting,
             })
             .collect();
     }
@@ -1843,9 +2050,11 @@ fn group(occurrences: &[Occurrence], packed: bool, fields: &[String]) -> Vec<Gro
     let mut groups: HashMap<String, Group> = HashMap::new();
     for occurrence in occurrences {
         let key = format!(
-            "{}\u{1}{}",
+            "{}\u{1}{}\u{1}{}{}",
             occurrence.part_name,
-            canonical_over(&occurrence.attributes, fields)
+            canonical_over(&occurrence.attributes, fields),
+            u8::from(occurrence.fitting.exclude_from_bom),
+            u8::from(occurrence.fitting.do_not_populate)
         );
         match groups.get_mut(&key) {
             Some(group) => {
@@ -1888,6 +2097,7 @@ fn group(occurrences: &[Occurrence], packed: bool, fields: &[String]) -> Vec<Gro
                         visible: occurrence.visible,
                         solids: occurrence.solids.clone(),
                         children: occurrence.children.clone(),
+                        fitting: occurrence.fitting,
                     },
                 );
             }
@@ -1996,12 +2206,29 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "bom", prefix: "badge:", meaning: "an actionable row badge (badge:<row>:update-components)", command: Some("component_update") },
     HitKeyDoc { panel: "bom", prefix: "bom:packed", meaning: "packed view", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:weld-list", meaning: "open or close the weld schedule", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:stock-plan", meaning: "open or close the stock plan and save an allocation with bom:stock-plan:save", command: Some("stock_plan_save") },
     HitKeyDoc { panel: "bom", prefix: "bom:weld-row:", meaning: "select a weld by its feature ID in the schedule", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:bend-schedule", meaning: "open or close the Bend schedule", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:bend-row:", meaning: "select a solved bend's faces by member id and directed bend number", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:weld-joints", meaning: "open or close the weld joint tree", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:weld-joint:", meaning: "select a weld by its feature ID in the joint tree", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:weld-callout:", meaning: "activate the view and select the linked PMI callout by view and annotation IDs", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:weld-drawing:", meaning: "open a linked weld callout by sheet, placement and annotation IDs", command: Some("weld_show_drawing") },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-attachment-point", meaning: "choose the saved spot to reattach", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-use-face", meaning: "attach the chosen saved spot to the single selected stock face", command: Some("spot_point_reattach") },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-export-findings", meaning: "save only the points with findings from the current spot review as CSV", command: Some("doc_export") },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-export", meaning: "save the current spot point-set review as CSV", command: Some("doc_export") },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-findings-only", meaning: "toggle showing only spots with attachment issues, geometry warnings or limit findings", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-filter-empty", meaning: "the findings filter has no matching spots", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-row:", meaning: "heading of a point included in the current spot review table", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:spot-points-select-face:", meaning: "select a reviewed point's attached stock face in the viewport", command: Some("select") },
     HitKeyDoc { panel: "bom", prefix: "bom:unpacked", meaning: "unpacked view", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-clash", meaning: "open the weld-specific exact clash review", command: Some("weld_clash_state") },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-clash:start", meaning: "start a background weld clash check", command: Some("weld_clash_start") },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-clash:cancel", meaning: "cancel a running weld clash check", command: Some("weld_clash_cancel") },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-clash:row:", meaning: "select the reported bodies and show their overlap witness in the viewport", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-face-batch", meaning: "face and member weld batch controls and preview rows", command: Some("weld_faces_review") },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-face-batch:apply", meaning: "apply checked fitted seams together", command: Some("weld_faces_apply") },
     HitKeyDoc { panel: "bom", prefix: "bom:panel:clip", meaning: "the visible region of the pane", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:source:", meaning: "the BOM's source, document or plm (only for a PLM revision in a PLM session)", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:plm:", meaning: "the PLM view: indented, flat, refresh, lines", command: None },

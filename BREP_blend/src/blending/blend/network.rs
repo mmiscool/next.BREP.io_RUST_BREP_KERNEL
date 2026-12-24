@@ -112,7 +112,7 @@ struct StripeRung {
     parameters: Vec<f64>,
     stations: Vec<Station>,
     /// The stations the march snapped onto the edge's vertices, start then
-    /// finish (the stopped-end rollover reads where the stripe's own end is).
+    /// finish.
     vertex_indices: [usize; 2],
     dense: OpenDenseCentres,
     reading: OpenRungReading,
@@ -143,7 +143,7 @@ struct StripeMeasure {
     wall_check: bool,
     exact_lane: bool,
     /// The stations the march snapped onto the edge's vertices, start then
-    /// finish (the stopped-end rollover reads where the stripe's own end is).
+    /// finish.
     vertex_indices: [usize; 2],
 }
 
@@ -166,6 +166,7 @@ impl Stripe<'_> {
 
 /// A seated corner ball with its tangency vertices committed.
 struct Corner {
+    octant_dot: f64,
     center: Vec3,
     /// True when the ball sits inside the material (every incident edge
     /// convex); false when it sits in the air (every incident edge concave).
@@ -235,7 +236,7 @@ enum VertexKind<'a> {
         cap: &'a FaceRecord,
         sharp: &'a EdgeRecord,
     },
-    /// Lane L (2026-10-14): a MIXED star — one CONCAVE stripe Q between two
+    /// A MIXED star — one CONCAVE stripe Q between two
     /// walls and two CONVEX stripes, each on one of those walls and the cap
     /// they share, at a planar corner whose walls stand normal to the cap (at
     /// any concave angle to each other), Q's axis normal to the cap (§6.9.7, the class `round_mixed_concave_corner` closes behind the
@@ -243,7 +244,7 @@ enum VertexKind<'a> {
     /// ball rides Q's rim, its centre 2r from Q's axis and r below the cap,
     /// so the closure is the exact torus sector bounded by the two convex
     /// stripes' end sections, Q's inner-equator section and the cap's contact
-    /// arc.  Behind `BREP_BLEND_MIXED_STAR`.
+    /// arc.  Promoted 2026-10-15.
     MixedStar(MixedStar),
 }
 
@@ -305,23 +306,6 @@ impl MixedTilt {
         (q.add(around), q)
     }
 }
-
-/// `BREP_BLEND_MIXED_STAR=1` lets the network close a mixed star
-/// ([`VertexKind::MixedStar`]), `=0` is the escape hatch. Promoted 2026-10-15
-/// (lane L's record: census with it on — cases OK, integration 417/0, lib
-/// green once the three cutter-composition tests were pinned to the
-/// composition).
-const MIXED_STAR_DEFAULT: bool = true;
-
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn mixed_star_on() -> bool {
-    mixed_star_switch()
-}
-
-pub(crate) fn mixed_star_switch() -> bool {
-    switch!(live "BREP_BLEND_MIXED_STAR", MIXED_STAR_DEFAULT)
-}
-
 
 /// The outward normal of a PLANAR face, or `None`.
 fn planar_outward_normal(face: &FaceRecord) -> Option<Vec3> {
@@ -425,36 +409,6 @@ fn detect_mixed_star(
     })
 }
 
-/// The tapered two-edge fillet miter: a convex miter whose stripe carries a
-/// varying law runs that law linear to the vertex, starts its seam where the
-/// two rails cross and reads a tapered sibling's own fitted wall
-/// ([`super::miter`]'s `wall_level`). On by default (promoted 2026-11-17);
-/// `BREP_BLEND_TAPERED_MITER=0` is the escape hatch.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn tapered_miter_on() -> bool {
-    tapered_miter_switch()
-}
-
-pub(crate) fn tapered_miter_switch() -> bool {
-    switch!(live "BREP_BLEND_TAPERED_MITER", true)
-}
-
-
-/// [`detect_mixed_star`] takes a mixed star whose second wall is a
-/// CYLINDER parallel to wall A (a boss or a bore fused into a planar wall,
-/// §6.9.7's curved-wall corner, upright or leaning in A's plane). On by
-/// default (promoted 2026-11-17); `BREP_BLEND_MIXED_STAR_CURVED=0` is the
-/// escape hatch.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn mixed_star_curved_on() -> bool {
-    mixed_star_curved_switch()
-}
-
-pub(crate) fn mixed_star_curved_switch() -> bool {
-    switch!(live "BREP_BLEND_MIXED_STAR_CURVED", true)
-}
-
-
 /// The mixed star with a PLANAR wall A and a CYLINDRICAL wall B. Wall A
 /// stands normal to the cap and parallel to the cylinder's axis, so Q's
 /// spine (the r-offset plane of A meeting the (R ± r)-offset cylinder) is a
@@ -474,9 +428,6 @@ fn detect_mixed_star_curved(
     point: Vec3,
     radius: f64,
 ) -> Option<MixedStar> {
-    if !mixed_star_curved_switch() {
-        return None;
-    }
     let (na, nc) = (planar_outward_normal(wall_a)?, planar_outward_normal(cap)?);
     let (axis_point, axis_dir, cyl_radius) = super::corner::cylinder_wall_carrier(&wall_b.surface)?;
     let r = radius;
@@ -998,12 +949,13 @@ pub(super) fn blend_star_network_with_touching_ring(
     blend_star_network_laws_in_context(solid, edge_ids, &laws, chamfer, edge_names, corner_name, wrap_concave, touching_ring)
 }
 
-/// A stripe is marched at its law, with the law's domain laid between the
-/// stripe's two corner stations so that its END value holds at the corner
-/// (not at the vertex, and the user's end radius must hold there); every
-/// corner ball, miter seam, patch and cap is solved at the end radii, which
-/// the stripes meeting at a vertex must agree on. A constant law on every
-/// edge is the constant-radius network, byte for byte.
+/// The network with a radius law per selected edge. A stripe is marched at its law, with the law's domain laid
+/// between the stripe's two corner stations so that its END value holds at
+/// the corner (the fillet ends where its rail meets the corner
+/// solve, not at the vertex, and the user's end radius must hold there);
+/// every corner ball, miter seam, patch and cap is solved at the end radii,
+/// which the stripes meeting at a vertex must agree on. A constant law on
+/// every edge is the constant-radius network, byte for byte.
 pub fn blend_star_network_laws(
     solid: &BrepSolid,
     edge_ids: &[u64],
@@ -1031,17 +983,23 @@ fn blend_star_network_laws_in_context(
     let wrap_concave = wrap_concave && !mitre_sharp_corners_on();
     // A network that refuses takes back the notes its stripes recorded.
     let mark = super::blend_notes_mark();
-    // `BREP_BLEND_RULED_SUPPORT_REFIT`: a re-march takes back the first
+    // A re-march takes back the first
     // pass's wall reports with its notes (a re-marched wall the first pass
     // reported on is reported again, on the wall that ships).
     let reports_mark = super::blend_approximations_mark();
     let take_back_reports = || {
-        if super::planar_chart::ruled_support_refit_on() {
-            super::blend_approximations_truncate(reports_mark);
-        }
+        super::blend_approximations_truncate(reports_mark);
     };
     let wrap_before = WRAP_OUTCOME.with(|cell| (cell.borrow().candidates, cell.borrow().wrapped));
-    let second_pass = super::edge::refine_overshoot_on() && !super::edge::overshoot_reach_active();
+    // An end plan (a corner, a free end) can ship a stripe's rail past its
+    // vertex into the marched overshoot, which the local refinement never
+    // visits. On a cone stripe filleted at r 0.5..0.9, the rail shipped 0.0032
+    // past its vertex station into a span 0.022 wide, 5.6e-6..1.34e-5 off its
+    // carrier against the 1e-6 bar, every refined span inside the window under
+    // 1.3e-8. The network then re-marches, once, the stripes that overreach
+    // AND ship unaccepted, refined out to their shipped reach; a network whose
+    // walls are all accepted ships its first pass unchanged.
+    let second_pass = !super::edge::overshoot_reach_active();
     if second_pass {
         OVERSHOOT_REQUESTS.with(|requests| requests.borrow_mut().clear());
     }
@@ -1069,7 +1027,7 @@ fn blend_star_network_laws_in_context(
     // pass that refuses keeps the first pass's body (rebuilt, for its notes).
     if second_pass {
         let requests = OVERSHOOT_REQUESTS.with(|requests| std::mem::take(&mut *requests.borrow_mut()));
-        // `BREP_BLEND_RULED_SUPPORT_REFIT`: a first pass refused because a
+        // A first pass refused because a
         // support trim missed the pcurve floor is re-marched too. A rail
         // shipped past its vertex into the unrefined overshoot stands off
         // its carrier there (1.5e-5 below a cylinder's rim on the
@@ -1080,8 +1038,7 @@ fn blend_star_network_laws_in_context(
         // that asked for more reach runs again with it, at most
         // `FLOOR_REMARCHES` times; one that still refuses keeps the first
         // refusal.
-        let refused_on_floor = super::planar_chart::ruled_support_refit_on()
-            && result.as_ref().is_err_and(super::edge::is_pcurve_floor_refusal);
+        let refused_on_floor = result.as_ref().is_err_and(super::edge::is_pcurve_floor_refusal);
         if !requests.is_empty() && refused_on_floor {
             const FLOOR_REMARCHES: usize = 3;
             let mut reach = requests;
@@ -1157,15 +1114,15 @@ fn blend_star_network_laws_in_context(
 thread_local! {
     /// The first network pass's overshoot reach requests, per edge id.
     static OVERSHOOT_REQUESTS: std::cell::RefCell<rustc_hash::FxHashMap<u64, [f64; 2]>> = std::cell::RefCell::new(Default::default());
-    /// A floor-refused network's re-march is running (`BREP_BLEND_RULED_SUPPORT_REFIT`): its stripes ask for
+    /// A floor-refused network's re-march is running: its stripes ask for
     /// reach too, for the next re-march.
     static FLOOR_REMARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
     /// Per edge id, the overshoot (a fraction of the edge's span) a shallow
-    /// miter's connector asked its stripe's rows to reach past the vertex
-    /// (`BREP_BLEND_SHALLOW_MITER`); read by [`ladder_reach`] on the retry.
+    /// miter's connector asked its stripe's rows to reach past the vertex;
+    /// read by [`ladder_reach`] on the retry.
     static SHALLOW_REACH: std::cell::RefCell<rustc_hash::FxHashMap<u64, f64>> = std::cell::RefCell::new(Default::default());
 }
 
@@ -1212,6 +1169,7 @@ fn blend_star_network_building(
     let analysis = super::BlendTimer::start("timing.network_analysis_ms");
     // ---- 1. Mates and signed radii, from the ORIGINAL solid. ----
     let mates = stripe_mates_laws(solid, edge_ids, laws)?;
+    let _source = super::pole_resolution::enabled().then(|| super::source_resolution::enter(solid));
 
     // ---- 2. Which selected edges meet at which vertex. ----
     let vertex_stripes = stripes_by_vertex(&mates);
@@ -1232,7 +1190,7 @@ fn blend_star_network_building(
     let mut creased_vertices: Vec<u64> = Vec::new();
     let mut vertex_radii: Vec<(u64, f64)> = Vec::new();
     // The vertices whose convex two-edge fillet miter carries a tapered
-    // stripe under `BREP_BLEND_TAPERED_MITER`: their laws run to the vertex.
+    // stripe: their laws run to the vertex.
     let mut tapered_miter_vertices: Vec<u64> = Vec::new();
     for (vertex_id, stripe_indices) in &vertex_stripes {
         if stripe_indices.len() < 2 {
@@ -1244,10 +1202,10 @@ fn blend_star_network_building(
             .find(|vertex| vertex.id == *vertex_id)
             .ok_or_else(|| format!("blend network: vertex {vertex_id} missing")).or_refuse(KernelStage::Refine, "ok_or_else")?
             .point;
-        // Lane L: a mixed star (one concave + two convex stripes at an
+        // A mixed star (one concave + two convex stripes at an
         // orthogonal planar corner) is its own kind, read before the faces'
         // sides are compared (they disagree there by construction).
-        if !chamfer && stripe_indices.len() == 3 && mixed_star_switch() {
+        if !chamfer && stripe_indices.len() == 3 {
             let ends: Vec<f64> = stripe_indices
                 .iter()
                 .map(|&index| laws[index].end(mates[index].0.start_vertex_id == *vertex_id))
@@ -1313,17 +1271,17 @@ fn blend_star_network_building(
         let mut ribbon_star = false;
         if unequal.is_some() {
             if is_star {
-                // Under the tapered miter switch a fillet star at unequal end
-                // radii takes the ribbon fill as a constant one does: at a
-                // star each stripe's law is held at its end radius from the
-                // corner station to the vertex, so near the corner its rows
-                // are the constant ones the ribbon fill closes.
-                if tapered_here && !(super::corner::n_sided_star_switch() && !chamfer) {
+                // A fillet star at unequal end radii takes the ribbon fill as
+                // a constant one does: at a star each stripe's law is held at
+                // its end radius from the corner station to the vertex, so
+                // near the corner its rows are the constant ones the ribbon
+                // fill closes.
+                if tapered_here && chamfer {
                     return Err(refuse_unequal("an unequal-radius star at a varying radius is not in this lane"));
                 }
                 ribbon_star = true;
             } else {
-                if tapered_here && !(tapered_miter_switch() && !chamfer) {
+                if tapered_here && chamfer {
                     return Err(refuse_unequal("an unequal-radius corner at a varying radius is not in this lane"));
                 }
             }
@@ -1341,7 +1299,7 @@ fn blend_star_network_building(
         // two stripes must share exactly one face with one sharp edge
         // between the other two.
         let mut miter: Option<(&FaceRecord, &EdgeRecord)> = None;
-        // A re-entrant convex corner mitered behind `BREP_BLEND_REENTRANT_MITER`.
+        // A re-entrant convex corner mitered ([`reentrant_miter_on`]).
         let mut reentrant_miter_here = false;
         let mut creased = false;
         if !is_star {
@@ -1351,12 +1309,6 @@ fn blend_star_network_building(
             if tangent_a.dot(tangent_b) <= -(1.0 - 1e-6) {
                 if unequal.is_some() {
                     return Err(refuse_unequal("a flush join at two radii is a step, not a corner, and is not in this lane"));
-                }
-                if tapered_here && !super::relief::relief_switch() {
-                    return Err(KernelRefusal::unsupported(KernelStage::Classify, "tapered_flush_join", format!(
-                        "blend network: a tapered stripe runs through the smooth vertex {vertex_id}; \
-                         a flush join at a varying radius is not in this lane"
-                    )));
                 }
                 // The join is ONE ball on both sides, at the stripes' common
                 // END radius here (checked equal above): a tapered stripe's
@@ -1484,7 +1436,7 @@ fn blend_star_network_building(
             // the exact envelope; a corner it cannot close counts as a failed
             // wrap and the selection is rebuilt without the option.
             let curved_wrap_cap = !perpendicular_cap && wrap_sharp_corners_on() && plane_normal(shared).is_none();
-            // `BREP_BLEND_REENTRANT_MITER` (default off): two convex rim
+            // Inside `fillet_edges_reentrant_miter`: two convex rim
             // blends over a concave pocket edge meet in a concave miter seam
             // (stripe x stripe, from the cap rails' crossing down to the
             // concave edge) instead of wrapping it, as a CAD rim round of a
@@ -1507,7 +1459,7 @@ fn blend_star_network_building(
                          the horn-torus closure at a varying radius is not in this lane"
                     )));
                 }
-                if !chamfer && canal_corner_on() && selected_convex {
+                if !chamfer && selected_convex {
                     for (floor, wall) in [(other_a, other_b), (other_b, other_a)] {
                         let rho = faces.iter().find(|(face, _, _)| face.id == wall.id).unwrap().1;
                         if let Some(refusal) = cylindrical_corner_footprint_limit(
@@ -1554,7 +1506,7 @@ fn blend_star_network_building(
         let bar = 1e-7 * (1.0 + scale);
         if ball.residual > bar && !ribbon_star {
             if is_star && !tapered_here {
-                if !chamfer && super::ridge_star_switch() {
+                if !chamfer {
                     if let Some([seat_a, seat_b]) = solve_ridge_seats(&faces, &stripe_indices, &mates, corner_radius) {
                         let mut mint = |seat: RidgeSeat| {
                             let tangency = seat
@@ -1566,7 +1518,7 @@ fn blend_star_network_building(
                                     (face_id, point, id)
                                 })
                                 .collect();
-                            Corner { center: seat.center, outward: true, tangency, radius: corner_radius }
+                            Corner { octant_dot: super::corner::OCTANT_DOT, center: seat.center, outward: true, tangency, radius: corner_radius }
                         };
                         let seats = [mint(seat_a), mint(seat_b)];
                         corners.push((*vertex_id, stripe_indices.clone(), VertexKind::RidgeStar { seats }));
@@ -1701,7 +1653,7 @@ fn blend_star_network_building(
         // Under the tapered miter, a two-edge miter with a tapered stripe
         // starts its seam where the two rails cross, equal end radii or not:
         // its laws run linear to the vertex, so no ball's contact is on them.
-        let tapered_two_edge = tapered_here && tapered_miter_switch() && !chamfer && miter.is_some() && outward;
+        let tapered_two_edge = tapered_here && !chamfer && miter.is_some() && outward;
         if tapered_two_edge {
             tapered_miter_vertices.push(*vertex_id);
         }
@@ -1827,6 +1779,7 @@ fn blend_star_network_building(
             tangency.push((contact.face_id, point, id));
         }
         let corner = Corner {
+            octant_dot: ball.octant_dot,
             center: ball.center,
             outward,
             tangency,
@@ -1881,7 +1834,6 @@ fn blend_star_network_building(
                 // nothing to find.
                 let still = || {
                     first.rho.abs() == second.rho.abs()
-                        && super::stations::stationary_ball::enabled()
                         && super::stations::stationary_ball::still_centre(edge, first, second)
                             .is_some_and(|centre| centre.sub(join.center).length() <= 1e-9 * (1.0 + scale))
                 };
@@ -1941,31 +1893,29 @@ fn blend_star_network_building(
                         skipped_end = true;
                         continue;
                     }
-                    // A ribbon star (unequal end radii, no common ball) under
-                    // the switch: hold the law at its end radius out to the
-                    // section through the farther of the star's two tangency
-                    // points on this stripe's faces, so the rails pass through
-                    // both at the radius they were solved at.
+                    // A ribbon star (unequal end radii, no common ball): hold
+                    // the law at its end radius out to the section through
+                    // the farther of the star's two tangency points on this
+                    // stripe's faces, so the rails pass through both at the
+                    // radius they were solved at.
                     if let Some((_, _, VertexKind::RibbonStar { corner })) = found {
-                        if super::corner::n_sided_star_switch() {
-                            let at_vertex = if slot == 0 { edge.t0 } else { edge.t1 };
-                            let mut farthest = at_vertex;
-                            for (face_id, point, _) in &corner.tangency {
-                                if *face_id != first.face.id && *face_id != second.face.id {
-                                    continue;
-                                }
-                                let station = section_parameter_through(edge, *point, law_ends[slot], scale)
-                                    .map_err(|error| format!(
-                                        "blend network: edge {}'s section through the star's tangency point at vertex {vertex}: {error}",
-                                        edge.id
-                                    )).or_refuse(KernelStage::Refine, "map_err")?;
-                                if (station - at_vertex).abs() > (farthest - at_vertex).abs() {
-                                    farthest = station;
-                                }
+                        let at_vertex = if slot == 0 { edge.t0 } else { edge.t1 };
+                        let mut farthest = at_vertex;
+                        for (face_id, point, _) in &corner.tangency {
+                            if *face_id != first.face.id && *face_id != second.face.id {
+                                continue;
                             }
-                            law_ends[slot] = farthest;
-                            eased[slot] = true;
+                            let station = section_parameter_through(edge, *point, law_ends[slot], scale)
+                                .map_err(|error| format!(
+                                    "blend network: edge {}'s section through the star's tangency point at vertex {vertex}: {error}",
+                                    edge.id
+                                )).or_refuse(KernelStage::Refine, "map_err")?;
+                            if (station - at_vertex).abs() > (farthest - at_vertex).abs() {
+                                farthest = station;
+                            }
                         }
+                        law_ends[slot] = farthest;
+                        eased[slot] = true;
                         continue;
                     }
                     if let Some((_, _, VertexKind::Star { corner } | VertexKind::Miter { corner, .. })) = found
@@ -1978,12 +1928,12 @@ fn blend_star_network_building(
                                     edge.id
                                 )
                             }).or_refuse(KernelStage::Refine, "map_err")?;
-                        // The ball is the end radius's: under the N-sided
-                        // switch the stripe reaches it with zero slope too,
-                        // so the stripe meets the ball tangentially.
+                        // The ball is the end radius's: the stripe reaches it
+                        // with zero slope too, so the stripe meets the ball
+                        // tangentially.
                         // (a fillet's: a chamfer's law shapes flat bevels,
                         // which carry no crease to ease)
-                        eased[slot] = super::corner::n_sided_star_switch() && !chamfer;
+                        eased[slot] = !chamfer;
                     }
                 }
             }
@@ -2063,9 +2013,9 @@ fn blend_star_network_building(
                 continue;
             }
             let (first_end, second_end) = (mate_at_radius(first, end_radius[slot]), mate_at_radius(second, end_radius[slot]));
-            poles[slot] =
-                pole_end(edge, &first_end, &second_end, slot == 0, corner_station_bar(scale, end_radius[slot]))
-                    .unwrap_or(false);
+            let fit = corner_station_bar(scale, end_radius[slot]);
+            poles[slot] = pole_end(edge, &first_end, &second_end, slot == 0, super::pole_resolution::limit(fit))
+                .unwrap_or(false);
         }
         // A tapered stripe that stops at a flush join with its own two faces
         // (the vertex section) needs nothing past it, and past it the
@@ -2074,7 +2024,7 @@ fn blend_star_network_building(
         // stopped converging 1.8 mm past the vertex. Such an end may stop at
         // its last converged station; the rails must still reach the join
         // (`corner_rails_reach`, read as the end's settlement below).
-        let tapered_flush = law.constant().is_none() && super::relief::relief_switch();
+        let tapered_flush = law.constant().is_none();
         let bounded_ends = [edge.start_vertex_id, edge.end_vertex_id].map(|vertex| {
             match corners.iter().find(|(id, _, _)| *id == vertex) {
                 Some((_, _, VertexKind::Flush { join: None })) => tapered_flush,
@@ -2109,12 +2059,36 @@ fn blend_star_network_building(
                 .filter(|reach| reach.is_finite())
                 .fold(0.0f64, f64::max)
         };
-        let ladder = concave_corner_ladder(edge, &corners, flush_reach);
+        let mut miter_reach = 0.0f64;
+        if let Some(radius) = wall_radius.filter(|_| !chamfer) {
+            for (slot, vertex) in [edge.start_vertex_id, edge.end_vertex_id].into_iter().enumerate() {
+                let Some((_, indices, VertexKind::Miter { corner, shared, sharp })) =
+                    corners.iter().find(|(id, _, _)| *id == vertex)
+                else {
+                    continue;
+                };
+                let Some(sibling) = indices.iter().copied().find(|&i| i != index) else {
+                    continue;
+                };
+                if corner.outward && laws[sibling].constant() == Some(radius) {
+                    let (_, sibling_first, sibling_second) = &mates[sibling];
+                    let other = if first.face.id == shared.id { second.face } else { first.face };
+                    let opposite = if sibling_first.face.id == shared.id { sibling_second.face } else { sibling_first.face };
+                    if let Some(reach) = planar_miter_reach(edge, sharp, slot == 0, corner, shared, other, opposite, rail_bar) {
+                        miter_reach = miter_reach.max(reach);
+                    }
+                }
+            }
+        }
+        // A free end asks for the distance to its own end face.
+        let free = [edge.start_vertex_id, edge.end_vertex_id].map(|vertex| !corners.iter().any(|(id, _, _)| *id == vertex));
+        let free_reach = super::free_end_reach::free_end_reach(solid, edge, first, second, free);
         // A rung below the reach the ends ask for (`ladder_reach`) cannot
         // carry the rows to them: the ladder
         // marches the rungs that can first, and the short ones only when none
         // of those settles (`count.march.short_rungs_deferred` / `_run`).
-        let needed_reach = ladder_reach(edge, &corners, flush_reach);
+        let needed_reach = ladder_reach(edge, &corners, flush_reach.max(miter_reach).max(free_reach));
+        let ladder = corner_ladder(needed_reach);
         // The rung's MEASUREMENT, as the open edge's (C3): rails positive and
         // finite inside the rail bar on samples of both rails, and -- a FILLET
         // only (the network's one scalar radius is constant by construction;
@@ -2124,7 +2098,7 @@ fn blend_star_network_building(
         // MAX_OPEN_STATIONS). The ladder can read only the VERTEX window: the
         // shipped windows are fixed by the end plans, and are read again there
         // (step 7) before any claim is made about what ships.
-        let wall_check = !chamfer && wall_radius.is_some() && super::station_refinement_switch();
+        let wall_check = !chamfer && wall_radius.is_some();
         let wall_bar = crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit;
         let model = crate::KernelTolerances::for_solid(solid, 1e-7).model;
         let accepts = |reading: &OpenRungReading| {
@@ -2179,13 +2153,13 @@ fn blend_star_network_building(
         // that does not come back exact hands the stripe to the ladder.
         let extrusion = wall_radius.and_then(|_| extrusion_direction(edge, first, second));
         let mut exact_lane = extrusion.is_some();
-        // The exact REVOLUTION lane: a circular edge between a plane and a
-        // coaxial revolution carrier is one section revolved. Decided
-        // before any station is solved, for a stripe whose two ends a
-        // corner stops (a free end's crossing lies in the overshoot, where
-        // the carrier's ruled extension and the circle the rows follow part
-        // company); the rows are built by `exact_revolution_rows`, which
-        // declines by name to the ladder when its witness does not hold.
+        // The exact REVOLUTION lane (the stadium rows): a circular edge between a plane and a coaxial
+        // revolution carrier is one section revolved. Decided before any
+        // station is solved, for a stripe whose two ends a corner stops (a
+        // free end's crossing lies in the overshoot, where the carrier's
+        // ruled extension and the circle the rows follow part company); the
+        // rows are built by `exact_revolution_rows`, which declines by name
+        // to the ladder when its witness does not hold.
         let cornered_ends = [edge.start_vertex_id, edge.end_vertex_id]
             .iter()
             .all(|vertex| corners.iter().any(|(id, _, _)| id == vertex));
@@ -2254,7 +2228,7 @@ fn blend_star_network_building(
             } else { None };
             let mut certified_rows = None;
             let mut certified_parameters = None;
-            // `BREP_BLEND_STATIONARY_BALL`: a ball that cannot roll (a mate
+            // A ball that cannot roll (a mate
             // that is a concave round of the blend's own radius) has exact
             // stations; its rows are fitted from them.
             let stationary = if certified.is_none() && bounded_ends == [false, false] {
@@ -2273,7 +2247,7 @@ fn blend_star_network_building(
             } else {
                 let march = || march_open_stations_core(
                     edge, first, second, &radius_at, overshoot, ends, station_count, poles, bounded_ends,
-                    if probes_off { None } else { super::station_refinement_switch().then_some(rail_bar) },
+                    if probes_off { None } else { Some(rail_bar) },
                     if wall_check && !probes_off { OPEN_WALL_CENTRES } else { 0 },
                     !probes_off,
                 );
@@ -2849,6 +2823,7 @@ fn blend_star_network_building(
         name: Option<String>,
     }
     struct PendingPatch {
+        octant_dot: f64,
         center: Vec3,
         outward: bool,
         normals: Vec<Vec3>,
@@ -2887,10 +2862,14 @@ fn blend_star_network_building(
     // Whether a full-width miter consumed a sharp edge whole (see
     // `collapse_full_width`).
     let mut consumed_sharp_edge = false;
-    // It is named here, before any corner is closed, instead of surfacing
-    // as the generic `stripe_pinch` of step 7. A full-width channel, whose
-    // two stops are one point within the band, is not crossed and collapses
-    // as before.
+    // A stripe between two miters on one shared face whose two corner stops run PAST each other — the
+    // radius exceeds the face between the two corners, and the rail that
+    // would join the stops points against its own edge (the test is the
+    // sign of the rail directions; `degenerate_corner_setbacks` decides the
+    // same for a star–star edge from the balls alone).  It is named here,
+    // before any corner is closed, instead of surfacing as the generic
+    // `stripe_pinch` of step 7.  A full-width channel, whose two stops are
+    // one point within the band, is not crossed and collapses as before.
     //
     // The stripe is CONVERTED
     // (`corner/crossed.rs`): both neighbours end at their rail/rail point
@@ -3243,7 +3222,7 @@ fn blend_star_network_building(
                     arcs.push(record.clone());
                     ridge_arcs.push(record);
                     let normals = corner.tangency.iter().map(|(_, point, _)| point.sub(corner.center).normalized().or_refuse(KernelStage::Refine, "normalized")).collect::<Result<Vec<_>, _>>()?;
-                    patches.push(PendingPatch { center: corner.center, outward: true, normals, arcs, name: corner_name(stripe_indices), radius: corner.radius });
+                    patches.push(PendingPatch { octant_dot: corner.octant_dot, center: corner.center, outward: true, normals, arcs, name: corner_name(stripe_indices), radius: corner.radius });
                 }
                 // Each ridge face holds one contact per seat: a line joins them.
                 let [arc_a, arc_b] = <[EdgeRecord; 2]>::try_from(ridge_arcs).map_err(|_| KernelRefusal::internal(KernelStage::Refine, "ridge_star_arcs", "blend network: a ridge star needs two arcs"))?;
@@ -3347,6 +3326,7 @@ fn blend_star_network_building(
                     }));
                 }
                 patches.push(PendingPatch {
+                    octant_dot: corner.octant_dot,
                     center: corner.center,
                     outward: corner.outward,
                     normals,
@@ -3434,19 +3414,17 @@ fn blend_star_network_building(
                         Ok([d[0] / length * chord, d[1] / length * chord])
                     };
                     let (mut t_from, mut t_to) = (unit(d_from)?, unit([-d_to[0], -d_to[1]])?);
-                    // Under the N-sided star the rib keeps only the LINE of the
-                    // other stripe's rail at each end: at a steep taper the rail
-                    // toward the vertex points back into the strip, and the rib
-                    // runs along it the other way (the fill's corner condition is
+                    // The rib keeps only the LINE of the other stripe's rail
+                    // at each end: at a steep taper the rail toward the
+                    // vertex points back into the strip, and the rib runs
+                    // along it the other way (the fill's corner condition is
                     // the rib's own derivative, whichever way the rail runs).
-                    if super::corner::n_sided_star_switch() {
-                        let across = to.0[1] - from.0[1];
-                        if t_from[1] * across < 0.0 {
-                            t_from = [-t_from[0], -t_from[1]];
-                        }
-                        if t_to[1] * across < 0.0 {
-                            t_to = [-t_to[0], -t_to[1]];
-                        }
+                    let across = to.0[1] - from.0[1];
+                    if t_from[1] * across < 0.0 {
+                        t_from = [-t_from[0], -t_from[1]];
+                    }
+                    if t_to[1] * across < 0.0 {
+                        t_to = [-t_to[0], -t_to[1]];
                     }
                     if !(t_from[1] * (to.0[1] - from.0[1]) > 0.0 && t_to[1] * (to.0[1] - from.0[1]) > 0.0) {
                         return Err(KernelRefusal::unsupported(KernelStage::Refine, "n_sided_corner", format!(
@@ -3484,7 +3462,7 @@ fn blend_star_network_building(
                         Ok(marched)
                     };
                     let surface = &stripe.rows.surface;
-                    let rungs: &[usize] = if super::corner::n_sided_star_switch() { &[RIB_SAMPLES, 2 * RIB_SAMPLES, 4 * RIB_SAMPLES, 8 * RIB_SAMPLES] } else { &[RIB_SAMPLES] };
+                    let rungs: &[usize] = &[RIB_SAMPLES, 2 * RIB_SAMPLES, 4 * RIB_SAMPLES, 8 * RIB_SAMPLES];
                     let mut fitted = None;
                     for (rung, &samples) in rungs.iter().enumerate() {
                         match fit_marched(&march_rib(samples)?, "rib", &|point: Vec3| off_surface(surface, point), fit_tolerance) {
@@ -3577,7 +3555,7 @@ fn blend_star_network_building(
                         u_ball: station_on(stripe, shared.id, p_point)?,
                         other_face,
                         radius: stripe.end_radius[usize::from(!at_start)],
-                        tapered: tapered_miter_switch() && stripe.law.constant().is_none(),
+                        tapered: stripe.law.constant().is_none(),
                     })
                 };
                 let mut described = [describe(ia)?, describe(ib)?];
@@ -3902,10 +3880,6 @@ fn blend_star_network_building(
         /// its ball centre at the stop, and the stop's parameter on the stripe.
         ends: Vec<(usize, EdgeRecord, u64, Vec3, Vec3, f64)>,
         name: Option<String>,
-        /// A near-tangent crease whose stop sections are not exact meridians
-        /// (`tilted_horn_on`): closed by the ruled patch between the two
-        /// sections, not the torus.
-        tilted: bool,
         /// A corner whose stops sit on no common horn torus (unequal wall
         /// dihedrals, curved walls or concave edge): closed by the ball's
         /// envelope, [`canal_corner_patch`].
@@ -3966,19 +3940,14 @@ fn blend_star_network_building(
         let pole = ends[0].3;
         let pole_gap = ends[1].3.sub(pole).length();
         // A corner the exact torus cannot close is closed by the ball's
-        // envelope, when the cap is a plane and the section is the ball's arc.
-        // A chamfer takes the same closure with the ball's CHORD for its arc
-        // (a pocket rim with one wall tilted
+        // envelope (`canal_corner_patch`), when the cap is a plane and the
+        // section is the ball's arc. A chamfer's re-entrant corner the exact
+        // cone cannot close takes the same closure with the ball's CHORD for
+        // its arc (a pocket rim with one wall tilted
         // 9 degrees left every corner as an uncut notch from the cutter).
         let planar_cap = matches!(cap.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. }));
-        // A curved cap reaches here with sharp-corner wrapping on, or (behind
-        // `BREP_BLEND_CURVED_CAP_REENTRANT`, default off) at a convex rim
-        // corner over a concave pocket edge: the pocket's drafted walls on a
-        // curved deck (a hull's well, its walls at 70 and 75 degrees to the
-        // deck) stop 3.9e-2 apart along the concave edge.
-        let canal_allowed = canal_corner_on()
-            && (!chamfer || chamfer_canal_corner_on())
-            && (planar_cap || (!chamfer && (wrap_sharp_corners_on() || curved_cap_reentrant_on())));
+        // A curved cap reaches here with sharp-corner wrapping on.
+        let canal_allowed = planar_cap || (!chamfer && wrap_sharp_corners_on());
         let mut canal = pole_gap > 1e-6 * (1.0 + radius) && canal_allowed;
         if pole_gap > 1e-6 * (1.0 + radius) && !canal {
             return Err(KernelRefusal::unsupported(KernelStage::Refine, "horn_torus_dihedrals", format!(
@@ -3988,21 +3957,6 @@ fn blend_star_network_building(
             )));
         }
         let axis = tangent_away_from(sharp, *vertex_id)?;
-        // (`BREP_TILTED_HORN`, default off): the stripes' two ball centres
-        // pivot about the concave edge by the crease angle. When that angle
-        // is small (a near-tangent crease), a section a little off the
-        // meridian is admitted and the closure is the ruled patch between the
-        // two stop sections, accepted only where its every sampled point
-        // stands on the pivoting ball to the fit tolerance (below, at the
-        // sewing).
-        let pivot = {
-            let radial = |center: Vec3| center.sub(ends[0].3).normalized().ok();
-            match (radial(ends[0].5), radial(ends[1].5)) {
-                (Some(a), Some(b)) => a.dot(b).clamp(-1.0, 1.0).acos(),
-                _ => f64::INFINITY,
-            }
-        };
-        let mut tilted = false;
         for (index, u_stop, _, _, cap_point, center) in &ends {
             // The section at the stop must be a meridian of the torus about
             // the concave edge: its plane (normal = the stripe's direction
@@ -4024,15 +3978,6 @@ fn blend_star_network_building(
             let radial = center.sub(pole);
             let on_pivot = (radial.length() - radius).abs() <= 1e-6 * (1.0 + radius)
                 && radial.dot(axis).abs() <= 1e-6 * (1.0 + radius);
-            if direction.dot(axis).abs() > 1e-6
-                && on_pivot
-                && tilted_horn_on()
-                && pivot <= TILTED_HORN_MAX_PIVOT
-                && direction.dot(axis).abs() <= TILTED_HORN_MAX_TILT
-            {
-                tilted = true;
-                continue;
-            }
             if canal {
                 continue;
             }
@@ -4149,7 +4094,6 @@ fn blend_star_network_building(
             axis,
             ends: committed,
             name: corner_name(stripe_indices),
-            tilted,
             canal: canal.then(|| CanalCorner {
                 poles: [(pole_vertex, ends[0].3, ends[0].2), (second_pole_vertex, ends[1].3, ends[1].2)],
                 deeper_second,
@@ -4157,7 +4101,7 @@ fn blend_star_network_building(
         });
     }
 
-    // Lane L, mixed stars: each convex stripe stops at its section through
+    // Mixed stars: each convex stripe stops at its section through
     // its wall's tangency point V (where Q's rail on that wall meets its
     // own), Q stops at its inner-equator section V_A..V_B; the cap's contact
     // arc W_A..W_B and the torus sector are sewn after the stripes.
@@ -4599,11 +4543,6 @@ fn blend_star_network_building(
     }
 
     let mut pending_caps: Vec<PendingCap> = Vec::new();
-    // The stopped-end rollover (switch, default off): a stripe whose finish
-    // end the network CAPS and whose tracks left their carriers across
-    // tangent edges before the vertex rolls onto the neighbours there; its
-    // re-marched rows, crossings and cap leg chains, for its surgery.
-    let mut rolled_ends: Vec<Option<RolledEnd>> = (0..stripes.len()).map(|_| None).collect();
     let mut pending_tapers: Vec<super::taper_runout::PendingTaper> = Vec::new();
     // The (stripe index) of every end planned as a taper to a cusp.
     let mut taper_ends: Vec<usize> = Vec::new();
@@ -4634,7 +4573,7 @@ fn blend_star_network_building(
                 )?));
                 continue;
             }
-            // On a CONCAVE edge, a mate CUSPED at this vertex (lane R7's
+            // On a CONCAVE edge, a mate CUSPED at this vertex (the tapered runout's
             // class) tapers to its tip before the free end is asked: the free
             // end can find a crossing there (the concave-sliver report's sliver, whose
             // contact meets the sliver's straight boundary) and ship a wall
@@ -4644,7 +4583,7 @@ fn blend_star_network_building(
             // edge (t −1.34, 1.11) where the free end builds
             // (`fillet::tests::face_ring_fillet_builds_the_full_ring`).
             let concave = (stripe.first.rho > 0.0) == stripe.first.face.same_sense;
-            if concave && super::relief::relief_switch() {
+            if concave {
                 if !chamfer {
                     if let Some(end) = cutback_at_root(solid, stripe, vertex, at_start) {
                         crossings.note(end.escalated);
@@ -4779,7 +4718,7 @@ fn blend_star_network_building(
                                 .then_some((boundary, tangent))
                         });
                     let Some((boundary, tangent)) = continuing else {
-                        // Lane R7: an end the free end and the cap both
+                        // An end the free end and the cap both
                         // refuse, where a mate is cusped at this vertex, ends
                         // on a tapered runout (`taper_runout.rs`).
                         match super::taper_runout::plan_taper_end(
@@ -4822,46 +4761,18 @@ fn blend_star_network_building(
                             stripe.edge.id, boundary.id
                         )));
                     }
-                    // The end the network caps: with the switch on, a finish
-                    // end whose tracks left their carriers rolls first.
-                    let rolled = if !at_start && super::stopped_end_rollover_on() {
-                        plan_stopped_end_rollover(solid, stripe, chamfer)?
-                    } else {
-                        None
-                    };
-                    let (plan, needs_validation, chains) = match rolled {
-                        Some((rows, sides)) => {
-                            let outcome = plan_cap_end(
-                                solid,
-                                &mut result,
-                                &mut take_id,
-                                stripe,
-                                &rows,
-                                vertex,
-                                at_start,
-                                stripe.end_radius[slot],
-                                &mut pending_caps,
-                                [sides[0].as_ref(), sides[1].as_ref()],
-                            )?;
-                            rolled_ends[index] = Some(RolledEnd { rows, sides, chains: [Vec::new(), Vec::new()] });
-                            outcome
-                        }
-                        None => plan_cap_end(
-                            solid,
-                            &mut result,
-                            &mut take_id,
-                            stripe,
-                            &stripe.rows,
-                            vertex,
-                            at_start,
-                            stripe.end_radius[slot],
-                            &mut pending_caps,
-                            [None, None],
-                        )?,
-                    };
-                    if let Some(rolled) = rolled_ends[index].as_mut() {
-                        rolled.chains = chains;
-                    }
+                    let (plan, needs_validation) = plan_cap_end(
+                        solid,
+                        &mut result,
+                        &mut take_id,
+                        stripe,
+                        &stripe.rows,
+                        vertex,
+                        at_start,
+                        stripe.end_radius[slot],
+                        chamfer,
+                        &mut pending_caps,
+                    )?;
                     crossings.note(needs_validation || !tangent);
                     end_plans[index][slot] = Some(EndPlan::Cap(plan));
                 }
@@ -4913,8 +4824,7 @@ fn blend_star_network_building(
         // built a collapsed 5F/8E/5V miter 8.0e-4 off its closed form.
         let band = consumed_band(solid);
         let converted = converted_rows.iter().find(|(converted_index, _)| *converted_index == index).map(|(_, rows)| rows);
-        let rolled = rolled_ends[index].take();
-        let stripe_rows: &FittedRows = rolled.as_ref().map(|rolled| &rolled.rows).or(converted).unwrap_or(&stripe.rows);
+        let stripe_rows: &FittedRows = converted.unwrap_or(&stripe.rows);
         for (row, start, finish, which) in [
             (
                 &stripe_rows.cr,
@@ -4979,20 +4889,19 @@ fn blend_star_network_building(
             shipped_wall_report(stripe, spans, stripe.law.constant().unwrap_or(radius), solid)
         };
         report_timing.stop();
-        // OVERSHOOT REQUEST (`BREP_BLEND_REFINE_OVERSHOOT`): a wall that ships UNACCEPTED and whose
+        // OVERSHOOT REQUEST: a wall that ships UNACCEPTED and whose
         // shipped end lies past its vertex station records a refinement reach, in the edge's native
         // parameter one station span beyond that end, for the network's second pass. An accepted
         // wall asks nothing, so its body is the first pass's; one with a model note asks only
-        // under `BREP_BLEND_REMARCH_NOTED_WALLS` (below).
+        // as below.
         // A wall that is only UNREAD (its reader declined intervals) is not the overshoot's to mend:
         // re-marched, a face-ring runout wall kept its unread intervals and paid a second pass.
-        // `BREP_BLEND_REMARCH_NOTED_WALLS` (default off): a wall accepted with
-        // a model note asks too when it ships past its vertex. A miter's wall
-        // runs on past its vertex to the seam, and the vertex window's ladder
-        // never refines that run-on (sphere-cylinder miter, r 0.9: 4.05e-7 off
-        // the ball against the 1e-7 request, accepted at the fit bar). It
-        // clears that note, at a price: the benchy's networks 9.0 s to 13.3 s
-        // (24 to 29 runs), so it is not promoted.
+        // A miter's wall runs on past its vertex to the seam, and the vertex
+        // window's ladder never refines that run-on (sphere-cylinder miter, r
+        // 0.9: 4.05e-7 off the ball against the 1e-7 request, accepted at the
+        // fit bar with a note). Re-marching every noted wall cleared that note
+        // but took the benchy's networks from 9.0 s to 13.3 s, so it was
+        // removed.
         // `BREP_BLEND_REMARCH_FREE_RUN_ON` (default on): a wall whose VERTEX
         // window met the model on the ladder, and which ships past its vertex
         // only at free ends, asks too. The note is then wholly the run-on to
@@ -5000,7 +4909,7 @@ fn blend_star_network_building(
         // (round 35's continuation round on the shelled box: 6.3e-8 on the
         // vertex window, edges 2.9e-7 off at the free end's crossing), and
         // only that end's stations are asked for, not a miter's run to its
-        // seam (the cost `BREP_BLEND_REMARCH_NOTED_WALLS` pays).
+        // seam.
         let free_run_on = || {
             let model = crate::KernelTolerances::for_solid(solid, 1e-7).model;
             let parameters = &stripe.measure.parameters;
@@ -5022,9 +4931,9 @@ fn blend_star_network_building(
         let unaccepted = report.as_ref().is_some_and(|(budget, ..)| match budget.reason {
             crate::BudgetReason::Unaccepted => true,
             crate::BudgetReason::Unread => false,
-            _ => remarch_noted_walls_on() || (remarch_free_run_on_on() && free_run_on()),
+            _ => remarch_free_run_on_on() && free_run_on(),
         });
-        if unaccepted && super::edge::refine_overshoot_on() && (!super::edge::overshoot_reach_active() || FLOOR_REMARCH.with(|flag| flag.get())) {
+        if unaccepted && (!super::edge::overshoot_reach_active() || FLOOR_REMARCH.with(|flag| flag.get())) {
             let parameters = &stripe.measure.parameters;
             let ts = &stripe.measure.dense.station_ts;
             let [a, b] = stripe.measure.vertex_indices;
@@ -5049,7 +4958,7 @@ fn blend_star_network_building(
                 }
             }
         }
-        sewn.push(build_open_surgery_with_tail(
+        sewn.push(super::edge::build_open_surgery(
             solid,
             &mut result,
             &mut take_id,
@@ -5059,13 +4968,6 @@ fn blend_star_network_building(
             rows,
             [start_plan, finish_plan],
             stripe.name.as_deref(),
-            match rolled.as_ref() {
-                Some(rolled) => [
-                    rolled.sides[0].as_ref().map(|side| super::rollover::TailSplice { rolled: side, legs: rolled.chains[0].clone() }),
-                    rolled.sides[1].as_ref().map(|side| super::rollover::TailSplice { rolled: side, legs: rolled.chains[1].clone() }),
-                ],
-                None => [None, None],
-            },
         )?);
         if let Some((reason, bar, measured, detail)) = report {
             let face_id = sewn[sewn.len() - 1].blend_face_id;
@@ -5103,7 +5005,7 @@ fn blend_star_network_building(
                 &mut take_id,
             )?
         } else {
-            let (face, pole) = build_corner_patch_exact(
+            let (face, pole) = build_corner_patch_with_limit(
                 patch.center,
                 patch.radius,
                 &patch.normals,
@@ -5111,17 +5013,14 @@ fn blend_star_network_building(
                 patch.outward,
                 patch.name.as_deref(),
                 &mut take_id,
+                patch.octant_dot,
             )?;
             if let Some(edge) = pole {
                 result.edges.push(edge);
             }
             face
         };
-        let shell_index = result
-            .shells
-            .iter()
-            .position(|shell| !shell.faces.is_empty())
-            .ok_or(KernelRefusal::internal(KernelStage::Sew, "shell", "blend network: the solid has no shell to sew the corner patch into"))?;
+        let shell_index = super::patch_shell::shell_for(&result, std::slice::from_ref(&face), "corner patch")?;
         result.shells[shell_index].faces.push(face);
     }
     for ridge in pending_ridges {
@@ -5137,8 +5036,8 @@ fn blend_star_network_building(
                 pcurve: pcurve.clone(),
             })
             .collect();
-        // N ≠ 4 ribs: the N-sided fill (behind `BREP_BLEND_N_SIDED_STAR`).
-        if ribs.len() != 4 && super::corner::n_sided_star_switch() {
+        // N ≠ 4 ribs: the N-sided fill.
+        if ribs.len() != 4 {
             let star = super::corner::build_n_sided_star(&ribs, patch.center, patch.outward, patch.name.as_deref(), &mut take_id)?;
             super::record_count("count.n_sided_star_fills", 1);
             result.vertices.extend(star.vertices);
@@ -5180,11 +5079,7 @@ fn blend_star_network_building(
                 }
                 result.edges.retain(|edge| edge.id != rib_edge);
             }
-            let shell_index = result
-                .shells
-                .iter()
-                .position(|shell| !shell.faces.is_empty())
-                .ok_or(KernelRefusal::internal(KernelStage::Sew, "shell", "blend network: the solid has no shell to sew the N-sided fill into"))?;
+            let shell_index = super::patch_shell::shell_for(&result, &star.faces, "N-sided fill")?;
             result.shells[shell_index].faces.extend(star.faces);
             continue;
         }
@@ -5196,11 +5091,7 @@ fn blend_star_network_building(
                 reading.cross_derivative_residual, reading.cross_derivative_scale, reading.twist_discrepancy
             );
         }
-        let shell_index = result
-            .shells
-            .iter()
-            .position(|shell| !shell.faces.is_empty())
-            .ok_or(KernelRefusal::internal(KernelStage::Sew, "shell", "blend network: the solid has no shell to sew the ribbon fill into"))?;
+        let shell_index = super::patch_shell::shell_for(&result, std::slice::from_ref(&face), "ribbon fill")?;
         result.shells[shell_index].faces.push(face);
     }
     for miter in pending_miters {
@@ -5385,7 +5276,7 @@ fn blend_star_network_building(
                 let chamfer_ends = chamfer.then_some([(canal.poles[0].1, cap_point_a), (canal.poles[1].1, cap_point_b)]);
                 let crease_stripe = |index: usize, stop: f64| {
                     let stripe = &stripes[index];
-                    stripe.rows.center.as_ref().filter(|_| !chamfer && canal_crease_switch()).map(|centre| CreaseStripe {
+                    stripe.rows.center.as_ref().filter(|_| !chamfer).map(|centre| CreaseStripe {
                         centre,
                         stop,
                         rows_above_stop: stripe.at_start(horn.vertex),
@@ -5414,8 +5305,6 @@ fn blend_star_network_building(
         };
         let cap_arc = if let Some(patch) = &canal_patch {
             patch.cap_curve.clone()
-        } else if horn.tilted {
-            crate::make_line(cap_point_a, cap_point_b).or_refuse(KernelStage::Refine, "make_line")?
         } else {
             corner_section_arc(corner_point, radius, cap_point_a, cap_point_b)?
         };
@@ -5447,24 +5336,7 @@ fn blend_star_network_building(
                 )
             })
         };
-        let (rail_a, mut rail_b) = (horn_rail(index_a).or_refuse(KernelStage::Refine, "horn_rail")?, horn_rail(index_b).or_refuse(KernelStage::Refine, "horn_rail")?);
-        // Tilted (a creased mate's seam vertex): the corner is also the
-        // cap's own periodic seam, and the ball's stop sits off that seam
-        // by the support's slope, so one cap rail runs PAST the seam before
-        // its stop. That rail is split where its pcurve crosses the seam
-        // and the seam edge is trimmed there; the piece past it is carried
-        // onto the seam's other side.
-        if horn.tilted {
-            for rail in [rail_a, rail_b] {
-                if let Some(piece) = split_rail_at_cap_seam(&mut result, horn.cap_face, rail, horn.vertex, &mut take_id)? {
-                    if rail == rail_b {
-                        rail_b = piece;
-                    } else {
-                        return Err(KernelRefusal::unsupported(KernelStage::Sew, "tilted_horn_seam", "blend network: the tilted horn's leading cap rail crosses the cap's seam; not built"));
-                    }
-                }
-            }
-        }
+        let (rail_a, rail_b) = (horn_rail(index_a).or_refuse(KernelStage::Refine, "horn_rail")?, horn_rail(index_b).or_refuse(KernelStage::Refine, "horn_rail")?);
         {
             let cap_face = result
                 .shells
@@ -5555,8 +5427,6 @@ fn blend_star_network_building(
         let creases = canal_patch.as_mut().map_or(Vec::new(), |patch| std::mem::take(&mut patch.creases));
         let surface = if let Some(patch) = canal_patch {
             patch.surface
-        } else if horn.tilted {
-            tilted_horn_patch(&generatrix, &corner_section_arc(center_b, radius, horn.pole, cap_point_b)?, center_a, center_b, radius, solid)?
         } else {
             corner_revolution(horn.pole, revolve_axis, &generatrix, sweep)?
         };
@@ -5708,11 +5578,7 @@ fn blend_star_network_building(
             }],
             name: horn.name,
         };
-        let shell_index = result
-            .shells
-            .iter()
-            .position(|shell| !shell.faces.is_empty())
-            .ok_or(KernelRefusal::internal(KernelStage::Sew, "shell", "blend network: the solid has no shell to sew the horn torus into"))?;
+        let shell_index = super::patch_shell::shell_for(&result, std::slice::from_ref(&face), "horn torus")?;
         result.shells[shell_index].faces.push(face);
         for crease in &creases {
             let (arc_id, pole) = if crease.stop == 0 { (arc_a.id, pole_vertex_a) } else { (arc_b.id, pole_vertex_b) };
@@ -5915,16 +5781,16 @@ fn blend_star_network_building(
     }
     if let Ok(path) = brep_geometry::env_read::var("BREP_DEBUG_NETWORK_DUMP") {
         // Diagnostic: the sewn body before the gate, for an invalid-topology
-        // read (stopped-end rollover lane, 2026-11-02).
+        // read.
         if let Ok(text) = serde_json::to_string(&result) {
             let _ = std::fs::write(&path, text);
         }
     }
+    super::patch_shell::check(solid, &result)?;
     let result = crate::blend::chart_fitted_for_gate(solid, result);
     let mut built = crossings.gate(result)?;
     gate_timing.stop();
-    // `BREP_BLEND_SAME_PARAMETER`: the network's corner and sector trims take
-    // their edges' parameter (no-op with the switch off).
+    // The network's corner and sector trims take their edges' parameter.
     crate::blend::same_parameter_trims(solid, &mut built);
     // Only a network that BUILT owes its reports. Each binds to its wall on
     // the built body by exact name and exact surface (the consumer's own
@@ -6187,8 +6053,8 @@ fn absorb_cosurface_halves(
     else {
         return Ok(result);
     };
-    // A face of no area (a round ending flush on an earlier one, read only
-    // under `BREP_VALIDATE_ZERO_AREA_FACE`) is not this join's to judge: the
+    // A face of no area (a round ending flush on an earlier one,
+    // `IssueKind::ZeroAreaFace`) is not this join's to judge: the
     // group drops it after the network returns (`drop_flush_end_faces`).
     Ok(match crate::coalesce::merge_curve_continuation_edges_at(&merged, tolerance, &rail_ends) {
         Ok(joined) if joined.validate().iter().all(|issue| issue.kind == crate::IssueKind::ZeroAreaFace) => joined,
@@ -6217,142 +6083,13 @@ struct PendingCap {
     plane_normal: Vec3,
     /// (edge id, stored start vertex, stored end vertex)
     arc: (u64, u64, u64),
-    /// Each leg as a chain rim -> sharp vertex: one piece on the mate, or
-    /// (stopped-end rollover) a piece per neighbour face the cap plane
-    /// crosses on its way to the vertex.
+    /// Each leg as a chain rim -> sharp vertex: one piece on the mate.
     first_leg: Vec<(u64, u64, u64)>,
     second_leg: Vec<(u64, u64, u64)>,
     /// The bulkhead's outward normal must point along this (away from the
     /// stripe): the sliver's cross-section faces the continuing edge.
     outward: Vec3,
     name: Option<String>,
-}
-
-/// Plan a cap at `vertex`: commit the section curve and its two carrier
-/// legs to the sharp vertex, and record the planar bulkhead. The boolean
-/// requires validation when the curved-carrier construction was used.
-#[allow(clippy::too_many_arguments)]
-/// A stripe's stopped-end rollover: its re-marched rows, the crossing per
-/// side and the cap's leg chains (filled once the cap is planned).
-struct RolledEnd {
-    rows: FittedRows,
-    sides: [Option<super::rollover::RolledSide>; 2],
-    chains: [Vec<super::rollover::LegPiece>; 2],
-}
-
-/// The stopped-end rollover of `stripe`'s finish end (switch on, the end the
-/// network caps): `None` when no track leaves its carrier across a tangent
-/// edge before the vertex; else the rows refitted over the re-marched tail
-/// (`rollover::stopped_end_tail`), parameter points of the tail read on the
-/// mates' extensions, broken at the crossing stations, and the crossing per
-/// side with its row parameter.
-fn plan_stopped_end_rollover(
-    solid: &BrepSolid,
-    stripe: &Stripe,
-    chamfer: bool,
-) -> Result<Option<(FittedRows, [Option<super::rollover::RolledSide>; 2])>, KernelRefusal> {
-    let edge = stripe.edge;
-    let measure = &stripe.measure;
-    let radius = stripe.end_radius[1].abs().max(stripe.end_radius[0].abs());
-    let crossings = super::rollover::stopped_end_crossings(solid, &measure.stations, [&stripe.first, &stripe.second], radius, measure.vertex_indices)?;
-    if crossings.is_empty() {
-        return Ok(None);
-    }
-    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
-    if debug {
-        for crossing in &crossings {
-            eprintln!(
-                "stopped-end rollover: edge {} side {} leaves face {} across edge {} onto face {} between stations {:?} (vertex station {}) at ({:.6},{:.6},{:.6})",
-                edge.id, crossing.side, crossing.mate_face_id, crossing.edge_id, crossing.neighbour_face_id, crossing.stations, measure.vertex_indices[1],
-                crossing.point.x, crossing.point.y, crossing.point.z
-            );
-        }
-    }
-    let law = &stripe.law;
-    let radius_at = |t: f64| -> f64 {
-        match law.constant() {
-            Some(radius) => radius,
-            None => law.at_fraction((t - edge.t0) / (edge.t1 - edge.t0)),
-        }
-    };
-    let scale = super::stations::march_model_scale(&edge.curve, edge.t0, edge.t1, radius)?;
-    let mut rolled = super::rollover::stopped_end_tail(
-        solid, edge, [&stripe.first, &stripe.second], &radius_at, scale, &measure.stations, &measure.dense.station_ts, measure.vertex_indices, crossings,
-    )?;
-    // The row parameters are normalised chord fractions; the start end was
-    // planned on the stripe's rows, so the untouched stations keep their
-    // parameters exactly (the fit breaks at the crossing station, which
-    // leaves the rows before it bit-identical) and the domain ends past 1
-    // by the tail's change of length.
-    let parameters = station_parameters(&rolled.stations);
-    let ratio = match rolled.breaks.first() {
-        Some(&first_break) if first_break > 1 && parameters[first_break - 1] > 0.0 => measure.parameters[first_break - 1] / parameters[first_break - 1],
-        _ => 1.0,
-    };
-    for side in rolled.sides.iter_mut().flatten() {
-        side.row_parameter = parameters[side.station] * ratio;
-    }
-    // The rows' support pcurves stay on the MATES: a tail station's parameter
-    // point is read on the mate's extension (the surgery draws the tail's
-    // rail on the neighbour from the 3-D rail).
-    let mut on_mates = rolled.stations.clone();
-    for (side, mate) in [&stripe.first, &stripe.second].into_iter().enumerate() {
-        let Some(rolled_side) = &rolled.sides[side] else { continue };
-        for station in on_mates.iter_mut().skip(rolled_side.station) {
-            let point = if side == 0 { station.p1 } else { station.p2 };
-            let projection = crate::project_point_to_surface(&mate.face.surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
-            if side == 0 { station.uv1 = [projection.u, projection.v]; } else { station.uv2 = [projection.u, projection.v]; }
-        }
-    }
-    let extrusion = law.constant().and_then(|_| extrusion_direction(edge, &stripe.first, &stripe.second));
-    let mut rows = fit_open_rows_breaking_at(&on_mates, &parameters, chamfer, Some(rolled.vertex_indices), extrusion, &rolled.breaks)?;
-    rows.vertex_stations = vertex_stations(&parameters, rolled.vertex_indices);
-    // The fit runs on normalised parameters; the rows are then reparameterised
-    // by `ratio` so the untouched stations keep the parameters the start end
-    // was planned with (affine knot maps change no geometry).
-    if (ratio - 1.0).abs() > 0.0 {
-        let scale_curve = |curve: &NurbsCurve| -> Result<NurbsCurve, KernelRefusal> {
-            NurbsCurve::new(curve.degree, curve.knots.iter().map(|knot| knot * ratio).collect(), curve.control_points.clone()).or_refuse(KernelStage::Refine, "NurbsCurve::new")
-        };
-        rows.cr = scale_curve(&rows.cr)?;
-        rows.cs = scale_curve(&rows.cs)?;
-        rows.cr_pcurve = scale_curve(&rows.cr_pcurve)?;
-        rows.cs_pcurve = scale_curve(&rows.cs_pcurve)?;
-        if let Some(center) = &rows.center {
-            rows.center = Some(scale_curve(center)?);
-        }
-        rows.surface = crate::NurbsSurface::new(
-            rows.surface.degree_u,
-            rows.surface.degree_v,
-            rows.surface.knots_u.iter().map(|knot| knot * ratio).collect(),
-            rows.surface.knots_v.clone(),
-            rows.surface.control_points.clone(),
-        ).or_refuse(KernelStage::Refine, "NurbsSurface::new")?;
-        rows.u_domain = [rows.u_domain[0] * ratio, rows.u_domain[1] * ratio];
-        rows.vertex_stations = rows.vertex_stations.map(|[a, b]| [a * ratio, b * ratio]);
-    }
-    if debug {
-        for (side, mate) in [&stripe.first, &stripe.second].into_iter().enumerate() {
-            let Some(rolled_side) = &rolled.sides[side] else { continue };
-            let neighbour = solid.shells.iter().flat_map(|shell| &shell.faces).find(|face| face.id == rolled_side.neighbour_face_id);
-            let row = if side == 0 { &rows.cr } else { &rows.cs };
-            let (a, b) = (parameters[rolled_side.station] * ratio, parameters[rolled.vertex_indices[1]] * ratio);
-            let (mut off_neighbour, mut off_mate) = (0.0f64, 0.0f64);
-            for k in 0..=20 {
-                let u = a + (b - a) * k as f64 / 20.0;
-                let point = row.evaluate(u).or_refuse(KernelStage::Refine, "evaluate")?;
-                if let Some(neighbour) = neighbour {
-                    off_neighbour = off_neighbour.max(crate::project_point_to_surface(&neighbour.surface, point).map(|p| p.distance).unwrap_or(f64::NAN));
-                }
-                off_mate = off_mate.max(crate::project_point_to_surface(&mate.face.surface, point).map(|p| p.distance).unwrap_or(f64::NAN));
-            }
-            eprintln!(
-                "stopped-end rollover: edge {} side {} tail rail over rows [{a:.6}, {b:.6}] ({} stations, {} in all, vertex station {}): {off_neighbour:.3e} off face {}, {off_mate:.3e} off mate {}",
-                edge.id, side, rolled.stations.len() - rolled_side.station, rolled.stations.len(), rolled.vertex_indices[1], rolled_side.neighbour_face_id, mate.face.id
-            );
-        }
-    }
-    Ok(Some((rows, rolled.sides)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6365,19 +6102,11 @@ fn plan_cap_end(
     vertex: u64,
     at_start: bool,
     radius: f64,
+    chamfer: bool,
     pending: &mut Vec<PendingCap>,
-    tail: [Option<&super::rollover::RolledSide>; 2],
-) -> Result<(CapEnd, bool, [Vec<super::rollover::LegPiece>; 2]), KernelRefusal> {
-    // The carrier each leg is drawn on: the mate, or the neighbour the
-    // track rolled onto at a stopped end (the rim vertex lies there).
-    let face_by_id = |id: u64| -> Result<&FaceRecord, KernelRefusal> {
-        solid.shells.iter().flat_map(|shell| &shell.faces).find(|face| face.id == id)
-            .ok_or_else(|| KernelRefusal::internal(KernelStage::Refine, "cap_carrier", format!("blend network: cap carrier face {id} missing")))
-    };
-    let carriers: [&FaceRecord; 2] = [
-        match tail[0] { Some(rolled) => face_by_id(rolled.neighbour_face_id)?, None => stripe.first.face },
-        match tail[1] { Some(rolled) => face_by_id(rolled.neighbour_face_id)?, None => stripe.second.face },
-    ];
+) -> Result<(CapEnd, bool), KernelRefusal> {
+    // The carrier each leg is drawn on: the mate.
+    let carriers: [&FaceRecord; 2] = [stripe.first.face, stripe.second.face];
     let sharp_point = solid
         .vertices
         .iter()
@@ -6430,7 +6159,7 @@ fn plan_cap_end(
                 "blend network: curved cap on a split continuous rim requires the tangent-chain lane",
             ));
         }
-        Some(cap::plane_section(stripe, rows, sharp_point, normal, station, at_start, [tail[0].map(|_| carriers[0]), tail[1].map(|_| carriers[1])])?)
+        Some(cap::plane_section(stripe, rows, sharp_point, normal, station, at_start)?)
     };
     let (cr_parameter, cs_parameter, first_point, second_point) = match &section {
         Some(section) => (section.cr, section.cs, section.first, section.second),
@@ -6463,6 +6192,8 @@ fn plan_cap_end(
         } else {
             section.curve.reversed().or_refuse(KernelStage::Refine, "reversed")?
         }
+    } else if chamfer && cap::chamfer_section_on() {
+        crate::make_line(from, to).or_refuse(KernelStage::Refine, "make_line")?
     } else {
         corner_section_arc(center, radius, from, to)?
     };
@@ -6489,16 +6220,6 @@ fn plan_cap_end(
     } else {
         crate::sweep_topology::parameter_line(station, 1.0, station, 0.0).or_refuse(KernelStage::Refine, "parameter_line")?
     };
-    // A rolled side's leg is a chain over the neighbours (committed first:
-    // the closure below borrows the result); its first piece is what the
-    // stripe's surgery references as the leg.
-    let mut chains: [Vec<super::rollover::LegPiece>; 2] = [Vec::new(), Vec::new()];
-    if tail[0].is_some() {
-        chains[0] = cap::leg_chain(result, take_id, carriers[0].id, first_point, first_vertex, sharp_point, sharp_vertex, sharp_point, normal)?;
-    }
-    if tail[1].is_some() {
-        chains[1] = cap::leg_chain(result, take_id, carriers[1].id, second_point, second_vertex, sharp_point, sharp_vertex, sharp_point, normal)?;
-    }
     // Legs from rim to vertex. Keep the traced curves and pcurves on curved
     // carriers; the original straight-leg lane uses the projected endpoints.
     let mut leg = |rim_point: Vec3,
@@ -6527,17 +6248,8 @@ fn plan_cap_end(
         let b = crate::project_point_to_surface(&face.surface, sharp_point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
         Ok((id, crate::sweep_topology::parameter_line(a.u, a.v, b.u, b.v).or_refuse(KernelStage::Refine, "parameter_line")?))
     };
-    let first_leg = match chains[0].first() {
-        Some(piece) => (piece.edge_id, piece.pcurve.clone()),
-        None => leg(first_point, first_vertex, carriers[0], section.as_ref().and_then(|s| s.legs[0].as_ref()))?,
-    };
-    let second_leg = match chains[1].first() {
-        Some(piece) => (piece.edge_id, piece.pcurve.clone()),
-        None => leg(second_point, second_vertex, carriers[1], section.as_ref().and_then(|s| s.legs[1].as_ref()))?,
-    };
-    let chain_or = |chain: &[super::rollover::LegPiece], single: (u64, u64, u64)| -> Vec<(u64, u64, u64)> {
-        if chain.is_empty() { vec![single] } else { chain.iter().map(|piece| (piece.edge_id, piece.from, piece.to)).collect() }
-    };
+    let first_leg = leg(first_point, first_vertex, carriers[0], section.as_ref().map(|s| &s.legs[0]))?;
+    let second_leg = leg(second_point, second_vertex, carriers[1], section.as_ref().map(|s| &s.legs[1]))?;
     // The bulkhead plane's frame: u along first->second rim, v completing.
     let plane_u = second_point.sub(first_point).normalized().or_refuse(KernelStage::Refine, "normalized")?;
     let plane_v = normal.cross(plane_u).normalized().or_refuse(KernelStage::Refine, "normalized")?;
@@ -6547,8 +6259,8 @@ fn plan_cap_end(
         plane_v,
         plane_normal: normal,
         arc: (arc_edge_id, from_vertex, to_vertex),
-        first_leg: chain_or(&chains[0], (first_leg.0, first_vertex, sharp_vertex)),
-        second_leg: chain_or(&chains[1], (second_leg.0, second_vertex, sharp_vertex)),
+        first_leg: vec![(first_leg.0, first_vertex, sharp_vertex)],
+        second_leg: vec![(second_leg.0, second_vertex, sharp_vertex)],
         outward: normal.scale(-1.0),
         name: stripe.name.clone(),
     });
@@ -6565,15 +6277,7 @@ fn plan_cap_end(
             sharp_vertex,
         },
         section.is_some(),
-        chains,
     ))
-}
-
-/// A stopped end's cap takes its sense from its loop's winding
-/// (`BREP_BLEND_CAP_SENSE_WINDING`, default on; `=0` restores the section's
-/// outward guess).
-fn cap_sense_by_winding_on() -> bool {
-    crate::switch!("BREP_BLEND_CAP_SENSE_WINDING", true)
 }
 
 /// Sew a cap's bulkhead: a planar face in the section plane whose loop is
@@ -6688,7 +6392,7 @@ fn sew_cap(
         }
     }
     let plane_normal = plane.normal(0.5, 0.5).or_refuse(KernelStage::Refine, "normal")?;
-    let same_sense = if cap_sense_by_winding_on() && winding != 0.0 { winding > 0.0 } else { plane_normal.dot(cap.outward) > 0.0 };
+    let same_sense = if winding != 0.0 { winding > 0.0 } else { plane_normal.dot(cap.outward) > 0.0 };
     let loop_id = take_id();
     let face = FaceRecord {
         id: take_id(),
@@ -6701,11 +6405,7 @@ fn sew_cap(
         name: cap.name.map(|name| format!("{name}:CAP")),
     };
     let _ = cap.plane_normal;
-    let shell_index = result
-        .shells
-        .iter()
-        .position(|shell| !shell.faces.is_empty())
-        .ok_or(KernelRefusal::internal(KernelStage::Sew, "shell", "blend network: the solid has no shell to sew the cap into"))?;
+    let shell_index = super::patch_shell::shell_for(result, std::slice::from_ref(&face), "cap")?;
     result.shells[shell_index].faces.push(face);
     Ok(())
 }
@@ -6798,31 +6498,19 @@ fn concave_corner_reach(
 }
 
 /// The overshoot (as a fraction of the edge's span) that carries the rows
-/// past every stop the ends ask for: a concave corner's ball, or a flush
-/// join's seam ball (`flush_reach`, read off the stripe's `ends`).
-fn ladder_reach(edge: &EdgeRecord, corners: &[(u64, Vec<usize>, VertexKind<'_>)], flush_reach: f64) -> f64 {
+/// past every stop the ends ask for.
+fn ladder_reach(edge: &EdgeRecord, corners: &[(u64, Vec<usize>, VertexKind<'_>)], end_reach: f64) -> f64 {
     [(edge.start_vertex_id, true), (edge.end_vertex_id, false)]
         .into_iter()
         .filter_map(|(vertex, at_start)| concave_corner_reach(edge, corners, vertex, at_start))
-        .fold(flush_reach.max(shallow_reach(edge.id)).max(0.0), f64::max)
+        .fold(end_reach.max(shallow_reach(edge.id)).max(0.0), f64::max)
 }
 
-/// The overshoot ladder for one stripe of the network: [`OVERSHOOTS`], and
-/// past its last rung the rungs a concave corner at either end needs
-/// ([`concave_corner_reach`]) or a flush join's seam-ball stop needs
-/// (`flush_reach`, the stop's distance past the vertex as a fraction of the
-/// span; zero when no end has one).  `rail_station` wants the tangency point
-/// inside the fitted row by `RIM_MARGIN`, so the needed fraction itself would
-/// land it on the row's rim: the rungs stand a quarter and then a whole of
-/// the need beyond it.  Two rungs, no more — each is a full march, paid again
-/// on every retry of the group's subset search.
-fn concave_corner_ladder(
-    edge: &EdgeRecord,
-    corners: &[(u64, Vec<usize>, VertexKind<'_>)],
-    flush_reach: f64,
-) -> Vec<f64> {
+/// Extend the shared overshoot ladder when a corner or join needs more
+/// reach. The added rungs stand beyond the stop because `rail_station`
+/// wants a tangency point inside the fitted row by `RIM_MARGIN`.
+fn corner_ladder(needed: f64) -> Vec<f64> {
     let mut ladder = OVERSHOOTS.to_vec();
-    let needed = ladder_reach(edge, corners, flush_reach);
     let top = *OVERSHOOTS.last().unwrap_or(&0.0);
     for factor in [1.25, 2.0] {
         let rung = needed * factor;
@@ -6831,6 +6519,53 @@ fn concave_corner_ladder(
         }
     }
     ladder
+}
+
+/// At an oblique convex corner the side rail can hit the sharp edge past
+/// the selected edge's vertex, even though the shared-face contact is
+/// inside the span. Give the seam and connector real rows up to that hit:
+/// projecting them onto the shorter wall clamps the station and can
+/// misclassify a shared rail exit as an asymmetric one.
+fn planar_miter_reach(
+    edge: &EdgeRecord,
+    sharp: &EdgeRecord,
+    at_start: bool,
+    corner: &Corner,
+    shared: &FaceRecord,
+    other: &FaceRecord,
+    opposite: &FaceRecord,
+    tolerance: f64,
+) -> Option<f64> {
+    planar_outward_normal(shared)?;
+    planar_outward_normal(other)?;
+    let normal = planar_outward_normal(opposite)?;
+    edge.curve.straight_segment(tolerance)?;
+    let (t, far) = if at_start { (edge.t0, edge.t1) } else { (edge.t1, edge.t0) };
+    let derivatives = edge.curve.derivatives(t, 1).ok()?;
+    let travel = derivatives[1].scale(far - t);
+    let length = travel.length();
+    let slope = normal.dot(travel);
+    if slope.abs() <= 1e-9 * length {
+        return None;
+    }
+    let (contact, _) = corner.tangency_on(other.id).ok()?;
+    let to_plane = normal.dot(contact.sub(derivatives[0])) / slope;
+    let hit = contact.sub(travel.scale(to_plane));
+    let reach = derivatives[0].sub(hit).dot(travel) / length.powi(2);
+    let padded = reach + tolerance / length;
+    if padded <= OVERSHOOTS[0] {
+        return None;
+    }
+    let a = sharp.curve.evaluate(sharp.t0).ok()?;
+    let b = sharp.curve.evaluate(sharp.t1).ok()?;
+    let sharp_span = b.sub(a);
+    let direction = sharp_span.normalized().ok()?;
+    let offset = hit.sub(a);
+    let along = offset.dot(direction);
+    (along >= -tolerance
+        && along <= sharp_span.length() + tolerance
+        && offset.sub(direction.scale(along)).length() <= tolerance)
+        .then_some(padded)
 }
 
 /// Whether `rows` — a stripe marched at one rung of the overshoot ladder —
@@ -7086,11 +6821,7 @@ fn sew_mixed_star(
         loops: vec![crate::topology::LoopRecord { id: loop_id, coedges }],
         name,
     };
-    let shell_index = result
-        .shells
-        .iter()
-        .position(|shell| !shell.faces.is_empty())
-        .ok_or(KernelRefusal::internal(KernelStage::Sew, "shell", "blend network: the solid has no shell to sew the mixed star into"))?;
+    let shell_index = super::patch_shell::shell_for(result, std::slice::from_ref(&face), "mixed star")?;
     result.shells[shell_index].faces.push(face);
     Ok(())
 }
@@ -7123,14 +6854,6 @@ fn run_stays_in_face(wall: &FaceRecord, point: Vec3, direction: Vec3, step: f64)
     Ok(true)
 }
 
-/// `BREP_BLEND_SHARP_SHORT_PROBE` (on by default; `=0` restores the refusal):
-/// [`sharp_edge_is_convex`] retries a wall that its quarter-radius probe
-/// overshoots on both sides with quartered steps, instead of refusing the
-/// network.
-pub(crate) fn sharp_edge_short_probe_on() -> bool {
-    switch!(live "BREP_BLEND_SHARP_SHORT_PROBE", true)
-}
-
 /// Whether the SHARP edge between `wall_a` and `wall_b` is convex, by the
 /// rule `analyze_edge` uses: one wall's into-material direction dives below
 /// the other wall's plane.
@@ -7151,10 +6874,12 @@ fn sharp_edge_is_convex(
     let probe = (radius * 0.25).max(1e-4);
     let into = |wall: &FaceRecord| -> Result<Vec3, KernelRefusal> {
         let usual = crate::fillet::into_face_direction(wall, point, tangent, point, tangent, probe);
-        if usual.is_ok() || !sharp_edge_short_probe_on() {
+        if usual.is_ok() {
             return usual;
         }
-        // A wall NARROWER than the probe across the sharp edge (a cylinder
+        // A wall that the quarter-radius probe overshoots on both sides is
+        // retried with quartered steps, instead of refusing the network. A
+        // wall NARROWER than the probe across the sharp edge (a cylinder
         // split by its seam half a degree from the edge leaves a sliver a
         // fiftieth of the radius wide) puts both probe signs outside its trim
         // and refused the whole network. Tried only after the usual step
@@ -7201,66 +6926,6 @@ pub(super) fn edge_is_convex(edge: &EdgeRecord, first: &BlendMate, second: &Blen
         inside &= normal.scale(mate.rho).dot(face_outward) < 0.0;
     }
     Ok(inside)
-}
-
-/// The corner ball's cross-section between two of its tangency points: the
-/// radius-`radius` arc about `center` running the short way from `from` to
-/// `to`.  This is simultaneously the stripe's end section and one side of the
-/// spherical corner patch, which is why the two meet exactly.
-/// Whether a re-entrant corner whose stop sections sit a little off the
-/// meridians of the horn torus (a near-tangent crease) is closed by the ruled
-/// patch between them (2026-11-05): OFF unless
-/// `BREP_TILTED_HORN=1` (or `on`).
-pub(in crate::blend) fn tilted_horn_on() -> bool {
-    switch!("BREP_TILTED_HORN", false)
-}
-
-/// The largest pivot of the ball about the concave edge (the crease angle,
-/// radians) the tilted closure admits: a near-tangent crease only.
-const TILTED_HORN_MAX_PIVOT: f64 = 0.02;
-
-/// The largest |stripe direction . concave edge| the tilted closure admits.
-const TILTED_HORN_MAX_TILT: f64 = 0.02;
-
-/// The ruled patch between two stop sections of one pivoting ball: u = 0 is
-/// `a`, u = 1 is `b`, v runs pole -> cap on both. Accepted only when every
-/// sampled point stands on the ball whose centre runs from `center_a` to
-/// `center_b`, to the solid's `intersection_fit`; otherwise refused by name.
-fn tilted_horn_patch(
-    a: &NurbsCurve,
-    b: &NurbsCurve,
-    center_a: Vec3,
-    center_b: Vec3,
-    radius: f64,
-    solid: &BrepSolid,
-) -> Result<crate::NurbsSurface, KernelRefusal> {
-    if a.degree != b.degree || a.knots != b.knots || a.control_points.len() != b.control_points.len() {
-        return Err(KernelRefusal::unsupported(KernelStage::Refine, "tilted_horn_sections", "blend network: the tilted horn's two stop sections are not alike (different arc spans)"));
-    }
-    let [v0, v1] = a.domain().or_refuse(KernelStage::Refine, "domain")?;
-    let knots_v: Vec<f64> = a.knots.iter().map(|knot| (knot - v0) / (v1 - v0)).collect();
-    let surface = crate::NurbsSurface::new(1, a.degree, vec![0.0, 0.0, 1.0, 1.0], knots_v, vec![a.control_points.clone(), b.control_points.clone()])
-        .or_refuse(KernelStage::Refine, "tilted_horn_surface")?;
-    let bar = crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit;
-    let mut worst: f64 = 0.0;
-    for i in 0..=8 {
-        let u = i as f64 / 8.0;
-        let center = center_a.scale(1.0 - u).add(center_b.scale(u));
-        for j in 0..=16 {
-            let v = j as f64 / 16.0;
-            let point = surface.evaluate(u, v).or_refuse(KernelStage::Refine, "evaluate")?;
-            worst = worst.max((point.sub(center).length() - radius).abs());
-        }
-    }
-    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
-        eprintln!("tilted horn: ruled closure {worst:.3e} off the pivoting ball (bar {bar:.3e})");
-    }
-    if worst > bar {
-        return Err(KernelRefusal::unsupported(KernelStage::Refine, "tilted_horn_off_ball", format!(
-            "blend network: the tilted horn's ruled closure stands {worst:.3e} off the pivoting ball, over the fit tolerance {bar:.3e}"
-        )));
-    }
-    Ok(surface)
 }
 
 thread_local! {
@@ -7390,8 +7055,6 @@ fn face_normal_near(face: &FaceRecord, point: Vec3) -> Option<Vec3> {
     raw_normal(&face.surface, uv.u, uv.v).ok()?.normalized().ok()
 }
 
-/// Whether a re-entrant corner the exact horn torus cannot close is closed by
-/// the ball's envelope: on unless `BREP_BLEND_CANAL_CORNER=0`/`off`.
 /// `BREP_BLEND_CANAL_FIT_MODEL` (default on since 0.39.0; `=0` restores the
 /// fit-bar ladder): the canal corner's patch is
 /// refined past the fit bar toward the model tolerance (stations 128 and 256
@@ -7403,30 +7066,6 @@ fn face_normal_near(face: &FaceRecord, point: Vec3) -> Option<Vec3> {
 /// it; on, 7.4e-9 at 256 stations and 7.7e-8 at 64, every edge within 1e-7.
 pub(in crate::blend) fn canal_fit_model_on() -> bool {
     switch!(live "BREP_BLEND_CANAL_FIT_MODEL", true)
-}
-
-/// `BREP_BLEND_CANAL_CREASE_KEEPS_FIT_RUNG` (default off since 2026-12-12;
-/// `=1` restores the fallback): with the canal fit to the model on, a canal
-/// corner with a crease keeps the first rung within the fit bar. Refined to 64
-/// stations, a wrapped box corner's patch left an offset shell around it open
-/// (the offset carriers' imprint refused the pair on a tangent contact along
-/// their shared rim). `BREP_OFFSET_SHARED_RIM_TANGENCY` (default on) closes
-/// that shell, so a creased canal is refined to the model like any other.
-pub(in crate::blend) fn canal_crease_keeps_fit_rung_on() -> bool {
-    switch!(live "BREP_BLEND_CANAL_CREASE_KEEPS_FIT_RUNG", false)
-}
-
-pub(in crate::blend) fn canal_corner_on() -> bool {
-    switch!(live "BREP_BLEND_CANAL_CORNER", true)
-}
-
-/// Whether a fillet's re-entrant corner on a CURVED cap (two convex rim
-/// blends over an unselected concave edge between unequally drafted walls)
-/// is closed by [`canal_corner_patch`]'s curved-cap envelope without the
-/// sharp-corner wrapping scope: off unless `BREP_BLEND_CURVED_CAP_REENTRANT`
-/// is `1`/`on` (then such a corner refuses by name as before).
-pub(in crate::blend) fn curved_cap_reentrant_on() -> bool {
-    switch!(live "BREP_BLEND_CURVED_CAP_REENTRANT", false)
 }
 
 thread_local! {
@@ -7450,47 +7089,27 @@ pub(crate) fn with_reentrant_miter<T>(action: impl FnOnce() -> T) -> T {
 
 /// Whether two convex fillets over an unselected concave edge meet in a
 /// miter seam instead of wrapping it: inside a
-/// [`crate::fillet_edges_reentrant_miter`] call, or with
-/// `BREP_BLEND_REENTRANT_MITER` `1`/`on` (default off: the rolling ball wraps
-/// the concave edge).
+/// [`crate::fillet_edges_reentrant_miter`] call (otherwise the rolling ball
+/// wraps the concave edge).
 pub(in crate::blend) fn reentrant_miter_on() -> bool {
-    REENTRANT_MITER_CALL.with(|cell| cell.get()) || switch!(live "BREP_BLEND_REENTRANT_MITER", false)
-}
-
-/// Whether a CHAMFER's re-entrant corner the exact cone cannot close is
-/// closed by [`canal_corner_patch`] with the ball's chords: on unless
-/// `BREP_CHAMFER_CANAL_CORNER=0`/`off` (then it refuses by name and the
-/// cutter composition answers, leaving the corner uncut).
-pub(in crate::blend) fn chamfer_canal_corner_on() -> bool {
-    switch!(live "BREP_CHAMFER_CANAL_CORNER", true)
+    REENTRANT_MITER_CALL.with(|cell| cell.get())
 }
 
 /// The largest height of the envelope's foot on the concave edge above or
 /// below the ball centres' plane, as a fraction of the radius.
 const CANAL_MAX_FOOT_HEIGHT: f64 = 0.25;
 
-/// Whether a fillet's canal corner is trimmed at its crease with the
-/// neighbouring stripe ([`canal_stop_crease`]) instead of being bounded by
-/// [`CANAL_MAX_FOOT_HEIGHT`]: on unless `BREP_BLEND_CANAL_CREASE=0`/`off`
-/// (then the folded patch is admitted up to that bound, and refused past it).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn canal_crease_on() -> bool {
-    canal_crease_switch()
-}
-
-pub(crate) fn canal_crease_switch() -> bool {
-    switch!(live "BREP_BLEND_CANAL_CREASE", true)
-}
-
 /// A radial planar cap cutting a cylindrical wall and a perpendicular plane.
 /// The inward-offset cylinder has radius R-r. A centre on the cap's offset
 /// plane is r from the axial plane, so no centre exists past r = R/2: no
 /// ball touches both the cap and the wall, and the fillet is refused by name
-/// (`fillet_ball_does_not_fit`) before marching. Below that, with the crease
-/// off ([`canal_crease_on`]), the canal's footprint is bounded: the radial
-/// contact on the cylinder is h = r²/(R-r) from the centres' plane and the
-/// bound h <= B*r gives r <= B*R/(1+B), a limit of the folded patch, not of
-/// the geometry. Other carriers retain the measured check.
+/// (`fillet_ball_does_not_fit`) before marching. Below that the corner is
+/// trimmed at its crease ([`canal_stop_crease`]) and nothing is refused here.
+/// (Before the crease, the canal's footprint was bounded: the radial contact
+/// on the cylinder is h = r²/(R-r) from the centres' plane and the bound
+/// h <= B*r with B = [`CANAL_MAX_FOOT_HEIGHT`] gives r <= B*R/(1+B), a limit
+/// of the folded patch, not of the geometry; that bound was refused by name as
+/// `canal_footprint_bound`.) Other carriers retain the measured check.
 fn cylindrical_corner_footprint_limit(
     cap: &FaceRecord,
     floor: &FaceRecord,
@@ -7552,22 +7171,7 @@ fn cylindrical_corner_footprint_limit(
             ),
         ));
     }
-    if canal_crease_switch() { return None; }
-    let bound = CANAL_MAX_FOOT_HEIGHT * cylinder_radius / (1.0 + CANAL_MAX_FOOT_HEIGHT);
-    if radius <= bound + band { return None; }
-    // A conservative, readable suggestion; never substitute it in the result.
-    let step = 10.0_f64.powf(bound.log10().floor());
-    let suggested = (bound / step).floor() * step;
-    Some(KernelRefusal::unsupported(
-        KernelStage::Classify,
-        "canal_footprint_bound",
-        format!(
-            "blend network: the corner ball at radius {radius} exceeds the canal footprint bound at edge \
-             {sharp_edge} (radius bound {bound:.6}). Try radius {suggested:.6} or less; this is the largest \
-             one-significant-digit radius below the bound. The requested radius has not been changed. \
-             This corner needs an exact-radius construction beyond the current footprint limit",
-        ),
-    ))
+    None
 }
 
 /// Whether `refusal` is [`cylindrical_corner_footprint_limit`]'s proof that
@@ -7818,9 +7422,6 @@ fn canal_corner_patch(
     let target = if to_model { crate::KernelTolerances::for_solid(solid, 1e-7).model.max(1e-300) } else { bar };
     let ladder: &[usize] = if to_model { &[16, 32, 64, 128, 256] } else { &[16, 32, 64] };
     let mut chosen: Option<(crate::NurbsSurface, Vec<NurbsCurve>, f64, f64)> = None;
-    // The rung today's ladder ships (the first within the fit bar): a canal
-    // with a crease keeps it (below).
-    let mut first_within_bar: Option<(crate::NurbsSurface, Vec<NurbsCurve>, f64)> = None;
     for &count in ladder {
         let parameters: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
         let mut columns: [Vec<crate::Vec4>; 3] = std::array::from_fn(|_| Vec::with_capacity(count + 1));
@@ -7860,9 +7461,6 @@ fn canal_corner_patch(
         if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("canal corner: {count} stations, {worst:.3e} off the envelope (bar {bar:.3e}, target {target:.3e})");
         }
-        if to_model && worst <= bar && first_within_bar.is_none() {
-            first_within_bar = Some((surface.clone(), fitted.clone(), highest.get()));
-        }
         if worst <= bar && chosen.as_ref().is_none_or(|kept| worst < kept.2) {
             chosen = Some((surface, fitted, worst, highest.get()));
         }
@@ -7888,28 +7486,9 @@ fn canal_corner_patch(
                     creases.push(found);
                 }
             }
-            // A canal with a crease keeps today's rung: its trim along the
-            // crease is fitted to the fit bar only (1.06e-6 on a wrapped box
-            // corner under an offset shell), so a patch refined to the model
-            // does not bring the trimmed corner's edges to it, and the finer
-            // patch is one the offset shell around that corner did not close.
-            let (surface, fitted) = match (creases.is_empty(), first_within_bar.take()) {
-                (false, Some((surface, fitted, height))) if canal_crease_keeps_fit_rung_on() => {
-                    highest.set(height);
-                    (surface, fitted)
-                }
-                _ => (surface, fitted),
-            };
             // A canal that does not fold keeps the footprint bound: past it
-            // the corner keeps its existing closure (a flat cap, say). With
-            // `BREP_BLEND_CURVED_CAP_REENTRANT` on, a fillet's canal that the
-            // crease probe reads as unfolded is admitted past the bound: its
-            // rows were just checked against the exact envelope, and a corner
-            // whose stop sections are not meridians has no other closure (a
-            // hull's bow stem leaning under its planar deck: foot 6.5e-2 at
-            // r = 0.2, bound 5e-2, fit 1.8e-7).
-            let unfolded_admitted = !chamfer && crease && curved_cap_reentrant_on();
-            if !chamfer && creases.is_empty() && highest.get() > CANAL_MAX_FOOT_HEIGHT * radius && !unfolded_admitted {
+            // the corner keeps its existing closure (a flat cap, say).
+            if !chamfer && creases.is_empty() && highest.get() > CANAL_MAX_FOOT_HEIGHT * radius {
                 if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("canal corner: no crease, foot {:.3e} off the centres' plane (bound {:.3e})", highest.get(), CANAL_MAX_FOOT_HEIGHT * radius);
                 }
@@ -8281,146 +7860,6 @@ fn insert_canal_wall_edge(
     Err(KernelRefusal::unsupported(KernelStage::Sew, "canal_wall_loop", "blend network: no wall loop holds the rail and the concave edge"))
 }
 
-/// Split cap rail `rail` where its pcurve on the periodic cap `cap_face`
-/// leaves the cap's domain across the seam that meets `corner`, and trim that
-/// seam edge to the split point. Returns the piece past the seam (now the
-/// rail's end at the corner side), or `None` when the cap has no seam at the
-/// corner or the rail does not cross it.
-fn split_rail_at_cap_seam(
-    result: &mut BrepSolid,
-    cap_face: u64,
-    rail: u64,
-    corner: u64,
-    take_id: &mut dyn FnMut() -> u64,
-) -> Result<Option<u64>, KernelRefusal> {
-    let internal = |what: &'static str, message: &str| KernelRefusal::internal(KernelStage::Sew, what, message.to_string());
-    let face = result.shells.iter().flat_map(|shell| &shell.faces).find(|face| face.id == cap_face)
-        .ok_or_else(|| internal("tilted_cap", "blend network: the tilted horn's cap is missing"))?;
-    // The seam: an edge this face's loop uses twice, incident to the corner.
-    let Some((loop_index, seam_id)) = face.loops.iter().enumerate().find_map(|(index, loop_record)| {
-        loop_record.coedges.iter().find(|coedge| {
-            loop_record.coedges.iter().filter(|other| other.edge_id == coedge.edge_id).count() == 2
-                && result.edges.iter().find(|edge| edge.id == coedge.edge_id)
-                    .is_some_and(|edge| edge.start_vertex_id == corner || edge.end_vertex_id == corner)
-        }).map(|coedge| (index, coedge.edge_id))
-    }) else {
-        return Ok(None);
-    };
-    let [u0, u1] = face.surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
-    let period = u1 - u0;
-    let Some(position) = face.loops[loop_index].coedges.iter().position(|coedge| coedge.edge_id == rail) else {
-        return Ok(None);
-    };
-    let coedge = face.loops[loop_index].coedges[position].clone();
-    let [q0, q1] = coedge.pcurve.domain().or_refuse(KernelStage::Refine, "domain")?;
-    let u_at = |q: f64| coedge.pcurve.evaluate(q).map(|point| point.x);
-    let (start_u, end_u) = (u_at(q0).or_refuse(KernelStage::Refine, "evaluate")?, u_at(q1).or_refuse(KernelStage::Refine, "evaluate")?);
-    let slack = 1e-9 * period;
-    let crosses_at_end = end_u > u1 + slack || end_u < u0 - slack;
-    let bound = if end_u > u1 + slack { u1 } else if end_u < u0 - slack { u0 } else if start_u > u1 + slack { u1 } else if start_u < u0 - slack { u0 } else { return Ok(None) };
-    // Bisect the pcurve for the crossing u = bound.
-    let (mut lo, mut hi) = (q0, q1);
-    let side = |q: f64| -> Result<bool, KernelRefusal> { Ok(u_at(q).or_refuse(KernelStage::Refine, "evaluate")? <= bound) };
-    let low_side = side(lo)?;
-    if side(hi)? == low_side {
-        return Ok(None);
-    }
-    for _ in 0..200 {
-        let mid = 0.5 * (lo + hi);
-        if side(mid)? == low_side { lo = mid } else { hi = mid }
-        if hi - lo <= 1e-15 * (1.0 + (q1 - q0).abs()) { break }
-    }
-    let q_split = 0.5 * (lo + hi);
-    let fraction = (q_split - q0) / (q1 - q0);
-    let edge = result.edges.iter().find(|edge| edge.id == rail).cloned()
-        .ok_or_else(|| internal("tilted_rail", "blend network: the tilted horn's cap rail is missing"))?;
-    // The rail's coedge on the cap runs with the edge (it was sewn forward or
-    // reversed; the fraction follows the traversal).
-    let t_split = if coedge.forward { edge.t0 + (edge.t1 - edge.t0) * fraction } else { edge.t1 - (edge.t1 - edge.t0) * fraction };
-    let point = edge.curve.evaluate(t_split).or_refuse(KernelStage::Refine, "evaluate")?;
-    let seam = result.edges.iter().find(|edge| edge.id == seam_id).cloned()
-        .ok_or_else(|| internal("tilted_seam", "blend network: the cap's seam is missing"))?;
-    let on_seam = crate::project_point_to_curve(&seam.curve, point).or_refuse(KernelStage::Refine, "project_point_to_curve")?;
-    let band = crate::KernelTolerances::for_solid(result, 1e-7).pcurve_consistency;
-    if on_seam.distance > band.max(1e-9) * 10.0 {
-        return Err(KernelRefusal::unsupported(KernelStage::Sew, "tilted_horn_seam", format!(
-            "blend network: the cap rail crosses the cap's seam {:.3e} off the seam edge", on_seam.distance)));
-    }
-    let split_vertex = take_id();
-    result.vertices.push(VertexRecord { id: split_vertex, point });
-    super::edge::trim_edge_at(result, seam_id, on_seam.u, corner, split_vertex)?;
-    // The two rail pieces: `near` keeps the traversal's first part on the
-    // cap's own side, `past` is carried across the seam by one period.
-    let (curve_low, curve_high) = edge.curve.split(t_split).or_refuse(KernelStage::Refine, "split")?;
-    let (low_id, high_id) = (take_id(), take_id());
-    result.edges.retain(|record| record.id != rail);
-    result.edges.push(EdgeRecord { id: low_id, curve: curve_low, t0: edge.t0, t1: t_split, start_vertex_id: edge.start_vertex_id, end_vertex_id: split_vertex, degenerate: false, name: edge.name.clone() });
-    result.edges.push(EdgeRecord { id: high_id, curve: curve_high, t0: t_split, t1: edge.t1, start_vertex_id: split_vertex, end_vertex_id: edge.end_vertex_id, degenerate: false, name: edge.name.clone() });
-    // Every coedge of the rail becomes two, in traversal order; on the cap the
-    // part past the seam is shifted by one period.
-    for shell in &mut result.shells {
-        for face in &mut shell.faces {
-            let is_cap = face.id == cap_face;
-            for loop_record in &mut face.loops {
-                let Some(at) = loop_record.coedges.iter().position(|coedge| coedge.edge_id == rail) else { continue };
-                let old = loop_record.coedges.remove(at);
-                let [p0, p1] = old.pcurve.domain().or_refuse(KernelStage::Refine, "domain")?;
-                let p_split = p0 + (p1 - p0) * fraction_of(&edge, t_split, old.forward);
-                let (first, second) = old.pcurve.split(p_split).or_refuse(KernelStage::Refine, "split")?;
-                // Traversal order: forward walks low then high.
-                let (first_edge, second_edge) = if old.forward { (low_id, high_id) } else { (high_id, low_id) };
-                let mut pieces = [(first_edge, first, false), (second_edge, second, false)];
-                if is_cap {
-                    // The piece whose u lies outside the domain is carried
-                    // back inside by one period.
-                    for (_, pcurve, shifted) in pieces.iter_mut() {
-                        let [r0, r1] = pcurve.domain().or_refuse(KernelStage::Refine, "domain")?;
-                        let mid = pcurve.evaluate(0.5 * (r0 + r1)).or_refuse(KernelStage::Refine, "evaluate")?.x;
-                        let shift = if mid > u1 { -period } else if mid < u0 { period } else { 0.0 };
-                        if shift != 0.0 {
-                            for control in pcurve.control_points_mut() {
-                                control.x += shift * control.w;
-                            }
-                            *shifted = true;
-                        }
-                    }
-                    if pieces[0].2 == pieces[1].2 {
-                        return Err(internal("tilted_seam_piece", "blend network: the split cap rail does not straddle the seam"));
-                    }
-                }
-                let forward = old.forward;
-                let mut make = |(edge_id, pcurve, shifted): (u64, NurbsCurve, bool)| (CoedgeRecord { id: take_id(), edge_id, forward, pcurve }, shifted);
-                let [a, b] = pieces;
-                let (a, b) = (make(a), make(b));
-                if is_cap {
-                    // On the cap the two pieces are no longer neighbours: the
-                    // near piece keeps the rail's slot (beside one seam use),
-                    // the past piece goes beside the seam's other use.
-                    let (near, past, past_first) = if a.1 { (b.0, a.0, true) } else { (a.0, b.0, false) };
-                    loop_record.coedges.insert(at, near);
-                    let count = loop_record.coedges.len();
-                    let neighbour = if past_first { (at + count - 1) % count } else { (at + 1) % count };
-                    let uses: Vec<usize> = (0..count).filter(|index| loop_record.coedges[*index].edge_id == seam_id).collect();
-                    if uses.len() != 2 || !uses.contains(&neighbour) {
-                        return Err(internal("tilted_seam_use", "blend network: the split cap rail is not beside the cap's seam"));
-                    }
-                    let other = if uses[0] == neighbour { uses[1] } else { uses[0] };
-                    // Past-first: the past piece walks INTO the seam's other
-                    // use's start; otherwise it leaves that use's end.
-                    loop_record.coedges.insert(if past_first { other } else { other + 1 }, past);
-                } else {
-                    loop_record.coedges.insert(at, a.0);
-                    loop_record.coedges.insert(at + 1, b.0);
-                }
-            }
-        }
-    }
-    // The cap coedge's traversal: forward walks low then high; the past
-    // piece is the end that left the domain.
-    let (first_edge, second_edge) = if coedge.forward { (low_id, high_id) } else { (high_id, low_id) };
-    Ok(Some(if crosses_at_end { second_edge } else { first_edge }))
-}
-
 /// The homogeneous controls of the circular arc about `centre` from `from` to
 /// `to` (both `radius` from it) as ONE rational quadratic span: the end
 /// controls at unit weight, the middle where the end tangents meet, weighted
@@ -8515,12 +7954,10 @@ fn turn_end_tangents(curve: &mut NurbsCurve, start: Vec3, end: Vec3) {
     curve.control_points_mut()[n - 2] = crate::Vec4::from_point(qn.sub(end.scale(qn.sub(qm).length())), 1.0);
 }
 
-/// The traversal fraction of edge parameter `t` along a coedge of `edge`.
-fn fraction_of(edge: &EdgeRecord, t: f64, forward: bool) -> f64 {
-    let f = (t - edge.t0) / (edge.t1 - edge.t0);
-    if forward { f } else { 1.0 - f }
-}
-
+/// The corner ball's cross-section between two of its tangency points: the
+/// radius-`radius` arc about `center` running the short way from `from` to
+/// `to`.  This is simultaneously the stripe's end section and one side of the
+/// spherical corner patch, which is why the two meet exactly.
 pub fn corner_section_arc(
     center: Vec3,
     radius: f64,
@@ -8535,14 +7972,14 @@ pub fn corner_section_arc(
         return Err(KernelRefusal::internal(KernelStage::Refine, "corner_section_arc", "blend network: the corner section arc is degenerate"));
     }
     let arc = crate::make_arc(center, x_axis, y_axis, radius, 0.0, sweep).or_refuse(KernelStage::Refine, "make_arc")?;
-    // `BREP_BLEND_SECTION_ARC_ONE_CONIC`: an arc `make_arc` splits (past 90
-    // degrees) is rebuilt as ONE rational quadratic, the way a stripe's own
-    // section is (middle weight cos(sweep/2)), so the stripe's end pcurve, an
-    // iso line, runs at the arc's own parameter. Split, the two
+    // An arc `make_arc` splits (past 90 degrees) is rebuilt as ONE rational
+    // quadratic, the way a stripe's own section is (middle weight
+    // cos(sweep/2)), so the stripe's end pcurve, an iso line, runs at the
+    // arc's own parameter. Split, the two
     // parameterisations part (a 165-degree section of a sharp edge: 0.125 of
     // the radius at a quarter of the arc, which a short stripe's coedge bar
     // refuses). An arc `make_arc` keeps whole is returned as it was.
-    if section_arc_one_conic_on() && arc.control_points.len() > 3 && sweep < std::f64::consts::PI - 1e-6 {
+    if arc.control_points.len() > 3 && sweep < std::f64::consts::PI - 1e-6 {
         let half = 0.5 * sweep;
         let start = center.add(x_axis.scale(radius));
         let end = center.add(x_axis.scale(radius * sweep.cos())).add(y_axis.scale(radius * sweep.sin()));
@@ -8561,21 +7998,14 @@ pub fn corner_section_arc(
 /// the horn torus): its rim circles are edges built by
 /// [`corner_section_arc`] (a stripe's end, the cap arc), each coedge an iso
 /// line mapped linearly, so the turn runs in ONE span exactly where those
-/// arcs are one conic (`BREP_BLEND_SECTION_ARC_ONE_CONIC`, a turn under 180
-/// degrees). Split in two past 90 under one-conic rims, the sector's edges
+/// arcs are one conic (a turn under 180 degrees). Split in two past 90 under one-conic rims, the sector's edges
 /// parted from their pcurves by 0.077 at a 120-degree corner.
 fn corner_revolution(origin: Vec3, axis: Vec3, generatrix: &NurbsCurve, sweep: f64) -> Result<crate::NurbsSurface, KernelRefusal> {
-    if section_arc_one_conic_on() && sweep < std::f64::consts::PI - 1e-6 {
+    if sweep < std::f64::consts::PI - 1e-6 {
         crate::make_revolution_one_span(origin, axis, generatrix, sweep).or_refuse(KernelStage::Refine, "make_revolution_one_span")
     } else {
         crate::make_revolution(origin, axis, generatrix, sweep).or_refuse(KernelStage::Refine, "make_revolution")
     }
-}
-
-/// `BREP_BLEND_SECTION_ARC_ONE_CONIC` (on by default; `=0` restores the
-/// split arc): see `corner_section_arc`.
-pub(crate) fn section_arc_one_conic_on() -> bool {
-    switch!(live "BREP_BLEND_SECTION_ARC_ONE_CONIC", true)
 }
 
 /// Close a stripe end that runs out into a POLE (`pole_end`): the march
@@ -9071,7 +8501,7 @@ fn solve_flush_seam_ball(
 }
 
 /// What a flush join's seam ball that does not converge does to the round in
-/// flight (`fillet/periodic_reseam.rs`, `BREP_FILLET_RESEAM_STOP`): nothing
+/// flight (`fillet/periodic_reseam.rs`): nothing
 /// (`Off`), mark it (`Observe`, the census), or mark it so the round in
 /// flight stops at its next check and the re-seamed round is asked (`Stop`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -10162,12 +9592,8 @@ fn sew_ridge_face(
         loops: vec![crate::topology::LoopRecord { id: take_id(), coedges }],
         name: name.map(|value| value.to_string()),
     };
-    let shell = result
-        .shells
-        .iter_mut()
-        .find(|shell| !shell.faces.is_empty())
-        .ok_or(KernelRefusal::internal(KernelStage::Sew, "shell", "blend network: the solid has no shell to sew the ridge into"))?;
-    shell.faces.push(face);
+    let shell_index = super::patch_shell::shell_for(result, std::slice::from_ref(&face), "ridge")?;
+    result.shells[shell_index].faces.push(face);
     let ends: rustc_hash::FxHashMap<u64, (u64, u64)> = result.edges.iter().map(|edge| (edge.id, (edge.start_vertex_id, edge.end_vertex_id))).collect();
     for (edge, face_id) in lines {
         let coedge_id = take_id();
@@ -10239,13 +9665,6 @@ pub fn eased_fraction(fraction: f64, eased: [bool; 2]) -> f64 {
     } else {
         fraction
     }
-}
-
-/// `BREP_BLEND_REMARCH_NOTED_WALLS` (default off): a network wall accepted
-/// with a model note that ships past its vertex asks for the overshoot
-/// re-march, as an unaccepted one does.
-fn remarch_noted_walls_on() -> bool {
-    switch!(live "BREP_BLEND_REMARCH_NOTED_WALLS", false)
 }
 
 /// `BREP_BLEND_REMARCH_FREE_RUN_ON` (default on; `=0` for the old

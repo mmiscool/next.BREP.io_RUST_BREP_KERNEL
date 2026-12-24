@@ -1,46 +1,39 @@
-//! With a span budget the march has already measured every accepted span as the
-//! chord-scaled cubic Hermite through its two stations, in 3-D and in both
-//! parameter planes, against both carriers, and reports the station tangents
-//! and the worst deviation. This module does the same for one clipped run: the
-//! C1 piecewise cubic through the run's stations with chord-length knots (so
-//! the span emitted is the span the march tested), the two parameter Hermites
-//! on the same knots, and a 5-point re-measure of every span the clip altered
-//! (a pierce seed inserted between two stations has no march tangent and was
-//! never tested). A run whose worst deviation is over the budget, whose
-//! stations have no tangents, or whose chords degenerate is left to the quintic
-//! fit and the pcurve march.
+//! Emit a marched section as a cubic Hermite with its two pcurves, fit nothing.
+//!
+//! With a span budget the march has already measured
+//! every accepted span as the chord-scaled cubic Hermite through its two
+//! stations, in 3-D and in both parameter planes, against both carriers, and
+//! reports the station tangents and the worst deviation. That Hermite can be the
+//! section as it stands, with both UV curves on the same knot vector. This
+//! module emits it for one clipped run: the C1 piecewise cubic through the run's stations with
+//! chord-length knots (so the span emitted is the span the march tested), the
+//! two parameter Hermites on the same knots, and a 5-point re-measure of every
+//! span the clip altered (a pierce seed inserted between two stations has no
+//! march tangent and was never tested). A run whose worst deviation is over the
+//! budget, whose stations have no tangents, or whose chords degenerate is left
+//! to the quintic fit and the pcurve march.
 //!
 //! The legacy `ImprintOptions::hermite_sections` / `BREP_HERMITE_SECTIONS`
-//! experiment remains off by default. The carried-UV switches independently
-//! select production emission, retaining fitting for ineligible sections.
+//! experiment remains off by default. Carried-UV emission is the production
+//! route, retaining fitting for ineligible sections.
 
 use super::*;
 use crate::SurfaceIntersectionCurve;
-#[allow(deprecated)]
-pub use crate::carried_uv::{carried_uv_enabled, carried_uv_min_stations};
-#[allow(unused_imports)]
-#[allow(deprecated)]
-use crate::carried_uv::emission_refine_enabled;
+pub use crate::carried_uv::carried_uv_min_stations;
 
 
 /// Refinement is qualified only where at most one chart direction closes.
 /// On doubly closed carriers the emitted representation can leave a downstream
 /// folding-wall interval unreadable. Preserve fitting there until that chart
 /// family is qualified; check original carriers before march-window cropping.
-#[allow(deprecated)]
 pub(super) fn refinement_carriers_eligible(first: &NurbsSurface, second: &NurbsSurface) -> bool {
-    !emission_refine_enabled() || [first, second].iter().all(|surface| {
+    [first, second].iter().all(|surface| {
         matches!(surface.closed_directions(), Ok((u, v)) if !(u && v))
     })
 }
 
-#[allow(deprecated)]
 pub(super) fn carried_uv_emission_budget(requested: Option<f64>, fit_budget: f64) -> Option<f64> {
-    if carried_uv_enabled() {
-        Some(requested.unwrap_or(fit_budget).min(crate::pcurve::PCURVE_REFINEMENT_TOLERANCE * 0.1))
-    } else {
-        requested
-    }
+    Some(requested.unwrap_or(fit_budget).min(crate::pcurve::PCURVE_REFINEMENT_TOLERANCE * 0.1))
 }
 
 /// One run station with everything the Hermite needs.
@@ -724,8 +717,7 @@ pub(super) fn hermite_section(
             _ => deduped.push(station),
         }
     }
-    #[allow(deprecated)]
-    let stations = if emission_refine_enabled() {
+    let stations: Vec<Station> = {
         use crate::surface_surface_intersection::{EmissionSample, refine_emission_samples};
         let samples: Vec<_> = deduped.iter().map(|s| EmissionSample {
             point: s.point, uv_a: s.uv_a, uv_b: s.uv_b, tangent: s.tangent,
@@ -746,8 +738,6 @@ pub(super) fn hermite_section(
         refined.into_iter().map(|s| Station {
             point: s.point, uv_a: s.uv_a, uv_b: s.uv_b, tangent: s.tangent, marched: false,
         }).collect()
-    } else {
-        deduped
     };
     if stations.len() < 2 {
         return Ok(Err(HermiteDecline::TooShort));
@@ -764,8 +754,7 @@ pub(super) fn hermite_section(
         // The curve readers snap knots within this existing identity band.
         // Do not emit distinct spans they would subsequently read as one.
         // Keep the original fit route, without changing any march station.
-        #[allow(deprecated)]
-        if carried_uv_enabled() && next - knot <= crate::KNOT_IDENTITY_TOL {
+        if next - knot <= crate::KNOT_IDENTITY_TOL {
             return Ok(Err(HermiteDecline::DegenerateChord));
         }
         knot = next;
@@ -798,16 +787,10 @@ pub(super) fn hermite_section(
         velocity_b.push(db);
     }
     // The carried-UV lane checks every emitted span, including spans between
-    // old stations that clipping may have made nonadjacent. In the older lane,
-    // every span with an inserted end was never tested by the march: the
-    // span test, as the march runs it, on the Hermites about to be emitted.
-    #[allow(deprecated)]
-    let mut deviation = if emission_refine_enabled() { 0.0 } else { branch.span_deviation.unwrap_or(0.0) };
+    // old stations that clipping may have made nonadjacent: the span test, as
+    // the march runs it, on the Hermites about to be emitted.
+    let mut deviation = 0.0f64;
     for i in 0..stations.len() - 1 {
-        #[allow(deprecated)]
-        if !carried_uv_enabled() && stations[i].marched && stations[i + 1].marched {
-            continue;
-        }
         let h = chords[i];
         let (p0, p1) = (stations[i].point, stations[i + 1].point);
         let (d0, d1) = (stations[i].tangent.scale(h), stations[i + 1].tangent.scale(h));

@@ -4,6 +4,7 @@ mod chains;
 mod bridge;
 mod cdt;
 mod earclip;
+pub mod zero_area_fan;
 mod interior;
 mod station_index;
 mod box_index;

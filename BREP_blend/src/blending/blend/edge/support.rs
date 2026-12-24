@@ -160,89 +160,6 @@ fn predict_station_uv(history: &[(f64, [f64; 4])], t: f64) -> Option<[f64; 4]> {
     uv.iter().all(|value| value.is_finite()).then_some(uv)
 }
 
-/// [`march_open_stations_ending`], also solving each final interval's
-/// [`OpenDenseCentres`] at `dense` subdivisions (0: none) — the exact centres
-/// a wall verdict reads the fitted wall against.
-#[allow(clippy::too_many_arguments)]
-/// `BREP_BLEND_EXACT_STRIPES=1`/`on` translates the stations of a straight
-/// stripe between two affine planes from its middle one (lane R2 row 2b,
-/// 2026-10-18), `=0`/`off` (the default) marches them as before;
-/// `set_exact_stripes_for_test` forces it on a test's own thread.
-const EXACT_STRIPES_DEFAULT: bool = false;
-
-pub(in crate::blend) fn exact_stripes_on() -> bool {
-    switch!(live "BREP_BLEND_EXACT_STRIPES", EXACT_STRIPES_DEFAULT)
-}
-
-
-/// The translation a straight stripe between two affine planes marches by:
-/// the edge's unit direction and, per mate, the rows of the plane's
-/// left-inverse Jacobian (`(JᵀJ)⁻¹Jᵀ`, J = [s_u s_v]), which map a shift
-/// lying in the plane to its (du, dv).
-#[derive(Clone, Copy)]
-struct TranslatedStations {
-    direction: Vec3,
-    inverses: [[Vec3; 2]; 2],
-}
-
-/// [`TranslatedStations`] when the march may translate its stations
-/// (`exact_stripes_on`): both carriers affine planes
-/// (`affine_plane_frame`), the edge straight and both planes invariant along
-/// it (`extrusion_direction`), the radius the same bits at every station, no
-/// pole, and none of the refinement, dense centres or fold probe asked (the
-/// exact lane asks none). Never inside the open-pad composition
-/// (`open_pad_network_on`), whose landed bodies keep their march.
-#[allow(clippy::too_many_arguments)]
-fn translated_stations(
-    edge: &EdgeRecord,
-    first: &BlendMate,
-    second: &BlendMate,
-    radius_at: &dyn Fn(f64) -> f64,
-    station_ts: &[f64],
-    poles: [bool; 2],
-    refine_bar: Option<f64>,
-    dense: usize,
-    probe_fold: bool,
-) -> Option<TranslatedStations> {
-    if !exact_stripes_on() || crate::blend::open_pad_network_on() || poles != [false, false] || refine_bar.is_some() || dense > 1 || probe_fold {
-        return None;
-    }
-    let radius = radius_at(*station_ts.first()?).to_bits();
-    if station_ts.iter().any(|t| radius_at(*t).to_bits() != radius) {
-        return None;
-    }
-    let direction = extrusion_direction(edge, first, second)?;
-    let inverse = |surface: &NurbsSurface| -> Option<[Vec3; 2]> {
-        let (_, s_u, s_v) = super::open::affine_plane_frame(surface)?;
-        let (a, b, c) = (s_u.dot(s_u), s_u.dot(s_v), s_v.dot(s_v));
-        let det = a * c - b * b;
-        if !(det.abs() > 1e-300) || !det.is_finite() {
-            return None;
-        }
-        Some([s_u.scale(c / det).sub(s_v.scale(b / det)), s_v.scale(a / det).sub(s_u.scale(b / det))])
-    };
-    Some(TranslatedStations { direction, inverses: [inverse(&first.face.surface)?, inverse(&second.face.surface)?] })
-}
-
-/// `BREP_BLEND_REFINE_OVERSHOOT` (default on; `=0` restores the single pass): an end plan (a corner, a free end) can ship a
-/// stripe's rail past its vertex into the marched overshoot, which the local refinement never
-/// visits. On a cone stripe filleted at r 0.5..0.9, the rail shipped 0.0032 past
-/// its vertex station into a span 0.022 wide, 5.6e-6..1.34e-5 off its carrier against the 1e-6
-/// bar, every refined span inside the window under 1.3e-8. The network then re-marches, once,
-/// the stripes that overreach AND ship unaccepted, refined out to their shipped reach; a
-/// network whose walls are all accepted ships its first pass unchanged.
-pub(in crate::blend) fn refine_overshoot_on() -> bool {
-    switch!("BREP_BLEND_REFINE_OVERSHOOT", true)
-}
-
-/// `BREP_BLEND_POLE_SEED` (default on; `=0` keeps the refusal): an open march
-/// whose middle station refuses from the edge's own pcurve seed is solved
-/// again from [`pole_station_seed`]. Only a refused middle station asks, so
-/// every march that solved before solves exactly as it did.
-pub(in crate::blend) fn pole_seed_on() -> bool {
-    switch!("BREP_BLEND_POLE_SEED", true)
-}
-
 /// A station seed read off the ball rather than the edge: the centre the two
 /// mates' unit raw normals place at the edge point (`p + ρ₁·n₁ + ρ₂·n₂`, the
 /// centre itself where the mates meet square), projected onto each carrier.
@@ -493,9 +410,9 @@ pub fn march_open_stations_core(
         // the ball's contacts lie a radius away, at regular points. Only
         // that refusal asks: the middle is re-seeded at the contacts of the
         // ball the two raw normals near the edge place
-        // (`pole_station_seed`; `BREP_BLEND_POLE_SEED=0` off).
+        // (`pole_station_seed`).
         let (uv, center) = match first_try {
-            Err(refusal) if pole_seed_on() => {
+            Err(refusal) => {
                 match pole_station_seed(edge, first, second, rho_at(t_mid), t_mid, station_step) {
                     Some(seed) => crate::blend::stations::with_newton_context(context, || solve_centered(t_mid, seed))
                         .map_err(|_| refusal)?,
@@ -544,30 +461,7 @@ pub fn march_open_stations_core(
     // end face before that singularity. Keep the solved interval for that
     // case only; the caller must prove both end-face crossings lie inside it.
     let (mut first_kept, mut last_kept) = (0, station_count);
-    // Lane R2 row 2b (`exact_stripes_on`): a straight edge between two AFFINE
-    // planes at one radius is one section extruded, so every station is the
-    // middle one translated along the edge to its section plane — the contacts
-    // move in their planes by that shift, the uv by the planes' constant
-    // Jacobians — and nothing is solved past the middle. Only where no probe,
-    // refinement or dense centre is asked, and never inside the open-pad
-    // composition (its landed bodies keep their march).
-    let translated = translated_stations(edge, first, second, radius_at, &station_ts, poles, refine_bar, dense, probe_fold);
-    if let Some(frame) = translated {
-        let (middle_point, _) = section_frame(station_t(mid_index))?;
-        for index in (0..=station_count).filter(|index| *index != mid_index) {
-            let (point, _) = section_frame(station_t(index))?;
-            let shift = frame.direction.scale(point.sub(middle_point).dot(frame.direction));
-            let mut uv = solutions[mid_index];
-            for (slot, jacobian) in frame.inverses.iter().enumerate() {
-                uv[2 * slot] += jacobian[0].dot(shift);
-                uv[2 * slot + 1] += jacobian[1].dot(shift);
-            }
-            solutions[index] = uv;
-            centers[index] = centers[mid_index].map(|center| center.add(shift));
-        }
-        crate::blend::record_count("count.march.translated_stations", station_count as u64);
-    }
-    for index in (0..mid_index).rev().filter(|_| translated.is_none()) {
+    for index in (0..mid_index).rev() {
         if let Err(error) = continue_from(&mut solutions, &mut centers, index, index + 1) {
             if !bounded_ends[0] {
                 return Err(error);
@@ -576,7 +470,7 @@ pub fn march_open_stations_core(
             break;
         }
     }
-    for index in (mid_index + 1..=station_count).filter(|_| translated.is_none()) {
+    for index in mid_index + 1..=station_count {
         if let Err(error) = continue_from(&mut solutions, &mut centers, index, index - 1) {
             if !bounded_ends[1] {
                 return Err(error);
@@ -631,7 +525,7 @@ pub fn march_open_stations_core(
                 .collect::<Result<Vec<_>, _>>()?;
             let end_ts = [ts[vertex_indices[0]], ts[vertex_indices[1]]];
             let (low, high) = (end_ts[0].min(end_ts[1]), end_ts[0].max(end_ts[1]));
-            // OVERSHOOT REACH (`BREP_BLEND_REFINE_OVERSHOOT`): an edge whose shipped window a first
+            // OVERSHOOT REACH: an edge whose shipped window a first
             // network pass found past its vertex is refined out to that reach on the second pass.
             let (low, high) = match overshoot_reach(edge.id) {
                 Some([a, b]) => (low.min(a), high.max(b)),
@@ -1109,7 +1003,7 @@ pub fn march_open_stations_core(
             // shipped rows are the stations'.
             //
             // And on the same switch the centres are solved by the CHORD road
-            // the closed march's wall check took in lane G row 3
+            // the closed march's wall check took
             // (`stations::solve_station_state_chord`): the seed is the
             // extrapolation through the last centres of the row, the Jacobian
             // is carried from centre to centre and rebuilt only when a chord
@@ -1934,12 +1828,13 @@ fn exact_extrusion_rows(
     }))
 }
 
-/// The exact REVOLUTION lane's pre-march decision (2026-10-13): the axis
-/// both mates revolve about ([`closed_revolution_axis`]: a plane normal
-/// to it counts) when `edge` is a circle about that axis — nine samples
-/// of the edge at one radial distance and one axial height, each against
-/// the kernel's `model` tolerance at the edge's scale. `None` otherwise,
-/// and the ladder marches the stripe as before.
+/// The exact REVOLUTION lane's pre-march decision (the
+/// stadium rows, 2026-10-13; the open analogue of the closed lane):
+/// the axis both mates revolve about ([`closed_revolution_axis`]: a plane
+/// normal to it counts) when `edge` is a circle about that axis — nine
+/// samples of the edge at one radial distance and one axial height, each
+/// against the kernel's `model` tolerance at the edge's scale. `None`
+/// otherwise, and the ladder marches the stripe as before.
 pub(in crate::blend) fn revolution_lane_axis(edge: &EdgeRecord, first: &BlendMate, second: &BlendMate) -> Option<(Vec3, Vec3)> {
     let (origin, axis) = closed_revolution_axis(first, second)?;
     let axis = axis.normalized().ok()?;
@@ -2585,28 +2480,13 @@ impl RimResolution {
 }
 
 /// The refusal class of a free end whose boundary continues the blended
-/// edge smoothly (lane L, 2026-10-14): read by the network's near-tangent
+/// edge smoothly: read by the network's near-tangent
 /// junction retry, which caps or flush-joins such an end.
 pub const END_TANGENT_CONTINUATION_WHAT: &str = "end_tangent_continuation";
 /// `1 + t_blended·t_boundary` at or under this is a continuation: the two
 /// directions leaving the vertex are within 0.81° of opposite (a transverse
 /// corner shallower than that is no corner the §6.9 construction can trim).
 const END_CONTINUATION_BAND: f64 = 1e-4;
-
-/// `BREP_BLEND_END_CONTINUATION=1` refuses a free end whose boundary
-/// continues the blended edge (`END_TANGENT_CONTINUATION_WHAT`), `=0` keeps
-/// the phantom-crossing reading. Promoted 2026-10-14 (lane L's record: case
-/// manifest OK with it on, the fillet suites green).
-const END_CONTINUATION_DEFAULT: bool = true;
-
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn end_continuation_on() -> bool {
-    end_continuation_switch()
-}
-
-pub(crate) fn end_continuation_switch() -> bool {
-    switch!(live "BREP_BLEND_END_CONTINUATION", END_CONTINUATION_DEFAULT)
-}
 
 /// Resolve one FREE end of a stripe: the §6.9 transverse construction on the
 /// single face across the corner.
@@ -2649,7 +2529,7 @@ pub(in crate::blend) fn resolve_free_end(
     // `pcurve_consistency`; the phantom stood 5.6e-2 off before its polish).
     // An exact extend landing on a straight continuation (2e-15 off on
     // `corner_convex`'s non-orthogonal corner) keeps its crossing, as does a
-    // collinear boundary the rail does cross (lane L's first cut refused those too and
+    // collinear boundary the rail does cross (the first cut refused those too and
     // broke six corner_convex tests, a fold refusal and the slit-order
     // control). The network reads this refusal as its near-tangent junction
     // and caps the end.
@@ -2666,9 +2546,6 @@ pub(in crate::blend) fn resolve_free_end(
         t < low - margin || t > high + margin
     };
     let continuation = |boundary: &EdgeRecord| -> Result<Option<KernelRefusal>, KernelRefusal> {
-        if !end_continuation_switch() {
-            return Ok(None);
-        }
         let away_blended = super::super::network::tangent_away_from(blended, vertex)?;
         let away_boundary = super::super::network::tangent_away_from(boundary, vertex)?;
         let gap = 1.0 + away_blended.dot(away_boundary);
@@ -2761,8 +2638,12 @@ pub(in crate::blend) fn resolve_free_end(
         .ok_or_else(|| {
             KernelRefusal::internal(KernelStage::Collect, "end_face", "blend: end face missing")
         })?;
+    // At a reflex corner of a mate the crossing inside the boundary's trim is
+    // the far one (`reflex_end.rs`).
+    let first_reflex = reflex_end::reflex_at(solid, &rows.cr, blended, first_boundary, vertex)?;
+    let second_reflex = reflex_end::reflex_at(solid, &rows.cs, blended, second_boundary, vertex)?;
     let (cr_parameter, first_edge_parameter, cr_escalated) =
-        match support_crossing(solid, &rows.cr, first_boundary, at_start) {
+        match if first_reflex { reflex_end::continued_crossing(solid, &rows.cr, first_boundary, vertex) } else { support_crossing(solid, &rows.cr, first_boundary, at_start) } {
             Ok((s, t, _, escalated)) => (s, t, escalated),
             Err(_) => {
                 let landing = support_crossing_uv(
@@ -2774,6 +2655,7 @@ pub(in crate::blend) fn resolve_free_end(
                     at_start,
                     end_record,
                 )?;
+                reflex_end::check_landing(first_reflex, landed_past_trim(first_boundary, landing.1), first_boundary, vertex)?;
                 if landing.2 && landed_past_trim(first_boundary, landing.1) {
                     if let Some(refusal) = continuation(first_boundary)? {
                         return Err(refusal);
@@ -2783,7 +2665,7 @@ pub(in crate::blend) fn resolve_free_end(
             }
         };
     let (cs_parameter, second_edge_parameter, cs_escalated) =
-        match support_crossing(solid, &rows.cs, second_boundary, at_start) {
+        match if second_reflex { reflex_end::continued_crossing(solid, &rows.cs, second_boundary, vertex) } else { support_crossing(solid, &rows.cs, second_boundary, at_start) } {
             Ok((s, t, _, escalated)) => (s, t, escalated),
             Err(_) => {
                 let landing = support_crossing_uv(
@@ -2795,6 +2677,7 @@ pub(in crate::blend) fn resolve_free_end(
                     at_start,
                     end_record,
                 )?;
+                reflex_end::check_landing(second_reflex, landed_past_trim(second_boundary, landing.1), second_boundary, vertex)?;
                 if landing.2 && landed_past_trim(second_boundary, landing.1) {
                     if let Some(refusal) = continuation(second_boundary)? {
                         return Err(refusal);
@@ -2876,25 +2759,29 @@ pub(in crate::blend) fn resolve_free_end(
     )? } {
         Some(exact) => exact,
         None => {
-            // Lane L (2026-10-15): at an EXTEND landing the boundary stub and
+            // At an EXTEND landing the boundary stub and
             // the end arc leave their shared vertex in the SAME direction (a
             // zero-angle cusp in the end face's loop), so the arc's end tangent
             // must be the exact one or the fitted arc pokes past the boundary
-            // (5e-8 on smFilletTest lCount_1, read as a bowtie), and its feet
+            // (5e-8 on one filleted case, read as a bowtie), and its feet
             // must be on the end face's EXTENSION, not clamped onto its domain.
             let extends = |boundary: &EdgeRecord, parameter: f64| {
                 let (low, high) = (boundary.t0.min(boundary.t1), boundary.t0.max(boundary.t1));
                 let slack = 1e-9 * (high - low).abs().max(1.0);
                 parameter < low - slack || parameter > high + slack
             };
-            // Not on a PLANE.
+            // Not on a PLANE: `fit_planar_charts_to_trims` widens a plane and
+            // rebuilds every trim from its 3D edge, so there the extension feet
+            // buy nothing, and the refit (equally accurate between the samples,
+            // measured, but on another knot vector) only moved an unrelated
+            // suite case's closure residual (0.0377 -> 0.0486).
             let planar_end = matches!(end_record.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. }));
             let exact_ends = if !planar_end {
                 [extends(first_boundary, first_edge_parameter), extends(second_boundary, second_edge_parameter)]
             } else {
                 [false, false]
             };
-            // Row 1 of the 2026-10-26 refusal census (lCount_102, a chamfer
+            // Row 1 of the 2026-10-26 refusal census (a chamfer
             // ending on an earlier chamfer's PLANE): the transverse edge's
             // ends are read off the rails at their boundary crossings, and
             // a rail whose overshoot stations ran onto its mate's extension
@@ -2936,7 +2823,7 @@ pub(in crate::blend) fn resolve_free_end(
             } else {
                 [None; 2]
             };
-            transverse_curve_with_ends(
+            let built = transverse_curve_with_ends(
                 rows,
                 end_record,
                 clamp01(cr_parameter),
@@ -2944,7 +2831,19 @@ pub(in crate::blend) fn resolve_free_end(
                 exact_ends,
                 end_points,
                 Some(shell_closure_bar(solid, first_face.id)),
-            )?
+            )?;
+            let fit = |built| reflex_end::fit_to_both(solid, rows, end_record, clamp01(cr_parameter), clamp01(cs_parameter), exact_ends, built);
+            if (first_reflex || second_reflex) && !planar_end {
+                fit(built)?
+            } else if crate::blend::free_end_reach::free_end_reach_on()
+                && !planar_end
+                && blended.curve.straight_segment(1e-9 * crate::solid_scale(solid)).is_some()
+                && reflex_end::stands_off(solid, rows, end_record, &built) {
+                // An ordinary end keeps its curve where no spacing betters it.
+                fit(built.clone()).unwrap_or(built)
+            } else {
+                built
+            }
         }
     };
     Ok((
@@ -3435,7 +3334,7 @@ pub(in crate::blend) fn check_snap_closure(
 }
 
 /// A detected full-span coincidence of a blend support row with an EXISTING
-/// mate-face boundary edge (OCCT PR #1449 lesson 3, the r = face-width
+/// mate-face boundary edge (the r = face-width
 /// class).  The surgery sews the blend face straight onto `edge_id` instead
 /// of creating a coincident fresh support edge, and drops the fully-consumed
 /// mate face whose loop collapsed between the two coincident curves.
@@ -3456,8 +3355,7 @@ pub struct RowSew {
 
 /// Detect that the trimmed support `row` coincides with an existing boundary
 /// edge of the mate face over that edge's FULL span, so the mate face is
-/// fully consumed (OCCT PR #1449 lesson 3 — the curve-level analog of the
-/// endpoint-level `classify` rule in open.rs).
+/// fully consumed (the curve-level analog of the endpoint-level `classify` rule in open.rs).
 ///
 /// Fail-safe contract: ANY ambiguity returns `Ok(None)` and the caller keeps
 /// the existing surgery path (the sliver face survives, downstream validation
@@ -4252,7 +4150,7 @@ impl SpokeCrossings {
         if !self.escalated {
             return Ok(result);
         }
-        // A face of no area (read only under `BREP_VALIDATE_ZERO_AREA_FACE`)
+        // A face of no area (`IssueKind::ZeroAreaFace`)
         // is the group's to drop after the network (`drop_flush_end_faces`).
         let issues: Vec<_> = result.validate().into_iter().filter(|issue| issue.kind != crate::IssueKind::ZeroAreaFace).collect();
         if issues.is_empty() {
@@ -4303,10 +4201,10 @@ pub fn transverse_curve_with_ends(
     end_points: [Option<Vec3>; 2],
     shell_bar: Option<f64>,
 ) -> Result<(NurbsCurve, NurbsCurve, NurbsCurve), KernelRefusal> {
-    // A LADDER on the section count (lane R2, 2026-10-18). The edge and its
+    // A LADDER on the section count. The edge and its
     // two pcurves are fitted through the same samples, each on its own: they
     // agree AT the samples and part company between them where the section's
-    // parameter on the wall bends hard (smFilletTest lCount_224's free end at
+    // parameter on the wall bends hard (one case's free end at
     // v6, whose rail meets its boundary on that boundary's extension: the
     // blend pcurve's image stood 1.449e-3 off the edge between its first two
     // samples, and the shell's closure read 0.0377 against a bar of 0.0036).
@@ -4314,7 +4212,7 @@ pub fn transverse_curve_with_ends(
     // PCURVE_REFINEMENT_TOLERANCE x the shell's edge length, `shell_bar`,
     // read on the shell being blended). The sliver between the section edge
     // and its blend pcurve's image is this edge's share of the shell's
-    // residual (`transverse_sliver`; lCount_224's 0.0364 against a residual
+    // residual (`transverse_sliver`; 0.0364 against a residual
     // of 0.0377), so the 16-section build is kept, bit for bit, whenever its
     // sliver stands within that bar; otherwise the sections double, at most
     // to 256, until it does, and the smallest sliver is kept. A pointwise
@@ -4322,22 +4220,18 @@ pub fn transverse_curve_with_ends(
     // whose shells were inside their bars (2026-10-18 batch 4).
     const FIRST_SECTIONS: usize = 16;
     const MAX_SECTIONS: usize = 256;
-    // `BREP_TRANSVERSE_POINTWISE` (default on; `0` restores the 16-section
-    // cut and its shell-bar ladder): the ladder also climbs until
-    // the blend pcurve's image stands within the pcurve floor of the edge,
-    // with or without a shell bar. The 16-section cut agrees with the wall at
+    // The ladder also climbs (since 2026-12-01) until the blend pcurve's
+    // image stands within the pcurve floor of the edge, with or without a
+    // shell bar. The 16-section cut agrees with the wall at
     // its samples and stands 1e-6..1e-5 off between them (fillet/knife-edge
     // 7.4e-6, bezier-dome-one-edge 1.1e-5, 2026-12-01), over the 2e-7 a later
     // boolean offers an inherited trim for refit at; 64 to 128 sections bring
     // it under 1e-7. The rung kept is then the one with the smallest miss.
-    let pointwise = transverse_pointwise_on();
-    let Some(shell_bar) = shell_bar.or(pointwise.then_some(f64::INFINITY)) else {
-        return transverse_curve_sections(rows, end_face, cr_parameter, cs_parameter, exact_ends, end_points, FIRST_SECTIONS);
-    };
+    let shell_bar = shell_bar.unwrap_or(f64::INFINITY);
     let mut sections = FIRST_SECTIONS;
     let mut best: Option<((NurbsCurve, NurbsCurve, NurbsCurve), f64)> = None;
     loop {
-        let built = transverse_curve_sections(rows, end_face, cr_parameter, cs_parameter, exact_ends, end_points, sections)?;
+        let built = transverse_curve_sections(rows, end_face, cr_parameter, cs_parameter, exact_ends, end_points, sections, None)?;
         let (sliver, length) = transverse_sliver(rows, &built, 4 * sections);
         // An unreadable sliver is read as over the bar: the ladder climbs,
         // and keeps the first build if no rung reads.
@@ -4354,15 +4248,11 @@ pub fn transverse_curve_with_ends(
         if sections > FIRST_SECTIONS {
             crate::blend::record_count("count.transverse.refined_rungs", 1);
         }
-        let (done, sliver) = if pointwise {
-            // Ranked by the pointwise miss; the sliver bar still has to hold.
-            let miss = transverse_pcurve_miss(rows, &built, 4 * sections)?;
-            ((sliver <= shell_bar && miss <= crate::pcurve::PCURVE_REFINEMENT_TOLERANCE) || sections >= MAX_SECTIONS, miss)
-        } else {
-            (sliver <= shell_bar || sections >= MAX_SECTIONS, sliver)
-        };
-        if best.as_ref().map_or(true, |(_, known)| sliver < *known) {
-            best = Some((built, sliver));
+        // Ranked by the pointwise miss; the sliver bar still has to hold.
+        let miss = transverse_pcurve_miss(rows, &built, 4 * sections)?;
+        let done = (sliver <= shell_bar && miss <= crate::pcurve::PCURVE_REFINEMENT_TOLERANCE) || sections >= MAX_SECTIONS;
+        if best.as_ref().map_or(true, |(_, known)| miss < *known) {
+            best = Some((built, miss));
         }
         if done {
             break;
@@ -4413,11 +4303,6 @@ pub(in crate::blend) fn with_network_boundary_stations<T>(action: impl FnOnce() 
     action()
 }
 
-/// `BREP_TRANSVERSE_POINTWISE` (default on): see [`transverse_curve_with_ends`].
-fn transverse_pointwise_on() -> bool {
-    crate::switch!(live "BREP_TRANSVERSE_POINTWISE", true)
-}
-
 /// How far the transverse section's BLEND pcurve's image stands off its
 /// edge: the worst `|C(z) − S_wall(b(z))|` over `samples` midpoints of
 /// `z ∈ [0, 1]`, the wall read on its extension (the overshoot is where the
@@ -4425,7 +4310,7 @@ fn transverse_pointwise_on() -> bool {
 /// landing its samples are the clamped feet, which the planar-chart pass
 /// rebuilds on the widened chart (`fit_planar_charts_to_trims`). An
 /// unreadable point reads infinitely far.
-fn transverse_pcurve_miss(
+pub(super) fn transverse_pcurve_miss(
     rows: &FittedRows,
     built: &(NurbsCurve, NurbsCurve, NurbsCurve),
     samples: usize,
@@ -4531,7 +4416,7 @@ fn tangent_cutback(
         }
         crossed_rounds::contact(rows, wall_uv, end, end_uv, outward)?
     } else {
-        end_uv
+        crossed_rounds::on_the_patch(&end.surface, end_uv)
     };
     let e = end.surface.derivatives_extended_small(end_uv[0], end_uv[1], 2).ok()?;
     if w[0][0].sub(e[0][0]).length() > crate::KernelTolerances::default().model {
@@ -4571,8 +4456,24 @@ fn tangent_cutback(
     Some(chosen)
 }
 
+/// Cumulative chord length through `points`, scaled to `[0, 1]`.
+fn chord_parameters(points: &[Vec4]) -> Result<Vec<f64>, KernelRefusal> {
+    let points: Vec<Vec3> = points.iter().map(|p| p.point()).collect::<Result<_, _>>().or_refuse(KernelStage::Refine, "point")?;
+    let mut run = vec![0.0];
+    for pair in points.windows(2) {
+        run.push(run[run.len() - 1] + pair[1].sub(pair[0]).length());
+    }
+    let length = run[run.len() - 1];
+    let mut parameters: Vec<f64> = run.iter().map(|at| at / length).collect();
+    if !parameters.windows(2).all(|pair| pair[1] > pair[0]) {
+        return Err(KernelRefusal::non_convergence(KernelStage::Refine, "transverse_chords", "blend: the end section's samples do not advance"));
+    }
+    *parameters.last_mut().expect("two points at least") = 1.0;
+    Ok(parameters)
+}
+
 /// One build of [`transverse_curve_with_ends`] on `sections` sections.
-fn transverse_curve_sections(
+pub(super) fn transverse_curve_sections(
     rows: &FittedRows,
     end_face: &FaceRecord,
     cr_parameter: f64,
@@ -4580,6 +4481,7 @@ fn transverse_curve_sections(
     exact_ends: [bool; 2],
     end_points: [Option<Vec3>; 2],
     sections: usize,
+    spacing: Option<&[f64]>,
 ) -> Result<(NurbsCurve, NurbsCurve, NurbsCurve), KernelRefusal> {
     let exact = exact_ends[0] || exact_ends[1];
     let mut points3 = Vec::with_capacity(sections + 1);
@@ -4598,7 +4500,7 @@ fn transverse_curve_sections(
             .or_refuse(KernelStage::Refine, "project_point_to_surface_from_seed"),
     };
     for section in 0..=sections {
-        let z = section as f64 / sections as f64;
+        let z = spacing.map_or(section as f64 / sections as f64, |at| at[section]);
         let mut t = cr_parameter + (cs_parameter - cr_parameter) * z;
         let mut foot = end_uv.last().copied();
         if section > 0 && section < sections {
@@ -4660,6 +4562,9 @@ fn transverse_curve_sections(
         }
         parameters.push(z);
     }
+    if spacing.is_some() {
+        parameters = chord_parameters(&points3)?;
+    }
     unwrap_seam_branch(&end_face.surface, &mut end_uv)?;
     if exact {
         // The exact ends: the end derivative's DIRECTION is the wall ∩ end
@@ -4700,7 +4605,7 @@ fn transverse_curve_sections(
             let Ok(mut direction) = wall.cross(end_normal).normalized() else {
                 if let Some((tangent, uv)) = tangent_cutback(
                     rows, blend_uv[index], end_face, [u, v], end_normal, pullback, free_d3,
-                ).filter(|_| det.abs() > 1e-300) {
+                ).filter(|_| det.abs() > 1e-300 && spacing.is_none()) {
                     derivatives3[side] = tangent;
                     derivatives_uv[side] = pullback(tangent);
                     blend_derivatives[side] = uv;
@@ -4733,7 +4638,8 @@ fn transverse_curve_sections(
         let uv_points: Vec<Vec3> = end_uv.iter().map(|uv| Vec3::new(uv[0], uv[1], 0.0)).collect();
         // All three on ONE knot vector, as the free fits are: the edge and
         // its two pcurves agree between the samples only if they share it
-        // (with the blend pcurve left on the free fit's knots).
+        // (with the blend pcurve left on the free fit's knots, an unrelated
+        // suite case's shell closure moved 0.0377 -> 0.0486).
         let blend_points: Vec<Vec3> = blend_uv.iter().map(|p| p.point()).collect::<Result<_, _>>().or_refuse(KernelStage::Refine, "point")?;
         if let Ok(path) = brep_geometry::env_read::var("BREP_DUMP_TRANSVERSE_ENDS") {
             // The samples and end derivatives as JSON lines: the regression
@@ -4751,8 +4657,8 @@ fn transverse_curve_sections(
                 let _ = file.write_all(line.as_bytes());
             }
         }
-        // Lane Y's knot fix (2026-10-15) made the shared fitter the Piegl–Tiller
-        // end-derivative interpolant this lane had duplicated; lane Y's
+        // The knot fix (2026-10-15) made the shared fitter the Piegl–Tiller
+        // end-derivative interpolant this path had duplicated; the
         // differential matched every captured input exactly (knots, controls,
         // positions, derivatives).
         let refuse = |message: String| KernelRefusal::non_convergence(KernelStage::Refine, "transverse_exact_end", format!("blend: {message}"));
@@ -5625,6 +5531,5 @@ fn extend_edge_on_carriers(
     }
     Ok(())
 }
-
 
 

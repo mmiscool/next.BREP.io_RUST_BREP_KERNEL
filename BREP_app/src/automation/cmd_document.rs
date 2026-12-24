@@ -25,6 +25,11 @@ pub enum ImportFormat {
     /// A Parasolid part or partition, text (`.x_t`, `.xmt_txt`) or binary
     /// (`.x_b`, `.xmt_bin`, `.p_b`).
     Parasolid,
+    /// OpenCASCADE BRep text (`.brep`, `.brp`), read as millimetres.
+    OpencascadeBrep,
+    /// A FreeCAD document (`.FCStd`): the final shape of every object it
+    /// shows, without its feature history.
+    Fcstd,
     /// A SolidWorks part (`.sldprt`) or assembly (`.sldasm`, by the name's
     /// extension). An assembly's parts are read from beside `name`, which is
     /// then the file's path on disk.
@@ -74,6 +79,12 @@ pub enum ExportFormat {
     /// The same part in Parasolid neutral binary (`.x_b`). Binary, so
     /// `base64`.
     ParasolidBinary,
+    /// OpenCASCADE BRep text (`.brep`), in millimetres: exact geometry, no
+    /// names or colours.
+    OpencascadeBrep,
+    /// A FreeCAD document (`.FCStd`), an object per solid under its name.
+    /// Binary (a ZIP), so `base64`.
+    Fcstd,
     /// Binary glTF 2.0. A BINARY format, so it comes back
     /// in `base64` rather than `text`.
     Glb,
@@ -127,6 +138,18 @@ pub enum ExportFormat {
     BomJson,
     /// One row per solved member bend in the same CSV as File > Export.
     BendScheduleCsv,
+    /// The open drawing sheet's Bend schedule, respecting its saved scope.
+    SheetBendScheduleCsv,
+    /// The saved revision-pinned stock allocation and named shortages.
+    StockPlanCsv,
+    /// A named saved spot point set, reviewed against the active fabrication stage.
+    SpotReviewCsv,
+    /// The points with findings in a named saved spot point-set review.
+    SpotFindingsCsv,
+    /// The estimate for a named saved assembly weld job.
+    WeldJobEstimateCsv,
+    /// The ordered electrode contacts of a current saved spot station job.
+    SpotWeldJobCsv,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -136,6 +159,12 @@ pub struct ExportArgs {
     /// Choose KiCad 9 or 10 for the editable project export. Omit for KiCad 10.
     #[serde(default)]
     pub kicad_version: Option<KicadVersion>,
+    /// The saved point-set ID for a spot_review_csv or spot_findings_csv export.
+    #[serde(default)]
+    pub spot_set: Option<String>,
+    /// The saved job ID for a weld_job_estimate_csv or spot_weld_job_csv export.
+    #[serde(default)]
+    pub weld_job: Option<String>,
     /// STEP or IGES: export just these resident solids of a part document
     /// (default: every solid). A STEP subset leaves its PMI out.
     #[serde(default)]
@@ -252,6 +281,32 @@ pub struct Tab {
     /// The committed revision (decimal string): a writing command's
     /// `context.expectedRevision`.
     pub revision: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportScadArgs {
+    /// The program's file name or path (`.scad`): the new tab's name, and the
+    /// folder its included files are read from when `files` does not hold them.
+    pub name: String,
+    /// The program's text.
+    pub text: String,
+    /// Files the program includes, uses or imports, by the name it writes in
+    /// `include <...>` / `use <...>` / `import("...")`, as text (an ASCII
+    /// mesh file for `import`).
+    #[serde(default)]
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct ScadImportResult {
+    /// The features the program was written as, after the new part's datum.
+    pub features: usize,
+    /// The name of the solid the program ends in; absent when it makes none.
+    pub solid: Option<String>,
+    /// Each warning, `file, line N: text` (also shown as notices).
+    pub warnings: Vec<String>,
+    pub tabs: Tabs,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -557,6 +612,8 @@ fn doc_import(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
         ImportFormat::Step => engine.import_step_feature(&String::from_utf8_lossy(&bytes))?,
         ImportFormat::Iges => engine.import_iges_feature(&String::from_utf8_lossy(&bytes))?,
         ImportFormat::Parasolid => engine.import_xt_bytes_feature(&bytes)?,
+        ImportFormat::OpencascadeBrep => engine.import_opencascade_brep_feature(&bytes)?,
+        ImportFormat::Fcstd => engine.import_fcstd_feature(&bytes)?,
         ImportFormat::SolidWorks => engine.import_solidworks_feature(&bytes, &a.name, a.name.to_ascii_lowercase().ends_with(".sldasm"))?,
         ImportFormat::Stl => engine.import_stl_feature(&bytes)?,
         ImportFormat::Obj => engine.import_obj_bytes_feature(&bytes)?,
@@ -577,13 +634,29 @@ fn doc_open_with(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     Ok(Outcome::Done(serde_json::to_value(tabs(ctx)).map_err(|e| e.to_string())?))
 }
 
+/// An OpenSCAD program into a new tab as a feature history (File > Import's
+/// `.scad` lane), its included files from `files` or read from beside it. A
+/// refusal names its class, file and line and leaves no tab.
+fn doc_import_scad(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: ImportScadArgs = parse_args(args)?;
+    let done = ctx.app.import_scad_into_new_tab(&a.name, &a.text, &a.files)?;
+    let result = ScadImportResult { features: done.features, solid: done.solid, warnings: done.warnings, tabs: tabs(ctx) };
+    Ok(Outcome::Done(serde_json::to_value(result).map_err(|e| e.to_string())?))
+}
+
 fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: ExportArgs = parse_args(args)?;
     if a.kicad_version.is_some() && !matches!(a.format, ExportFormat::KicadProject) {
         return Err("`kicad_version` applies to kicad_project exports".into());
     }
-    if a.solids.is_some() && !matches!(a.format, ExportFormat::Step | ExportFormat::Iges | ExportFormat::Parasolid | ExportFormat::ParasolidBinary) {
-        return Err("`solids` selects what a STEP, IGES or Parasolid export writes; other formats export the whole document".into());
+    if a.spot_set.is_some() && !matches!(a.format, ExportFormat::SpotReviewCsv | ExportFormat::SpotFindingsCsv) {
+        return Err("`spot_set` applies to spot_review_csv and spot_findings_csv exports".into());
+    }
+    if a.weld_job.is_some() && !matches!(a.format, ExportFormat::WeldJobEstimateCsv | ExportFormat::SpotWeldJobCsv) {
+        return Err("`weld_job` applies to weld_job_estimate_csv and spot_weld_job_csv exports".into());
+    }
+    if a.solids.is_some() && !matches!(a.format, ExportFormat::Step | ExportFormat::Iges | ExportFormat::Parasolid | ExportFormat::ParasolidBinary | ExportFormat::OpencascadeBrep | ExportFormat::Fcstd) {
+        return Err("`solids` selects what a STEP, IGES, Parasolid, OpenCASCADE BRep or FCStd export writes; other formats export the whole document".into());
     }
     if a.quality.is_some() && !matches!(
         a.format,
@@ -653,6 +726,9 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
         }
         ExportFormat::ParasolidBinary => {
             Some(("parasolid_binary", ctx.app.docs.engine().export_parasolid_selected(&document_name, a.solids.as_deref(), true)?, None))
+        }
+        ExportFormat::Fcstd => {
+            Some(("fcstd", ctx.app.docs.engine().export_fcstd_selected(&document_name, a.solids.as_deref())?, None))
         }
         ExportFormat::ThreeMf => {
             Some(("3mf", ctx.app.docs.engine().export_3mf_bytes_with_quality(&document_name, quality)?, None))
@@ -760,6 +836,7 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
             Some(text.map(|text| bom_exported(format, text)))
         })));
     }
+    let mut csv_rows = None;
     let (format, text) = match a.format {
         ExportFormat::Brep => ("brep", engine.history_request_json()),
         ExportFormat::Step => ("step", engine.export_step_text_selected(&document_name, a.solids.as_deref())?),
@@ -771,6 +848,7 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
             String::from_utf8(engine.export_parasolid_selected(&document_name, a.solids.as_deref(), false)?)
                 .map_err(|e| format!("export Parasolid: {e}"))?,
         ),
+        ExportFormat::OpencascadeBrep => ("opencascade_brep", engine.export_opencascade_brep_selected(a.solids.as_deref())?),
         ExportFormat::Dxf => ("dxf", engine.export_flat_pattern_dxf()?),
         ExportFormat::Svg => ("svg", engine.export_flat_pattern_svg()?),
         ExportFormat::SheetSvg => {
@@ -789,22 +867,55 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
             if engine.member_bends().is_empty() {
                 return Err("No bends to export".into());
             }
+            csv_rows = Some(engine.member_bends().len());
             ("bend_schedule_csv", engine.export_bend_schedule_csv())
+        }
+        ExportFormat::SheetBendScheduleCsv => {
+            let (text, count) = engine.export_sheet_bend_schedule_csv("")?;
+            csv_rows = Some(count);
+            ("sheet_bend_schedule_csv", text)
+        }
+        ExportFormat::StockPlanCsv => {
+            let (text, count) = engine.export_stock_plan_csv()?;
+            csv_rows = Some(count);
+            ("stock_plan_csv", text)
+        }
+        ExportFormat::SpotReviewCsv | ExportFormat::SpotFindingsCsv => {
+            let findings_only = matches!(a.format, ExportFormat::SpotFindingsCsv);
+            let format = if findings_only { "spot_findings_csv" } else { "spot_review_csv" };
+            let id = a.spot_set.as_deref().ok_or_else(|| format!("{format} requires a saved `spot_set` ID"))?;
+            let report = engine.review_spot_point_set(id)?;
+            use brep_render::engine_state::EngineState;
+            let (text, count) = if findings_only {
+                EngineState::spot_findings_csv(&report)
+            } else {
+                EngineState::spot_review_csv(&report)
+            };
+            csv_rows = Some(count);
+            (format, text)
+        }
+        ExportFormat::WeldJobEstimateCsv => {
+            let job = a.weld_job.as_deref().ok_or("weld_job_estimate_csv requires a saved `weld_job` ID")?;
+            let (text, count) = crate::panels::cam::weld_job_estimate_csv(engine, job)?;
+            csv_rows = Some(count);
+            ("weld_job_estimate_csv", text)
+        }
+        ExportFormat::SpotWeldJobCsv => {
+            let job = a.weld_job.as_deref().ok_or("spot_weld_job_csv requires a saved `weld_job` ID")?;
+            let (text, count) = crate::panels::cam::spot_job::export_csv(engine, job)?;
+            csv_rows = Some(count);
+            ("spot_weld_job_csv", text)
         }
         ExportFormat::KicadNetlist => {
             ("kicad_netlist", crate::panels::fabrication_export::text(engine, crate::panels::fabrication_export::Output::Netlist, &document_name)?)
         }
-        ExportFormat::Stl | ExportFormat::Glb | ExportFormat::ParasolidBinary | ExportFormat::ThreeMf | ExportFormat::ThreeMfBambu | ExportFormat::SheetPdf | ExportFormat::SheetPdf3d | ExportFormat::Fabrication | ExportFormat::KicadProject => {
+        ExportFormat::Stl | ExportFormat::Glb | ExportFormat::ParasolidBinary | ExportFormat::Fcstd | ExportFormat::ThreeMf | ExportFormat::ThreeMfBambu | ExportFormat::SheetPdf | ExportFormat::SheetPdf3d | ExportFormat::Fabrication | ExportFormat::KicadProject => {
             unreachable!("the binary lane returned above")
         }
     };
     let bytes = text.len();
     let texts = (format == "sheet_svg").then(|| brep_render::sheets::svg::text_strings(&text));
-    let rows = if format == "bend_schedule_csv" {
-        Some(engine.member_bends().len())
-    } else {
-        format.ends_with("_csv").then(|| text.lines().count().saturating_sub(1))
-    };
+    let rows = csv_rows.or_else(|| format.ends_with("_csv").then(|| text.lines().count().saturating_sub(1)));
     let bom_rows = bom_read_back(format, &text);
     serde_json::to_value(Exported { format: format.into(), text, bytes, base64: None, mesh_accuracy: None, pages: None, texts, model3d: None, files: None, read_back: None, warnings: None, rows, bom_rows }).map(Outcome::Done).map_err(|e| e.to_string())
 }
@@ -893,11 +1004,12 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("document", "doc_new", "Create a new part document in its own tab and make it active. Parts start with a datum (D) and its XY/XZ/YZ reference planes. `title` labels the untitled tab; `activate: false` opens it behind the visible document.", NewArgs, doc_new, Mutate, MUTATE, doc_new_result_schema),
     app_command!("document", "doc_load", "Open a `.nbrep` document (passed as text) in a new tab, run its history and fit the camera. Returns the run report. A `name` already open in a tab (the same file, as File > Open judges it) switches to that tab instead of opening a second one: `alreadyOpen` is true, nothing is loaded, and `sameContent` says whether the text passed matches the tab.", LoadArgs, doc_load, Mutate, MUTATE, doc_load_result_schema),
     app_command!("document", "doc_json", "The active document as `.nbrep` (the history request with metadata).", NoArgs, doc_json, Read, READ, doc_json_result_schema),
-    app_command!("document", "doc_import", "Append an Import 3D Model feature from STEP / IGES / Parasolid (text or binary) / SolidWorks (.sldprt, or a .sldasm whose `name` is its path on disk, its parts beside it) or STL / OBJ / 3MF bytes (base64). STL, OBJ and 3MF go through mesh reconstruction on the runner; a 3MF is read to the 3MF core specification and its build instances are flattened first.", ImportArgs, doc_import, Mutate, MUTATE, doc_import_result_schema),
-    app_command!("document", "doc_open_with", "Open a file the way the OS \"Open with\" / a double click hands it to the app, when it is not a model document: a STEP (.step/.stp/.p21), IGES, STL, 3MF, OBJ or KiCad file (`name` with its extension, content as `base64`) goes through the File > Import importer for its extension into a NEW untitled tab labelled with the file's stem (a plain Save then asks for a name). STEP assemblies raise the import-as-assembly choice and meshes the reconstruction preview, as from the menu. Any other extension is refused. Returns the tabs.", OpenWithArgs, doc_open_with, Mutate, MUTATE, schema_of::<Tabs>),
-    app_command!("document", "doc_export", "Export the active document: brep (native JSON), step, stl_ascii (ASCII STL), obj, iges, the sheet-metal flat pattern as dxf / svg, or the open drawing sheet as sheet_svg, all as `text`; stl (binary STL, what slicers expect), glb (binary glTF 2.0), 3mf (a 3MF package: one object per body, the document's colours as base materials) and EVERY drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order, with the count in `pages`) and the same set with the live 3D model as sheet_pdf_3d (PDF 1.7: a 3D box over every placement marked `threeD` and a last page given over to the model, read back in `model3d`) as `base64`. The two sheet formats also answer `texts`: every text string the file shows, read back from the bytes written. Mesh formats accept optional quality presets or custom chord tolerance and angle. For a document whose PCB board has parts: fabrication (one zip of Gerber X2 layers, Excellon drills, the pick-and-place and parts-BOM CSVs and a README) as `base64`, with its `files` read back from the archive's directory, `readBack` (top/bottom copper flashes, plated/unplated drill hits, the outline's size in mm and the CSVs' row counts, counted from the files) and `warnings`; and the CSVs alone as pick_place_csv (JLCPCB CPL columns) and ecad_bom_csv (JLCPCB BOM columns), as `text` with their data `rows`. For a document with components or harness wires: bom_csv / bom_json, the assembly BOM the File menu exports (part rows carry material, densityGcm3, volumeMm3, massKg and totalMassKg read off each PART; waits for the measurements). For a document whose PCB schematic has parts: kicad_netlist, its KiCad netlist (`.net`, export version \"E\": the parts and every net with its pins, under the Connectivity panel's net names) as `text`. For a supported PCB assembly, kicad_project exports the editable project and its local libraries as one ZIP. KiCad 10 is the default and supports rigid stacks of any even number of copper layers from 2 to 32 (an explicit physical stack beyond two), through vias, curved edges, quarter-turn bottom placements and direct single or repeated child sheets drawn from one schematic file (a tree of several child files is refused by name). KiCad 9 supports flat schematics and the same child sheets on boards with two copper layers or an explicit rigid stack of any even number of copper layers up to 32. It supports top- and bottom-side placements and line-and-arc board outlines and cutouts. Both editions preserve named net classes with explicit net assignments, clearance, track width, and through-via diameter and drill. The ZIP is returned in `base64` with archive entries in `files`. The bend_schedule_csv format returns the same solved Bend schedule CSV as File > Export in `text`, with a count of bends in `rows`.", ExportArgs, doc_export, Read, READ, schema_of::<Exported>),
+    app_command!("document", "doc_import", "Append an Import 3D Model feature from STEP / IGES / Parasolid (text or binary) / OpenCASCADE BRep text / FCStd (a FreeCAD document: the final shape of every object it shows, its feature history not rebuilt) / SolidWorks (.sldprt, or a .sldasm whose `name` is its path on disk, its parts beside it) or STL / OBJ / 3MF bytes (base64). STL, OBJ and 3MF go through mesh reconstruction on the runner; a 3MF is read to the 3MF core specification and its build instances are flattened first.", ImportArgs, doc_import, Mutate, MUTATE, doc_import_result_schema),
+    app_command!("document", "doc_open_with", "Open a file the way the OS \"Open with\" / a double click hands it to the app, when it is not a model document: a STEP (.step/.stp/.p21), IGES, OpenCASCADE BRep (.brep/.brp), FreeCAD (.FCStd), STL, 3MF, OBJ, OpenSCAD (.scad: a feature history; see doc_import_scad) or KiCad file (`name` with its extension, content as `base64`) goes through the File > Import importer for its extension into a NEW untitled tab labelled with the file's stem (a plain Save then asks for a name). STEP assemblies raise the import-as-assembly choice and meshes the reconstruction preview, as from the menu. Any other extension is refused. Returns the tabs.", OpenWithArgs, doc_open_with, Mutate, MUTATE, schema_of::<Tabs>),
+    app_command!("document", "doc_export", "Export the active document: brep (native JSON), step, stl_ascii (ASCII STL), obj, iges, opencascade_brep (OpenCASCADE BRep text, `.brep`), the sheet-metal flat pattern as dxf / svg, or the open drawing sheet as sheet_svg, all as `text`; fcstd (a FreeCAD document, an object per solid), stl (binary STL, what slicers expect), glb (binary glTF 2.0), 3mf (a 3MF package: one object per body, the document's colours as base materials) and EVERY drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order, with the count in `pages`) and the same set with the live 3D model as sheet_pdf_3d (PDF 1.7: a 3D box over every placement marked `threeD` and a last page given over to the model, read back in `model3d`) as `base64`. The two sheet formats also answer `texts`: every text string the file shows, read back from the bytes written. Mesh formats accept optional quality presets or custom chord tolerance and angle. For a document whose PCB board has parts: fabrication (one zip of Gerber X2 layers, Excellon drills, the pick-and-place and parts-BOM CSVs and a README) as `base64`, with its `files` read back from the archive's directory, `readBack` (top/bottom copper flashes, plated/unplated drill hits, the outline's size in mm and the CSVs' row counts, counted from the files) and `warnings`; and the CSVs alone as pick_place_csv (JLCPCB CPL columns) and ecad_bom_csv (JLCPCB BOM columns), as `text` with their data `rows`. For a document with components or harness wires: bom_csv / bom_json, the assembly BOM the File menu exports (part rows carry material, densityGcm3, volumeMm3, massKg and totalMassKg read off each PART; waits for the measurements). For a document whose PCB schematic has parts: kicad_netlist, its KiCad netlist (`.net`, export version \"E\": the parts and every net with its pins, under the Connectivity panel's net names) as `text`. For a supported PCB assembly, kicad_project exports the editable project and its local libraries as one ZIP. KiCad 10 is the default and supports rigid stacks of any even number of copper layers from 2 to 32 (an explicit physical stack beyond two), through vias, curved edges, quarter-turn bottom placements and direct single or repeated child sheets drawn from one schematic file (a tree of several child files is refused by name). KiCad 9 supports flat schematics and the same child sheets on boards with two copper layers or an explicit rigid stack of any even number of copper layers up to 32. It supports top- and bottom-side placements and line-and-arc board outlines and cutouts. Both editions preserve named net classes with explicit net assignments, clearance, track width, and through-via diameter and drill. The ZIP is returned in `base64` with archive entries in `files`. The bend_schedule_csv format returns the same solved Bend schedule CSV as File > Export in `text`, with a count of bends in `rows`. The sheet_bend_schedule_csv format exports the Bend schedule table on the open drawing sheet (or the first sheet when none is open), using that table's saved scope and the same CSV columns. A valid table with no bends has zero rows. Use stock_plan_csv for the saved stock plan, with the pinned revision, cut order, bar and remnant lengths and named shortages. Use spot_review_csv with spot_set for the full report of a saved point set at the current fabrication stage. Use spot_findings_csv with the same spot_set for the points with attachment issues, geometry warnings or limit findings. Both have one row per measured layer, or one row with empty layer fields for a point without measurements. A valid empty result has only the header. Use weld_job_estimate_csv with weld_job for the same full-precision ordered estimates and total as Save estimate CSV in the weld job pane. Unknown values have blank cells and named findings. Use spot_weld_job_csv with weld_job for the ordered full-precision contacts and review coverage of a current saved spot station job.", ExportArgs, doc_export, Read, READ, schema_of::<Exported>),
     app_command!("document", "part_attributes_get", "The active document's own BOM part attributes (`partAttributes`) — the record the toolbar's Part Properties dialog edits, and the one an assembly's BOM reads off this part — with `record` (Mass in kg and Volume in mm³ computed from the document's geometry and density, Density in g/cm³ resolved from the Material when none is typed) and `massProperties`, the reading behind it. Gross includes internal resistance nuggets. Waits for the measurement.", PartReading, part_attributes_get, Read, READ, super::assembly_output_schema::part_attributes),
     app_command!("document", "part_attribute_set", "Write ONE of the active document's own BOM part attributes (Part_Number, Material, Density in g/cm³, or any custom field); a null or empty value removes it. One undo step per field. Mass is computed from the geometry and refused while there is any; Volume is never written.", PartAttributeArgs, part_attribute_set, Mutate, MUTATE, document_attributes_result_schema),
+    app_command!("document", "doc_import_scad", "Import an OpenSCAD program (`.scad`, its text) into a NEW tab as a feature history: primitives, Booleans, transforms, sketches with extrude or revolve, exact shapes (nothing faceted), plain top-level variables as document expressions. Files it includes or uses, and mesh files it imports (STL, OFF, OBJ, 3MF: an Import 3D Model feature), come from `files` by the name the program writes, else from beside `name` on disk. Warnings (also notices) come back in `warnings`; a program the importer cannot write is refused with its class, file and line, and no tab is left.", ImportScadArgs, doc_import_scad, Mutate, MUTATE, schema_of::<ScadImportResult>),
     app_command!("document", "docs_list", "The open document tabs and which is active. Each tab's `id` and `revision` are the document context any command accepts at the root of its arguments, `context: {documentId: id, expectedRevision: revision}`: checked right before the command runs, it must name the visible document (else `document_not_active`; a tab with a Work part edited in place answers `document_busy`), a write's `expectedRevision` must be the current revision (else `revision_conflict`), and an object result answers with `context: {documentId, expectedRevision}` as it stands after the command. Errors begin with that stable code. A geometry run the command starts moves the revision again when it lands.", NoArgs, docs_list, Read, READ, schema_of::<Tabs>),
     app_command!("document", "doc_activate", "Make the tab at `index` the active document.", IndexArgs, doc_activate, Mutate, MUTATE_NOWAIT, schema_of::<Tabs>),
     app_command!("document", "doc_close", "Close the tab at `index`, or the document whose handle is `id` wherever its tab is; refuses a dirty document unless `discard` is true.", CloseArgs, doc_close, Mutate, DESTRUCTIVE, schema_of::<Tabs>),

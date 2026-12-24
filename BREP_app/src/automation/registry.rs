@@ -6,14 +6,11 @@
 //! the `automation` feature) also records the derived schema once. Readers —
 //! the automation queue's `state_get`, the `hit_rects` merge, the generated
 //! docs — see the same map. On wasm every publish still mirrors to
-//! `window.<name>` so the browser build stays inspectable from a devtools
-//! console; that mirror is why the verify scripts keep working unchanged.
+//! `window.<name>` for an active automation client or an explicit observer.
 //!
 //! The registry is process-global, like the `window.*` globals it replaces:
 //! one app instance per process is the only configuration that exists (a host
-//! owns exactly one). Publishing is gated by [`enabled`] so a plain native run
-//! never pays for serialising the blobs; a host enables it, and wasm has it on
-//! by default.
+//! owns exactly one). A host enables publishing while clients need the blobs.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -34,16 +31,53 @@ pub struct Registry {
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry { map: BTreeMap::new() });
-static ENABLED: AtomicBool = AtomicBool::new(cfg!(target_arch = "wasm32"));
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Are publishers active this frame? Off in a plain native run; a host turns
-/// it on; always on for the wasm build (its globals are part of the page).
+/// Are publishers active this frame? A native automation host or an active
+/// browser automation client enables publication.
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
+}
+
+thread_local! {
+    // Per thread: the app draws on one thread, and each test harness on its own.
+    static LAYOUT_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAYOUT_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Does this pass publish what is built only for a reader? Some blobs cost a
+/// great deal to build on a large document (the PCB editor's every hit key,
+/// with a hit test per legend line, and its whole state: about 1.3 s a frame on
+/// a 740-part board) and nothing in the app reads them, so a pass builds them
+/// only when a queued command will read the pass's layout
+/// ([`crate::automation::queue::AutomationQueue::wants_layout`]), and the queue
+/// counts a layout as current only when the pass that made it built them. The
+/// app sets it at the top of each pass, from
+/// [`crate::automation::queue::AutomationQueue::begin_pass`].
+pub fn layout_wanted() -> bool {
+    enabled() && LAYOUT_WANTED.with(std::cell::Cell::get)
+}
+
+/// Set at the top of each pass; it also clears [`layout_skipped`].
+pub fn set_layout_wanted(on: bool) {
+    LAYOUT_WANTED.with(|wanted| wanted.set(on));
+    LAYOUT_SKIPPED.with(|skipped| skipped.set(false));
+}
+
+/// A publisher left out, in this pass, what it builds only for a reader: the
+/// queue answers no layout read from the pass. A pass in which nothing was
+/// left out stands for a layout read whether or not it was asked to build.
+pub fn skip_layout() {
+    LAYOUT_SKIPPED.with(|skipped| skipped.set(true));
+}
+
+/// Something was left out this pass ([`skip_layout`]).
+pub fn layout_skipped() -> bool {
+    LAYOUT_SKIPPED.with(std::cell::Cell::get)
 }
 
 static TEST_HOOKS: AtomicBool = AtomicBool::new(false);
@@ -88,6 +122,10 @@ pub fn clear() {
 /// there: no copy into the stored blob, and — the expensive half — no new JS
 /// string. See `Registry::insert`.
 pub fn publish(name: &str, doc: &'static str, json: &str) {
+    #[cfg(target_arch = "wasm32")]
+    if !enabled() {
+        return;
+    }
     if lock().insert(name, doc, json, None) {
         mirror_to_js(name, json);
     }
@@ -96,6 +134,10 @@ pub fn publish(name: &str, doc: &'static str, json: &str) {
 /// Publish a typed value; its JSON Schema is recorded the first time.
 #[cfg(feature = "automation")]
 pub fn publish_typed<T: serde::Serialize + schemars::JsonSchema>(name: &str, doc: &'static str, value: &T) {
+    #[cfg(target_arch = "wasm32")]
+    if !enabled() {
+        return;
+    }
     let json = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
     let mut r = lock();
     let schema = if r.map.contains_key(name) { None } else { serde_json::to_value(schemars::schema_for!(T)).ok() };

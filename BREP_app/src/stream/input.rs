@@ -1,6 +1,8 @@
 //! Protocol v1 client messages and their translation into the `egui::Event`s of
 //! the next pass.
+use crate::viewport::touch::LATEST_TOUCH;
 use serde::Deserialize;
+use std::time::{Duration, Instant};
 
 /// Modifier keys as the page reports them (`c` ctrl, `s` shift, `a` alt,
 /// `m` meta: Cmd on a Mac, the Windows key elsewhere).
@@ -101,6 +103,13 @@ pub enum ClientMsg {
         y: f32,
         #[serde(default)]
         force: Option<f32>,
+        /// When the finger did it, in milliseconds on the page's own clock.
+        #[serde(default)]
+        ms: Option<f64>,
+        /// When the message was read, on the socket's thread; the hub moves it
+        /// back to when the finger did it (`PageClock`).
+        #[serde(skip, default = "Instant::now")]
+        at: Instant,
     },
     Focus { on: bool },
     Ack { seq: u32 },
@@ -113,6 +122,36 @@ pub enum ClientMsg {
         #[serde(default)]
         jpeg: Option<u8>,
     },
+}
+
+/// Places a page's touch times on this machine's clock. The page says when a
+/// finger moved on a clock of its own, and the network holds each message for a
+/// different while: the quickest one lately says best how the clocks compare.
+#[derive(Debug, Default)]
+pub(crate) struct PageClock {
+    /// The last message: when it was read, its page time (seconds), and how
+    /// much longer than the quickest it took to arrive.
+    last: Option<(Instant, f64, f64)>,
+}
+
+impl PageClock {
+    /// The clocks are compared afresh after a pause this long (seconds) on the
+    /// page: they drift, and a page that was loaded again starts from zero.
+    const PAUSE: f64 = 2.0;
+
+    /// When a message read at `read` that says `ms` was sent: never later than
+    /// `read`, and less than [`LATEST_TOUCH`] earlier. A message later than that
+    /// was not held on the way: a phone that slept stopped its page's clock.
+    pub(crate) fn sent(&mut self, ms: f64, read: Instant) -> Instant {
+        let page = ms / 1000.0;
+        let late = self.last.map_or(0.0, |(at, said, late)| {
+            let (on_page, here) = (page - said, read.saturating_duration_since(at).as_secs_f64());
+            let late = (late + here - on_page).max(0.0);
+            if on_page >= 0.0 && on_page < Self::PAUSE && late < LATEST_TOUCH { late } else { 0.0 }
+        });
+        self.last = Some((read, page, late));
+        read.checked_sub(Duration::from_secs_f64(late)).unwrap_or(read)
+    }
 }
 
 /// The controller's input state across messages: the modifiers last seen and
@@ -218,7 +257,7 @@ impl InputState {
                 _ => {}
             },
             ClientMsg::Paste { s } => out.push(egui::Event::Paste(s.clone())),
-            ClientMsg::Touch { id, phase, x, y, force } => {
+            ClientMsg::Touch { id, phase, x, y, force, at, .. } => {
                 self.pointer_pen = Some(false);
                 let Some(phase) = touch_phase(phase) else { return };
                 let p = pos(*x, *y);
@@ -227,12 +266,14 @@ impl InputState {
                 match phase {
                     egui::TouchPhase::Start if self.primary_touch.is_none() => {
                         self.primary_touch = Some(*id);
+                        crate::viewport::touch::note_finger(true, *at);
                         out.push(egui::Event::PointerMoved(p));
                         out.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: self.mods });
                     }
                     egui::TouchPhase::Move if self.primary_touch == Some(*id) => out.push(egui::Event::PointerMoved(p)),
                     egui::TouchPhase::End | egui::TouchPhase::Cancel if self.primary_touch == Some(*id) => {
                         self.primary_touch = None;
+                        crate::viewport::touch::note_finger(false, *at);
                         out.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: self.mods });
                         out.push(egui::Event::PointerGone);
                     }

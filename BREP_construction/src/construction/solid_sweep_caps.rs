@@ -856,6 +856,7 @@ fn split_revolved(
     axis: Vec3,
     radial: Vec3,
     meridian: &[OutlinePiece],
+    allow_outer_round: bool,
 ) -> Result<Split, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("caps.envelope.split");
     let w = axis.normalized().map_err(|_| input("axis", "the tool's axis has no direction".into()))?;
@@ -1140,6 +1141,12 @@ fn split_revolved(
                                 kinds.push(Kind::RuledArc(r0));
                                 continue;
                             }
+                        }
+                    }
+                    if allow_outer_round && centre[0] > 1e-12 * scale && radius > 0.0 {
+                        if let Some(roots) = outer_round::grazing_angles(screw.e, u1, u2, start, end) {
+                            kinds.push(Kind::RuledArc(roots));
+                            continue;
                         }
                     }
                     return Err(refuse("revolved_arc", format!("meridian piece {i}: only a quarter circle from a pole to an equator is swept here")));
@@ -1499,12 +1506,10 @@ fn split_revolved(
                             let x = frag(curve.evaluate(t), "rim")?;
                             uv.push(Vec3::new(u_of(angle_near(x, alpha + 0.5 * theta)), v, 0.0));
                         }
-                        if pcurve_joints_on() {
-                            let (ju, jv) = surface_joints(&surface);
-                            let at = |t: f64| -> Result<[f64; 2], KernelRefusal> { Ok([u_of(angle_near(frag(curve.evaluate(t), "rim")?, alpha + 0.5 * theta)), v]) };
-                            if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &ju, &jv, curve)? {
-                                return Ok(fitted);
-                            }
+                        let (ju, jv) = surface_joints(&surface);
+                        let at = |t: f64| -> Result<[f64; 2], KernelRefusal> { Ok([u_of(angle_near(frag(curve.evaluate(t), "rim")?, alpha + 0.5 * theta)), v]) };
+                        if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &ju, &jv, curve)? {
+                            return Ok(fitted);
                         }
                         frag(fit_pcurve(&uv, &ts), "rim_pcurve")
                     };
@@ -1529,12 +1534,10 @@ fn split_revolved(
                             let [u, along] = read(frag(curve.evaluate(t), "branch")?);
                             uv.push(Vec3::new(u, along, 0.0));
                         }
-                        if pcurve_joints_on() {
-                            let (ju, jv) = surface_joints(&surface);
-                            let at = |t: f64| -> Result<[f64; 2], KernelRefusal> { Ok(read(frag(curve.evaluate(t), "branch")?)) };
-                            if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &ju, &jv, curve)? {
-                                return Ok(fitted);
-                            }
+                        let (ju, jv) = surface_joints(&surface);
+                        let at = |t: f64| -> Result<[f64; 2], KernelRefusal> { Ok(read(frag(curve.evaluate(t), "branch")?)) };
+                        if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &ju, &jv, curve)? {
+                            return Ok(fitted);
                         }
                         frag(fit_pcurve(&uv, &ts), "branch_pcurve")
                     };
@@ -1639,12 +1642,10 @@ fn split_revolved(
                         let [u, v] = read(frag(curve.evaluate(t), "point")?);
                         uv.push(Vec3::new(u, v, 0.0));
                     }
-                    if pcurve_joints_on() {
-                        let joints = |spans: usize| (1..spans).map(|k| k as f64 / spans as f64).collect::<Vec<f64>>();
-                        let at = |t: f64| -> Result<[f64; 2], KernelRefusal> { Ok(read(frag(curve.evaluate(t), "point")?)) };
-                        if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &joints(spans_u), &joints(spans_v), curve)? {
-                            return if forward { Ok(fitted) } else { frag(fitted.reversed(), "reversed") };
-                        }
+                    let joints = |spans: usize| (1..spans).map(|k| k as f64 / spans as f64).collect::<Vec<f64>>();
+                    let at = |t: f64| -> Result<[f64; 2], KernelRefusal> { Ok(read(frag(curve.evaluate(t), "point")?)) };
+                    if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &joints(spans_u), &joints(spans_v), curve)? {
+                        return if forward { Ok(fitted) } else { frag(fitted.reversed(), "reversed") };
                     }
                     let fitted = frag(fit_pcurve(&uv, &ts), "torus_pcurve")?;
                     if forward { Ok(fitted) } else { frag(fitted.reversed(), "reversed") }
@@ -1850,189 +1851,6 @@ fn split_revolved(
     })
 }
 
-/// `BREP_SWEEP_RING_WINDING` (default off): a ring whose grazing curves wind
-/// round its tube as they go once round the ring is split along their
-/// continuous unwrapping, in six pieces, instead of refused.
-fn ring_winding_on() -> bool {
-    crate::switch!("BREP_SWEEP_RING_WINDING", false)
-}
-
-/// A ring split by grazing curves that wind round its tube: the curves' angle
-/// v on the tube, unwrapped continuously along ψ, gains a whole number of
-/// turns going once round the ring. None where it gains none (the two-halves
-/// split serves). Six pieces along ψ keep each band's stretch of v short of a
-/// whole turn while the curves turn, and leave the tumble's eight trial seams
-/// (π/4 apart) four distinct placements.
-#[allow(clippy::too_many_arguments)]
-fn split_torus_wound(
-    screw: &Screw,
-    origin: Vec3,
-    w: Vec3,
-    u1: Vec3,
-    u2: Vec3,
-    centre: [f64; 2],
-    radius: f64,
-    meridian: &[OutlinePiece],
-) -> Result<Option<Split>, KernelRefusal> {
-    const PIECES: usize = 6;
-    let (rho_c, z_c) = (centre[0], centre[1]);
-    let radial = |psi: f64| u1.scale(psi.cos()).add(u2.scale(psi.sin()));
-    let tube_centre = |psi: f64| origin.add(w.scale(z_c)).add(radial(psi).scale(rho_c));
-    let point = |psi: f64, v: f64| tube_centre(psi).add(radial(psi).scale(radius * v.cos())).add(w.scale(radius * v.sin()));
-    let g = |psi: f64, v: f64| screw.velocity(point(psi, v)).dot(radial(psi).scale(v.cos()).add(w.scale(v.sin())));
-    let n = screw.loop_samples;
-    let total = PIECES * n;
-    // (ψ, lower, upper) round the whole ring, each base angle the one nearest
-    // the last.
-    let mut round: Vec<(f64, f64, f64)> = Vec::with_capacity(total + 1);
-    let mut near = {
-        let (a, b, _) = harmonic(|v| g(0.0, v));
-        b.atan2(a)
-    };
-    for i in 0..=total {
-        let psi = TAU * i as f64 / total as f64;
-        let (a, b, c) = harmonic(|v| g(psi, v));
-        let r = a.hypot(b);
-        if !(c.abs() < r * (1.0 - 1e-9)) {
-            return Err(refuse("ring_grazing", "the ring's grazing curves do not run all the way round it".into()));
-        }
-        let base = near + (b.atan2(a) - near + PI).rem_euclid(TAU) - PI;
-        if i > 0 && (base - near).abs() > 0.5 {
-            return Err(refuse("ring_grazing", GRAZING_TURNS_TOO_FAST.into()));
-        }
-        near = base;
-        let spread = (-c / r).acos();
-        round.push((psi, base - spread, base + spread));
-    }
-    if ((round[total].1 - round[0].1) / TAU).round() == 0.0 {
-        return Ok(None);
-    }
-    let samples: Vec<Vec<(f64, f64, f64)>> = (0..PIECES).map(|k| round[k * n..=(k + 1) * n].to_vec()).collect();
-    let seam_psi = |k: usize| TAU * k as f64 / PIECES as f64;
-    let params: Vec<f64> = (0..=n).map(|i| i as f64 / n as f64).collect();
-    let mut points: Vec<Vec3> = Vec::new();
-    let mut curves: Vec<ToolCurve> = Vec::new();
-    // Points: at each seam, on each branch (the last piece ends on seam 0,
-    // a whole number of turns round the tube on).
-    let mut corner: HashMap<(usize, usize), usize> = HashMap::new(); // (seam, branch)
-    for (seam, piece) in samples.iter().enumerate() {
-        let (psi, lower, upper) = piece[0];
-        for (branch, v) in [(0, lower), (1, upper)] {
-            points.push(point(psi, v));
-            corner.insert((seam, branch), points.len() - 1);
-        }
-    }
-    let mut branch_curve: HashMap<(usize, usize), usize> = HashMap::new(); // (piece, branch)
-    for (piece, list) in samples.iter().enumerate() {
-        for branch in 0..2 {
-            let mut xyz: Vec<Vec3> = list.iter().map(|&(psi, lo, hi)| point(psi, if branch == 0 { lo } else { hi })).collect();
-            let (start, end) = (corner[&(piece, branch)], corner[&((piece + 1) % PIECES, branch)]);
-            xyz[0] = points[start];
-            xyz[n] = points[end];
-            curves.push(ToolCurve { curve: frag(fit_tool_curve(&xyz, &params), "ring_branch")?, start, end, degenerate: false, samples: Some(xyz.clone()) });
-            branch_curve.insert((piece, branch), curves.len() - 1);
-        }
-    }
-    let tube_arc = |psi: f64, v0: f64, v1: f64| -> Result<NurbsCurve, KernelRefusal> {
-        let start = point(psi, v0);
-        let axis = radial(psi).cross(w);
-        let surface = frag(make_revolution(tube_centre(psi), axis, &frag(make_line(start, start.add(axis)), "line")?, v1 - v0), "tube_arc")?;
-        frag(surface.iso_curve_v(0.0), "tube_arc")
-    };
-    // Seam arcs of each band: band 0 (front) from lower to upper, band 1
-    // (back) from upper to lower + 2π.
-    let mut seam_arc: HashMap<(usize, usize), usize> = HashMap::new(); // (seam, band)
-    for seam in 0..PIECES {
-        let (psi, lower, upper) = samples[seam][0];
-        let (lo_point, hi_point) = (corner[&(seam, 0)], corner[&(seam, 1)]);
-        curves.push(ToolCurve { curve: tube_arc(psi, lower, upper)?, start: lo_point, end: hi_point, degenerate: false, samples: None });
-        seam_arc.insert((seam, 0), curves.len() - 1);
-        curves.push(ToolCurve { curve: tube_arc(psi, upper, lower + TAU)?, start: hi_point, end: lo_point, degenerate: false, samples: None });
-        seam_arc.insert((seam, 1), curves.len() - 1);
-    }
-    let mut caps = Vec::new();
-    for piece in 0..PIECES {
-        let (psi_a, psi_b) = (seam_psi(piece), seam_psi(piece + 1));
-        for band in 0..2 {
-            let (lo_branch, hi_branch, hi_turn) = if band == 0 { (0usize, 1usize, 0.0) } else { (1, 0, TAU) };
-            let pick = |s: &(f64, f64, f64), b: usize| if b == 0 { s.1 } else { s.2 };
-            // As in the two-halves split: a margin each side for end trims.
-            let low = samples[piece].iter().map(|s| pick(s, lo_branch)).fold(f64::INFINITY, f64::min);
-            let high = samples[piece].iter().map(|s| pick(s, hi_branch) + hi_turn).fold(f64::NEG_INFINITY, f64::max);
-            let margin = (0.25 * (TAU - (high - low))).clamp(1e-3, 0.25);
-            let (v_low, v_high) = (low - margin, high + margin);
-            let theta_v = v_high - v_low;
-            if theta_v >= TAU {
-                return Err(refuse("ring_grazing", "a band of the ring wraps all the way round its tube".into()));
-            }
-            let generatrix = tube_arc(psi_a, v_low, v_high)?;
-            let surface = frag(make_revolution(origin, w, &generatrix, psi_b - psi_a), "ring_band")?;
-            let spans_u = (surface.knots_u.len() - 6) / 2 + 1;
-            let spans_v = (generatrix.knots.len() - 6) / 2 + 1;
-            let uv_of = |psi: f64, v: f64| {
-                Vec3::new(
-                    crate::circle_angle_to_parameter(spans_u, psi_b - psi_a, psi - psi_a),
-                    crate::circle_angle_to_parameter(spans_v, theta_v, v - v_low),
-                    0.0,
-                )
-            };
-            let angles_of = |x: Vec3| -> (f64, f64) {
-                let r = x.sub(origin);
-                let psi = r.dot(u2).atan2(r.dot(u1));
-                let psi = 0.5 * (psi_a + psi_b) + (psi - 0.5 * (psi_a + psi_b) + PI).rem_euclid(TAU) - PI;
-                let q = x.sub(tube_centre(psi));
-                let v = q.dot(w).atan2(q.dot(radial(psi)));
-                let mid = 0.5 * (v_low + v_high);
-                (psi, mid + (v - mid + PI).rem_euclid(TAU) - PI)
-            };
-            let inverse_pcurve = |curve: &NurbsCurve| -> Result<NurbsCurve, KernelRefusal> {
-                let [d0, d1] = frag(curve.domain(), "domain")?;
-                let ts: Vec<f64> = pcurve_stations(d0, d1);
-                let mut uv = Vec::with_capacity(ts.len());
-                for &t in &ts {
-                    let (psi, v) = angles_of(frag(curve.evaluate(t), "point")?);
-                    uv.push(uv_of(psi, v));
-                }
-                // Broken at the band's span joints (`BREP_SWEEP_PCURVE_JOINTS`).
-                if pcurve_joints_on() {
-                    let joints = |spans: usize| (1..spans).map(|k| k as f64 / spans as f64).collect::<Vec<f64>>();
-                    let at = |t: f64| -> Result<[f64; 2], KernelRefusal> {
-                        let (psi, v) = angles_of(frag(curve.evaluate(t), "point")?);
-                        let p = uv_of(psi, v);
-                        Ok([p.x, p.y])
-                    };
-                    if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &joints(spans_u), &joints(spans_v), curve)? {
-                        return Ok(fitted);
-                    }
-                }
-                frag(fit_pcurve(&uv, &ts), "ring_pcurve")
-            };
-            let lower_edge = branch_curve[&(piece, lo_branch)];
-            let upper_edge = branch_curve[&(piece, hi_branch)];
-            let right = seam_arc[&((piece + 1) % PIECES, band)];
-            let left = seam_arc[&(piece, band)];
-            let coedges = vec![
-                (lower_edge, true, inverse_pcurve(&curves[lower_edge].curve)?),
-                (right, true, inverse_pcurve(&curves[right].curve)?),
-                (upper_edge, false, frag(inverse_pcurve(&curves[upper_edge].curve)?.reversed(), "reversed")?),
-                (left, false, frag(inverse_pcurve(&curves[left].curve)?.reversed(), "reversed")?),
-            ];
-            let mid = &samples[piece][n / 2];
-            let front = g(mid.0, 0.5 * (pick(mid, lo_branch) + pick(mid, hi_branch) + hi_turn)) > 0.0;
-            caps.push(Cap { surface, front, coedges, chart: Some(Chart::Revolution { origin, w, u1, u2, alpha: psi_a, theta: psi_b - psi_a, spans_u, meridian: MeridianChart::Arc { centre: [rho_c, z_c], start: v_low, sweep: theta_v, spans: spans_v } }) });
-        }
-    }
-    Ok(Some(Split {
-        points,
-        curves,
-        caps,
-        slides: Vec::new(),
-        slide_sides: Vec::new(),
-        scale: rho_c + radius,
-        shape: Shape::Revolved { origin, axis: w, meridian: meridian.to_vec() },
-    }))
-}
-
 /// A ring (torus: the circle of `radius` about `centre` in (ρ, z), off the
 /// axis), split by its two grazing curves. For each angle ψ about the ring's
 /// axis the grazing value along the tube's circle is A cos v + B sin v + C, so
@@ -2050,11 +1868,6 @@ fn split_torus(
     radius: f64,
     meridian: &[OutlinePiece],
 ) -> Result<Split, KernelRefusal> {
-    if ring_winding_on() {
-        if let Some(split) = split_torus_wound(screw, origin, w, u1, u2, centre, radius, meridian)? {
-            return Ok(split);
-        }
-    }
     let (rho_c, z_c) = (centre[0], centre[1]);
     let radial = |psi: f64| u1.scale(psi.cos()).add(u2.scale(psi.sin()));
     let tube_centre = |psi: f64| origin.add(w.scale(z_c)).add(radial(psi).scale(rho_c));
@@ -2183,17 +1996,15 @@ fn split_torus(
                     let (psi, v) = angles_of(frag(curve.evaluate(t), "point")?);
                     uv.push(uv_of(psi, v));
                 }
-                // Broken at the band's span joints (`BREP_SWEEP_PCURVE_JOINTS`).
-                if pcurve_joints_on() {
-                    let joints = |spans: usize| (1..spans).map(|k| k as f64 / spans as f64).collect::<Vec<f64>>();
-                    let at = |t: f64| -> Result<[f64; 2], KernelRefusal> {
-                        let (psi, v) = angles_of(frag(curve.evaluate(t), "point")?);
-                        let p = uv_of(psi, v);
-                        Ok([p.x, p.y])
-                    };
-                    if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &joints(spans_u), &joints(spans_v), curve)? {
-                        return Ok(fitted);
-                    }
+                // Broken at the band's span joints.
+                let joints = |spans: usize| (1..spans).map(|k| k as f64 / spans as f64).collect::<Vec<f64>>();
+                let at = |t: f64| -> Result<[f64; 2], KernelRefusal> {
+                    let (psi, v) = angles_of(frag(curve.evaluate(t), "point")?);
+                    let p = uv_of(psi, v);
+                    Ok([p.x, p.y])
+                };
+                if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &joints(spans_u), &joints(spans_v), curve)? {
+                    return Ok(fitted);
                 }
                 frag(fit_pcurve(&uv, &ts), "ring_pcurve")
             };
@@ -2326,6 +2137,11 @@ pub fn sweep_solid(tool: &SolidTool, motion: &SolidMotion) -> Result<BrepSolid, 
             return Ok(body);
         }
     }
+    if crate::switch!("BREP_SWEEP_OUTER_ROUND", true) && refused_as(&refusal) == Some("revolved_arc") {
+        if let Some(body) = outer_round::retry(&screw, tool) {
+            return Ok(body);
+        }
+    }
     Err(refusal)
 }
 
@@ -2385,9 +2201,13 @@ fn sweep_with(screw: &Screw, tool: &SolidTool) -> Result<BrepSolid, KernelRefusa
     let split = match tool {
         SolidTool::Polyhedron { vertices, faces } => split_polyhedron(&screw, vertices, faces)?,
         SolidTool::Revolved { axis_origin, axis_direction, radial, meridian } => {
-            split_revolved(&screw, *axis_origin, *axis_direction, *radial, meridian)?
+            split_revolved(&screw, *axis_origin, *axis_direction, *radial, meridian, false)?
         }
     };
+    assemble_split(screw, tool, split)
+}
+
+fn assemble_split(screw: Screw, tool: &SolidTool, split: Split) -> Result<BrepSolid, KernelRefusal> {
     let grazing = split.grazing()?;
     // A tool slid along its own axis has no grazing curve: its sliding sides
     // join its back at the start to its front at the end.
@@ -2670,8 +2490,7 @@ fn rod_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, meridian: &[OutlineP
     crate::boolean_operation_nary(&parts, crate::BooleanOperation::Union).map(Some)
 }
 
-/// `BREP_SWEEP_RING_LENS_SEWN` (on by default; `=0` restores the booleans): a
-/// ring slid flat short of its
+/// A ring slid flat short of its
 /// hole's width is the filled ring's sweep less the lens its hole leaves open
 /// at both ends. That lens is built here and sewn into the sweep's top and
 /// bottom faces in place of the two booleans (the lens intersect and the
@@ -2682,40 +2501,10 @@ fn rod_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, meridian: &[OutlineP
 /// (the tube's section by that plane, interpolated through exact points and
 /// read back against them). A lens that pinches at the tube's middle (`D ≥
 /// 2 (R − r)`) or anything that does not validate is left to the booleans.
-pub(crate) fn ring_lens_sewn_on() -> bool {
-    crate::switch!("BREP_SWEEP_RING_LENS_SEWN", true)
-}
-
-/// `BREP_SWEEP_RING_LENS_SEWN_CHECK` (default off): both built, the booleans'
-/// body kept; the sewn one's volume and area compared with it
-/// ([`ring_lens_check_take`]).
-fn ring_lens_sewn_check_on() -> bool {
-    crate::switch!("BREP_SWEEP_RING_LENS_SEWN_CHECK", false)
-}
-
-thread_local! {
-    static RING_LENS_CHECK: std::cell::Cell<(u64, u64, f64)> = const { std::cell::Cell::new((0, 0, 0.0)) };
-}
-
-/// (bodies compared, sewn bodies missing or differing past `1e-7` relative
-/// in volume or area, the worst relative difference) on this thread since the
-/// last call. The bar is the booleans' own error, the bench's tier: the sewn
-/// body reads the closed form to `1e-10` where the booleans' body reads it
-/// `2.9e-9` off (tube 2 round 6, slid 6) and `3.8e-8` off (tube 1 round 5,
-/// slid 3).
-pub fn ring_lens_check_take() -> (u64, u64, f64) {
-    RING_LENS_CHECK.with(|cell| cell.replace((0, 0, 0.0)))
-}
-
-fn ring_lens_check_record(cut: &BrepSolid, sewn: Option<&BrepSolid>) {
-    let worst = match (crate::solid_mass_properties(cut), sewn.map(crate::solid_mass_properties)) {
-        (Ok(a), Some(Ok(b))) => ((a.volume - b.volume) / a.volume).abs().max(((a.surface_area - b.surface_area) / a.surface_area).abs()),
-        _ => f64::INFINITY,
-    };
-    RING_LENS_CHECK.with(|cell| {
-        let (n, bad, w) = cell.get();
-        cell.set((n + 1, bad + u64::from(!(worst <= 1e-7)), w.max(worst)));
-    });
+/// Tests can hold the booleans for every lens (test-only key
+/// `test:ring_lens_sewn`).
+fn ring_lens_sewn_on() -> bool {
+    true
 }
 
 /// The filled ring's sweep `whole` (a slide of the ring's centre from `c0` to
@@ -3076,19 +2865,11 @@ fn flat_ring(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[
                 ];
                 frag(crate::revolve_profile_brep_seamed(&profile, o, w, TAU), "ring_flat")
             };
-            let (sewn_on, sewn_check) = (ring_lens_sewn_on(), ring_lens_sewn_check_on());
-            if sewn_on || sewn_check {
+            if ring_lens_sewn_on() {
                 let whole = sweep_with(screw, &filled)?;
                 let c0 = screw.apply(screw.t0, centre0);
                 let c1 = screw.apply(screw.t1, centre0);
-                let sewn = sewn_lens(&whole, c0, c1, w, big, tube);
-                if sewn_check {
-                    let lens = crate::boolean_operation_nary(&[hole(screw.t0)?, hole(screw.t1)?], crate::BooleanOperation::Intersect)?;
-                    let cut = crate::boolean_operation_nary(&[whole, lens], crate::BooleanOperation::Subtract)?;
-                    ring_lens_check_record(&cut, sewn.as_ref());
-                    return Ok(Some(cut));
-                }
-                if let Some(body) = sewn {
+                if let Some(body) = sewn_lens(&whole, c0, c1, w, big, tube) {
                     return Ok(Some(body));
                 }
             }
@@ -4122,17 +3903,15 @@ fn ball_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, merid
         let [d0, d1] = frag(curve.domain(), "domain")?;
         let ts: Vec<f64> = (0..=PCURVE_SAMPLES).map(|j| d0 + (d1 - d0) * j as f64 / PCURVE_SAMPLES as f64).collect();
         let uv: Vec<Vec3> = ts.iter().map(|&t| curve.evaluate(t).map(|x| inverse(x))).collect::<Result<_, _>>().map_err(|e| refuse("pcurve", e))?;
-        if pcurve_joints_on() {
-            // The two caps share their structure (one make_revolution each).
-            let (ju, jv) = (&back_joints.0, &back_joints.1);
-            debug_assert_eq!(back_joints, front_joints);
-            let at = |t: f64| -> Result<[f64; 2], KernelRefusal> {
-                let p = inverse(frag(curve.evaluate(t), "point")?);
-                Ok([p.x, p.y])
-            };
-            if let Some(fitted) = jointed_pcurve(&ts, &uv, at, ju, jv, curve)? {
-                return if forward { Ok(fitted) } else { frag(fitted.reversed(), "reversed") };
-            }
+        // The two caps share their structure (one make_revolution each).
+        let (ju, jv) = (&back_joints.0, &back_joints.1);
+        debug_assert_eq!(back_joints, front_joints);
+        let at = |t: f64| -> Result<[f64; 2], KernelRefusal> {
+            let p = inverse(frag(curve.evaluate(t), "point")?);
+            Ok([p.x, p.y])
+        };
+        if let Some(fitted) = jointed_pcurve(&ts, &uv, at, ju, jv, curve)? {
+            return if forward { Ok(fitted) } else { frag(fitted.reversed(), "reversed") };
         }
         let fitted = frag(crate::interpolate_curve(&uv, 5, &ts), "cap_pcurve")?;
         if forward { Ok(fitted) } else { frag(fitted.reversed(), "reversed") }
@@ -4211,25 +3990,18 @@ pub struct FrameCurve {
 pub fn sweep_solid_along(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSolid, KernelRefusal> {
     // An upright solid of revolution on a planar curve is translated by it:
     // its sweep is the planar distance to the curve within the tool's radius,
-    // folds and crossings included (`BREP_SWEEP_UPRIGHT_SLOT`). With the
-    // direct build on (`BREP_SWEEP_UPRIGHT_DIRECT`) the route answers only
-    // where the general routes refuse and the curve may turn tighter than the
-    // tool, built face by face; every sweep the general routes build is theirs
-    // as before, and where the direct build declines their refusal stands.
-    // With the direct build off the route takes every upright sweep.
-    if crate::solid_sweep_upright::upright_slot_on_switch() {
-        if let Some(slot) = crate::solid_sweep_upright::upright_slot(tool, path) {
-            if !crate::solid_sweep_upright::upright_direct_on_switch() {
-                return slot.solid();
+    // folds and crossings included. The route answers only where the general
+    // routes refuse and the curve may turn tighter than the tool, built face
+    // by face (the direct build); every sweep the general routes build is
+    // theirs, and where the direct build declines their refusal stands.
+    if let Some(slot) = crate::solid_sweep_upright::upright_slot(tool, path) {
+        let general = sweep_solid_along_general(tool, path);
+        if general.is_err() && slot.turns_tighter() {
+            if let Ok(solid) = slot.direct_solid() {
+                return Ok(solid);
             }
-            let general = sweep_solid_along_general(tool, path);
-            if general.is_err() && slot.turns_tighter() {
-                if let Ok(solid) = slot.direct_solid() {
-                    return Ok(solid);
-                }
-            }
-            return general;
         }
+        return general;
     }
     sweep_solid_along_general(tool, path)
 }
@@ -4238,8 +4010,8 @@ pub fn sweep_solid_along(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSoli
 /// grazing loop), without the upright route.
 fn sweep_solid_along_general(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSolid, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("sweep.other");
-    // A ring on a planar curve, from its slices (`BREP_SWEEP_PLANAR_RING`).
-    if let Some(ring) = crate::solid_sweep_planar_ring::planar_ring_on_switch().then(|| crate::solid_sweep_planar_ring::planar_ring_sweep(tool, path)).flatten() {
+    // A ring on a planar curve, from its slices.
+    if let Some(ring) = crate::solid_sweep_planar_ring::planar_ring_sweep(tool, path) {
         return ring;
     }
     let up = path.up.normalized().map_err(|_| input("up", "the frame's up direction is zero".into()))?;
@@ -5064,37 +4836,24 @@ pub fn sweep_solid_tumbled(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSo
     let _stage = brep_geometry::profile::Stage::open("sweep.other");
     let (solid, by_tube) = sweep_solid_tumbled_any_route(tool, motion)?;
     // A ring's sweep is recorded with its motion (and whether the tube route
-    // built it), so a boolean of two can take the dedicated two-tube route
-    // (BREP_SWEEP_TUBE_BOOLEAN, on unless =0).
-    if crate::solid_sweep_tube::boolean::tube_boolean_on_switch() {
-        if let Some(tube) = ring_tube(tool, motion) {
-            crate::solid_sweep_tube::boolean::record(&solid, tube, by_tube);
-        }
+    // built it), so a boolean of two can take the dedicated two-tube route.
+    if let Some(tube) = ring_tube(tool, motion) {
+        crate::solid_sweep_tube::boolean::record(&solid, tube, by_tube);
     }
     Ok(solid)
 }
 
 /// The sweep, and whether the tube route built it.
 fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<(BrepSolid, bool), KernelRefusal> {
-    // A ring whose swept tube K bounds the solid outright, by the tube route
-    // (BREP_SWEEP_TORUS_TUBE, default off); it declines anything else.
-    if crate::solid_sweep_tube::torus_tube_on() {
-        if let Some(tube) = ring_tube(tool, motion) {
-            if let Ok(solid) = crate::solid_sweep_tube::sweep_torus_tube(&tube) {
-                return Ok((solid, true));
-            }
-        }
-    }
     let mut tube_declined = false;
     let built = sweep_solid_tumbled_routes(tool, motion, &mut tube_declined);
-    // A ring every route above refuses, by the tube route as a rescue
-    // (BREP_SWEEP_TORUS_TUBE_RESCUE, on unless =0): it runs only after a
-    // refusal and answers only with a body that validates, else that refusal
+    // A ring every route above refuses, by the tube route as a rescue: it
+    // runs only after a refusal and answers only with a body that validates, else that refusal
     // stands. brep-bench swept/tumbling-torus-crossed-reverse (-100..100): the
     // routes refuse in 0.4 s ("the ring's grazing curves turn too fast"), the
     // tube builds it in 14 s (one core).
     let Err(refusal) = built else { return built };
-    if crate::solid_sweep_tube::torus_tube_rescue_on_switch() && !crate::solid_sweep_tube::torus_tube_on() && !tube_declined {
+    if !tube_declined {
         if let Some(tube) = ring_tube(tool, motion) {
             if let Ok(solid) = crate::solid_sweep_tube::sweep_torus_tube(&tube) {
                 return Ok((solid, true));
@@ -5111,7 +4870,7 @@ fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<
 fn sweep_solid_tumbled_routes(tool: &SolidTool, motion: &TwoTurns, tube_declined: &mut bool) -> Result<(BrepSolid, bool), KernelRefusal> {
     let lofted = sweep_solid_tumbled_lofted(tool, motion);
     // A ring (a whole circle off its axis) the lofted walls refuse, by the
-    // trim engine (BREP_SWEEP_RING_TRIM); the lofted refusal stands where it
+    // trim engine; the lofted refusal stands where it
     // refuses too. Rows the walls build are left to them.
     let Err(refusal) = lofted else {
         return lofted.map(|mut solid| {
@@ -5121,9 +4880,6 @@ fn sweep_solid_tumbled_routes(tool: &SolidTool, motion: &TwoTurns, tube_declined
     };
     // A wall whose double curve reaches a corner goes to the trim route too:
     // the tip splice closes the double curve's tip there.
-    if !crate::solid_sweep_trim::ring_trim_on_switch() {
-        return Err(refusal);
-    }
     let SolidTool::Revolved { axis_origin, axis_direction, meridian, .. } = tool else { return Err(refusal) };
     let [OutlinePiece::Arc { centre, radius, start, end }] = meridian.as_slice() else { return Err(refusal) };
     if !(((end - start).abs() - TAU).abs() < 1e-12 && centre[0] > *radius) {
@@ -5133,14 +4889,13 @@ fn sweep_solid_tumbled_routes(tool: &SolidTool, motion: &TwoTurns, tube_declined
     let two = crate::solid_sweep_trim::TwoTurnMotion { points: [motion.axes[0].0, motion.axes[1].0], directions: [d0, d1], rates: motion.rates };
     let ring_centre = axis_origin.add(axis.scale(centre[1]));
     // A ring whose grazing curves turn too fast for the lofted walls, by the
-    // tube route first (BREP_SWEEP_TORUS_TUBE_GRAZING, on unless =0): the
-    // tube is made for such a ring, and the trim route, where it builds one at
+    // tube route first: the tube is made for such a ring, and the trim route, where it builds one at
     // all, takes several times as long (brep-bench swept/tumbling-torus-
     // crossed-forward: 30 s by the trim route, 5 s by the tube, one core). The
     // lofted walls refuse so where the grazing curve's base angle steps over
     // 0.5 rad between samples: 1.25 for that case and 2.90 for crossed-reverse,
     // 0.41 at most for the rest of the tumbling family, which never comes here.
-    if crate::solid_sweep_tube::torus_tube_grazing_on_switch() && refusal.to_string().contains(GRAZING_TURNS_TOO_FAST) {
+    if refusal.to_string().contains(GRAZING_TURNS_TOO_FAST) {
         if let Some(tube) = ring_tube(tool, motion) {
             match crate::solid_sweep_tube::sweep_torus_tube(&tube) {
                 Ok(solid) => return Ok((solid, true)),
@@ -5316,8 +5071,8 @@ fn charted_pcurve(chart: &Chart, screw: &Screw, t: f64, curve: &NurbsCurve, forw
     }
     // Where the path crosses a span joint of the chart, one quintic through
     // it rings between samples (the parameter's second derivative jumps
-    // there): by the run between joints instead (`BREP_SWEEP_PCURVE_JOINTS`).
-    if pcurve_joints_on() && !poles.iter().any(|&p| p) {
+    // there): by the run between joints instead.
+    if !poles.iter().any(|&p| p) {
         let (joints_u, joints_v) = chart.joints();
         let at = |tt: f64| -> Result<[f64; 2], KernelRefusal> { Ok(chart.invert(screw.invert(t, frag(curve.evaluate(tt), "point")?))) };
         if let Some(fitted) = jointed_pcurve(&ts, &uv, at, &joints_u, &joints_v, curve)? {
@@ -5395,11 +5150,6 @@ fn fit_pcurve(uv: &[Vec3], ts: &[f64]) -> Result<NurbsCurve, String> {
         return NurbsCurve::new(1, vec![ts[0], ts[0], ts[1], ts[1]], uv.iter().map(|&p| Vec4::from_point(p, 1.0)).collect());
     }
     crate::interpolate_curve(uv, 5, ts)
-}
-
-/// The switch for [`jointed_pcurve`] (default on; `=0` fits one quintic as before).
-fn pcurve_joints_on() -> bool {
-    crate::switch!("BREP_SWEEP_PCURVE_JOINTS", true)
 }
 
 /// A cap's pcurve broken where its path crosses a span joint of its chart:
@@ -5582,7 +5332,7 @@ fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[Out
     let fresh = |t: f64| -> Result<Split, KernelRefusal> {
         let mut frozen = *screw;
         frozen.frozen = Some(t);
-        split_revolved(&frozen, origin, axis, radial, meridian)
+        split_revolved(&frozen, origin, axis, radial, meridian, false)
     };
     // The splits read so far (`BREP_SWEEP_LOFT_SPLIT_MEMO`); a refusal is not
     // kept (the loft returns it).
@@ -6971,19 +6721,13 @@ fn assemble_lofted(
 /// Steps t by the distance over a bound on the speed of any tool point near y.
 fn covered(screw: &Screw, split: &Split, reach: Option<&ToolReach>, y: Vec3, normal: Vec3, margin: f64) -> Result<bool, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("caps.sampling.covered");
-    // A ball carried by a frame along a cubic: the question read off the cubic
-    // (`BREP_SWEEP_BALL_COVER`, default on; its check mode walks as well).
+    // A ball carried by a frame along a cubic: the question read off the cubic.
     if crate::solid_sweep_one_pass::ball_cover_on() {
         if let (Some(frame), None, Shape::Revolved { origin, axis, meridian }) = (&screw.frame, &screw.turns, &split.shape) {
             if let Some((centre, r)) = crate::solid_sweep_one_pass::ball_of_revolved(*origin, *axis, meridian) {
                 let offset = centre.sub(screw.a).length();
                 if let Some(answer) = crate::solid_sweep_one_pass::ball_on_cubic_covered(frame.control, screw.t0, screw.t1, offset, r, y, margin) {
-                    if !crate::solid_sweep_one_pass::ball_cover_check_on() {
-                        return Ok(answer);
-                    }
-                    let walked = covered_walk(screw, split, reach, y, normal, margin)?;
-                    crate::solid_sweep_one_pass::ball_cover_check_record(walked == answer);
-                    return Ok(walked);
+                    return Ok(answer);
                 }
             }
         }
@@ -7599,22 +7343,13 @@ impl ToolReach {
 /// of the tool rides higher than that over such a face is still found).
 fn check_single_pass(screw: &Screw, split: &Split, body: &BrepSolid, sliding: &std::collections::HashSet<u64>) -> Result<(), KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("caps.checks.single_pass");
-    let (on, check) = (parallel_turn_one_pass_on(), parallel_turn_one_pass_check_on());
-    if (on || check) && parallel_turn_one_pass(screw, split) {
-        if !check {
-            return Ok(());
-        }
-        let walked = walk_single_pass(screw, split, body, sliding);
-        PARALLEL_TURN_CHECK.with(|cell| {
-            let (n, bad) = cell.get();
-            cell.set((n + 1, bad + u64::from(walked.is_err())));
-        });
-        return walked;
+    if parallel_turn_one_pass_on() && parallel_turn_one_pass(screw, split) {
+        return Ok(());
     }
     walk_single_pass(screw, split, body, sliding)
 }
 
-/// `BREP_SWEEP_PARALLEL_TURN_ONE_PASS` (default on, `=0` walks): the one-pass check
+/// The one-pass check
 /// answered in closed form for a solid of revolution turned (no advance)
 /// about an axis parallel to its own, `D` from it, whose every section square
 /// to the axes is one disc of radius `r(z) <= r_max < D`. A point's
@@ -7623,26 +7358,10 @@ fn check_single_pass(screw: &Screw, split: &Split, body: &BrepSolid, sliding: &s
 /// centred on the tool's axis, and that arc moves round with the turn. The
 /// point is inside over one interval of the turn unless the arc comes round
 /// to it again: never while the turn is short of `2π − 2 asin(r_max / D)`.
-/// The sampled walk is then not needed.
-pub(crate) fn parallel_turn_one_pass_on() -> bool {
-    crate::switch!("BREP_SWEEP_PARALLEL_TURN_ONE_PASS", true)
-}
-
-/// `BREP_SWEEP_PARALLEL_TURN_ONE_PASS_CHECK` (default off): where the closed
-/// form says one pass, the walk runs too and decides; the tally counts the
-/// walks that refused ([`parallel_turn_one_pass_check_take`]).
-fn parallel_turn_one_pass_check_on() -> bool {
-    crate::switch!("BREP_SWEEP_PARALLEL_TURN_ONE_PASS_CHECK", false)
-}
-
-thread_local! {
-    static PARALLEL_TURN_CHECK: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// (closed-form one-pass answers walked, walks that refused) on this thread
-/// since the last call.
-pub fn parallel_turn_one_pass_check_take() -> (u64, u64) {
-    PARALLEL_TURN_CHECK.with(|cell| cell.replace((0, 0)))
+/// The sampled walk is then not needed; every other motion walks. Tests can
+/// hold the walk for these too (test-only key `test:parallel_turn_one_pass`).
+fn parallel_turn_one_pass_on() -> bool {
+    true
 }
 
 /// Whether the closed form above proves the sweep one pass.
@@ -7814,6 +7533,9 @@ mod ball_screw;
 
 #[path = "solid_sweep_cone_across.rs"]
 mod cone_across;
+
+#[path = "solid_sweep_outer_round.rs"]
+mod outer_round;
 
 
 

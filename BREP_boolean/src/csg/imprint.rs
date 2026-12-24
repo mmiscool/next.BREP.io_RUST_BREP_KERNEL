@@ -184,53 +184,60 @@ pub struct ImprintOptions {
     #[serde(default)]
     pub fit_chunk_points: Option<usize>,
     pub maximum_ssi_step: Option<f64>,
-    /// `None`, the default, marches exactly as before. `BREP_SPAN_BUDGET`
-    /// overrides either way: `fit` is the pair's `intersection_fit` at the
-    /// operands' scale, a number is an absolute budget, `off` is none.
-    /// `BREP_SPAN_CENSUS=<file>` appends one line per clipped section with its
-    /// stations, deviation and refine route (`span-budget census:`), labelled
-    /// by `BREP_CENSUS_LABEL`.
+    /// The span accuracy budget handed to every surface/surface march the imprint runs
+    /// ([`SurfaceIntersectionOptions::span_budget`]), so each accepted span is
+    /// measured against both carriers and the curve reports its station
+    /// tangents and worst span deviation. `None`, the default, marches exactly
+    /// as before. `BREP_SPAN_BUDGET` overrides either way: `fit` is the pair's
+    /// `intersection_fit` at the operands' scale, a number is an absolute
+    /// budget, `off` is none. `BREP_SPAN_CENSUS=<file>` appends one line per
+    /// clipped section with its stations, deviation and refine route
+    /// (`span-budget census:`), labelled by `BREP_CENSUS_LABEL`.
     #[serde(default)]
     pub span_budget: Option<f64>,
-    /// Implies a span budget of the pair's `intersection_fit` when none is
-    /// set. Off by default; `BREP_HERMITE_SECTIONS` overrides either way (`0`
-    /// off, anything else on).
+    /// A marched section whose every span the budgeted march measured within the budget is emitted as
+    /// the cubic Hermite through its stations with the two parameter Hermites
+    /// as its pcurves on the same knots (`imprint/hermite.rs`), and skips the
+    /// quintic fit, the mid-span refinement and the pcurve march. Implies a
+    /// span budget of the pair's `intersection_fit` when none is set. Off by
+    /// default; `BREP_HERMITE_SECTIONS` overrides either way (`0` off,
+    /// anything else on).
     #[serde(default)]
     pub hermite_sections: bool,
-    /// The TANGENT-CURVE lane: where an exact lane proves a pair's transverse
-    /// intersection empty, or the tangential-only gate would skip it, and the
-    /// pair classification reads near-tangent, look for an EXTENDED contact
-    /// (`crate::tangent_curve`), march it with one planar carrier, and record it
-    /// as a typed tangent section ([`ImprintResultRecord::tangent_sections`]).
-    /// The boolean then names the contact in any refusal it raises on the pair
-    /// instead of leaking the arrangement's own message. On by default since the
-    /// census of 2026-10-10 (every manifest leaf identical with the lane on and
-    /// off, `hlr_tests` green both ways); the section is recorded, never
-    /// imprinted, so nothing the boolean builds changes.
-    /// `BREP_TANGENT_CURVE_LANE=0` is the escape hatch. Appended at the end of
-    /// the struct (2026-10-10).
+    /// The TANGENT-CURVE lane:
+    /// where an exact lane proves a pair's transverse intersection empty, or
+    /// the tangential-only gate would skip it, and the pair classification
+    /// reads near-tangent, look for an EXTENDED contact (`crate::tangent_curve`),
+    /// march it with one planar carrier, and record it as a typed tangent
+    /// section ([`ImprintResultRecord::tangent_sections`]). The boolean then
+    /// names the contact in any refusal it raises on the pair instead of
+    /// leaking the arrangement's own message. On by default since the census
+    /// of 2026-10-10 (every manifest leaf identical with the lane on and
+    /// off, `hlr_tests` green both ways); the section is
+    /// recorded, never imprinted, so nothing the boolean builds changes.
+    /// Appended at the end of the struct (2026-10-10).
     #[serde(default = "default_tangent_curve_lane")]
     pub tangent_curve_lane: bool,
-    /// EXACT PCURVES FOR THE PLANAR-ISO LANE (slice 1, 2026-10-11, the
-    /// catalogue's P3 applied to the exact lane): a section the planar-iso
-    /// lane answers is an iso-curve of the ruled carrier and an affine image
-    /// on the plane, so both pcurves are written down on the curve's own
-    /// knots (`support::planar_iso_section`) instead of fitted, and the
-    /// junction pass moves their ends instead of re-marching them. Off by
-    /// default (the fitted pcurves are the shipped bytes);
+    /// EXACT PCURVES FOR THE PLANAR-ISO LANE (2026-10-11): a section
+    /// the planar-iso lane answers is an iso-curve of the ruled carrier and
+    /// an affine image on the plane, so both pcurves are written down on the
+    /// curve's own knots (`support::planar_iso_section`) instead of fitted,
+    /// and the junction pass moves their ends instead of re-marching them.
+    /// Off by default (the fitted pcurves are the shipped bytes);
     /// `BREP_EXACT_ISO_PCURVES` overrides either way: `0`/`off`, `on`, or
-    /// `check`, which fits as before and appends one census line per pcurve
-    /// comparing the fitted and the exact one in 3-D
-    /// (`BREP_EXACT_ISO_CENSUS=<file>`, labelled by `BREP_CENSUS_LABEL`). A
-    /// face read in a lifted chart declines the exact pcurve (the iso line
+    /// `check`, which fits as before and appends one census line per
+    /// pcurve comparing the fitted and the exact one in 3-D
+    /// (`BREP_EXACT_ISO_CENSUS=<file>`, labelled by `BREP_CENSUS_LABEL`).
+    /// A face read in a lifted chart declines the exact pcurve (the iso line
     /// is in the carrier's frame). Appended at the end of the struct.
     #[serde(default)]
     pub exact_iso_pcurves: bool,
-    /// MARCH STARTS: every surface/surface march the imprint runs traces
-    /// its starts in order (explicit trim-boundary pierces first, the most
-    /// transverse first, a run-through start consumed with a snapped
-    /// station) and seeds its interior candidates from the two carriers'
-    /// knot-span leaves instead of a fixed grid
+    /// MARCH STARTS:
+    /// every surface/surface march the imprint runs traces its starts in
+    /// order (explicit trim-boundary pierces first, the most transverse
+    /// first, a run-through start consumed with a snapped station) and
+    /// seeds its interior candidates from the two carriers' knot-span
+    /// leaves instead of a fixed grid
     /// ([`SurfaceIntersectionOptions::ordered_starts`],
     /// [`SurfaceIntersectionOptions::tree_seeds`]). Off by default (the
     /// grid-then-seeds march is the shipped one, byte for byte);
@@ -240,33 +247,33 @@ pub struct ImprintOptions {
     /// Appended at the end of the struct.
     #[serde(default)]
     pub march_starts: bool,
-    /// Candidates for one junction are captured within the wide residual
-    /// band; two combine only when they are connected (share a support face)
-    /// and lie within the strict radius built from their own evidence radii;
-    /// the surviving position is the lowest-dimensional candidate's, an
-    /// operand vertex over an operand edge's crossing over a section end on
-    /// two carriers. Off by default until the census in the record promotes
-    /// it; `BREP_JUNCTION_COMBINE` overrides either way (`0`/`off`, `check`
-    /// for the census that logs every junction's candidates to
+    /// The two-radius junction combine in `canonicalize_imprint_junctions`. Candidates for one
+    /// junction are captured within the wide residual band; two combine
+    /// only when they are connected (share a support face) and lie within
+    /// the strict radius built from their own evidence radii; the surviving
+    /// position is the lowest-dimensional candidate's, an operand vertex over
+    /// an operand edge's crossing over a section end on two carriers. Off by
+    /// default until the census in the record promotes it;
+    /// `BREP_JUNCTION_COMBINE` overrides either way (`0`/`off`, `check` for
+    /// the census that logs every junction's candidates to
     /// `BREP_JUNCTION_CENSUS` without moving anything, anything else on).
     /// Appended at the end of the struct (2026-10-11).
     #[serde(default)]
     pub two_radius_junctions: bool,
-    /// IMPRINT THE TANGENT SECTION (the pinched result): a planar-carrier
-    /// contact the tangent-curve lane traced is also IMPRINTED —
-    /// `process_curve` on the clipped run, so the contact becomes a section
-    /// piece on both carriers, the operand edges its ends lie on are split
-    /// there, and every earlier piece the ends lie on (the through-bore's cap
-    /// circles) is split at them — and its piece ids are recorded in
-    /// [`TangentSectionRecord::piece_ids`]. The boolean's assembler then
-    /// pairs the four coedges of such a piece by MATERIAL SIDE (two edge
-    /// records on one locus, each manifold) instead of by arrival, so the
-    /// grazing through-bore builds as one shell whose tangent edge is carried
-    /// twice. On by default since the census of 2026-10-11 (the battery
-    /// moving only the pins that asserted the old refusal and the recentre
-    /// pin whose unguarded far fillet now completes);
-    /// `BREP_TANGENT_CURVE_IMPRINT=0` is the escape hatch. Requires
-    /// `tangent_curve_lane`. Appended at the end of the struct (2026-10-11).
+    /// IMPRINT THE TANGENT SECTION (the pinched result): a planar-carrier contact the tangent-curve lane
+    /// traced is also IMPRINTED — `process_curve` on the clipped run, so the
+    /// contact becomes a section piece on both carriers, the operand edges
+    /// its ends lie on are split there, and every earlier piece the ends lie
+    /// on (the through-bore's cap circles) is split at them — and its piece
+    /// ids are recorded in [`TangentSectionRecord::piece_ids`]. The boolean's
+    /// assembler then pairs the four coedges of such a piece by MATERIAL
+    /// SIDE (two edge records on one locus, each manifold) instead of by
+    /// arrival, so the grazing through-bore builds as one shell whose tangent
+    /// edge is carried twice. On by default since the census of 2026-10-11
+    /// (the manifest unchanged, the battery moving only the pins that asserted the old
+    /// refusal and the recentre pin whose unguarded far fillet now
+    /// completes). Requires `tangent_curve_lane`. Appended at the end of the struct
+    /// (2026-10-11).
     #[serde(default = "default_tangent_curve_imprint")]
     pub tangent_curve_imprint: bool,
     /// When set, a tangency witness on the pair's section that lies within
@@ -300,11 +307,11 @@ pub fn default_tolerance() -> f64 {
 }
 
 fn default_tangent_curve_lane() -> bool {
-    switch!(live "BREP_TANGENT_CURVE_LANE", true)
+    true
 }
 
 fn default_tangent_curve_imprint() -> bool {
-    switch!(live "BREP_TANGENT_CURVE_IMPRINT", true)
+    true
 }
 
 fn default_maximum_fit_points() -> usize {
@@ -511,7 +518,7 @@ pub struct ImprintPieceRecord {
     pub end_vertex_id: u64,
     pub pcurves: Vec<FacePcurve>,
     pub support_faces: [FaceKey; 2],
-    /// OCCT common-block / `IsExistingPaveBlock` (B2): when this SSI section
+    /// Shared-edge reuse: when this SSI section
     /// curve was found to COINCIDE along its whole span with an EXISTING
     /// boundary edge of one of its support faces, the section is not a new
     /// 1-cell — it IS that boundary edge. Records `(operand, edge_id, aligned)`
@@ -556,6 +563,10 @@ pub struct FaceImprints {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ImprintResultRecord {
+    /// Registered endpoint pairs of proven arcs or straight splits in this
+    /// working frame. Only a live coverage proof can establish identity.
+    #[serde(skip)]
+    pub(crate) resolved_rims: Vec<[Vec3; 2]>,
     pub vertices: Vec<ImprintVertex>,
     pub pieces: Vec<ImprintPieceRecord>,
     pub by_face: Vec<FaceImprints>,
@@ -692,29 +703,60 @@ pub mod support;
 pub mod builder;
 #[path = "imprint/tiny_analytic_ring.rs"]
 mod tiny_analytic_ring;
+#[path = "imprint/distinct_crossings.rs"]
+pub(crate) mod distinct_crossings;
+#[path = "imprint/registry_resolution.rs"]
+pub(crate) mod registry_resolution;
+#[path = "imprint/split_rim.rs"]
+mod split_rim;
+pub use registry_resolution::enabled as registry_resolution_enabled;
+#[path = "imprint/loopback.rs"]
+pub(crate) mod loopback;
+pub use loopback::enabled as loopback_scale_enabled;
 #[path = "imprint/junctions.rs"]
 mod junctions;
 #[path = "imprint/self_touch.rs"]
 pub mod self_touch;
 #[path = "imprint/sections.rs"]
 pub mod sections;
+#[path = "imprint/contact.rs"]
+pub(crate) mod contact;
 #[path = "imprint/tangent_contact.rs"]
 mod tangent_contact;
+#[path = "imprint/tangent_departure.rs"]
+mod tangent_departure;
 #[path = "imprint/second_start.rs"]
 mod second_start;
+#[path = "imprint/settled_run_end.rs"]
+pub(crate) mod settled_run_end;
 #[path = "imprint/cubic_fallback.rs"]
 mod cubic_fallback;
+#[path = "imprint/cosurface_resolution.rs"]
+mod cosurface_resolution;
+#[path = "imprint/coincident_after_junctions.rs"]
+mod coincident_after_junctions;
+#[path = "imprint/plane_identity.rs"]
+pub(crate) mod plane_identity;
 #[path = "imprint/driver.rs"]
 pub mod driver;
+
+/// A candidate landing needs the operation's source resolution. Keep
+/// dependent registry policy off when that frame cannot be installed.
+pub(crate) fn candidate_node_enabled() -> bool {
+    crate::switch!("BREP_IMPRINT_CANDIDATE_NODE", true) && loopback::enabled()
+}
 
 #[path = "imprint/work_profile.rs"]
 pub mod work_profile;
 #[path = "imprint/reuse_profile.rs"]
 pub use crate::reuse_profile;
+#[path = "imprint/section_carrier.rs"]
+mod section_carrier;
+#[path = "imprint/ruled_plane.rs"]
+mod ruled_plane;
 #[path = "imprint/hermite.rs"]
 mod hermite;
-#[allow(deprecated)]
-pub use hermite::{carried_uv_enabled, carried_uv_min_stations};
+pub use hermite::carried_uv_min_stations;
 
 #[path = "imprint/gate_census.rs"]
 pub mod gate_census;
@@ -741,6 +783,11 @@ pub fn planar_carrier_section(
 use tangent_contact::classify_tangent_contact;
 
 pub use driver::build_imprints;
+#[doc(hidden)]
+pub use driver::{
+    build_carrier_imprints_with_merge_tolerance, build_carrier_imprints_within_with_merge_tolerance,
+    build_imprints_with_merge_tolerance,
+};
 pub use driver::{build_carrier_imprints, build_carrier_imprints_within, take_rescue_firings};
 pub use self_touch::self_touch_edge_splits;
 pub use support::clear_window_memo;
@@ -750,6 +797,9 @@ pub use pcurve_cache::clear_fit_memo;
 
 
 
+
+#[path = "imprint/scaled_fit.rs"]
+pub(crate) mod scaled_fit;
 
 #[path = "imprint/pcurve_cache.rs"]
 mod pcurve_cache;

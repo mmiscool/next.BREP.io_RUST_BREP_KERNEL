@@ -58,44 +58,25 @@ fn segment_boxes_memoized(curve: &NurbsCurve, count: usize) -> Result<std::rc::R
         Some(memo[0].1.clone())
     });
     if let Some(boxes) = hit {
-        if segment_memo_wide_check() {
-            let fresh = segment_boxes(curve, count)?;
-            let bits = |segments: &[Segment]| -> Vec<u64> {
-                segments.iter().flat_map(|s| [s.start, s.end, s.bounds.minimum.x, s.bounds.minimum.y, s.bounds.minimum.z, s.bounds.maximum.x, s.bounds.maximum.y, s.bounds.maximum.z].map(f64::to_bits)).collect()
-            };
-            // One write per line: worker processes share the stream.
-            let line = format!("SEGMENT_MEMO_WIDE served={} disagree={}\n", boxes.len(), bits(&boxes) != bits(&fresh));
-            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-        }
         return Ok(boxes);
     }
     let boxes = std::rc::Rc::new(segment_boxes(curve, count)?);
     SEGMENT_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         memo.insert(0, (key, boxes.clone()));
-        memo.truncate(if segment_memo_wide_enabled() { SEGMENT_MEMO_WIDE_ENTRIES } else { 8 });
+        memo.truncate(SEGMENT_MEMO_WIDE_ENTRIES);
     });
     Ok(boxes)
 }
 
-/// SEGMENT MEMO WIDE (`BREP_SEGMENT_MEMO_WIDE`, default on since 0.37.0, `=0` restores the old path): the segment-box
-/// memo keeps [`SEGMENT_MEMO_WIDE_ENTRIES`] curves instead of eight. The
+/// The segment-box memo keeps [`SEGMENT_MEMO_WIDE_ENTRIES`] curves (it kept eight). The
 /// imprint's span search crosses one curve with every boundary edge of a
 /// face, so a face of more than eight long edges evicted each edge's boxes
 /// before it came round again: on knurled-cap-threaded-inside the edge side
 /// of the crossing read cost 0.42 s over 9,564 calls, rebuilding boxes of
 /// edges of some 800 controls. The boxes are a function of the curve's bits
 /// and the count (the key), so a served entry is the one that would be built.
-fn segment_memo_wide_enabled() -> bool {
-    crate::switch!("BREP_SEGMENT_MEMO_WIDE", true)
-}
-
-/// `BREP_SEGMENT_MEMO_WIDE_CHECK=1`: every served entry is built again and
-/// compared bit for bit; one `SEGMENT_MEMO_WIDE served= disagree=` line each.
-fn segment_memo_wide_check() -> bool {
-    crate::switch!("BREP_SEGMENT_MEMO_WIDE_CHECK", false)
-}
-
+///
 /// The wide memo's bound: entries hold `Rc`-shared boxes, most recent first.
 const SEGMENT_MEMO_WIDE_ENTRIES: usize = 64;
 
@@ -305,6 +286,27 @@ fn newton_closest_pair(
     seed_t: f64,
     curvature: bool,
 ) -> Result<[f64; 2], String> {
+    // (`BREP_CC_NEWTON_RELATIVE_SINGULAR`, default off): the pair where the legacy
+    // `|det| <= EPSILON` test would have stopped, kept for the fallback in `relative_floor`.
+    let mode = crate::relative_floor::cc_newton_mode();
+    let mut legacy_stop: Option<[f64; 2]> = None;
+    let refined = newton_closest_pair_steps(first, second, seed_s, seed_t, curvature, mode, &mut legacy_stop)?;
+    match legacy_stop {
+        Some(stop) => crate::relative_floor::closer_pair(first, second, stop, refined),
+        None => Ok(refined),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn newton_closest_pair_steps(
+    first: &NurbsCurve,
+    second: &NurbsCurve,
+    seed_s: f64,
+    seed_t: f64,
+    curvature: bool,
+    mode: crate::env_read::Mode,
+    legacy_stop: &mut Option<[f64; 2]>,
+) -> Result<[f64; 2], String> {
     let [s0, s1] = first.domain()?;
     let [t0, t1] = second.domain()?;
     let mut s = seed_s;
@@ -330,8 +332,11 @@ fn newton_closest_pair(
             return Ok([s, t]);
         }
         let determinant = j00 * j11 - j01 * j10;
-        if determinant.abs() <= EPSILON {
+        if crate::relative_floor::cc_singular(mode, EPSILON, determinant, [j00, j01, j10, j11]) {
             return Ok([s, t]);
+        }
+        if legacy_stop.is_none() && determinant.abs() <= EPSILON {
+            *legacy_stop = Some([s, t]);
         }
         let mut ds = (-f * j11 + g * j01) / determinant;
         let mut dt = (-g * j00 + f * j10) / determinant;
@@ -376,7 +381,7 @@ pub struct CurveCurveIntersection {
     pub tangential: bool,
 }
 
-/// `BREP_EXACT_LINE_LINE` (lane X row 7): two straight segments that are not
+/// `BREP_EXACT_LINE_LINE`: two straight segments that are not
 /// near parallel meet where their exact closest pair says
 /// ([`exact_line_line`]), instead of where Newton runs from box seeds settle.
 /// On by default; `0`/`off` returns to the general search, and `census`
@@ -622,7 +627,7 @@ pub fn intersect_curves(
     intersect_curves_general(first, second, tolerance)
 }
 
-/// Lane O row 40 (`BREP_EXACT_CONIC_CONIC`, default on since batch 27, `0` restores; `1`/`on` answers by
+/// (`BREP_EXACT_CONIC_CONIC`, default on since batch 27, `0` restores; `1`/`on` answers by
 /// it, `census` answers by the general search and appends one line per call
 /// whose answers differ to `BREP_EXACT_CONIC_CONIC_CENSUS`): two planar curves
 /// of degree two seed the general search's own Newton, gap filter, duplicate
@@ -741,7 +746,7 @@ fn exact_conic_conic_pairs(first: &NurbsCurve, second: &NurbsCurve, tolerance: f
         .collect()
 }
 
-/// Lane O row 28 (`BREP_EXACT_LINE_CONIC`, default on since batch 12; `0`/`off`
+/// (`BREP_EXACT_LINE_CONIC`, default on since batch 12; `0`/`off`
 /// restores the general search, `census` answers by it and appends one line per call
 /// whose answers differ to `BREP_EXACT_LINE_CONIC_CENSUS`): a straight
 /// segment against a planar curve of degree two, either order, seeds the
@@ -919,17 +924,13 @@ fn crossing_census(
 /// plus the tolerance (a prefix of the sorted order), filtered by the full
 /// box test. Each pair is tested by the same `Aabb::intersects` as before.
 fn overlapping_segment_pairs(first: &[Segment], second: &[Segment], tolerance: f64) -> Vec<(usize, usize)> {
-    if crate::switch!("BREP_SEGMENT_PAIRS_BLOCKED", true) {
-        return overlapping_segment_pairs_blocked(first, second, tolerance);
-    }
-    overlapping_segment_pairs_swept(first, second, tolerance)
+    overlapping_segment_pairs_blocked(first, second, tolerance)
 }
 
 /// The segments per block in [`overlapping_segment_pairs_blocked`].
 const SEGMENT_BLOCK: usize = 16;
 
-/// The pairs of [`overlapping_segment_pairs`] by blocks
-/// (`BREP_SEGMENT_PAIRS_BLOCKED`, default on; `=0` restores the x sweep):
+/// The pairs of [`overlapping_segment_pairs`] by blocks:
 /// each list is cut into runs of [`SEGMENT_BLOCK`] consecutive segments, which
 /// lie next to one another along their curve, and a run's box holds its
 /// members' boxes. A pair of runs whose boxes fail the box test holds no pair
@@ -977,26 +978,6 @@ fn overlapping_segment_pairs_blocked(first: &[Segment], second: &[Segment], tole
                 }
             }
         }
-    }
-    pairs
-}
-
-fn overlapping_segment_pairs_swept(first: &[Segment], second: &[Segment], tolerance: f64) -> Vec<(usize, usize)> {
-    let mut order: Vec<usize> = (0..second.len()).collect();
-    order.sort_by(|&a, &b| second[a].bounds.minimum.x.total_cmp(&second[b].bounds.minimum.x));
-    let minimum_x: Vec<f64> = order.iter().map(|&j| second[j].bounds.minimum.x).collect();
-    let mut pairs = Vec::new();
-    for (i, segment) in first.iter().enumerate() {
-        let limit = segment.bounds.maximum.x + tolerance;
-        // Candidates: the prefix with minimum x <= limit.
-        let end = minimum_x.partition_point(|&x| x <= limit);
-        let mut row: Vec<usize> = order[..end]
-            .iter()
-            .copied()
-            .filter(|&j| segment.bounds.intersects_upper(second[j].bounds, tolerance))
-            .collect();
-        row.sort_unstable();
-        pairs.extend(row.into_iter().map(|j| (i, j)));
     }
     pairs
 }

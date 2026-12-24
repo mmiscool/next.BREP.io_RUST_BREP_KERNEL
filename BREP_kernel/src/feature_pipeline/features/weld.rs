@@ -6,12 +6,15 @@ use crate::Vec3;
 
 #[path = "weld_fit.rs"]
 mod fit;
+pub use fit::face_batch::{FaceSeam, discover_face_seams};
 pub(super) fn member_clear(scene: &crate::feature_pipeline::SceneMap, body: &crate::BrepSolid, id: &str) -> Result<(), String> {
     fit::clear(scene, body, id, crate::tolerance::WELD_FLOOR)?
         .map_err(|reason| reason.replace("the bead", "the member"))
 }
 #[path = "weld_spline.rs"]
 mod spline;
+#[path = "weld_stations.rs"]
+pub(in crate::feature_pipeline) mod stations;
 #[path = "weld_groove.rs"]
 pub(crate) mod groove;
 #[path = "weld_lap.rs"]
@@ -139,6 +142,7 @@ pub fn hidden_params(values: &serde_json::Value) -> Vec<&'static str> {
     let mut hidden = Vec::new();
     if values.get("intermittent").and_then(serde_json::Value::as_str).unwrap_or("CONTINUOUS") == "CONTINUOUS" {
         hidden.extend(["segmentLength", "pitch"]);
+        hidden.extend(stations::FIELDS);
     }
     if values.get("contour").and_then(serde_json::Value::as_str).unwrap_or("FLAT") == "FLAT" {
         hidden.push("contourHeight");
@@ -147,6 +151,12 @@ pub fn hidden_params(values: &serde_json::Value) -> Vec<&'static str> {
         hidden.push("orientation");
     }
     hidden
+}
+
+/// Whether a fillet uses the authored layout instead of the centered pattern.
+pub fn has_controlled_fillet_stations(params: &serde_json::Value) -> bool {
+    matches!(params["intermittent"].as_str(), Some("CHAIN" | "STAGGERED"))
+        && stations::is_authored(params)
 }
 
 /// The stretches of seam (from..to, by length from its start) an
@@ -218,6 +228,9 @@ pub fn tack_schema() -> serde_json::Value {
     schema["commandSize"] = "Compact".into();
     let fields = schema["inputParamsSchema"].as_object_mut().expect("fields");
     for key in ["intermittent", "splineSegments", "segmentLength", "pitch", "allAround", "contour", "contourHeight"] {
+        fields.remove(key);
+    }
+    for key in stations::FIELDS {
         fields.remove(key);
     }
     fields.insert("tackLength".into(), serde_json::json!({"type": "number", "label": "Tack length", "default_value": 5,
@@ -315,6 +328,16 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
         Some(serde_json::Value::Bool(value)) => *value,
         Some(_) => return Err("Generate weld solid must be a boolean".into()),
     };
+    let station_layout = match pattern {
+        Some((_, pitch)) if generate && has_controlled_fillet_stations(ctx.params) => {
+            if placement == Placement::Manual || contour.is_some() {
+                return Err("Station control requires a fitted fillet with a flat contour".into());
+            }
+            Some(stations::Layout::read(ctx, pitch, sides == Sides::Both, intermittent == Intermittent::Staggered)?)
+        }
+        _ => None,
+    };
+    let require_fit = placement == Placement::Fitted || station_layout.is_some();
     let owner = ctx.scene.resolve_edge(&seam).and_then(|edge| {
         ctx.scene.solids.iter().filter(|(_, handle)| **handle == edge.handle)
             .map(|(name, _)| name.clone()).min()
@@ -343,6 +366,9 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
     let chain = match chain {
         Ok(chain) => chain,
         Err(reason) => {
+            if station_layout.is_some() {
+                return Err(format!("Station control requires a chain of straight or circular seam segments: {reason}"));
+            }
             faces_hold_seam_edge(ctx.scene, &seam, &joint_faces)?;
             // One planar spline segment: the bead lofted on exact rails (a
             // continuous bead on one side, flat, fitted).
@@ -395,14 +421,24 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
     let first = &chain.runs[0];
     let frame = seam_frame(ctx, &seam, first.start, first.tangent)?;
     result.frames.push((format!("{}:Seam:Frame", ctx.id), frame));
+    let controlled_spans = |chain: &fit::Chain, far: bool| -> Result<Option<Vec<(f64, f64)>>, String> {
+        let (Some(layout), Some((segment, pitch))) = (&station_layout, pattern) else { return Ok(None) };
+        let tolerance = chain.runs.iter().map(fit::Seam::tolerance).fold(0.0, f64::max);
+        layout.spans(chain.length(), segment, pitch, far, tolerance).map(Some)
+    };
+    let near_spans = controlled_spans(&chain, false)?;
+    let near_probes = near_spans.as_ref().map(|spans| chain.probe_ranges(spans)).unwrap_or_default();
+    let picked_runs: Vec<_> = chain.runs.iter().zip(&near_probes)
+        .map(|(run, &(from, to))| run.part(from, to)).collect();
+    let fit_runs = if picked_runs.is_empty() { &chain.runs } else { &picked_runs };
     // A picked face carries some run of the seam, stands a bridgeable root
     // gap off a single straight seam, or holds the seam edge.
     for name in &joint_faces {
         let mut carried = false;
-        for run in &chain.runs {
+        for run in fit_runs {
             carried = carried || fit::carries(ctx.scene, run, name)?;
         }
-        for run in chain.runs.iter().filter(|run| run.is_line()) {
+        for run in fit_runs.iter().filter(|run| run.is_line()) {
             carried = carried || fit::bridges(ctx.scene, run, name, legs)?;
         }
         if !carried {
@@ -413,7 +449,7 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
     let fitting = placement != Placement::Manual && generate || !joint_faces.is_empty();
     let fitted = if fitting {
         match chain.trims(reach) {
-            Ok(trims) => chain.fit(ctx.scene, &joint_faces, &ctx.id, legs)?.map(|fits| (fits, trims)),
+            Ok(trims) => chain.fit(ctx.scene, &joint_faces, &ctx.id, legs, &near_probes)?.map(|fits| (fits, trims)),
             Err(reason) => Err(reason),
         }
     } else {
@@ -422,7 +458,7 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
     let mut unfitted: Option<String> = None;
     let fitted = match fitted {
         Ok(joint) if placement != Placement::Manual => Some(joint),
-        Err(reason) if placement == Placement::Fitted && generate => {
+        Err(reason) if require_fit && generate => {
             return Err(format!("fitted placement: {reason}"));
         }
         Err(reason) if placement == Placement::Auto => {
@@ -452,7 +488,8 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
         // The stretches a side's bead runs along its own seam (the far side's
         // is as long as the far run): the whole seam, or the intermittent
         // segments (the far side's half a pitch along when staggered).
-        let spans = |total: f64, far: bool| -> Result<Vec<(f64, f64)>, String> {
+        let spans = |chain: &fit::Chain, far: bool| -> Result<Vec<(f64, f64)>, String> {
+            let total = chain.length();
             if let Some(Tacks { length, count }) = tacks {
                 let tolerance = 1e-9 * total.max(1.0);
                 if length * count as f64 > total + tolerance {
@@ -469,6 +506,10 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                 }).collect());
             }
             let Some((segment, pitch)) = pattern else { return Ok(vec![(0.0, total)]) };
+            let controlled = if far { controlled_spans(chain, true)? } else { near_spans.clone() };
+            if let Some(spans) = controlled {
+                return Ok(spans);
+            }
             let spans = stretches(total, segment, pitch, far && intermittent == Intermittent::Staggered)?;
             if spans.is_empty() {
                 return Err(format!("segment length {segment} does not fit on the {total} long seam"));
@@ -506,7 +547,7 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                 }
             }
             let mut bodies = Vec::new();
-            for (from, to) in spans(chain.length(), far)? {
+            for (from, to) in spans(chain, far)? {
                 let mut pieces = chain.pieces(sections, trims, from, to);
                 for piece in &mut pieces {
                     piece.bridge = bridges.get(piece.index).copied().unwrap_or([0.0, 0.0]);
@@ -589,7 +630,9 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
         };
         // The far side: every run's mirror joint, the far chain and its cuts.
         let far_side = |chain: &fit::Chain, near: &[fit::Fit]| -> Result<Result<(fit::Chain, Vec<fit::Fit>, Vec<fit::Trim>), String>, String> {
-            let (far_chain, far_fits) = match chain.far_side(ctx.scene, near, &ctx.id, legs)? {
+            let (far_chain, far_fits) = match chain.far_side(ctx.scene, near, &ctx.id, legs, &near_probes, |far| {
+                Ok(controlled_spans(far, true)?.map(|spans| far.probe_ranges(&spans)).unwrap_or_default())
+            })? {
                 Ok(found) => found,
                 Err(reason) => return Ok(Err(reason)),
             };
@@ -613,7 +656,9 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                         // Export only complete fits. Reuse the exact sliced seam and section
                         // that made the solid, including the rotation at its first station.
                         let records = |chain:&fit::Chain, fits:&[fit::Fit], bodies:&Bodies, side| {
-                            if tacks.is_some() || contour.is_some() || fits.iter().any(|j|j.skip != [0.,0.])
+                            let straight_tack = sides == Sides::One
+                                && matches!(chain.runs.as_slice(), [run] if matches!(run.run, fit::Run::Line));
+                            if (tacks.is_some() && !straight_tack) || contour.is_some() || fits.iter().any(|j|j.skip != [0.,0.])
                                 || bodies.is_empty() || fits.len()!=chain.runs.len() { return None; }
                             let mut offsets = Vec::new();
                             let mut station = 0.;
@@ -675,18 +720,27 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                                         joints.extend(far_fits.iter());
                                         built.extend(far);
                                     }
-                                    Err(reason) if placement == Placement::Fitted => return Err(format!("fitted placement: far side: {reason}")),
+                                    Err(reason) if require_fit => return Err(format!("fitted placement: far side: {reason}")),
                                     Err(reason) => not_built(&mut result, &seam, format!("has a bead on one side only: far side: {reason}")),
                                 }
                             }
-                            Some(Err(reason)) if placement == Placement::Fitted => return Err(format!("fitted placement: both sides: {reason}")),
+                            Some(Err(reason)) if require_fit => return Err(format!("fitted placement: both sides: {reason}")),
                             Some(Err(reason)) => not_built(&mut result, &seam, format!("has a bead on one side only: {reason}")),
                         }
-                        if result.fulfilment.is_none() {
+                        if result.fulfilment.is_none() && tacks.is_some() {
+                            result.tack_runs = runs.unwrap_or_default();
+                            result.weld_path_limit = Some(if result.tack_runs.is_empty() {
+                                "Tack-first jobs require one straight, fitted, one-sided seam with every tack present"
+                            } else {
+                                "Tack runs need a final weld and a separate procedure in an assembly job"
+                            }.into());
+                        } else if result.fulfilment.is_none() {
                             result.fillet_runs = runs.unwrap_or_default();
                             if result.fillet_runs.is_empty() {
-                                result.weld_path_limit = Some(if tacks.is_some() { "Tack runs need a separate procedure" }
-                                    else if contour.is_some() { "A contoured face has no verified triangular work section" }
+                                if station_layout.is_some() {
+                                    return Err("Station control could not verify the exact starts and stops of the fitted root".into());
+                                }
+                                result.weld_path_limit = Some(if contour.is_some() { "A contoured face has no verified triangular work section" }
                                     else { "A bridged or displaced root has no verified joint target" }.into());
                             }
                         }
@@ -705,7 +759,7 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                         }
                         built
                     }
-                    Err(reason) if placement == Placement::Fitted => return Err(format!("fitted placement: {reason}")),
+                    Err(reason) if require_fit => return Err(format!("fitted placement: {reason}")),
                     Err(reason) => auto_manual(&reason, &mut result)?,
                 }
             }
@@ -786,7 +840,7 @@ fn around(ctx: &FeatureContext, seams: Vec<String>, joint_faces: &[String]) -> R
         if runs.len() != segments.len() { continue; }
         let Ok(chain) = fit::Chain::new(runs) else { continue };
         if !chain.is_closed() { continue; }
-        if let Ok(Ok(_)) = chain.fit(ctx.scene, joint_faces, &ctx.id, [1e-3, 1e-3]) {
+        if let Ok(Ok(_)) = chain.fit(ctx.scene, joint_faces, &ctx.id, [1e-3, 1e-3], &[]) {
             weldable.push(names);
         }
     }
@@ -971,7 +1025,9 @@ pub(crate) fn pose(result: &mut FeatureResult, delta: crate::AffineTransform, sk
     // Only a successful rebuild against solved faces can restore the record.
     result.fillet_joint = None;
     result.fillet_runs.clear();
+    result.tack_runs.clear();
     result.groove_fill = None;
+    result.double_groove_fill = None;
     result.weld_path_limit = Some("Rebuild the joint at its solved position".into());
     result.paths = paths;
     for (_, frame) in &mut result.frames { *frame = posed_frame(*frame, delta); }
@@ -1027,6 +1083,16 @@ pub fn schema() -> serde_json::Value {
                 "hint":"For one planar spline, fit each flat, one-sided chain segment by arc length. Every segment must be backed and clear."},
             "segmentLength": {"type": "number", "label": "Segment length", "default_value": 10, "hint": "Length of each intermittent segment, in model units."},
             "pitch": {"type": "number", "label": "Pitch", "default_value": 25, "hint": "Centre-to-centre distance of intermittent segments; longer than the segment."},
+            "startStation": {"type":"number","label":"Start station","default_value":null,
+                "hint":"Directed length from the seam start to the first near-side segment. Blank starts at the start setback when station control is used. With all station fields blank, the pattern is centered."},
+            "startSetback": {"type":"number","label":"Start setback","default_value":null,
+                "hint":"Unwelded length from the directed seam start on each side. Blank means zero."},
+            "endSetback": {"type":"number","label":"End setback","default_value":null,
+                "hint":"Unwelded length measured back from the directed seam end on each side. Only full pitched segments fit before this setback."},
+            "farSidePhase": {"type":"number","label":"Far-side phase","default_value":null,
+                "hint":"For both sides, add this length to the first far-side start, from zero up to one pitch. Blank is zero for Chain or half a pitch for Staggered."},
+            "noWeldWindows": {"type":"string","label":"No-weld windows","default_value":"",
+                "hint":"Enter one or more start..stop station pairs separated by semicolons, for example 24..34; 58..65. Applies to both sides. Cuts or splits segments without restarting the pitch."},
             "allAround": {"type": "boolean", "label": "All around", "default_value": false,
                 "hint": "Weld all the way round: one picked seam edge grows to the closed loop of concave corners it runs on (a part's foot on the plate it stands on, a boss's outline). Linked callouts show the all-around circle."},
             "contour": {"type": "options", "label": "Contour", "options": ["FLAT", "CONVEX", "CONCAVE"], "default_value": "FLAT",

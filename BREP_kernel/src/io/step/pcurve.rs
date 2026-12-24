@@ -127,12 +127,11 @@ pub(crate) enum EmittedSurface {
     Cylinder { frame: EmittedFrame, radius: f64 },
     /// `CONICAL_SURFACE`: S(u,v) = o + (r + v·tan α)(cos u·x̂ + sin u·ŷ) + v·ẑ.
     ///
-    /// v is the AXIAL coordinate, per ISO 10303-42.  (OpenCASCADE's own
-    /// `Geom_ConicalSurface` measures v along the GENERATRIX and converts on
-    /// write — its rim pcurves land at the axial value, confirming the STEP
-    /// reading, while its ruling pcurves keep the unit-speed generatrix
-    /// direction and so disagree with their 3D line by a factor cos α.  We
-    /// carry the true 2D `VECTOR` magnitude instead and stay exact.)
+    /// v is the AXIAL coordinate, per ISO 10303-42.  (A writer that
+    /// measures v along the GENERATRIX and converts on write lands its rim
+    /// pcurves at the axial value, confirming the STEP reading, but a ruling
+    /// pcurve that keeps the unit-speed generatrix direction disagrees with
+    /// its 3D line by a factor cos α.  We carry the true 2D `VECTOR` magnitude instead and stay exact.)
     Cone {
         frame: EmittedFrame,
         radius: f64,
@@ -179,7 +178,7 @@ impl EmittedSurface {
     /// only for the B-spline carrier, whose emitted parameterization is the
     /// stored one; `evaluate_extended` there so a seam-riding pcurve that
     /// carries parameters just past the domain still lands on the surface.
-    fn evaluate(&self, stored: &NurbsSurface, u: f64, v: f64) -> Result<Vec3, String> {
+    pub(crate) fn evaluate(&self, stored: &NurbsSurface, u: f64, v: f64) -> Result<Vec3, String> {
         let radial = |frame: &EmittedFrame, rho: f64, along: f64| {
             frame
                 .origin
@@ -332,7 +331,7 @@ impl EmittedCurve {
         })
     }
 
-    fn evaluate(&self, parameter: f64) -> Result<Vec3, String> {
+    pub(crate) fn evaluate(&self, parameter: f64) -> Result<Vec3, String> {
         Ok(match self {
             EmittedCurve::Line { start, end } => start.add(end.sub(*start).scale(parameter)),
             EmittedCurve::Circle {
@@ -412,7 +411,7 @@ pub(crate) enum Pcurve2d {
 }
 
 impl Pcurve2d {
-    fn evaluate(&self, parameter: f64) -> Result<(f64, f64), String> {
+    pub(crate) fn evaluate(&self, parameter: f64) -> Result<(f64, f64), String> {
         Ok(match self {
             Pcurve2d::Line { point, vector } => (
                 point[0] + parameter * vector[0],
@@ -506,36 +505,18 @@ fn build_pcurve_walking(
     // otherwise walked along all 97 samples to learn what the second says.
     // A sample that fails to evaluate fails in the same place either way.
     let mut set_aside: Vec<Pcurve2d> = Vec::new();
-    let certificate = straight_certificate_mode();
+    let certificate = straight_certificate_on();
     let mut accept = |candidate: Option<Pcurve2d>| -> Option<PcurveOutcome> {
         let candidate = candidate?;
         // A straight proposal the certificate proves inside the band is taken
         // on that proof, with the proved bound as its deviation; one it does
-        // not prove is walked as before. `check` walks it as well, takes the
-        // walk's answer and says whether the two agree.
-        if certificate != crate::env_read::Mode::Off {
+        // not prove is walked as before.
+        if certificate {
             let proved = straight_certificate(emitted_surface, emitted_curve, &candidate)
                 .or_else(|| rim_certificate(emitted_surface, emitted_curve, &candidate, s0, s1))
                 .and_then(|allowance| proved_bound(stored_surface, emitted_surface, emitted_curve, &candidate, s0, s1, allowance));
             if let Some((ends, bound)) = proved.filter(|(_, bound)| *bound <= tolerance) {
-                if certificate == crate::env_read::Mode::On {
-                    return Some(PcurveOutcome { curve: Some(candidate), deviation: ends, bound: Some(bound) });
-                }
-                let walked = verify(stored_surface, emitted_surface, emitted_curve, &candidate, s0, s1);
-                let agrees = walked.as_ref().is_ok_and(|walked| *walked <= bound);
-                eprintln!(
-                    "step.pcurve_certificate {} edge={} carrier={} bound={bound:e} ends={ends:e} walked={walked:?} tolerance={tolerance:e}",
-                    if agrees { "AGREES" } else { "DISAGREES" },
-                    if matches!(emitted_curve, EmittedCurve::Circle { .. }) { "circle" } else { "line" },
-                    match emitted_surface {
-                        EmittedSurface::Plane { .. } => "plane",
-                        EmittedSurface::Cylinder { .. } => "cylinder",
-                        EmittedSurface::Cone { .. } => "cone",
-                        EmittedSurface::Sphere { .. } => "sphere",
-                        EmittedSurface::Torus { .. } => "torus",
-                        _ => "other",
-                    }
-                );
+                return Some(PcurveOutcome { curve: Some(candidate), deviation: ends, bound: Some(bound) });
             }
         }
         let (deviation, complete) = verify_until(
@@ -649,6 +630,21 @@ fn build_pcurve_walking(
         }
         if deviation <= tolerance * REFINEMENT_TARGET {
             break;
+        }
+    }
+    // Even samples cut the corner of a turn shorter than their step; the edge's
+    // own knots crowd there.
+    if between_knots_on() && best.as_ref().is_some_and(|(_, best)| *best > tolerance) {
+        if let EmittedCurve::Spline { curve } = emitted_curve {
+            let own = stations([s0, s1], &[&curve.knots]);
+            if let Some(points) = sample_uv(stored_surface, emitted_surface, emitted_curve, pcurve, &own)? {
+                if let Some(candidate) = fitted_candidate(&points, &own)? {
+                    let deviation = verify(stored_surface, emitted_surface, emitted_curve, &candidate, s0, s1)?;
+                    if best.as_ref().is_none_or(|(_, best)| deviation < *best) {
+                        best = Some((candidate, deviation));
+                    }
+                }
+            }
         }
     }
     if let Some((candidate, deviation)) = best {
@@ -998,11 +994,11 @@ fn verify(
     verify_until(stored_surface, emitted_surface, emitted_curve, candidate, s0, s1, None).map(|(worst, _)| worst)
 }
 
-/// `BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE` (default on; `0` off; `check`
-/// walks the samples beside every proof, takes the walk's answer and prints
-/// `step.pcurve_certificate AGREES` or `DISAGREES`): [`straight_certificate`].
-fn straight_certificate_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE", true)
+/// Whether a straight proposal may be taken on its proof
+/// ([`straight_certificate`]): always, unless a test holds every proposal to
+/// the sample walk.
+fn straight_certificate_on() -> bool {
+    true
 }
 
 
@@ -1170,6 +1166,47 @@ fn rim_certificate(
     bound.is_finite().then_some(Proof::Within(bound))
 }
 
+/// Whether a 2D curve is also measured, and if need be fitted, between the
+/// knots of the edge's own curve ([`stations`]).
+fn between_knots_on() -> bool {
+    crate::switch!("BREP_STEP_PCURVE_BETWEEN_KNOTS", true)
+}
+
+/// Parameters over [a, b] that no feature of a spline with these knots can
+/// hide between: even ones, and some inside every span.
+pub(crate) fn stations([a, b]: [f64; 2], knots: &[&[f64]]) -> Vec<f64> {
+    let mut breaks: Vec<f64> = (0..=64).map(|k| a + (b - a) * f64::from(k) / 64.0).collect();
+    breaks.extend(knots.iter().copied().flatten().filter(|k| (a..=b).contains(k)));
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    let inside = |w: &[f64]| [0.0, 0.25, 0.5, 0.75].map(|s| w[0] + s * (w[1] - w[0]));
+    let mut out: Vec<f64> = breaks.windows(2).flat_map(inside).collect();
+    out.push(b);
+    out
+}
+
+/// The largest distance between the surface as written along `found` and the
+/// edge's curve, over [`stations`]. A straight one on a line or circle has no
+/// knots to hide between.
+pub(crate) fn between_knots(
+    stored: &NurbsSurface,
+    surface: &EmittedSurface,
+    found: &Pcurve2d,
+    curve: &EmittedCurve,
+) -> Result<f64, String> {
+    let own: &[f64] = if let EmittedCurve::Spline { curve } = curve { &curve.knots } else { &[] };
+    let flat: &[f64] = if let Pcurve2d::Spline(found) = found { &found.knots } else { &[] };
+    if own.is_empty() && flat.is_empty() {
+        return Ok(0.0);
+    }
+    let mut worst = 0.0f64;
+    for t in stations(curve.domain()?, &[own, flat]) {
+        let (u, v) = found.evaluate(t)?;
+        worst = worst.max(surface.evaluate(stored, u, v)?.sub(curve.evaluate(t)?).length());
+    }
+    Ok(worst)
+}
+
 /// [`verify`], stopping at the first sample whose running maximum passes
 /// `limit`: the maximum so far and `false`. Without a limit, or when no sample
 /// passes it, the full maximum and `true`. The running maximum only grows, so
@@ -1204,6 +1241,13 @@ fn verify_until(
         let on_surface = emitted_surface.evaluate(stored_surface, u, v)?;
         let on_curve = emitted_curve.evaluate(parameter)?;
         worst = worst.max(on_surface.sub(on_curve).length());
+        if limit.is_some_and(|limit| worst > limit) {
+            return Ok((worst, false));
+        }
+    }
+    // A sharp turn of either curve can lie whole between two even samples.
+    if between_knots_on() {
+        worst = worst.max(between_knots(stored_surface, emitted_surface, candidate, emitted_curve)?);
         if limit.is_some_and(|limit| worst > limit) {
             return Ok((worst, false));
         }

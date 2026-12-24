@@ -30,6 +30,9 @@ struct Snapshot {
     /// `request` (a redo of a component insert must restore the entry its
     /// ACOMP references).
     parts_library: std::rc::Rc<Value>,
+    /// [`History::unplaced_parts`] as it stood then: undoing the insert that
+    /// placed one leaves the others insertable too.
+    unplaced_parts: std::rc::Rc<Value>,
     /// Names this undo step, so a caller can later ask whether the step it
     /// took is still the newest one ([`History::undo_top`]). Drawn from one
     /// process-wide counter; a redo entry keeps no serial of its own.
@@ -114,6 +117,12 @@ pub struct History {
     /// to restore the entry its ACOMP references) while a checkpoint must stay
     /// a pointer copy — the whole point of moving it off `request`.
     parts_library: std::rc::Rc<Value>,
+    /// The library entries a landed run took out of the block because the
+    /// document places no component ([`Self::drop_unplaced_parts`]). They are
+    /// not saved, but the kernel's store still holds them and Insert component
+    /// still lists them, so whatever puts this document's library back into
+    /// that store must put these back too ([`Self::resident_parts_library`]).
+    unplaced_parts: std::rc::Rc<Value>,
     /// Why the latest edit of a part's pins or ports was not followed to the
     /// other side, naming the label that blocks it (see the pins-and-ports
     /// block below). `None` once an edit binds, and after undo, redo or a
@@ -183,6 +192,7 @@ impl Default for History {
             group: None,
             feature_counter: 0,
             parts_library: std::rc::Rc::new(Value::Null),
+            unplaced_parts: std::rc::Rc::new(Value::Null),
             pin_port_hold: None,
             ports_followed: false,
             lock: None,
@@ -230,6 +240,7 @@ impl History {
         self.checkpoint(None);
         *self.document_mut() = staged.document.clone();
         self.parts_library = staged.parts_library.clone();
+        self.unplaced_parts = staged.unplaced_parts.clone();
         self.feature_counter = staged.feature_counter;
         self.rollback = staged.rollback;
         self.pin_port_hold = None;
@@ -761,6 +772,7 @@ impl History {
             request: self.document().clone(),
             rollback: self.rollback,
             parts_library: self.parts_library.clone(),
+            unplaced_parts: self.unplaced_parts.clone(),
             serial: next_step(),
             renamed: None,
         }
@@ -784,6 +796,7 @@ impl History {
         }
         *self.document_mut() = request;
         self.parts_library = library;
+        self.unplaced_parts = snap.unplaced_parts;
         // A snapshot holds both sides as they stood together, so whatever the
         // last pin or port edit held is no longer on screen.
         self.pin_port_hold = None;
@@ -1056,6 +1069,44 @@ impl History {
         // As [`Self::set_parts_library`]: `checkpoint` records an undo entry
         // and moves nothing a cache can see.
         self.revision = next_revision();
+    }
+
+    /// Take out of the block, and so out of the saved document, every entry
+    /// `keep` does not claim: the document places no component, so they are
+    /// orphans in its file. The session keeps them ([`Self::resident_parts_library`]).
+    pub fn drop_unplaced_parts(&mut self, keep: impl Fn(&Value) -> bool) {
+        let mut library = (*self.parts_library).clone();
+        if let Some(entries) = library.as_object_mut() {
+            let (kept, dropped): (serde_json::Map<_, _>, serde_json::Map<_, _>) =
+                std::mem::take(entries).into_iter().partition(|(_, entry)| keep(entry));
+            *entries = kept;
+            if !dropped.is_empty() {
+                let mut unplaced = self.unplaced_parts.as_object().cloned().unwrap_or_default();
+                unplaced.extend(dropped);
+                self.unplaced_parts = std::rc::Rc::new(Value::Object(unplaced));
+            }
+        }
+        self.set_parts_library(library);
+    }
+
+    /// A run placed components: the store it left behind is the block alone.
+    pub fn forget_unplaced_parts(&mut self) {
+        self.unplaced_parts = std::rc::Rc::new(Value::Null);
+    }
+
+    /// The library this document has in the kernel's store while it is the one
+    /// on screen: its block, and the entries no component places. The store is
+    /// one per thread, so a tab switch, a background tab's run and an undo all
+    /// put it back from here.
+    pub fn resident_parts_library(&self) -> Value {
+        let Some(unplaced) = self.unplaced_parts.as_object() else {
+            return (*self.parts_library).clone();
+        };
+        let mut library = unplaced.clone();
+        if let Some(block) = self.parts_library.as_object() {
+            library.extend(block.iter().map(|(name, entry)| (name.clone(), entry.clone())));
+        }
+        Value::Object(library)
     }
 
     /// The `partsLibrary` block (`Value::Null` when the document has none).

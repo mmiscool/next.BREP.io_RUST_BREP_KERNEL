@@ -144,7 +144,7 @@ mod web {
     use brep_mcp_core::host::{Backend, HostInfo, HostRequest, KeptShot, Platform, PlatformFuture, Reply};
     use brep_mcp_core::tools::compose::attach_session;
     use brep_mcp_core::tools::ToolOutput;
-    use std::cell::{Cell, RefCell};
+    use std::cell::{Cell, OnceCell, RefCell};
     use std::future::Future;
     use std::path::PathBuf;
     use std::pin::Pin;
@@ -172,6 +172,52 @@ mod web {
         /// The kept screenshots' blob URLs, oldest first.
         static SHOTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static NEXT_ID: Cell<u64> = const { Cell::new(0) };
+        static LAYOUT_HOST: OnceCell<(Arc<AutomationQueue>, egui::Context)> = const { OnceCell::new() };
+        static PUBLISHING_CLIENTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Each running program, accepted host call, and direct browser observer
+    /// holds publication open for its lifetime. Installing the tool catalogue
+    /// does not start a client.
+    struct PublishingClient;
+
+    impl PublishingClient {
+        fn acquire() -> Self {
+            let previous = PUBLISHING_CLIENTS.get();
+            PUBLISHING_CLIENTS.set(previous + 1);
+            if previous == 0 {
+                crate::automation::registry::set_enabled(true);
+                LAYOUT_HOST.with(|host| {
+                    if let Some((queue, ctx)) = host.get() {
+                        queue.invalidate_published_layout();
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Self
+        }
+    }
+
+    impl Drop for PublishingClient {
+        fn drop(&mut self) {
+            let remaining = PUBLISHING_CLIENTS.get() - 1;
+            PUBLISHING_CLIENTS.set(remaining);
+            if remaining == 0 {
+                crate::automation::registry::set_enabled(false);
+            }
+        }
+    }
+
+    /// A browser driver that reads the mirrored window globals directly.
+    /// Its JavaScript owner releases it when it stops observing.
+    #[wasm_bindgen]
+    pub struct WebMcpLayoutObserver {
+        _client: PublishingClient,
+    }
+
+    #[wasm_bindgen]
+    pub fn webmcp_observe_layout() -> WebMcpLayoutObserver {
+        WebMcpLayoutObserver { _client: PublishingClient::acquire() }
     }
 
     /// A pause on the page's event loop: a `setTimeout` that wakes the
@@ -334,7 +380,7 @@ mod web {
             })
         }
 
-        fn write_bend_schedule_csv(&self, path: String, bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+        fn write_new_csv(&self, path: String, bytes: Vec<u8>, _label: &'static str) -> PlatformFuture<'_, Result<String, String>> {
             Box::pin(async move {
                 crate::store::download_bytes(&path, "text/csv", &bytes)?;
                 Ok(path)
@@ -372,12 +418,11 @@ mod web {
     /// eframe creation closure (`lib.rs`), once the app exists: the host loop
     /// starts at once, the session attaches from the first frame the app
     /// paints, and the exports below answer once it has.
-    pub fn attach(queue: Arc<AutomationQueue>, adapter: String) {
+    pub fn attach(queue: Arc<AutomationQueue>, adapter: String, ctx: &egui::Context) {
         if ATTACHED.with(|a| a.replace(true)) {
             return;
         }
-        // The state registry publishes only for a host; this page has one.
-        crate::automation::registry::set_enabled(true);
+        let _ = LAYOUT_HOST.with(|host| host.set((queue.clone(), ctx.clone())));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HostRequest>();
         let q = queue.clone();
         spawn_local(async move {
@@ -564,6 +609,7 @@ mod web {
         log_bytes: usize,
         outstanding: u32,
         timer: i32,
+        publishing: Option<PublishingClient>,
         // Held for the worker's life; dropped only once another execution
         // evicts this one (never from inside their own invocation).
         _onmessage: Closure<dyn FnMut(web_sys::MessageEvent)>,
@@ -656,7 +702,11 @@ mod web {
                 }
             }
             PAGE.with(|page| LOG.with(|log| log.borrow_mut().begin(page, &id, &source, &now_text())));
-            execs.push(WebExec { id: id.clone(), worker, source, key, state: "running", result: None, finished_ms: None, logs: Vec::new(), log_bytes: 0, outstanding: 0, timer, _onmessage: onmessage, _wall: wall });
+            execs.push(WebExec {
+                id: id.clone(), worker, source, key, state: "running", result: None, finished_ms: None,
+                logs: Vec::new(), log_bytes: 0, outstanding: 0, timer,
+                publishing: Some(PublishingClient::acquire()), _onmessage: onmessage, _wall: wall,
+            });
         });
         Ok(id)
     }
@@ -694,8 +744,10 @@ mod web {
             });
             let (id, method) = (id.to_string(), method.to_string());
             let args = brep_mcp_core::session_log::bounded(&body, brep_mcp_core::session_log::CALL_ARGS);
+            // A halt can end the worker before accepted app commands finish.
+            let publishing = admitted.map(|()| PublishingClient::acquire());
             spawn_local(async move {
-                let (mut response, write) = if admitted.is_some() {
+                let (mut response, write) = if publishing.is_some() {
                     host_call(&method, body).await
                 } else {
                     (fail("resource_limit", format!("more than {OUTSTANDING_CALLS} host calls outstanding")), false)
@@ -705,7 +757,7 @@ mod web {
                 EXECS.with(|e| {
                     let mut execs = e.borrow_mut();
                     if let Some(x) = execs.iter_mut().find(|x| x.id == id) {
-                        if admitted.is_some() {
+                        if publishing.is_some() {
                             x.outstanding -= 1;
                         }
                         if x.result.is_none() {
@@ -836,6 +888,7 @@ mod web {
                 log.finish(id, state, &result["output"], &result["error"], &log_text, &now_text());
             });
             x.result = Some(result);
+            drop(x.publishing.take());
         });
     }
 

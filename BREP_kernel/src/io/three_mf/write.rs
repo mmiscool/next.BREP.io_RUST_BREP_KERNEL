@@ -188,7 +188,7 @@ pub(super) const RELATIONSHIPS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF
 
 /// An XML attribute value or text node, with the five escapes the grammar
 /// needs. Scene names carry `:` today and nothing stops `&` or `"` tomorrow.
-pub(super) fn xml_escape(value: &str) -> String {
+pub(crate) fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -398,7 +398,9 @@ fn model_xml(objects: &[WeldedObject], palette: &Palette, document_name: &str, f
 /// A minimal STORED ZIP: local headers with their data in order, then the
 /// central directory and the end record. Fixed timestamp (1980-01-01 00:00,
 /// the earliest DOS date), no extra fields, no comments, no data descriptors.
-pub(super) struct ZipWriter {
+pub(crate) struct ZipWriter {
+    /// Who writes the package: what an error starts with.
+    writer: &'static str,
     bytes: Vec<u8>,
     central: Vec<u8>,
     entries: u16,
@@ -408,16 +410,16 @@ pub(super) struct ZipWriter {
 const DOS_DATE_1980_01_01: u16 = (1 << 5) | 1;
 
 impl ZipWriter {
-    pub(super) fn new() -> Self {
-        Self { bytes: Vec::new(), central: Vec::new(), entries: 0 }
+    pub(crate) fn new(writer: &'static str) -> Self {
+        Self { writer, bytes: Vec::new(), central: Vec::new(), entries: 0 }
     }
 
-    pub(super) fn add(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
+    pub(crate) fn add(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
         if self.entries == u16::MAX || name.len() > u16::MAX as usize {
-            return Err("write_3mf: too many ZIP entries or an overlong part name".into());
+            return Err(format!("{}: too many ZIP entries or an overlong part name", self.writer));
         }
         if data.len() > u32::MAX as usize {
-            return Err(format!("write_3mf: part '{name}' is larger than a ZIP entry can hold"));
+            return Err(format!("{}: part '{name}' is larger than a ZIP entry can hold", self.writer));
         }
         let crc = crc32(data);
         let size = data.len() as u32;
@@ -462,11 +464,11 @@ impl ZipWriter {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<Vec<u8>, String> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, String> {
         let directory_offset = self.bytes.len();
         let directory_size = self.central.len();
         if directory_offset + directory_size + 22 > u32::MAX as usize {
-            return Err("write_3mf: the package is larger than a ZIP can hold".into());
+            return Err(format!("{}: the package is larger than a ZIP can hold", self.writer));
         }
         self.bytes.extend_from_slice(&self.central);
         push_u32(&mut self.bytes, 0x0605_4b50);
@@ -535,7 +537,7 @@ pub fn write_3mf(
     }
     let model = model_xml(&objects, &palette, document_name, first_slot);
 
-    let mut zip = ZipWriter::new();
+    let mut zip = ZipWriter::new("write_3mf");
     zip.add(CONTENT_TYPES_PART, CONTENT_TYPES_XML.as_bytes())?;
     zip.add(RELATIONSHIPS_PART, RELATIONSHIPS_XML.as_bytes())?;
     zip.add(MODEL_PART, model.as_bytes())?;

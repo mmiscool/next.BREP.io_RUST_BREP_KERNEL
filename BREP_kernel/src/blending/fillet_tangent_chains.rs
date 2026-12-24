@@ -70,8 +70,8 @@ pub enum FilletCornerStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FilletRim {
     /// The ball rolled on the floor's extension and its fill cut at the rim's
-    /// wall (the outline clip), where that clip applies. What a fillet
-    /// feature saved before the option reads as.
+    /// wall (the outline clip), where that clip applies.
+    /// What a fillet feature saved before the option reads as.
     Clip,
     /// The ball rides the rim: resting on the wall and on the rim, its centre
     /// the radius from each (`brep_blend::fillet::with_ridden_rims`), where it
@@ -80,7 +80,7 @@ pub enum FilletRim {
     Ride,
 }
 
-/// How [`fillet_edges_with_options`] reads a selection.
+/// How `fillet_edges_with_options` reads a selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FilletOptions {
     /// The corner between two selected edges over an unselected sharp edge.
@@ -127,7 +127,7 @@ pub fn fillet_edges_with_options(
     }
 }
 
-/// [`fillet_edges_with_options`] once its rim choice is in force.
+/// `fillet_edges_with_options` once its rim choice is in force.
 fn fillet_edges_with_rim(
     solid: &BrepSolid,
     edge_points: &[Vec3],
@@ -167,7 +167,7 @@ fn fillet_edges_with_rim(
     Err(refused)
 }
 
-/// How [`chamfer_edges_with_options`] reads a selection.
+/// How `chamfer_edges_with_options` reads a selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChamferOptions {
     /// Also chamfer every edge the picked edges' tangent chains continue into,

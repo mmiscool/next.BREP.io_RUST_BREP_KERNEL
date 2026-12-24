@@ -1,4 +1,4 @@
-//! Linking (lane C4, row 3): the operation-level entry point every strategy
+//! Linking (row 3): the operation-level entry point every strategy
 //! uses to turn its cut passes into a complete, safe motion stream.
 //!
 //! Strategies hand over ordered passes (polylines of certified cut points).
@@ -29,7 +29,7 @@ use std::f64::consts::{PI, TAU};
 mod stock;
 use stock::StockMap;
 
-// The stock before the operation being generated (lane C7's envelope from
+// The stock before the operation being generated (the envelope from
 // `GenerateContext::pre_op_stock`), scoped to one `dispatch` call. Every
 // linker site reads it into `LinkContext::stock` (`with_current_pre_op_stock`),
 // so the dozen strategy signatures between dispatch and the linker do not
@@ -216,7 +216,7 @@ pub struct LinkContext<'a> {
     pub feeds: &'a FeedsSpeeds,
     pub params: &'a LinkingParams,
     pub options: LinkOptions,
-    /// The stock as it stands when this operation starts (lane C7's
+    /// The stock as it stands when this operation starts (the
     /// envelope: the initial stock or the replay of earlier operations), in
     /// link coordinates. It seeds the in-process stock map: a cell starts at
     /// the lower of `options.material_top` and the envelope's top over the
@@ -1007,7 +1007,7 @@ pub enum TrimReason {
 }
 
 impl TrimReason {
-    /// The report code, shared with lane C17's multi-axis trim.
+    /// The report code, shared with the multi-axis trim.
     pub fn code(self) -> &'static str {
         match self {
             TrimReason::Unreachable => "unreachable-trimmed",

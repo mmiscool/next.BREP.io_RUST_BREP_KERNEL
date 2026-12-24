@@ -54,6 +54,9 @@ pub struct ChildSheet {
     pub labels: Vec<Label>,
     pub global_labels: BTreeSet<Uuid>,
     pub ports: Vec<Port>,
+    /// The child page's notes ([`crate::note`]). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<crate::note::Note>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

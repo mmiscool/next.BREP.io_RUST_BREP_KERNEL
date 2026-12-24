@@ -4,8 +4,7 @@
 //! to the join seats its ball on the far side of it (benchy
 //! outer rail: an r 0.2 corner 0.032 mm from the plane | r 2 cylinder join,
 //! whose ball the network solved on the cylinder's fictitious extension and
-//! refused). Behind `BREP_FILLET_G1_SUPPORT_MERGE` (default on since 2026-11-28; `=0` off),
-//! and only for a selection that refuses on the body as it came, such a pair
+//! refused). Only for a selection that refuses on the body as it came, such a pair
 //! is given ONE carrier, the extrusion of the two profiles joined at the
 //! ruling (exact: the pieces are the faces' own profiles, joined C1 in
 //! parameter), and merged into one face before the round; the body is
@@ -15,11 +14,6 @@ use super::edges::resolve_edge_by_point;
 
 #[path = "eave.rs"]
 pub(super) mod eave;
-
-/// `BREP_FILLET_G1_SUPPORT_MERGE` (default on since 2026-11-28; `=0` off).
-pub(super) fn g1_support_merge_on() -> bool {
-    switch!(live "BREP_FILLET_G1_SUPPORT_MERGE", true)
-}
 
 fn faces_of_edge(solid: &BrepSolid, edge_id: u64) -> Vec<&FaceRecord> {
     solid
@@ -355,9 +349,6 @@ fn ball_crosses(body: &BrepSolid, carrier: &crate::NurbsSurface, pair: [u64; 2],
 /// selection merged into one face, or `None` when there is none (or a merge
 /// does not validate).
 pub(super) fn merge_g1_supports(solid: &BrepSolid, edge_points: &[Vec3], radius: f64) -> Option<BrepSolid> {
-    if !g1_support_merge_on() {
-        return None;
-    }
     let selected: Vec<u64> = edge_points.iter().filter_map(|p| resolve_edge_by_point(solid, *p).ok()).collect();
     let edge_of = |id: u64| solid.edges.iter().find(|e| e.id == id);
     let mut body = solid.clone();

@@ -16,7 +16,7 @@ pub(super) fn resolve_frame(ctx: &FeatureContext) -> Result<(Frame, Vec<String>)
             return Ok((frame, Vec::new()));
         }
         if let Some(face) = ctx.scene.resolve_face(&name) {
-            return Ok((common::face_frame(face)?, Vec::new()));
+            return Ok((common::sketch_face_frame(face)?, Vec::new()));
         }
         // Named but unresolved: fall back to the persisted basis if present, else
         // default to identity and report the miss (contract rule 1).

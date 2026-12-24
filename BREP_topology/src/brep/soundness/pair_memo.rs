@@ -18,7 +18,7 @@
 //! or undecided), and any pair when the scan census is collecting (its tallies
 //! read every candidate). Per thread, bounded (cleared whole past
 //! [`CAPACITY`] entries, never evicted piecemeal), cleared with the history
-//! cache. `BREP_SOUNDNESS_PAIR_MEMO=0` turns it off (read once).
+//! cache.
 
 use crate::mass_properties::TwoLane;
 use rustc_hash::FxHashSet;
@@ -29,33 +29,9 @@ const CAPACITY: usize = 1 << 18;
 
 thread_local! {
     static MEMO: RefCell<FxHashSet<[u64; 2]>> = RefCell::new(FxHashSet::default());
-    static ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
     static HITS: Cell<u64> = const { Cell::new(0) };
     static STORED: Cell<u64> = const { Cell::new(0) };
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-fn enabled_from_env() -> bool {
-    switch!(live "BREP_SOUNDNESS_PAIR_MEMO", true)
-}
-
-/// No env vars in the browser: the shipped wasm path keeps the memo on.
-#[cfg(target_arch = "wasm32")]
-fn enabled_from_env() -> bool {
-    true
-}
-
-pub fn enabled() -> bool {
-    ENABLED.with(|cell| match cell.get() {
-        Some(enabled) => enabled,
-        None => {
-            let enabled = enabled_from_env();
-            cell.set(Some(enabled));
-            enabled
-        }
-    })
-}
-
 
 /// The scan inputs a pair's sweep reads besides the two fragments.
 pub fn options_key(chord_tolerance: f64, weld: f64, min_crossing_length: f64) -> [u64; 2] {
@@ -103,7 +79,7 @@ pub fn store(keys: impl IntoIterator<Item = [u64; 2]>) {
     });
 }
 
-/// Forget every pair (the history cache's clear, and the test switch).
+/// Forget every pair (the history cache's clear).
 pub fn clear() {
     MEMO.with(|memo| memo.borrow_mut().clear());
 }

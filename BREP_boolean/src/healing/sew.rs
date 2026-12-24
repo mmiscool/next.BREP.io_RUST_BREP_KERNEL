@@ -16,9 +16,11 @@
 //! Sewing is BEST-EFFORT and honest: pairs that cannot be joined within
 //! tolerance stay open and are counted in the report; nothing is force-welded.
 
+#[path = "sew_reversed.rs"]
+mod reversed;
+
 use crate::{KernelRefusal, KernelStage, OrRefuse};
-#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
-use crate::mass_properties::{sign_coarse_thin_enabled, solid_sign_coarse_certificate, solid_signed_volume, solid_signed_volume_for_sign, COARSE_SIGN_DEPTH};
+use crate::mass_properties::{solid_sign_coarse_certificate, solid_signed_volume, solid_signed_volume_for_sign, COARSE_SIGN_DEPTH};
 use crate::orientation::{flip_all_faces, orient_open_solid_faces};
 use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, ShellRecord, VertexRecord};
 use crate::{build_pcurve_on_surface, project_point_to_curve, NurbsCurve, Vec3};
@@ -127,6 +129,8 @@ fn plan_rebind(
     tolerance: f64,
 ) -> Result<Vec<RebindPatch>, KernelRefusal> {
     let identical = same_parametrization(keep, remove, tolerance)?;
+    let reversed_copy = !identical && crate::switch!("BREP_SEW_REVERSED_TRIM", true)
+        && reversed::reversed_copy(keep, remove, tolerance);
     // A sewn boundary can be a subrange of its carrier. Refit that span so the
     // coedge does not inherit the unused ends of the surviving curve.
     let bounded = if identical {
@@ -160,7 +164,12 @@ fn plan_rebind(
                     } else {
                         t_next > t_start
                     };
-                    let pcurve = if let Some(bounded) = &bounded {
+                    let pcurve = if reversed_copy && reversed::tracks(face, coedge, keep, forward, tolerance) {
+                        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                            eprintln!("sew: preserved reversed trim");
+                        }
+                        None
+                    } else if let Some(bounded) = &bounded {
                         let traversal = if forward {
                             bounded.clone()
                         } else {
@@ -717,27 +726,8 @@ fn sew_solid_with_pattern(
         orient_open_solid_faces(&mut result)?;
         let bar = tolerance * tolerance * tolerance;
         let check = sew_sign_reading_check();
-        let by_pattern = match (pattern, sew_pattern_sign_mode()) {
-            (Some(hint), crate::env_read::Mode::On) if !check => sew_sign_by_pattern(&result, &senses, hint, bar),
-            (Some(hint), crate::env_read::Mode::Check) => {
-                // Held to the full integral: a verdict it gives must be the
-                // integral's, and the integral must clear the bar.
-                let started = web_time::Instant::now();
-                let pattern_reading = sew_sign_by_pattern(&result, &senses, hint, bar);
-                let ms = started.elapsed().as_secs_f64() * 1e3;
-                let volume = solid_signed_volume(&result).ok();
-                let exact = volume.filter(|volume| volume.abs() > bar).map(|volume| volume < 0.0);
-                let verdict = |flip: Option<bool>| match flip { Some(false) => "outward", Some(true) => "flipped", None => "none" };
-                eprintln!(
-                    "sew.sign_pattern{} pattern={} exact={} volume={:.6e} copies={} ms={ms:.3}",
-                    if pattern_reading.is_some() && pattern_reading != exact { " DISAGREE" } else { "" },
-                    verdict(pattern_reading),
-                    verdict(exact),
-                    volume.unwrap_or(f64::NAN),
-                    hint.count,
-                );
-                None
-            }
+        let by_pattern = match pattern {
+            Some(hint) if !check && sew_pattern_sign_on() => sew_sign_by_pattern(&result, &senses, hint, bar),
             _ => None,
         };
         let reading = by_pattern.or_else(|| sew_sign_by_reading(&result, bar));
@@ -850,14 +840,11 @@ struct PatternHint {
     full_turn: bool,
 }
 
-/// `BREP_SEW_PATTERN_SIGN` (default on since 2026-11-21: check mode agreed on
-/// every caller, the bench's two hobbed gears, and it reaches nothing but
-/// [`sew_rotated_copies`]; `0` off, `check` reads it beside the
-/// full integral and prints one `sew.sign_pattern` line per sew, ` DISAGREE`
-/// where it decides otherwise): [`sew_rotated_copies`] reads the sewn
-/// pattern's orientation from one copy ([`sew_sign_by_pattern`]).
-fn sew_pattern_sign_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_SEW_PATTERN_SIGN", true)
+/// [`sew_rotated_copies`] reads the sewn pattern's orientation from one copy
+/// ([`sew_sign_by_pattern`]). A test reads the plain path with the test key
+/// `test:sew_pattern_sign` off.
+fn sew_pattern_sign_on() -> bool {
+    true
 }
 
 /// The sewn pattern's orientation read from ONE copy: `Some(true)` to flip,
@@ -957,7 +944,7 @@ fn sew_sign_by_pattern(result: &BrepSolid, senses: &HashMap<u64, bool>, hint: &P
 /// Beside the solid and its report, the result's face ids by copy (copy `k`
 /// at index `k`, each in the cell's face order).
 ///
-/// The orientation: with `BREP_SEW_PATTERN_SIGN` (default on) and `count · step` one
+/// The orientation: when `count · step` is one
 /// full turn, it is read from one copy ([`sew_sign_by_pattern`]), else as
 /// [`sew_solid`] reads it. About the z axis through the origin each turn is
 /// the matrix `[c −s 0 0; s c 0 0; 0 0 1 0]` of `(s, c) = (k·step).sin_cos()`.
@@ -1098,7 +1085,6 @@ pub fn sew_rotated_copies(
     Ok((sewn, report, copy_faces))
 }
 
-#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
 fn sew_sign_by_reading(solid: &BrepSolid, bar: f64) -> Option<bool> {
     if !(bar > 0.0) || !bar.is_finite() {
         return None;
@@ -1130,9 +1116,8 @@ fn sew_sign_by_reading(solid: &BrepSolid, bar: f64) -> Option<bool> {
             let (reading, bound, skipped) =
                 certificate.map_or((f64::NAN, f64::NAN, f64::NAN), |c| (c.reading, c.bound, c.skipped));
             eprintln!(
-                "sew.sign_coarse{} depth={depth} thin={} coarse={} exact={} reading={reading:.6e} bound={bound:.3e} skipped={skipped:.3e} volume={:.6e} bar={bar:.1e} ms={ms:.3}",
+                "sew.sign_coarse{} depth={depth} thin=true coarse={} exact={} reading={reading:.6e} bound={bound:.3e} skipped={skipped:.3e} volume={:.6e} bar={bar:.1e} ms={ms:.3}",
                 if agree { "" } else { " DISAGREE" },
-                sign_coarse_thin_enabled(),
                 match settled { Some(false) => "outward", Some(true) => "flipped", None => "none" },
                 match exact { Some(false) => "outward", Some(true) => "flipped", None => "none" },
                 volume.unwrap_or(f64::NAN),

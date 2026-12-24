@@ -1,4 +1,4 @@
-//! Trace (lane C5 row 6): the tool centre follows a chain, or runs tangent
+//! Trace: the tool centre follows a chain, or runs tangent
 //! to it on its left or right, in depth levels. A trace cuts along the
 //! selected curve by design, so it is certified against fixtures, protected
 //! bodies and avoid faces only; the target body itself is not gouge-checked

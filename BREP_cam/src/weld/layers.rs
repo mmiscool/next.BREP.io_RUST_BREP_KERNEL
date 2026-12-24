@@ -1,10 +1,13 @@
 //! Work-plane review. The original root and section centroid remain available
 //! for comparison. The actual contact target is tip minus CTWD along local Z.
 use super::{Angles,Joint,Run,P};
-use super::sequence::{Source,Ordering,Sequence,plan_sequence};
+use super::sequence::{Source,Ordering,Sequence,WorkpieceMotion,plan_sequence};
 use crate::post::weld::Event;
 use serde::{Deserialize,Serialize};
 use std::collections::BTreeMap;
+
+mod pipe;
+pub use pipe::{PipeLayers, PipePass, plan_pipe_layers};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[cfg_attr(feature="schema",derive(schemars::JsonSchema))]
@@ -74,10 +77,7 @@ pub fn groove(fill:&brep_kernel::feature_pipeline::GrooveFill,setup:&super::Rigi
     let mut guides = Vec::new();
     for pass in 1..=n {
         let h = bottom+(f64::from(pass)-0.5)*pitch+t.height;
-        let band = fill.bands.iter().find(|b|b.bottom[0]<=h && h<=b.top[0]).ok_or("Layer misses the fill")?;
-        let fraction = (h-band.bottom[0])/(band.top[0]-band.bottom[0]);
-        let at = |i:usize|band.bottom[i]+(band.top[i]-band.bottom[i])*fraction;
-        let (left,right) = (at(1),at(2));
+        let [left,right] = fill.bands.iter().find_map(|b| b.interval_at(h)).ok_or("Layer misses the fill")?;
         let width = right-left;
         if !width.is_finite() || width<=1e-9 { return Err("Groove has no width at this layer".into()); }
         let root = origin.add(z.scale(h)).add(y.scale((left+right)*0.5));
@@ -158,12 +158,16 @@ pub struct LayerReview {
     pub sequence:Sequence,
     pub technique:Technique,
     pub ctwd:f64,
+    pub pipe_layers: Option<PipeLayers>,
 }
 
 impl LayerReview {
-    /// Exact length of the displayed, posted process-on tip polyline. Air is
-    /// measured separately. The nominal analytic root remains unchanged.
+    /// Process-on tip travel in setup space. Rotating layers hold the torch
+    /// stationary during deposition. Air is measured separately.
     pub fn tip_distance(&self) -> f64 {
+        if self.pipe_layers.as_ref().is_some_and(|pipe| pipe.motion == WorkpieceMotion::RotatedPipe) {
+            return 0.0;
+        }
         let mut total = 0.;
         for s in &self.sequence.segments {
             let mut previous = None::<P>;
@@ -179,6 +183,21 @@ impl LayerReview {
             }
         }
         total
+    }
+
+    pub fn rotated_pipe_events(&self) -> Result<Option<Vec<Event>>, String> {
+        let Some(pipe) = self.pipe_layers.as_ref().filter(|pipe| pipe.motion == WorkpieceMotion::RotatedPipe) else {
+            return Ok(None);
+        };
+        if pipe.passes.len() != self.sequence.segments.len() {
+            return Err("Rotated pipe layers disagree with the reviewed runs".into());
+        }
+        let mut events = Vec::new();
+        for (pass, segment) in pipe.passes.iter().zip(&self.sequence.segments) {
+            let rotation = pass.rotation.ok_or_else(|| format!("{}: missing pipe rotation", pass.run))?;
+            events.extend(rotation.events(&segment.review)?);
+        }
+        Ok(Some(events))
     }
 }
 
@@ -229,7 +248,7 @@ pub fn plan_layers(setup:&str,guides:&[Guide],order:&Ordering,procedure:&str,ang
         segment.transfer=previous.map(|p|[p,approach.tip]);
         previous=Some(last.tip);
     }
-    let review = LayerReview {sequence,technique:t,ctwd:angles.ctwd};
+    let review = LayerReview {sequence,technique:t,ctwd:angles.ctwd,pipe_layers:None};
     if !review.tip_distance().is_finite() {return Err("invalid tip travel".into());}
     Ok(review)
 }

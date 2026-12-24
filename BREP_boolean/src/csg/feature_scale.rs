@@ -1,8 +1,9 @@
 //! Feature-scale tolerance: the boolean's identity bands scale with the part,
-//! so a feature far thinner than the part's extent is merged away. Under the
-//! `BREP_FEATURE_SCALE_*` switches (all default on; `=0` restores each band)
-//! a band that would reach across such a feature is capped at [`FRACTION`] of
-//! its size.
+//! so a feature far thinner than the part's extent is merged away. A band that
+//! would reach across such a feature is capped at [`FRACTION`] of its size:
+//! the imprint's identity bands (B1″, the edge-split endpoint guard),
+//! selection's coincident-On rescue band (B6), and the fragmenter's strip
+//! between two cuts, to which it resolves the arrangement (B4).
 //!
 //! This module measures the pair-derived feature size (`lfs_pair` in the
 //! design): two plane faces of the two operands that are almost parallel
@@ -10,48 +11,14 @@
 //! the region both patches cover. brep-bench tangent/wedge-a-millionth-steep:
 //! the cube's top and the half-space's face 1e-6 steep bound a wedge 5e-6
 //! thick at its far end.
+#[path = "feature_scale/resolved_wedges.rs"]
+mod resolved_wedges;
+pub(crate) use resolved_wedges::ResolvedWedges;
+
 use crate::env_read::Mode;
 
 use crate::spatial::Aabb;
 pub use crate::{BrepSolid, NurbsSurface, Vec3};
-
-/// `BREP_FEATURE_SCALE_IMPRINT` (default on, `=0` off): the imprint's identity bands
-/// (B1″, the edge-split endpoint guard, so far) are capped at the local
-/// feature size.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn imprint_enabled() -> bool {
-    imprint_switch()
-}
-
-pub(crate) fn imprint_switch() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_IMPRINT", true)
-}
-
-/// `BREP_FEATURE_SCALE_SELECT` (default on, `=0` off): selection's coincident-On
-/// rescue band (B6) is capped at the local feature size. It acts only with
-/// [`imprint_enabled`]: a sliver kept from the rescue but never imprinted is
-/// classified whole, and the wedge then built a valid two-face solid of the
-/// wrong volume (all lane switches on but `_IMPRINT`, 2026-11-07).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn select_enabled() -> bool {
-    select_switch()
-}
-
-pub(crate) fn select_switch() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_SELECT", true) && imprint_switch()
-}
-
-/// `BREP_FEATURE_SCALE_FRAGMENT` (default on, `=0` off): the fragmenter measures a
-/// strip between two cuts as it measures one between a cut and the face's
-/// boundary, and resolves the arrangement to it (B4).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn fragment_enabled() -> bool {
-    fragment_switch()
-}
-
-pub(crate) fn fragment_switch() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_FRAGMENT", true)
-}
 
 /// The fraction of the local feature size a capped band may reach.
 pub const FRACTION: f64 = 0.25;
@@ -69,7 +36,7 @@ pub struct ThinPair {
     /// A slab of one operand's material (two of its faces facing away from
     /// each other), not a gap between the two operands' faces.
     pub same_operand: bool,
-    /// `BREP_FEATURE_SCALE_OPERAND_WEDGES`: the two planes (origin, unit
+    /// An operand wedge: the two planes (origin, unit
     /// normal) of a TILTED pair, whose thickness runs from zero at the line
     /// where they cross to `height` at the region's far edge. Its cap is a
     /// quarter of the thickness at the point asked about, not of `height`.
@@ -93,9 +60,11 @@ pub struct FeatureScale {
     /// The region of each of those slivers (the box both faces share).
     pub operand_sliver_regions: Vec<Aabb>,
     /// `(first operand's face id, second operand's face id)` of every tilted
-    /// pair `BREP_FEATURE_SCALE_OPERAND_WEDGES` registered: only these are
+    /// pair registered as an operand wedge: only these are
     /// sectioned below the plane-pair section's usual angle floor.
     pub operand_wedges: Vec<(u64, u64)>,
+    /// Bounds snaps only when this imprint gained a shallow crossing.
+    pub(crate) resolved_wedges: ResolvedWedges,
     /// Section-local junction separation evidence carried with the imprint.
     pub(crate) section_area_pierces: Option<crate::split::SectionPierces>,
 }
@@ -134,6 +103,7 @@ impl FeatureScale {
         let mut thin_pairs = Vec::new();
         let mut operand_slivers = Vec::new();
         let mut operand_wedges = Vec::new();
+        let mut pending = resolved_wedges::Pending::default();
         let mut operand_sliver_regions = Vec::new();
         for (i, &(a_operand, a_origin, a_normal, a_box, a_face)) in planes.iter().enumerate() {
             for &(b_operand, b_origin, b_normal, b_box, b_face) in &planes[i + 1..] {
@@ -187,10 +157,20 @@ impl FeatureScale {
                     }
                 }
                 let floor = if same_operand { tolerance } else { coincident };
-                let registered = height > floor
+                let crosses = below < -tolerance && above > tolerance;
+                let uniform = height - lowest <= 1e-3 * height;
+                let overlaps = height > floor
                     && FRACTION * height < LONGEST_BAND
-                    && faces_overlap(a_face, b_face, region)?
-                    && (same_operand || !crate::imprint::reads_as_one_surface(&a_face.surface, &b_face.surface, tolerance)?);
+                    && faces_overlap(a_face, b_face, region)?;
+                let registered = overlaps && (same_operand
+                    || !crate::imprint::reads_as_one_surface(&a_face.surface, &b_face.surface, tolerance)?);
+                // Uniform pairs already have the operand sliver path below.
+                if overlaps && !registered && crosses && !uniform {
+                    pending.consider(a_face, b_face, ThinPair {
+                        height, region, same_operand,
+                        planes: Some([(a_origin, a_normal), (b_origin, b_normal)]),
+                    });
+                }
                 // OPERAND SLIVERS (`BREP_FEATURE_SCALE_OPERAND_SLIVERS`, default
                 // on, =0 restores; `check` prints the pairs it would add): two operands'
                 // parallel planes whose height over their shared region the
@@ -213,11 +193,8 @@ impl FeatureScale {
                 // tilted pair (a wedge of planes 1e-6 rad apart, coplanar tool
                 // walls a few 1e-6 off over their extent) keeps the one-surface
                 // reading its fixtures were built on.
-                let uniform = height - lowest <= 1e-3 * height;
-                let crosses = below < -tolerance && above > tolerance;
-                // OPERAND WEDGES (`BREP_FEATURE_SCALE_OPERAND_WEDGES`, default
-                // off; `check` prints): a TILTED pair of the two operands that
-                // the route above registers (it does not read as one surface)
+                // OPERAND WEDGES: a TILTED pair of the two operands that
+                // the route above registers as two distinct planes
                 // and whose planes CROSS inside the region (the second plane's
                 // signed reading over the first takes both signs at its
                 // corners: a box against a copy of itself turned a few 1e-6
@@ -234,14 +211,7 @@ impl FeatureScale {
                 // even where they cross.
                 // (Crossing alone: a pair crossing at the middle of its region
                 // reads the same height at every corner, as a uniform slab does.)
-                let operand_wedge = registered && !same_operand && crosses;
-                if operand_wedge && operand_wedges_mode() == Mode::Check {
-                    eprintln!(
-                        "BREP_FEATURE_SCALE_OPERAND_WEDGES check: faces {}/{} height {height:.3e} signed {below:.3e}..{above:.3e} over {:?}..{:?}",
-                        a_face.id, b_face.id, region.minimum, region.maximum
-                    );
-                }
-                let wedge_on = operand_wedge && operand_wedges_mode() == Mode::On;
+                let wedge_on = registered && !same_operand && crosses;
                 let operand_sliver = !registered
                     && !same_operand
                     && uniform
@@ -277,7 +247,8 @@ impl FeatureScale {
                 }
             }
         }
-        Ok(Self { thin_pairs, operand_slivers, operand_sliver_regions, operand_wedges, section_area_pierces: None })
+        let resolved_wedges = pending.finish(&mut operand_wedges, &mut thin_pairs);
+        Ok(Self { thin_pairs, operand_slivers, operand_sliver_regions, operand_wedges, resolved_wedges, section_area_pierces: None })
     }
 
     /// Whether the first operand's face `first` and the second's `second`
@@ -401,13 +372,6 @@ impl ThinPair {
         }
     }
 }
-
-/// `BREP_FEATURE_SCALE_OPERAND_WEDGES` (default on; `=0` restores, `check`
-/// prints), see [`FeatureScale::between`].
-pub fn operand_wedges_mode() -> Mode {
-    crate::mode_switch!(live "BREP_FEATURE_SCALE_OPERAND_WEDGES", true)
-}
-
 
 /// Two operands' planes at most this far apart are one surface whatever the
 /// tolerance (the model tolerance): an operand sliver must exceed it.

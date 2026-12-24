@@ -159,19 +159,18 @@ pub fn blend_smooth_chain_if_closed(
     blend_closed_smooth_chain(solid, &chain.segments, radius, chamfer, name)
 }
 
-// BREP lane L: begin lcount236_chain_ladder_memo_20261016
 /// A closed chain's ladder that tops out answers the same refusal for the same
 /// inputs, and a fillet selection asks it again and again: the group's cutter
 /// composition, then every drop-one subset, each blending the same collar on a
-/// solid the earlier edges did not touch there (up to four calls a case). Up to
-/// its verdict the ladder reads only the chain — every segment's edge, both
-/// mate faces (surface, sense, loops) and coedges, the signed radii — the
-/// radius, the chamfer flag, the bar and three switches, never the rest of the
-/// solid; the key is exactly those, bit for bit. Only the `chain_ladder_top`
-/// refusal is kept, and a hit returns that refusal unchanged. With
-/// `BREP_CHAIN_LADDER_SIGNED_KEY` (default on since the promotion 2026-11-05;
-/// `=0` off) the mates' loops leave the key and the segments' signed radii, the
-/// only reading of those loops the ladder makes, take their place.
+/// solid the earlier edges did not touch there (one suite case: 20-97 s a call,
+/// up to four calls a case). Up to its verdict the ladder reads only the chain
+/// — every segment's edge, both mate faces (surface, sense, loops) and coedges,
+/// the signed radii — the radius, the chamfer flag, the bar and three switches,
+/// never the rest of the solid; the key is exactly those, bit for bit. Only the
+/// `chain_ladder_top` refusal is kept, and a hit returns that refusal
+/// unchanged. Since the promotion 2026-11-05 the mates' loops leave the key and
+/// the segments' signed radii, the only reading of those loops the ladder
+/// makes, take their place (one suite case: four climbs of 19.5 s became two).
 /// `BREP_CHAIN_LADDER_MEMO=0` turns the memo off; `=verify` recomputes every
 /// hit and panics unless the recomputed answer is the cached refusal, byte for
 /// byte.
@@ -193,15 +192,14 @@ fn blend_closed_smooth_chain(
         return blend_closed_smooth_chain_unmemoized(solid, segments, radius, chamfer, name);
     }
     let bar = crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit;
-    // Lane F (2026-10-31, `BREP_CHAIN_LADDER_SIGNED_KEY`, default on since the
-    // promotion 2026-11-05):
+    // (2026-10-31, promoted 2026-11-05)
     // up to its verdict the ladder reads the mates' loops ONLY through the
     // segments' signed radii (`signed_radii`, the march's and the dense
     // contacts' one into-face probe, called with exactly these arguments);
     // every other read is a carrier, a pcurve or an edge curve. Keyed on those
     // signs instead of on the whole loops, a chain whose mates another blend of
     // the same selection changed elsewhere asks the same ladder again and hits.
-    let signed = if chain_ladder_signed_key_on() {
+    let signed = {
         let mut signs = Vec::with_capacity(segments.len());
         for segment in segments {
             match crate::blend::stations::signed_radii(
@@ -218,8 +216,6 @@ fn blend_closed_smooth_chain(
             }
         }
         Some(signs)
-    } else {
-        None
     };
     let key = ladder_memo_key(segments, radius, chamfer, bar, signed.as_deref());
     let cached = LADDER_MEMO.with(|memo| memo.borrow().iter().find(|(stored, _)| *stored == key).map(|(_, refusal)| refusal.clone()));
@@ -235,11 +231,11 @@ fn blend_closed_smooth_chain(
         crate::blend::record_count("count.chain_ladder_memo.hit", 1);
         return Err(refusal.clone());
     }
-    // The same cycle walked the other way (`BREP_CHAIN_LADDER_CYCLE_KEY`): its
+    // The same cycle walked the other way: its
     // remembered refusal answers only when its best rung missed the bar by a
     // clear margin, so a chain near the bar, which one walk might pass, is
     // climbed again.
-    let cycle_key = (cached.is_none() && chain_ladder_cycle_key_on()).then(|| ladder_cycle_key(segments, radius, chamfer, bar, signed.as_deref()));
+    let cycle_key = cached.is_none().then(|| ladder_cycle_key(segments, radius, chamfer, bar, signed.as_deref()));
     let cycle = cycle_key.as_ref().and_then(|cycle_key| {
         CYCLE_MEMO.with(|memo| memo.borrow().iter().find(|(stored, ..)| stored == cycle_key).map(|(_, refusal, best, bar)| (refusal.clone(), *best, *bar)))
     });
@@ -312,28 +308,8 @@ fn blend_closed_smooth_chain(
     result
 }
 
-/// Whether the ladder memo keys a chain's mates by the segments' signed radii
-/// instead of their whole loops (lane F 2026-10-31): ON unless
-/// `BREP_CHAIN_LADDER_SIGNED_KEY=0` (or `off`); promoted 2026-11-05.
-fn chain_ladder_signed_key_on() -> bool {
-    switch!("BREP_CHAIN_LADDER_SIGNED_KEY", true)
-}
-
-/// Whether the ladder memo keys a closed chain from its smallest edge id rather
-/// than from its seed (2026-11-05): ON unless `BREP_CHAIN_LADDER_ROTATION_KEY=0`
-/// (or `off`); promoted 2026-11-05.
-fn chain_ladder_rotation_key_on() -> bool {
-    switch!("BREP_CHAIN_LADDER_ROTATION_KEY", true)
-}
-
 /// How many topped-out ladders the memo keeps (oldest dropped first).
 const LADDER_MEMO_CAPACITY: usize = 32;
-
-/// Whether a closed chain walked one way answers the same cycle walked the
-/// other way, outside the margin: ON unless `BREP_CHAIN_LADDER_CYCLE_KEY=0`.
-fn chain_ladder_cycle_key_on() -> bool {
-    switch!(live "BREP_CHAIN_LADDER_CYCLE_KEY", true)
-}
 
 /// How many bars the other walk's best rung must have missed by for its
 /// refusal to answer: the two walks start at different stations and their
@@ -357,13 +333,7 @@ fn ladder_cycle_key(segments: &[ChainSegment<'_>], radius: f64, chamfer: bool, b
     let mut order: Vec<usize> = (0..segments.len()).collect();
     order.sort_by_key(|index| segments[*index].edge.id);
     let mut key = vec![0x6379_636c_65, radius.to_bits(), chamfer as u64, bar.to_bits(), segments.len() as u64, signed.is_some() as u64];
-    key.extend([
-        crate::blend::station_refinement_switch() as u64,
-        crate::blend::chain_arc_stations_on() as u64,
-        wall_verdict_on() as u64,
-        local_continue_on() as u64,
-        super::march::ceiling_rung_skip_on() as u64,
-    ]);
+    key.push(wall_verdict_on() as u64);
     for index in order {
         let segment = &segments[index];
         let edge = segment.edge;
@@ -424,23 +394,19 @@ pub(super) fn ladder_memo_key(segments: &[ChainSegment<'_>], radius: f64, chamfe
         radius.to_bits(),
         chamfer as u64,
         bar.to_bits(),
-        crate::blend::station_refinement_switch() as u64,
-        crate::blend::chain_arc_stations_on() as u64,
         wall_verdict_on() as u64,
-        local_continue_on() as u64,
-        super::march::ceiling_rung_skip_on() as u64,
         segments.len() as u64,
         signed.is_some() as u64,
     ];
-    // (2026-11-05, `BREP_CHAIN_LADDER_ROTATION_KEY`): a closed chain seeded at
-    // another of its edges is the same cycle read from a different start.
-    // Orientation and mate order are kept as read: a chain walked the other
-    // way keys differently and misses.
-    let start = if chain_ladder_rotation_key_on() {
+    // (2026-11-05): a closed
+    // chain seeded at another of its edges is the same cycle read from a
+    // different start; the key starts at the segment whose
+    // edge id is smallest, so the climbs one suite case asks for from edges
+    // 3, 7 and 10 of one collar key alike. Orientation and mate order are kept
+    // as read: a chain walked the other way keys differently and misses.
+    let start = {
         key.push(1);
         segments.iter().enumerate().min_by_key(|(_, segment)| segment.edge.id).map_or(0, |(index, _)| index)
-    } else {
-        0
     };
     for index in (0..segments.len()).map(|offset| (start + offset) % segments.len()) {
         let segment = &segments[index];
@@ -458,7 +424,6 @@ pub(super) fn ladder_memo_key(segments: &[ChainSegment<'_>], radius: f64, chamfe
     }
     key
 }
-// BREP lane L: end lcount236_chain_ladder_memo_20261016
 
 /// Blend a CLOSED chain of conjugated edges with one rolling-ball blend
 /// face (Golovanov §6.9.5: all conjugated edges processed together).
@@ -478,11 +443,11 @@ fn blend_closed_smooth_chain_unmemoized(
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
     let bar = crate::blend::setback::chain_bar(solid, crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit);
-    // Dense contacts are kept for this ladder only (`BREP_CHAIN_DENSE_REUSE`).
+    // Dense contacts are kept for this ladder only.
     let _dense_contacts = dense_contact_scope();
     // The plain collar climbs the same measured ladder the carve does, from the
     // same first rung: a budget picked once is a resolution request in disguise.
-    let mut budget = ChainBudget::for_chain(segments, CHAIN_PER_SEGMENT)?;
+    let mut budget = ChainBudget::uniform(CHAIN_PER_SEGMENT, segments.len());
     // Every too-coarse rung's reading, for the refusal at the top.
     let mut trend: Vec<(usize, f64)> = Vec::new();
     let mut census = super::march::ClimbCensus::new("closed", bar);
@@ -624,7 +589,7 @@ fn carve_ladder(
     name: Option<&str>,
     bar: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
-    let mut budget = ChainBudget::for_chain(segments, CHAIN_PER_SEGMENT)?;
+    let mut budget = ChainBudget::uniform(CHAIN_PER_SEGMENT, segments.len());
     let mut census = super::march::ClimbCensus::new("carve", bar);
     loop {
         let per_segment = budget.rung;
@@ -903,53 +868,12 @@ pub(super) fn wall_verdict_on() -> bool {
 /// k/8 for k = 1..7, between (never on) the rails the rail verdict reads.
 pub(super) const WALL_SECTION_PROBES: usize = 8;
 
-/// How far `p` stands from the rolling ball's sweep, read at p's OWN
-/// characteristic: the stationary point of |p − C(s)|, C the cubic through
-/// four consecutive exact ball centres of `nodes` around node `j` (`nodes`
-/// uniform in fraction across one interval, its ends the interval's own
-/// stations), searched within one node of `j`, minus `radius`.
-///
-/// The cubic is an APPROXIMATION of the centre curve, not the exact sweep:
-/// its error grows with the node spacing and the spine's higher derivatives,
-/// and [`wall_probe_reading`] estimates it by a second, overlapping stencil.
-///
-/// A STATIONARY point, not the nearest centre: past a fold's focal point an
-/// envelope point is a MAXIMUM of its distance to the spine, and a global
-/// nearest centre would read a carved wall's lens as inside another ball. A
-/// centre at the probe's own chain parameter is not used either: the wall's
-/// `u` and the stencil's edge parameter name the same section only to first
-/// order, and a spine offset ℓ adds √(ρ² + ℓ²) − ρ to the reading.
-///
-/// `None` — unreadable, which fails its interval — for a non-finite input,
-/// fewer than four nodes, a probe at an interval end, or a solve that leaves
-/// its window or does not converge.
-pub fn sweep_residual(p: Vec3, nodes: &[Vec3], j: usize, radius: f64) -> Option<f64> {
-    let j = locate_foot(p, nodes, j, radius)?;
-    sweep_residual_on(p, nodes, (j - 1).min(nodes.len() - 4), j, radius)
-}
 
 /// How many nodes the stencil may follow a probe's foot away from the probe's
 /// own node.
 const FOOT_TRAVEL: usize = 4;
 
-/// The node whose stencil holds `p`'s stationary point, starting from node
-/// `j`: the probe's wall `u` and the centres' edge parameter name the same
-/// section only to first order, so the foot can sit more than the one-node
-/// window from `j` (the 15- and 20-degree rows' feet stood up to 1.5 nodes,
-/// one 3.3, from it, every decline there a window exit).
-/// A solve that leaves its window moves the stencil to the node nearest
-/// where it left, at most [`FOOT_TRAVEL`] nodes from `j` and never back to a
-/// node already tried; `None` when the foot is not found that way (or a
-/// solve is unreadable), which fails its interval as before.
-fn locate_foot(p: Vec3, nodes: &[Vec3], j: usize, radius: f64) -> Option<usize> {
-    locate_foot_read(p, nodes, j, radius).map(|(node, _)| node)
-}
 
-/// Keep the converged stencil's distance with its node. The caller can use
-/// this exact reading instead of solving the same stencil a second time.
-fn locate_foot_read(p: Vec3, nodes: &[Vec3], j: usize, radius: f64) -> Option<(usize, f64)> {
-    locate_foot_read_prepared(p, nodes, j, radius, None)
-}
 
 fn locate_foot_read_prepared(p: Vec3, nodes: &[Vec3], j: usize, radius: f64, prepared: Option<&StencilPreparation>) -> Option<(usize, f64)> {
     let n = nodes.len();
@@ -985,15 +909,6 @@ fn locate_foot_read_prepared(p: Vec3, nodes: &[Vec3], j: usize, radius: f64, pre
     }
 }
 
-/// [`sweep_residual`] on the cubic through `nodes[base..base + 4]`, the
-/// stationary point searched from node `j` within one node of it.
-fn sweep_residual_on(p: Vec3, nodes: &[Vec3], base: usize, j: usize, radius: f64) -> Option<f64> {
-    match stencil_solve(p, nodes, base, j, radius) {
-        Solve::Read(distance) => Some(distance),
-        Solve::Window(_) if wall_nearest_foot_on() => stencil_window_minimum(p, nodes, base, j, radius, None),
-        Solve::Window(_) | Solve::Unread => None,
-    }
-}
 
 /// One stencil's solve: the distance read, or where (in node units from
 /// `base`) the search left its one-node window, or unreadable.
@@ -1033,9 +948,6 @@ pub fn declared_wall_probe_why(p: Vec3, fine: &[Vec3], jf: usize, radius: f64) -
     read.ok_or_else(|| if lines.is_empty() { "declined (no inner cause recorded)".to_string() } else { lines.join(" <- ") })
 }
 
-fn stencil_solve(p: Vec3, nodes: &[Vec3], base: usize, j: usize, radius: f64) -> Solve {
-    stencil_solve_prepared(p, nodes, base, j, radius, None)
-}
 
 fn stencil_solve_prepared(p: Vec3, nodes: &[Vec3], base: usize, j: usize, radius: f64, prepared: Option<&StencilPreparation>) -> Solve {
     let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
@@ -1208,27 +1120,6 @@ fn nearest_window_minimum(p: Vec3, nodes: &[Vec3], j: usize, radius: f64, prepar
     order.into_iter().find_map(|k| stencil_window_minimum(p, nodes, (k - 1).min(n - 4), k, radius, prepared).map(|read| (k, read)))
 }
 
-/// One wall probe read on TWO overlapping four-centre stencils around node
-/// `j` (the one [`sweep_residual`] uses and its neighbour): `(worst, spread)`
-/// — the larger magnitude, which keeps ONE stencil's under-read from passing,
-/// and how far apart the two readings are. Both are PROXY readings: when both
-/// stencils under-read alike (a symmetric node set about a foot near the
-/// focal distance) the larger still under-reads and the spread reads zero,
-/// so neither number is an error bound. `None` when either stencil is
-/// unreadable.
-pub fn wall_probe_reading(p: Vec3, nodes: &[Vec3], j: usize, radius: f64) -> Option<(f64, f64)> {
-    let n = nodes.len();
-    if n < 5 || j == 0 || j + 1 >= n {
-        return None;
-    }
-    let j = locate_foot(p, nodes, j, radius)?;
-    let first = (j - 1).min(n - 4);
-    let second = if j >= 2 { (j - 2).min(n - 4) } else { j.min(n - 4) };
-    let second = if second == first { if first >= 1 { first - 1 } else { first + 1 } } else { second };
-    let a = sweep_residual_on(p, nodes, first, j, radius)?;
-    let b = sweep_residual_on(p, nodes, second, j, radius)?;
-    Some((a.abs().max(b.abs()), (a - b).abs()))
-}
 
 // The DECLARED wall reading at one probe, the one rule both wall tiers
 // decide on: `(reading, uncertainty)`, declared = reading + uncertainty.
@@ -1242,24 +1133,16 @@ pub fn wall_probe_reading(p: Vec3, nodes: &[Vec3], j: usize, radius: f64) -> Opt
 // ESTIMATE, not a bound: a proxy whose error does not shrink with density
 // would still hide. `None` when any reading is unreadable.
 
-fn wall_solve_reuse_on() -> bool {
-    switch!(live "BREP_WALL_SOLVE_REUSE", true)
-}
-
 pub fn declared_wall_probe(p: Vec3, fine: &[Vec3], jf: usize, radius: f64) -> Option<(f64, f64)> {
-    declared_wall_probe_with(p, fine, jf, radius, wall_solve_reuse_on())
+    declared_wall_probe_prepared(p, fine, jf, radius, None)
 }
 
-fn declared_wall_probe_with(p: Vec3, fine: &[Vec3], jf: usize, radius: f64, reuse: bool) -> Option<(f64, f64)> {
-    declared_wall_probe_prepared(p, fine, jf, radius, reuse, None)
-}
-
-fn declared_wall_probe_prepared(p: Vec3, fine: &[Vec3], jf: usize, radius: f64, reuse: bool, prepared: Option<&PreparedWall<'_>>) -> Option<(f64, f64)> {
+fn declared_wall_probe_prepared(p: Vec3, fine: &[Vec3], jf: usize, radius: f64, prepared: Option<&PreparedWall<'_>>) -> Option<(f64, f64)> {
     if jf % 2 != 0 || fine.len() < 9 || fine.len() % 2 == 0 {
         wall_decline(|| format!("declared reader: node {jf} of {} not an even node of an odd fine set", fine.len()));
         return None;
     }
-    let (reading, spread, at_fine) = if reuse {
+    let (reading, spread, at_fine) = {
         let read = (|| {
             let n = fine.len();
             let (j, a) = locate_foot_read_prepared(p, fine, jf, radius, prepared.map(|c| &c.fine_stencils))?;
@@ -1278,27 +1161,13 @@ fn declared_wall_probe_prepared(p: Vec3, fine: &[Vec3], jf: usize, radius: f64, 
             return None;
         };
         read
-    } else {
-        let Some((reading, spread)) = wall_probe_reading(p, fine, jf, radius) else {
-            wall_decline(|| format!("FINE two-stencil reading at node {jf} of {}", fine.len()));
-            return None;
-        };
-        let Some(at_fine) = sweep_residual(p, fine, jf, radius) else {
-            wall_decline(|| format!("FINE sweep at node {jf} of {}", fine.len()));
-            return None;
-        };
-        (reading, spread, at_fine)
     };
     let coarse_owned;
     let coarse = match prepared {
         Some(cache) => cache.coarse.as_slice(),
         None => { coarse_owned = wall_coarse(fine); &coarse_owned }
     };
-    let at_coarse = if reuse {
-        locate_foot_read_prepared(p, coarse, jf / 2, radius, prepared.map(|c| &c.coarse_stencils)).map(|(_, distance)| distance)
-    } else {
-        sweep_residual(p, coarse, jf / 2, radius)
-    };
+    let at_coarse = locate_foot_read_prepared(p, coarse, jf / 2, radius, prepared.map(|c| &c.coarse_stencils)).map(|(_, distance)| distance);
     let Some(at_coarse) = at_coarse else {
         wall_decline(|| format!("COARSE sweep at node {} of {}", jf / 2, coarse.len()));
         return None;
@@ -1605,10 +1474,7 @@ pub(super) fn wall_interior_misses(
             for k in 1..probes {
                 let v = k as f64 / probes as f64;
                 let reading = surface.evaluate(u, v).ok().and_then(|p| {
-                    match &prepared {
-                        Some(cache) => cache.read(p, step, step as f64 / subdivisions as f64, radius),
-                        None => declared_wall_probe_located(p, &centres, step, step as f64 / subdivisions as f64, radius),
-                    }
+                    prepared.read(p, step, step as f64 / subdivisions as f64, radius)
                 });
                 match reading {
                     Some((distance, gap)) => {
@@ -1664,49 +1530,6 @@ thread_local! {
     /// reports the rounds it actually spent.
     static CHAIN_DEEPEST_ROUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-// BREP lane L: begin lcount234_chain_local_continue_20261016
-/// Whether a rung's local refinement may run past [`REFINE_ROUNDS`] while it
-/// still improves (`BREP_CHAIN_LOCAL_CONTINUE=1`; off by default until its
-/// census promotes it). The ladder repeats its local rounds from scratch on
-/// every rung.
-fn local_continue_on() -> bool {
-    switch!(live "BREP_CHAIN_LOCAL_CONTINUE", false)
-}
-
-/// The most local rounds a rung may take with the switch on.
-const LOCAL_CONTINUE_MAX_ROUNDS: usize = 4 * REFINE_ROUNDS;
-
-/// Rounds without a new best stencil reading before the rung is spent.
-const LOCAL_CONTINUE_STALL_ROUNDS: usize = 3;
-
-thread_local! {
-    /// The best stencil reading of the rung being refined, and its round.
-    static CHAIN_LOCAL_BEST: std::cell::Cell<(f64, usize)> = const { std::cell::Cell::new((f64::INFINITY, 0)) };
-}
-
-/// Whether a rung's local rounds are spent with the switch on: past
-/// [`LOCAL_CONTINUE_MAX_ROUNDS`], or [`LOCAL_CONTINUE_STALL_ROUNDS`] rounds
-/// since the best stencil reading. Counted in rounds, never in time. Round 0
-/// reads the halfway point only, a different instrument from the dense stencil
-/// every later round reads, so the best is kept from round 1 on.
-fn local_rounds_spent(round: usize, deviation: f64) -> bool {
-    if round == 0 {
-        CHAIN_LOCAL_BEST.with(|best| best.set((f64::INFINITY, 0)));
-        return false;
-    }
-    let (_, best_round) = CHAIN_LOCAL_BEST.with(|best| {
-        let (reading, at) = best.get();
-        if deviation < reading {
-            best.set((deviation, round));
-            (deviation, round)
-        } else {
-            (reading, at)
-        }
-    });
-    round >= LOCAL_CONTINUE_MAX_ROUNDS || round - best_round >= LOCAL_CONTINUE_STALL_ROUNDS
-}
-// BREP lane L: end lcount234_chain_local_continue_20261016
 
 /// Fit, measure and build one rung from its stations. A plain (non-carve)
 /// rung whose fitted rails miss the halfway contacts by more than `bar`
@@ -1906,13 +1729,7 @@ fn build_closed_chain_from_samples(
             failing.len(),
             if within_ceiling { "ok" } else { "reached" }
         ));
-        // BREP lane L: begin lcount234_chain_local_continue_20261016
-        let rounds_spent = if local_continue_on() {
-            local_rounds_spent(round, deviation)
-        } else {
-            round >= REFINE_ROUNDS
-        };
-        // BREP lane L: end lcount234_chain_local_continue_20261016
+        let rounds_spent = round >= REFINE_ROUNDS;
         if fold != FoldPolicy::Refuse || rounds_spent || !within_ceiling {
             return Ok(Rung::TooCoarse { deviation });
         }
@@ -2422,15 +2239,17 @@ pub fn project_piece_pcurve_within(
 }
 
 /// [`project_piece_pcurve_within`], retried where it misses the floor on a
-/// track that also samples the piece's own knots (lane L, 2026-10-16). A track
-/// sampled uniformly in the piece's parameter cannot follow a rail whose own
-/// knot spans are finer than its spacing — a closed march crowds its stations
-/// where the rim's curvature jumps (G1 not G2 at its seam: rail spans of
-/// 3.6e-5 against a track spacing of 2.4e-4, the fit stalled 1.7e-5 off). Only
-/// for a caller whose floor miss is TERMINAL: a caller that answers the miss
-/// itself (a ladder that refines its march) keeps its own answer. A fit
-/// already on the floor never takes the second track; a retry that misses
-/// returns the uniform refusal unchanged.
+/// track that also samples the piece's own knots.  A
+/// track sampled uniformly in the piece's parameter cannot follow a rail whose
+/// own knot spans are finer than its spacing — a closed march crowds its
+/// stations where the rim's curvature jumps (one suite case's
+/// piecewise-Bezier spline rim, G1 not G2 at its seam: rail spans of 3.6e-5
+/// against a track spacing of 2.4e-4, the fit stalled 1.7e-5 off).  Only for a
+/// caller whose floor miss is TERMINAL: a caller that answers the miss itself
+/// (a ladder that refines its march) keeps its own answer.  A fit already on
+/// the floor never takes the second track. A retry that misses the floor
+/// keeps the uniform refusal. A failed collocation on that retry can report
+/// the solve error while retaining floor-miss recovery.
 pub fn project_piece_pcurve_within_knot_retry(
     piece: &NurbsCurve,
     surface: &NurbsSurface,
@@ -2449,7 +2268,7 @@ pub fn project_piece_pcurve_within_knot_retry(
     };
     match fit(true, 2) {
         Err(doubled) if floor_miss(&doubled) => {}
-        Err(_) => return Err(uniform),
+        Err(error) => return Err(crate::blend::pcurve_retry::retry_failure(uniform, error)),
         fitted => return fitted,
     }
     // A rail that is only C1 where its spine's curvature jumps (a path
@@ -2467,6 +2286,9 @@ pub fn project_piece_pcurve_within_knot_retry(
     for knot_aware in [false, true] {
         match fit(knot_aware, 4) {
             Err(wider) if floor_miss(&wider) => {}
+            Err(error) if knot_aware => {
+                return Err(crate::blend::pcurve_retry::retry_failure(uniform, error));
+            }
             Err(_) => return Err(uniform),
             fitted => return fitted,
         }
@@ -2518,6 +2340,7 @@ fn project_piece_pcurve_track(
         fractions.dedup_by(|b, a| (*b - *a).abs() <= 1e-6 / uniform as f64);
     }
     let dense = fractions.len() - 1;
+    // An instrument: how many track samples this fit projects.
     crate::blend::record_count("count.track.piece_samples", dense as u64 + 1);
     let mut proj_u = Vec::with_capacity(dense + 1);
     let mut proj_v = Vec::with_capacity(dense + 1);
@@ -2788,7 +2611,6 @@ fn project_piece_pcurve_track(
 }
 
 
-
 /// Immutable interval input; only coefficients are filled lazily. The Newton
 /// iterations, foot windows and decline ordering remain in the common reader.
 pub struct PreparedWall<'a> {
@@ -2853,22 +2675,15 @@ fn wall_coarse(fine: &[Vec3]) -> Vec<Vec3> {
     fine.iter().step_by(2).copied().collect()
 }
 
-fn wall_preparation_on() -> bool {
-    switch!(live "BREP_WALL_PREPARE", true)
-}
-
 impl<'a> PreparedWall<'a> {
-    pub(in crate::blend) fn for_interval(fine: &'a [Vec3]) -> Option<Self> {
-        (wall_preparation_on() && wall_solve_reuse_on()).then(|| Self::new(fine))
-    }
-    fn new(fine: &'a [Vec3]) -> Self {
+    pub(in crate::blend) fn for_interval(fine: &'a [Vec3]) -> Self {
         let coarse = wall_coarse(fine);
         let fine_stencils = StencilPreparation::new(fine);
         let coarse_stencils = StencilPreparation::new(&coarse);
         Self { fine, coarse, fine_stencils, coarse_stencils }
     }
     pub(in crate::blend) fn read(&self, p: Vec3, j: usize, fraction: f64, radius: f64) -> Option<(f64, f64)> {
-        let read = |at| declared_wall_probe_prepared(p, self.fine, at, radius, true, Some(self));
+        let read = |at| declared_wall_probe_prepared(p, self.fine, at, radius, Some(self));
         match read(j) {
             Some(read) => Some(read),
             None => match centre_path_node(self.fine, fraction) {

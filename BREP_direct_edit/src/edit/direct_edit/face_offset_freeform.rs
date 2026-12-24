@@ -30,6 +30,15 @@ pub fn offset_freeform_face_unchecked(
     face_id: u64,
     distance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
+    iso_trim::recover(|check| rebuild(solid, face_id, distance, check))
+}
+
+fn rebuild(
+    solid: &BrepSolid,
+    face_id: u64,
+    distance: f64,
+    check: &mut iso_trim::Check,
+) -> Result<BrepSolid, KernelRefusal> {
     if !distance.is_finite() {
         return Err(KernelRefusal::input(
             KernelStage::Collect,
@@ -232,15 +241,12 @@ pub fn offset_freeform_face_unchecked(
             let b = coedge.pcurve.evaluate(q1).or_refuse(KernelStage::Fragment, "evaluate")?;
             let m = coedge.pcurve.evaluate(0.5 * (q0 + q1)).or_refuse(KernelStage::Fragment, "evaluate")?;
             let uv_tolerance = 1e-7;
-            // The two iso lanes are untouched: an intrinsic seam or pole row is
-            // an exact iso of the same-basis offset, and staying on that lane
-            // keeps every solid this path already builds BIT-IDENTICAL.
-            let iso = if (a.x - b.x).abs() <= uv_tolerance && (a.x - m.x).abs() <= uv_tolerance {
-                Some((offset.iso_curve_u(a.x).or_refuse(KernelStage::Fragment, "iso_curve_u")?, a.y, b.y))
-            } else if (a.y - b.y).abs() <= uv_tolerance && (a.y - m.y).abs() <= uv_tolerance {
-                Some((offset.iso_curve_v(a.y).or_refuse(KernelStage::Fragment, "iso_curve_v")?, a.x, b.x))
-            } else {
-                None
+            let iso = match check.intrinsic_axis(
+                &coedge.pcurve, [a, b, m], uv_tolerance, [(u1 - u0) * 1e-9, (v1 - v0) * 1e-9],
+            ) {
+                Some(iso_trim::Axis::U) => Some((offset.iso_curve_u(a.x).or_refuse(KernelStage::Fragment, "iso_curve_u")?, a.y, b.y)),
+                Some(iso_trim::Axis::V) => Some((offset.iso_curve_v(a.y).or_refuse(KernelStage::Fragment, "iso_curve_v")?, a.x, b.x)),
+                None => None,
             };
             // A general intrinsic trim used to be refused here. It is the image
             // of its own pcurve on the offset carrier — exactly, because this

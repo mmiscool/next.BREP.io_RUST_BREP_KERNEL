@@ -105,8 +105,7 @@ pub fn hit_key(command: &OfferedCommand) -> String {
 /// of them (measured: 31 test-mcp scripts pin those positions).
 pub const CHROME_CAPTION_SIZE: f32 = 9.0;
 
-/// The overflow button: a Large button, as tall as the groups' (lane U audit
-/// item 14), the menu chevron over "More".
+/// The overflow button: a Large button, as tall as the groups', the menu chevron over "More".
 const MORE_LABEL: &str = "More";
 const MORE_GLYPH: &str = "\u{25BE}";
 
@@ -332,8 +331,7 @@ impl RibbonPanel {
             }
             if layout.visible < groups.len() {
                 // As tall as the groups' Large buttons, so it stands with them
-                // instead of a small chip floating at mid-height (lane U audit
-                // item 14). Its width — what `fit_groups` reserved — is the same.
+                // instead of a small chip floating at mid-height. Its width — what `fit_groups` reserved — is the same.
                 let more = ui.add(chrome_toolbar::LargeButton::new(MORE_GLYPH, MORE_LABEL, LARGE_BTN));
                 hits.insert("ribbon:overflow".into(), more.rect);
                 egui::Popup::menu(&more).show(|ui| {

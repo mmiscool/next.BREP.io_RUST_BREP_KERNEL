@@ -2,6 +2,9 @@ use crate::KernelRefusal;
 use super::*;
 use super::edge_conform::edge_lies_on;
 
+#[path = "weld_span.rs"]
+mod weld_span;
+
 /// Last-resort weld for a CLOSED assembly still carrying one-use edges: two
 /// geometrically IDENTICAL one-use edges (same span, mutually coincident within
 /// tolerance) are one shared boundary that fragmentation duplicated instead of
@@ -174,15 +177,25 @@ pub(super) fn weld_identical_coincident_one_use_edges(
 /// loser's edges are re-pointed and any curve endpoint that no longer lands on
 /// the surviving vertex is clamped onto it (only when the edge parameter is the
 /// curve's own domain end, so trimmed sub-curves are never distorted).  Returns
-/// the number of welds performed.  One weld per Euler deficit unit is enough,
-/// but the caller re-checks the genus, so welding stops via the pair list.
+/// zero or one so the caller can recheck the genus after every weld.
 pub(super) fn weld_tangency_duplicate_vertices(
     vertices: &mut Vec<VertexRecord>,
     edges: &mut [EdgeRecord],
     tolerance: f64,
-    limit: usize,
+    local: bool,
+    allow_retry: &mut bool,
+    rejected: &mut bool,
 ) -> usize {
-    let band = tangency_weld_band(vertices, tolerance);
+    let band = tangency_weld_band(vertices, tolerance, local);
+    // Only the deficit gate calls here. Searching the bounded retry shell
+    // in the same sorted list lets every nearer admissible pair go first.
+    // The caller checks the genus again after each successful weld.
+    let legacy = if local { legacy_tangency_band(vertices, tolerance) } else { band };
+    let search = if local && *allow_retry {
+        legacy.min(10.0 * band).max(band)
+    } else {
+        band
+    };
 
     let mut connected = rustc_hash::FxHashSet::<(u64, u64)>::default();
     for edge in edges.iter().filter(|edge| !edge.degenerate) {
@@ -194,8 +207,14 @@ pub(super) fn weld_tangency_duplicate_vertices(
     for (i, a) in vertices.iter().enumerate() {
         for b in vertices.iter().skip(i + 1) {
             let distance = a.point.sub(b.point).length();
-            if distance < band && !connected.contains(&(a.id.min(b.id), a.id.max(b.id))) {
-                pairs.push((distance, a.id, b.id));
+            if distance < search.max(legacy) && !connected.contains(&(a.id.min(b.id), a.id.max(b.id))) {
+                if distance < search {
+                    pairs.push((distance, a.id, b.id));
+                } else {
+                    // The bounded search excluded a pair available to the
+                    // old pass. Only then can replay restore a missed weld.
+                    *rejected = true;
+                }
             }
         }
     }
@@ -203,37 +222,64 @@ pub(super) fn weld_tangency_duplicate_vertices(
 
     let endpoint_error = vertex_endpoint_error;
 
-    let mut welds = 0usize;
-    for (_, a, b) in pairs {
-        // `limit` caps welds per call so the caller can DEFICIT-GATE: weld one
-        // pair, recompute the genus, and stop the instant it is integral. The
-        // greedy pair list contains more merges than the Euler deficit requires
-        // (every duplicate vertex, not just the deficit count), so welding it to
-        // exhaustion OVERSHOOTS an integral state back to non-integral (observed:
-        // deficit -1, two duplicates, welding both lands at +1). Stopping at the
-        // deficit keeps the genuine tangent-seam merges without inventing a
-        // spurious pinch from a coincidence the assembly did not need closed.
-        if welds >= limit {
-            break;
-        }
-        if !vertices.iter().any(|v| v.id == a) || !vertices.iter().any(|v| v.id == b) {
-            continue; // already consumed by an earlier weld
-        }
+    // Only one pair per Euler check. Never consume a farther pair just
+    // because an incident short edge vetoed the nearest duplicate. That
+    // would spend the deficit while leaving its actual corners open.
+    if let Some((distance, a, b)) = pairs.first().copied() {
+        let mut local_snap = local;
+        let band = if local {
+            let retry = distance >= band;
+            let cap = refusal_bands::capped_band(edges, a, b, if retry { search } else { band });
+            if retry {
+                *allow_retry = false;
+            }
+            if distance >= cap {
+                // A nearest pair recovered here is already a legacy weld.
+                let legacy = legacy.min(10.0 * band);
+                if distance >= legacy {
+                    return 0;
+                }
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("tangency nearest legacy: {a}/{b} distance={distance:e} cap={cap:e}");
+                }
+                local_snap = false;
+                legacy
+            } else {
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("local tangency weld: retry={retry} band={cap:e}");
+                }
+                cap
+            }
+        } else {
+            band
+        };
         let (survivor, loser) =
             if endpoint_error(vertices, edges, a) <= endpoint_error(vertices, edges, b) {
                 (a, b)
             } else {
                 (b, a)
             };
-        weld_vertex_onto(vertices, edges, loser, survivor, band);
-        welds += 1;
+        weld_vertex_onto_with_policy(vertices, edges, loser, survivor, band, local_snap);
+        return 1;
     }
-    welds
+    0
 }
 
 /// Weld band of the tangency repairs: tangent-order marching drift is
 /// O(√tol·scale); 10× headroom, floored at the model tolerance itself.
-fn tangency_weld_band(vertices: &[VertexRecord], tolerance: f64) -> f64 {
+fn tangency_weld_band(vertices: &[VertexRecord], tolerance: f64, local: bool) -> f64 {
+    if local {
+        let scale = refusal_bands::extent(vertices);
+        let band = (tolerance.max(1e-12).sqrt() * scale * 10.0).max(tolerance * 10.0);
+        if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
+            eprintln!("boolean assembly tangency band {band:.6e}");
+        }
+        return band;
+    }
+    legacy_tangency_band(vertices, tolerance)
+}
+
+fn legacy_tangency_band(vertices: &[VertexRecord], tolerance: f64) -> f64 {
     let scale = vertices
         .iter()
         .map(|v| v.point.length())
@@ -322,7 +368,7 @@ pub(super) fn weld_open_loop_corners(
     section_edges: &HashSet<u64>,
     tolerance: f64,
 ) -> Vec<u64> {
-    let band = tangency_weld_band(vertices, tolerance);
+    let band = tangency_weld_band(vertices, tolerance, refusal_bands::local());
     let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
     let closed_reach = CLOSED_CORNER_IDENTITIES * tolerance.max(1e-7);
     let mut survivors = Vec::new();
@@ -395,6 +441,18 @@ pub(super) fn weld_open_loop_corners(
             if joined {
                 continue;
             }
+            let band = if refusal_bands::local() {
+                let cap = refusal_bands::capped_band(edges, a, b, band);
+                if distance > cap {
+                    continue;
+                }
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("local corner weld: band={cap:e}");
+                }
+                cap
+            } else {
+                band
+            };
             if debug {
                 eprintln!(
                     "boolean assembly: open section corner between vertices {a} and {b}, {distance:.3e} apart (band {band:.3e})"
@@ -606,6 +664,17 @@ fn weld_vertex_onto(
     survivor: u64,
     band: f64,
 ) {
+    weld_vertex_onto_with_policy(vertices, edges, loser, survivor, band, refusal_bands::local());
+}
+
+fn weld_vertex_onto_with_policy(
+    vertices: &mut Vec<VertexRecord>,
+    edges: &mut [EdgeRecord],
+    loser: u64,
+    survivor: u64,
+    band: f64,
+    local: bool,
+) {
     let Some(target) = vertices.iter().find(|v| v.id == survivor).map(|v| v.point) else {
         return;
     };
@@ -622,7 +691,13 @@ fn weld_vertex_onto(
         // Clamp drifted curve endpoints onto the surviving vertex.
         if edge.start_vertex_id == survivor || edge.end_vertex_id == survivor {
             if let Ok([d0, d1]) = edge.curve.domain() {
-                if edge.start_vertex_id == survivor && (edge.t0 - d0).abs() < 1e-12 {
+                if crate::switch!("BREP_WELD_TRIM_USED_SPAN", true) {
+                    if let Some(curve) = weld_span::snapped(edge, [d0, d1], survivor, target, band) {
+                        edge.curve = curve;
+                        continue;
+                    }
+                }
+                if edge.start_vertex_id == survivor && refusal_bands::at_boundary(edge.t0, d0, d0, d1, local) {
                     if let Ok(p) = edge.curve.evaluate(edge.t0) {
                         let gap = p.sub(target).length();
                         if gap > 0.0 && gap < band {
@@ -636,7 +711,7 @@ fn weld_vertex_onto(
                         }
                     }
                 }
-                if edge.end_vertex_id == survivor && (edge.t1 - d1).abs() < 1e-12 {
+                if edge.end_vertex_id == survivor && refusal_bands::at_boundary(edge.t1, d1, d0, d1, local) {
                     if let Ok(p) = edge.curve.evaluate(edge.t1) {
                         let gap = p.sub(target).length();
                         if gap > 0.0 && gap < band {
@@ -687,10 +762,11 @@ pub fn conform_unmatched_one_use_edges(
     shells: &mut [ShellRecord],
     tolerance: f64,
 ) -> Result<usize, KernelRefusal> {
-    let scale = vertices
-        .iter()
-        .map(|v| v.point.length())
-        .fold(1.0_f64, f64::max);
+    let scale = if refusal_bands::local() {
+        refusal_bands::extent(vertices)
+    } else {
+        vertices.iter().map(|v| v.point.length()).fold(1.0_f64, f64::max)
+    };
     // SSI tangency drift is O(√tol·scale); no headroom multiplier (the band is
     // already ~28× the measured drift), floored at 10× the model tolerance and
     // therefore far below any feature size the arrangement can represent.
@@ -810,6 +886,23 @@ pub fn conform_unmatched_one_use_edges(
             };
             let endpoint_pairs = [loser.start_vertex_id, loser.end_vertex_id]
                 .into_iter().zip(survivor_pair).collect::<Vec<_>>();
+            // Check both endpoint pairs before rewriting any coedge.
+            let mut caps = [band; 2];
+            if refusal_bands::local() {
+                for (i, &(a, b)) in endpoint_pairs.iter().enumerate() {
+                    if a != b {
+                        caps[i] = refusal_bands::capped_band(edges, a, b, band);
+                    }
+                }
+                if endpoint_pairs.iter().zip(caps).any(|(&(a, b), cap)| {
+                    a != b && match (vertex_point.get(&a), vertex_point.get(&b)) {
+                        (Some(from), Some(to)) => from.sub(*to).length() > cap,
+                        _ => true,
+                    }
+                }) {
+                    continue;
+                }
+            }
             let redirected = |mut id| {
                 for &(from, to) in &endpoint_pairs {
                     if id == from { id = to; }
@@ -863,10 +956,10 @@ pub fn conform_unmatched_one_use_edges(
                 coedge.pcurve = pcurve;
             }
             edges.retain(|edge| edge.id != loser_id);
-            for (loser_vertex, survivor_vertex) in [loser.start_vertex_id, loser.end_vertex_id]
-                .into_iter()
-                .zip(survivor_pair)
-            {
+            if refusal_bands::local() && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("local conformance weld: band={band:e}");
+            }
+            for ((loser_vertex, survivor_vertex), band) in endpoint_pairs.into_iter().zip(caps) {
                 if loser_vertex != survivor_vertex {
                     weld_vertex_onto(vertices, edges, loser_vertex, survivor_vertex, band);
                 }

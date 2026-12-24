@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "octant_exact.rs"]
+mod octant_exact;
+
+pub(in crate::blend) const OCTANT_DOT: f64 = 1e-12;
+
 // ======================================================================
 // The corner ball (§6.9.7), solved the way a station is solved
 // ======================================================================
@@ -24,9 +29,8 @@ use super::*;
 // This is the pointwise case of the offset-intersection identity in the
 // module header: `p + ρ·n` on each support, required to coincide.  Unlike
 // the locus solves next door (`mixed_concave`, `mixed_curved`), a corner
-// ball is a POINT, so [`crate::OffsetEvaluator`] answers it directly and no
-// carrier-specific algebra is needed — planes, cylinders, cones, spheres,
-// tori, revolutions and free-form patches all go through the same Newton.
+// ball is a point. Three affine planes admit a direct solve. All other
+// cases use Newton with the same [`crate::OffsetEvaluator`] checks.
 
 /// Where the corner ball touches one of the faces meeting at the vertex.
 pub struct CornerContact {
@@ -46,6 +50,8 @@ pub struct CornerContact {
 
 /// The seated ball: its centre, and where it touches each incident face.
 pub struct CornerBall {
+    /// Only verified affine triples carry a solve-derived octant budget.
+    pub(in crate::blend) octant_dot: f64,
     pub center: Vec3,
     pub contacts: Vec<CornerContact>,
     /// Worst disagreement between the per-face offset evaluations at
@@ -124,13 +130,13 @@ pub fn solve_corner_ball(
             ),
         ));
     }
+    let tolerance = 1e-11 * (1.0 + scale);
     let unknowns = 2 * faces.len();
     let equations = 3 * (faces.len() - 1);
     let mut x: Vec<f64> = faces
         .iter()
         .flat_map(|face| [face.seed[0], face.seed[1]])
         .collect();
-    let tolerance = 1e-11 * (1.0 + scale);
     let step = 1e-7;
     let mut current = residual(faces, &x)?;
     for _ in 0..CORNER_ITERATIONS {
@@ -199,6 +205,22 @@ pub fn solve_corner_ball(
         .iter()
         .fold(Vec3::default(), |sum, point| sum.add(*point))
         .scale(1.0 / centers.len() as f64);
+    let ball = finish(faces, &x, center, final_residual, tolerance)?;
+    if faces.len() == 3 && brep_construction::revolve_topology::octant_exact_enabled() {
+        if let Some(refined) = octant_exact::refine(faces, &ball, tolerance) {
+            return Ok(refined);
+        }
+    }
+    Ok(ball)
+}
+
+fn finish(
+    faces: &[CornerFace<'_>],
+    x: &[f64],
+    center: Vec3,
+    final_residual: f64,
+    tolerance: f64,
+) -> Result<CornerBall, KernelRefusal> {
     let mut contacts = Vec::with_capacity(faces.len());
     for (index, face) in faces.iter().enumerate() {
         let (u, v) = (x[2 * index], x[2 * index + 1]);
@@ -236,7 +258,7 @@ pub fn solve_corner_ball(
                 .surface
                 .domain_v()
                 .or_refuse(KernelStage::Refine, "domain")?;
-            trace_corner_ball("REFUSED by on_real_carrier", faces, &x, final_residual, tolerance)?;
+            trace_corner_ball("REFUSED by on_real_carrier", faces, x, final_residual, tolerance)?;
             return Err(KernelRefusal::unsupported(
                 KernelStage::Refine,
                 "carrier_extension",
@@ -260,8 +282,9 @@ pub fn solve_corner_ball(
             normal: sample.normal,
         });
     }
-    trace_corner_ball("ACCEPTED", faces, &x, final_residual, tolerance)?;
+    trace_corner_ball("ACCEPTED", faces, x, final_residual, tolerance)?;
     Ok(CornerBall {
+        octant_dot: OCTANT_DOT,
         center,
         contacts,
         residual: final_residual,
@@ -366,8 +389,7 @@ pub fn corner_faces<'a>(
 }
 
 // ======================================================================
-// The rail/rail point
-// ======================================================================
+// The rail/rail point ======================================================================
 //
 // Two stripes of DIFFERENT radii bordering one face have no common ball at
 // the vertex: there is no sphere tangent to the shared face and to both

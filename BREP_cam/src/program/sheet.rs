@@ -1,4 +1,4 @@
-//! Setup sheet (lane C4, row 7): one HTML page per program, from the same
+//! Setup sheet (row 7): one HTML page per program, from the same
 //! stream the post reads. Deterministic: no dates, no random ids.
 
 use super::{Program, Units};

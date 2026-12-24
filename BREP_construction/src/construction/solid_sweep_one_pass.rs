@@ -62,36 +62,11 @@ pub(crate) fn ball_of_revolved(axis_origin: crate::Vec3, axis_direction: crate::
     Some((axis_origin.add(w.scale(centre[1])), radius))
 }
 
-/// `BREP_SWEEP_BALL_COVER` (default on; `=0` walks): the one-pass check's
-/// question for a ball carried by a frame along a cubic, answered from the
-/// cubic itself.
+/// The one-pass check's question for a ball carried by a frame along a cubic
+/// is answered from the cubic itself; any other tool walks the motion. Tests
+/// can hold the walk for a ball too (test-only key `test:ball_cover`).
 pub(crate) fn ball_cover_on() -> bool {
-    crate::switch!("BREP_SWEEP_BALL_COVER", true)
-}
-
-/// `BREP_SWEEP_BALL_COVER_CHECK` (default off): every ball-on-cubic answer is
-/// walked as well and the two compared (this thread's
-/// [`ball_cover_check_take`]); the walk's answer is kept.
-pub(crate) fn ball_cover_check_on() -> bool {
-    crate::switch!("BREP_SWEEP_BALL_COVER_CHECK", false)
-}
-
-thread_local! {
-    static BALL_COVER_CHECK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// Record one check: the two answers agreed or not.
-pub(crate) fn ball_cover_check_record(agree: bool) {
-    BALL_COVER_CHECK.with(|c| {
-        let (n, bad) = c.get();
-        c.set((n + 1, bad + (!agree) as usize));
-    });
-}
-
-/// This thread's (answers compared, disagreements), reset.
-#[allow(dead_code)]
-pub(crate) fn ball_cover_check_take() -> (usize, usize) {
-    BALL_COVER_CHECK.with(|c| c.replace((0, 0)))
+    true
 }
 
 /// Is `y` ever deeper than `margin` inside a ball of radius `r` whose centre

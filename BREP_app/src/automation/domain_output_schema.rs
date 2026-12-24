@@ -30,7 +30,16 @@ pub(super) fn kicad_part_add() -> Value {
 pub(super) fn kicad_project_check() -> Value {
     let text=json!({"type":"string"});
     let refusal=closed_object_optional(json!({"file":text,"item":text,"reason":text}), &[]);
-    closed_object_optional(json!({"refusals":array(refusal),"warnings":array(text)}), &[])
+    let int=json!({"type":"integer"});let flag=json!({"type":"boolean"});
+    let point=json!({"type":"array","items":int,"minItems":2,"maxItems":2});
+    let kind=|k: &str| json!({"const":k});
+    let note=json!({"oneOf":[
+        closed_object_optional(json!({"page":text,"kind":kind("text"),"text":text,"at":point,"angle":int,
+            "horizontal":text,"vertical":text,"height":int,"width":int,"bold":flag,"italic":flag}), &[]),
+        closed_object_optional(json!({"page":text,"kind":kind("line"),"points":array(point.clone()),"width":int,"style":text}), &[]),
+        closed_object_optional(json!({"page":text,"kind":kind("image"),"at":point,"scale":text}), &[]),
+    ]});
+    closed_object_optional(json!({"refusals":array(refusal),"warnings":array(text),"notes":array(note)}), &["notes"])
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn kicad_library_search() -> Value {
@@ -105,9 +114,10 @@ pub(super) fn ecad_state() -> Value {
         "corners":nullable(count.clone()),"pasteWindows":nullable(json!({"type":"array","items":count,"minItems":2,"maxItems":2})),
         "vias":nullable(closed_object_optional(json!({"grid":{"type":"array","items":count,"minItems":2,"maxItems":2},"tented":boolean}),&[])),
         "side":{"enum":["front","back","both"]},"maskOpen":{"type":"array","items":boolean,"minItems":2,"maxItems":2},"paste":boolean,
-        "hole":nullable(point.clone())}),
-        // The Pads workbench reports a pad's layers and hole; the board's pads (shared shape) name only number and place.
-        &["size","shape","cornerRadius","corners","pasteWindows","vias","side","maskOpen","paste","hole"]);
+        "hole":nullable(point.clone()),
+        "zoneConnection":nullable(json!({"enum":["none","thermal","solid","through_hole_thermal"]}))}),
+        // The Pads workbench reports a pad's layers, hole and zone connection; the board's pads (shared shape) name only number and place.
+        &["size","shape","cornerRadius","corners","pasteWindows","vias","side","maskOpen","paste","hole","zoneConnection"]);
     let common=json!({"target":text,"inStep":boolean,"revision":count,
         "pan":{"type":"array","items":number,"minItems":2,"maxItems":2},"zoom":number,
         "unreadable":maybe,"offender":maybe,"repair":maybe,"tool":text,
@@ -136,35 +146,46 @@ pub(super) fn ecad_state() -> Value {
         closed_object_optional(json!({"kind":{"const":"graphic"},"index":count}),&[])]}));
     pads["selected"]=item(&["pad","unnumbered-pad","silk","graphic"]);
     let mut sheet=common;sheet["target"]=json!({"enum":["diagram","schematic","pcb"]});
-    for key in ["view","kind","labelText","powerNetText","stockPartNumber"] { sheet[key]=text.clone(); }
+    for key in ["view","kind","labelText","powerNetText","stockPartNumber","textNoteText"] { sheet[key]=text.clone(); }
+    sheet["textNoteHeight"]=integer.clone();
     sheet["selection"]=nullable(json!({"oneOf":[
         closed_object_optional(json!({"kind":{"const":"component"},"id":text,"reference":maybe}),&[]),
-        closed_object_optional(json!({"kind":{"enum":["wire","label"]},"id":text}),&[]),
+        closed_object_optional(json!({"kind":{"enum":["wire","label","note"]},"id":text}),&[]),
         closed_object_optional(json!({"kind":{"const":"junction"},"at":point}),&[])]}));
     sheet["selected"]=array(json!({"oneOf":[
         closed_object_optional(json!({"kind":{"const":"component"},"id":text,"reference":maybe}),&[]),
-        closed_object_optional(json!({"kind":{"enum":["wire","label"]},"id":text}),&[]),
+        closed_object_optional(json!({"kind":{"enum":["wire","label","note"]},"id":text}),&[]),
         closed_object_optional(json!({"kind":{"const":"junction"},"at":point}),&[])]}));
     sheet["harnessTools"]=boolean.clone();
     sheet["boardZone"]=nullable(array(point.clone()));
     sheet["subBoards"]=array(closed_object_optional(json!({"occurrence":text,"reference":text,"zone":nullable(array(point.clone())),"parts":strings,"declared":strings}),&[]));
-    sheet["components"]=array(closed_object_optional(json!({"id":text,"reference":text,"value":text,"symbol":text,"at":point,"rotation":integer,"pins":count,"offBoard":boolean,"subBoard":maybe,
+    sheet["components"]=array(closed_object_optional(json!({"id":text,"reference":text,"value":text,"symbol":text,"at":point,"rotation":integer,"mirror":boolean,"excludeFromBom":boolean,"doNotPopulate":boolean,"excludeFromPositionFiles":boolean,"pins":count,"offBoard":boolean,"subBoard":maybe,
         "pinFunctions":{"type":"object","additionalProperties":text},"gates":array(closed_object_optional(json!({"gate":count,"name":text,"at":point,"rotation":integer}),&[]))}),&[]));
     sheet["wires"]=array(closed_object_optional(json!({"id":text,"from":maybe,"to":maybe,"connectionId":text,"stockPartNumber":text,"harness":boolean}),&[]));
     sheet["labels"]=array(closed_object_optional(json!({"id":text,"name":text,"at":point,"rotation":integer}),&[]));
+    sheet["notes"]=array(closed_object_optional(json!({"kind":{"enum":["text","line","image"]},"id":text,"text":text,"at":point,"angle":integer,
+        "height":integer,"width":integer,"horizontal":{"enum":["left","center","right"]},"vertical":{"enum":["top","center","bottom"]},
+        "bold":boolean,"italic":boolean,"style":{"enum":["default","solid","dash","dot","dash_dot","dash_dot_dot"]},
+        "points":array(point.clone()),"dimensions":{"type":"array","items":count,"minItems":2,"maxItems":2},"scale":number}),
+        &["text","at","angle","height","width","horizontal","vertical","bold","italic","style","points","dimensions","scale"]));
     sheet["junctions"]=count.clone();sheet["nets"]=array(closed_object_optional(json!({"name":text,"pins":strings}),&[]));
     sheet["erc"]=closed_object_optional(json!({"run":boolean,"findings":array(closed_object_optional(json!({"severity":text,"kind":text,"message":text,"at":point,"pins":strings,"fix":maybe}),&[])),
         "noConnects":strings,"powerFlags":strings}),&[]);
     let dictionary=json!({"type":"object","additionalProperties":text});
-    sheet["board"]=closed_object_optional(json!({"layers":count,"placements":array(closed_object_optional(json!({"reference":maybe,"at":point,"bottom":boolean,"pads":array(pad)}),&[])),
+    sheet["board"]=closed_object_optional(json!({"layers":count,"placements":array(closed_object_optional(json!({"reference":maybe,"at":point,"bottom":boolean,"pads":array(pad),
+        "referenceText":closed_object_optional(json!({"at":point,"angle":count,"layer":text,"height":integer,"width":integer,"justify":json!({"enum":["left","centre","right"]}),
+            "visible":boolean,"upright":boolean,"mirrored":boolean,"own":boolean}),&[])}),&[])),
         "tracks":count,"trackPaths":array(closed_object_optional(json!({"net":maybe,"layer":count,"width":integer,"points":array(point.clone())}),&[])),"vias":count,
         "zones":array(closed_object_optional(json!({"net":text,"layer":count,"outline":array(point.clone()),"pieces":count,"holes":count,"vertices":count,"area":number,
-            "spokes":nullable(array(closed_object_optional(json!({"pad":text,"spokes":count}),&[])))}),&[])),"zonesStale":boolean,
+            "padConnection":json!({"enum":["through_hole","every","solid"]}),"spokes":nullable(array(closed_object_optional(json!({"pad":text,"spokes":count}),&[])))}),&[])),"zonesStale":boolean,
+        "unrouted":closed_object_optional(json!({"count":count,"byNet":{"type":"object","additionalProperties":count.clone()},
+            "connections":array(closed_object_optional(json!({"net":text,"from":point.clone(),"to":point.clone()}),&[]))}),&[]),
+        "ruleAreas":array(closed_object_optional(json!({"name":text,"layers":array(count.clone()),"outline":array(point.clone()),"keepsOut":strings}),&[])),
         "netClasses":array(closed_object_optional(json!({"name":text,"clearance":integer,"trackWidth":integer,"viaDiameter":integer,"viaDrill":integer,"patterns":strings,"nets":strings}),&[])),
         "netClassOf":dictionary,"netClassAssigned":dictionary,"netClassNet":maybe,
         "findings":nullable(array(closed_object_optional(json!({"kind":text,"message":text,"at":point}),&[]))),"selectedZone":nullable(count.clone()),"drawings":array(graphic),"selectedDrawing":nullable(count.clone()),"cutouts":array(array(point.clone())),"selectedCutout":nullable(count.clone()),
         "selectedPad":nullable(closed_object_optional(json!({"reference":maybe,"number":text}),&[])),
         "selectedSilk":nullable(closed_object_optional(json!({"reference":maybe,"index":count}),&[])),"message":text,
-        "selectedItems":item(&["part","pad","silk","track","via","zone","drawing","cutout"])}),&[]);
+        "selectedItems":item(&["part","pad","silk","reference","track","via","zone","drawing","cutout"])}),&[]);
     json!({"type":"object","oneOf":[closed_object_optional(json!({"target":{"type":"null"}}),&[]),closed_object_optional(symbol,&[]),closed_object_optional(pads,&[]),closed_object_optional(sheet,&[])]})
 }

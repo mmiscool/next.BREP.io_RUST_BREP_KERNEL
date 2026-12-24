@@ -1,4 +1,9 @@
 use crate::curve::interior_knots;
+#[path = "projection_floor.rs"]
+mod projection_floor;
+#[path = "projection_free_axis.rs"]
+mod projection_free_axis;
+pub(crate) use projection_floor::newton_det_mode;
 pub use crate::{NurbsCurve, NurbsSurface, Vec3, Vec4};
 use serde::Serialize;
 
@@ -209,11 +214,6 @@ impl SeedSet {
     }
 }
 
-/// `BREP_CURVE_SEED_BLOCKS_CHECK=1`: run both scans and stop on any difference.
-fn seed_blocks_check() -> bool {
-    switch!("BREP_CURVE_SEED_BLOCKS_CHECK", false)
-}
-
 /// What the seed scan reads: the nearest sample (first of equals), the nearest segment between
 /// consecutive samples (first of equals), and the first and last samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,28 +225,6 @@ struct SeedScan {
     witness_high: f64,
 }
 
-/// The scan of every sample in order, as the projector has always read it.
-fn linear_seed_scan(samples: &[(f64, Vec3)], point: Vec3, start: f64) -> SeedScan {
-    let mut scan = SeedScan { best_u: start, best_distance_squared: f64::INFINITY, witness_distance_squared: f64::INFINITY, witness_low: start, witness_high: start };
-    let mut previous: Option<(f64, Vec3)> = None;
-    for &(parameter, sample) in samples {
-        let distance_squared = sample.sub(point).length_squared();
-        if distance_squared < scan.best_distance_squared {
-            scan.best_distance_squared = distance_squared;
-            scan.best_u = parameter;
-        }
-        if let Some((previous_parameter, previous_sample)) = previous {
-            let segment = point_segment_distance_squared(point, previous_sample, sample);
-            if segment < scan.witness_distance_squared {
-                scan.witness_distance_squared = segment;
-                scan.witness_low = previous_parameter;
-                scan.witness_high = parameter;
-            }
-        }
-        previous = Some((parameter, sample));
-    }
-    scan
-}
 
 /// The same answer as [`linear_seed_scan`], reading only the blocks that can hold it. The linear
 /// scan keeps the FIRST sample (and segment) of least distance, so its answer is the least
@@ -459,17 +437,7 @@ fn project_point_to_curve_seeded(curve: &NurbsCurve, point: Vec3, seeds: Option<
     };
     match seeds.filter(|set| !set.samples.is_empty()) {
         Some(set) => {
-            let scan = if seed_blocks_check() {
-                let linear = linear_seed_scan(&set.samples, point, start);
-                let blocked = blocked_seed_scan(set, point, start);
-                let bits = |s: &SeedScan| [s.best_u, s.best_distance_squared, s.witness_distance_squared, s.witness_low, s.witness_high].map(f64::to_bits);
-                if bits(&linear) != bits(&blocked) {
-                    panic!("curve seed blocks check: blocked scan {blocked:?} differs from the linear scan {linear:?} at {point:?}");
-                }
-                linear
-            } else {
-                blocked_seed_scan(set, point, start)
-            };
+            let scan = blocked_seed_scan(set, point, start);
             best_u = scan.best_u;
             best_distance_squared = scan.best_distance_squared;
             witness_distance_squared = scan.witness_distance_squared;
@@ -636,7 +604,7 @@ fn surface_newton(
     closed_v: bool,
 ) -> Result<NewtonResult, String> {
     surface_newton_impl(surface, point, seed_u, seed_v, domains, closed_u, closed_v,
-        switch!("BREP_PROJECTION_LAZY_DERIVATIVES", false), LINEAR_TOLERANCE, false)
+        false, LINEAR_TOLERANCE, false)
 }
 
 /// Most seeded verification queries are already on the carrier. Row zero
@@ -656,6 +624,8 @@ fn surface_newton_impl(
     rounding_exit: bool,
 ) -> Result<NewtonResult, String> {
     let [u0, u1, v0, v1] = domains;
+    // (`BREP_NEWTON_RELATIVE_DET`, default off), read once per walk.
+    let det_mode = projection_floor::newton_det_mode();
     let mut u = seed_u;
     let mut v = seed_v;
     let mut converged = false;
@@ -726,7 +696,7 @@ fn surface_newton_impl(
         let j01 = derivatives[1][1].dot(residual) + derivatives[1][0].dot(derivatives[0][1]);
         let j11 = derivatives[0][2].dot(residual) + derivatives[0][1].length_squared();
         let determinant = j00 * j11 - j01 * j01;
-        if determinant.abs() <= EPSILON {
+        if projection_floor::newton_singular(det_mode, EPSILON, determinant, j00, j01, j11) {
             break;
         }
         let mut du = (-f * j11 + g * j01) / determinant;
@@ -769,6 +739,13 @@ fn surface_newton_impl(
         best.distance_squared = final_distance_squared;
     }
     best.converged = converged;
+    // `BREP_PROJECTION_BOUNDARY_FREE_AXIS` (default off): a walk stalled on an open boundary
+    // short of its free-axis stationarity; taken only when strictly nearer.
+    if projection_free_axis::enabled() {
+        best = projection_free_axis::polish(surface, point, best, domains, closed_u, closed_v, linear_tolerance,
+            |seed_u, seed_v| surface_newton_impl(surface, point, seed_u, seed_v, domains, closed_u, closed_v,
+                lazy, linear_tolerance, rounding_exit));
+    }
     Ok(best)
 }
 
@@ -887,7 +864,7 @@ fn seeded_newton(
     let [v0, v1] = surface.domain_v()?;
     let (closed_u, closed_v) = surface.closed_directions()?;
     let result = surface_newton_impl(surface, point, seed_u, seed_v, [u0, u1, v0, v1], closed_u, closed_v,
-        switch!("BREP_PROJECTION_LAZY_DERIVATIVES", false), LINEAR_TOLERANCE, rounding_exit)?;
+        false, LINEAR_TOLERANCE, rounding_exit)?;
     let projected = surface.evaluate(result.u, result.v)?;
     Ok(SurfaceProjection {
         u: result.u,
@@ -943,8 +920,7 @@ pub fn project_point_to_surface_from_seed(
 /// distance and position only to compare them, not to place geometry: Newton
 /// stops once a step would move the image by no more than rounding
 /// (`surface_newton_impl`'s `rounding_exit`) instead of walking the noise to
-/// the stall or the cap. Taken only where `BREP_PROJECTION_NEWTON_NOISE_EXIT`
-/// is on (default; `=0` answers as [`project_point_to_surface_from_seed`]).
+/// the stall or the cap.
 /// The pcurve fit's native reads ([`crate::pcurve`]) are its one caller.
 #[track_caller]
 pub fn project_point_to_surface_from_seed_resolved(
@@ -952,7 +928,7 @@ pub fn project_point_to_surface_from_seed_resolved(
     point: Vec3,
     seed: [f64; 2],
 ) -> Result<SurfaceProjection, String> {
-    from_seed_at(surface, point, seed, std::panic::Location::caller(), switch!("BREP_PROJECTION_NEWTON_NOISE_EXIT", true))
+    from_seed_at(surface, point, seed, std::panic::Location::caller(), true)
 }
 
 fn from_seed_at(
@@ -1597,7 +1573,8 @@ fn nearest_seed_answer(
         best = first_newton;
     }
     let (_, su, sv) = surface.deriv1(best.u, best.v)?;
-    let degenerate = su.cross(sv).length() <= 1e-5 * (1.0 + su.length() + sv.length());
+    let degenerate_mode = projection_floor::degenerate_sine_mode();
+    let degenerate = projection_floor::degenerate_foot(degenerate_mode, surface, su, sv);
     if degenerate || !first_newton.converged {
         let mut grid = best;
         nearest_sample(projection_dense_grid(surface)?, point, &mut grid);
@@ -1618,7 +1595,7 @@ fn nearest_seed_answer(
         }
 
         let (_, su, sv) = surface.deriv1(best.u, best.v)?;
-        if su.cross(sv).length() <= 1e-5 * (1.0 + su.length() + sv.length()) {
+        if projection_floor::degenerate_foot(degenerate_mode, surface, su, sv) {
             let ring_grid = projection_ring_grid(surface)?;
             let mut ring = best;
             // Read the pre-evaluated ring points at the exact same parameter
@@ -1853,11 +1830,6 @@ pub fn project_point_to_surface_general(
     }
     let key = (surface.content_key(), [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()], forced_switches_key());
     if let Some(hit) = SURFACE_PROJECTION_MEMO.with(|memo| memo.borrow().get(&key).copied()) {
-        if surface_projection_memo_check() {
-            let fresh = project_point_to_surface_general_fresh(surface, point)?;
-            let bits = |p: &SurfaceProjection| [p.u.to_bits(), p.v.to_bits(), p.point.x.to_bits(), p.point.y.to_bits(), p.point.z.to_bits(), p.distance.to_bits()];
-            assert_eq!(bits(&hit), bits(&fresh), "surface projection memo check: held {hit:?} vs fresh {fresh:?}");
-        }
         return Ok(hit);
     }
     let answer = project_point_to_surface_general_fresh(surface, point)?;
@@ -1869,10 +1841,6 @@ pub fn project_point_to_surface_general(
         memo.insert(key, answer);
     });
     Ok(answer)
-}
-
-fn surface_projection_memo_check() -> bool {
-    switch!("BREP_SURFACE_PROJECTION_MEMO_CHECK", false)
 }
 
 /// No call-site filter and no audit (both read the caller), and switches read
@@ -2191,7 +2159,7 @@ pub struct ProjectionCells {
     sub_nodes: std::sync::Arc<std::sync::Mutex<rustc_hash::FxHashMap<(u32, u32), Vec3>>>,
     /// Under a split: the hull boxes of the cells' sub-rectangles, by index
     /// `(cell · split_u + i) · split_v + j`, built on first use from the
-    /// carrier's Bézier patches (`curve_clear::patch_piece_box`); `None`
+    /// carrier's Bézier patches (`curve_clear::patch_piece_controls`); `None`
     /// where a box could not be built.
     sub_boxes: std::sync::Arc<std::sync::Mutex<rustc_hash::FxHashMap<usize, Option<CellBox>>>>,
     /// Lattice stations per knot span along u and v.
@@ -2525,37 +2493,6 @@ fn projection_cells(surface: &NurbsSurface) -> Result<Option<&ProjectionCells>, 
 /// refined net of 1.8M control points) cost 300 ms to build, a third of
 /// brep-bench swept/ball-on-a-leaning-stem-swung-partway.
 const COARSE_SAMPLES: usize = 3;
-
-fn coarse_lattice_check() -> bool {
-    crate::switch!("BREP_PROJECTION_COARSE_LATTICE_CHECK", false)
-}
-
-/// How much farther than the default lattice's answer the coarse lattice's may
-/// read before the check stops: the surface's own resolution, the most the
-/// global stage ever leaves on the table, and the on-surface floor.
-fn coarse_check_bar(resolution: f64) -> f64 {
-    LINEAR_TOLERANCE.max(16.0 * resolution)
-}
-
-thread_local! {
-    /// The default lattice's cells for the check, by surface content.
-    static DEFAULT_CELLS_FOR_CHECK: std::cell::RefCell<rustc_hash::FxHashMap<[u64; 2], std::rc::Rc<Option<ProjectionCells>>>> = std::cell::RefCell::new(rustc_hash::FxHashMap::default());
-}
-
-fn default_cells_for_check(surface: &NurbsSurface) -> Result<std::rc::Rc<Option<ProjectionCells>>, String> {
-    let key = surface.content_key();
-    if let Some(cells) = DEFAULT_CELLS_FOR_CHECK.with(|map| map.borrow().get(&key).cloned()) {
-        return Ok(cells);
-    }
-    let cells = std::rc::Rc::new(build_projection_cells_at(surface, false)?);
-    DEFAULT_CELLS_FOR_CHECK.with(|map| {
-        let mut map = map.borrow_mut();
-        // The check holds a bounded set; a test battery meets far more surfaces.
-        if map.len() >= 256 { map.clear(); }
-        map.insert(key, cells.clone());
-    });
-    Ok(cells)
-}
 
 /// About how many bytes the projector's tables of this surface take while
 /// they are built, read from the builders' own counts and without building
@@ -3002,22 +2939,6 @@ fn global_minimum(
     let Some(cells) = projection_cells(surface)? else {
         return Ok(());
     };
-    if coarse_lattice_check() {
-        let start = *best;
-        global_minimum_with(surface, cells, point, domains, periodic, best, stats)?;
-        retry_zero_tangent_edge(surface, cells, point, periodic, best, stats);
-        if let Some(default) = default_cells_for_check(surface)?.as_ref() {
-            let mut reference = start;
-            let mut reference_stats = GlobalStats::default();
-            global_minimum_with(surface, default, point, domains, periodic, &mut reference, &mut reference_stats)?;
-            retry_zero_tangent_edge(surface, default, point, periodic, &mut reference, &mut reference_stats);
-            let (coarse, fine) = (best.distance_squared.sqrt(), reference.distance_squared.sqrt());
-            if coarse > fine + coarse_check_bar(default.resolution) {
-                panic!("BREP_PROJECTION_COARSE_LATTICE_CHECK: the coarse lattice reads {coarse:e} where the default reads {fine:e} for {point:?} (degrees {}x{})", surface.degree_u, surface.degree_v);
-            }
-        }
-        return Ok(());
-    }
     global_minimum_with(surface, cells, point, domains, periodic, best, stats)?;
     retry_zero_tangent_edge(surface, cells, point, periodic, best, stats);
     Ok(())
@@ -3341,12 +3262,10 @@ fn curve_foot_newton_state(
     let mut nearest_squared = f64::INFINITY;
     let mut best = if monotone { distance(u)? } else { f64::INFINITY };
     for _ in 0..policy.iterations {
-        #[allow(deprecated)]
         let derivatives = if extended {
             let values = curve.derivatives_extended(u, 2)?;
             [values[0], values[1], values[2]]
-        } else if matches!(policy.mode, FootMode::Stationary { .. })
-            || (planar && !crate::curve::small_curve_derivatives_enabled()) {
+        } else if matches!(policy.mode, FootMode::Stationary { .. }) {
             let values = curve.derivatives(u, 2)?;
             [values[0], values[1], values[2]]
         } else {
@@ -3373,7 +3292,13 @@ fn curve_foot_newton_state(
         let mut step = if matches!(policy.mode, FootMode::Backtracked) && !(denominator > 0.0) {
             policy.step_limit.copysign(numerator)
         } else {
-            (numerator / denominator).clamp(-policy.step_limit, policy.step_limit)
+            // A NaN or reversed limit panics in `clamp` (`BREP_FOOT_STEP_LIMIT_GUARD`).
+            let limit = if projection_floor::foot_step_limit_guard_on() {
+                projection_floor::foot_step_limit(policy.step_limit)
+            } else {
+                policy.step_limit
+            };
+            (numerator / denominator).clamp(-limit, limit)
         };
         let mut next = fit(u - step);
         let mut next_distance = if monotone { distance(next)? } else { f64::INFINITY };

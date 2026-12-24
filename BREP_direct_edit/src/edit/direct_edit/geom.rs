@@ -210,8 +210,9 @@ pub(super) fn nearest_on_edge(edge: &EdgeRecord, point: Vec3) -> Result<(f64, Ve
 }
 
 /// The shortest world length of a knot span along the four boundary curves of
-/// `surface`, spans of zero length (a pole) left out.
-fn shortest_boundary_span(surface: &NurbsSurface) -> Result<Option<f64>, KernelRefusal> {
+/// `surface`, spans of zero length (a pole) left out. A window restricts the
+/// spans considered, never the length measured for a span.
+fn shortest_boundary_span(surface: &NurbsSurface, window: Option<[[f64; 2]; 2]>) -> Result<Option<f64>, KernelRefusal> {
     const STEPS: usize = 8;
     let [u0, u1] = surface.domain_u().or_refuse(KernelStage::Classify, "domain")?;
     let [v0, v1] = surface.domain_v().or_refuse(KernelStage::Classify, "domain")?;
@@ -234,10 +235,16 @@ fn shortest_boundary_span(surface: &NurbsSurface) -> Result<Option<f64>, KernelR
         Ok(())
     };
     for pair in breaks(&surface.knots_v, v0, v1).windows(2) {
+        if window.is_some_and(|[_, v]| pair[1] <= v[0] || pair[0] >= v[1]) {
+            continue;
+        }
         span(&|v| surface.evaluate(u0, v), pair[0], pair[1])?;
         span(&|v| surface.evaluate(u1, v), pair[0], pair[1])?;
     }
     for pair in breaks(&surface.knots_u, u0, u1).windows(2) {
+        if window.is_some_and(|[u, _]| pair[1] <= u[0] || pair[0] >= u[1]) {
+            continue;
+        }
         span(&|u| surface.evaluate(u, v0), pair[0], pair[1])?;
         span(&|u| surface.evaluate(u, v1), pair[0], pair[1])?;
     }
@@ -309,6 +316,7 @@ pub(super) fn sample_intervals(
     patch: Option<&NurbsSurface>,
     edge: &EdgeRecord,
     face_id: u64,
+    bar: f64,
     op: &str,
 ) -> Result<usize, KernelRefusal> {
     const FLOOR: usize = 8;
@@ -316,7 +324,7 @@ pub(super) fn sample_intervals(
     const CAP: usize = 4096;
     let edge_span = shortest_edge_span(edge)?;
     let boundary_span = match patch {
-        Some(surface) => shortest_boundary_span(surface)?,
+        Some(surface) => shortest_boundary_span(surface, None)?,
         None => None,
     };
     let (span, owner) = match (edge_span, boundary_span) {
@@ -335,8 +343,24 @@ pub(super) fn sample_intervals(
         length += point.sub(previous).length();
         previous = point;
     }
-    let intervals = ((PER_SPAN * length / span).ceil() as usize).max(FLOOR);
+    let count = |span: f64| ((PER_SPAN * length / span).ceil() as usize).max(FLOOR);
+    let intervals = count(span);
     if intervals > CAP {
+        if incidence_span::enabled() {
+            // Only the patch demand can change. Keep the edge's own spacing,
+            // and preserve the original refusal if either bound is uncertain.
+            let local_count = || {
+                let own = edge_span.filter(|&s| count(s) <= CAP)?;
+                let surface = patch?;
+                let margin = bar.max(PER_SPAN * length / CAP as f64);
+                let window = incidence_span::window(surface, edge, margin)?;
+                let local = shortest_boundary_span(surface, Some(window)).ok()??;
+                Some(count(local.min(own)))
+            };
+            if let Some(needed) = local_count().filter(|&n| n <= CAP) {
+                return Ok(needed);
+            }
+        }
         return Err(KernelRefusal::non_convergence(
             KernelStage::Classify,
             "sample_cap",
@@ -444,7 +468,7 @@ pub fn moved_edges_lie_on_their_faces(
                 TripleCarrier::Patch(surface) => Some(*surface),
                 _ => None,
             };
-            let intervals = sample_intervals(patch, edge, face.id, op)?;
+            let intervals = sample_intervals(patch, edge, face.id, bar, op)?;
             // One sample: how far it lies outside what the rule allows, across the
             // face or past the patch's edge, its reading after and its pair's
             // before; and its true distance after.

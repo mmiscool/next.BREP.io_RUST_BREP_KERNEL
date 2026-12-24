@@ -126,6 +126,9 @@ pub(super) fn loop_closing_chords(face: &FaceRecord) -> Result<Vec<(Vec3, Vec3)>
 /// OPEN: its other callers read its SIGN as a loop's winding, and on a
 /// periodic carrier a loop that wraps once is not closed in uv by design.
 pub fn closed_parameter_space_area(face: &FaceRecord) -> Result<f64, String> {
+    if let Some(centre) = super::affine_centred::anchor(face)? {
+        return super::affine_centred::closed_area(face, centre);
+    }
     let mut area = parameter_space_area(face)?;
     for (end, start) in loop_closing_chords(face)? {
         area += 0.5 * (crate::polygon::area_term([end.x, end.y], [start.x, start.y]));
@@ -291,16 +294,12 @@ pub fn integrate_cell_scaled(
     // own weights ask for (`rule`); a polynomial one keeps ONE base-order
     // block over the whole cell.
     let (u_panels, v_panels) = rules.panels(&face.surface, cell)?;
-    let area_slot = if area_adaptive_switch() {
-        kinds.iter().position(|kind| matches!(kind, Integrand::Area))
-    } else {
-        None
-    };
+    let area_slot = kinds.iter().position(|kind| matches!(kind, Integrand::Area));
     let before = area_slot.map(|slot| totals[slot]);
     let mut stations = 0;
     for u_panel in &u_panels {
         for v_panel in &v_panels {
-            integrate_block(face, *u_panel, *v_panel, scale, kinds, totals, rules.station_identity)?;
+            integrate_block(face, *u_panel, *v_panel, scale, kinds, totals)?;
             stations += u_panel.order * v_panel.order;
         }
     }
@@ -319,19 +318,18 @@ pub fn integrate_cell_scaled(
             return Ok(stations);
         }
         let area = match rules.take_local_area_face(face) {
-            // `BREP_MASS_AREA_LOCAL_FRAME`: the same cell of the carrier
+            // The same cell of the carrier
             // translated to its own poles, read afresh there (the station
             // memo is keyed by the untranslated carrier, so it is not asked).
             Some(local) => {
-                let coarse = cell_area_reading(&local, cell, rules, None, &mut stations)?;
-                let area = adaptive_cell_area(&local, cell, coarse, rules, None, AREA_ADAPTIVE_DEPTH, &mut stations)?;
+                let coarse = cell_area_reading(&local, cell, rules, &mut stations)?;
+                let area = adaptive_cell_area(&local, cell, coarse, rules, AREA_ADAPTIVE_DEPTH, &mut stations)?;
                 rules.restore_local_area_face(local);
                 area
             }
             None => {
                 let coarse = (totals[slot] - before) / scale;
-                let identity = rules.station_identity;
-                adaptive_cell_area(face, cell, coarse, rules, identity, AREA_ADAPTIVE_DEPTH, &mut stations)?
+                adaptive_cell_area(face, cell, coarse, rules, AREA_ADAPTIVE_DEPTH, &mut stations)?
             }
         };
         if let Some(candidate) = alternate {
@@ -340,32 +338,6 @@ pub fn integrate_cell_scaled(
         totals[slot] = before + scale * area;
     }
     Ok(stations)
-}
-
-/// `BREP_MASS_AREA_LOCAL_FRAME` (default on; `=0` restores the global-frame
-/// reading): the adaptive AREA re-read evaluates the carrier translated by
-/// [`local_frame_reference`] (the centre of its poles, where they stand away
-/// from the origin).
-///
-/// `|S_u × S_v|` does not depend on where the surface stands, but its
-/// reading does: the partials are sums of basis-weighted poles, and poles at
-/// a distance `D` from the origin leave about `D · ε` of rounding in a
-/// partial of the patch's own size. A unit fill patch at `x = 1e6` read its
-/// partials ~1e-10 off, ten times the refinement's 1e-11 agreement bar, so
-/// every knot cell was quartered to the depth cap (4^6 sub-cells): 16-18 s
-/// per three-patch fill face against ~4 ms at the origin, the same at
-/// `x = 1e5` (30 s a fill) and already 10x at `x = 1e4`. Translated, the
-/// rounding is that of the patch's own size and the bar is met where it is
-/// met at the origin. The bar itself is unchanged. Only the area is read
-/// there: every other integrand (volume, moments) depends on the frame and
-/// keeps its reading bit for bit.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn area_local_frame_on() -> bool {
-    area_local_frame_switch()
-}
-
-pub(crate) fn area_local_frame_switch() -> bool {
-    switch!("BREP_MASS_AREA_LOCAL_FRAME", true)
 }
 
 /// `a - b` when it is exact in floating point (the TwoSum error term is
@@ -383,6 +355,23 @@ fn exact_product(w: f64, r: f64) -> Option<f64> {
     (product.is_finite() && w.mul_add(r, -product) == 0.0).then_some(product)
 }
 
+/// The adaptive AREA re-read evaluates the carrier translated by
+/// this reference (the centre of its poles, where they stand away
+/// from the origin).
+///
+/// `|S_u × S_v|` does not depend on where the surface stands, but its
+/// reading does: the partials are sums of basis-weighted poles, and poles at
+/// a distance `D` from the origin leave about `D · ε` of rounding in a
+/// partial of the patch's own size. A unit fill patch at `x = 1e6` read its
+/// partials ~1e-10 off, ten times the refinement's 1e-11 agreement bar, so
+/// every knot cell was quartered to the depth cap (4^6 sub-cells): 16-18 s
+/// per three-patch fill face against ~4 ms at the origin, the same at
+/// `x = 1e5` (30 s a fill) and already 10x at `x = 1e4`. Translated, the
+/// rounding is that of the patch's own size and the bar is met where it is
+/// met at the origin. The bar itself is unchanged. Only the area is read
+/// there: every other integrand (volume, moments) depends on the frame and
+/// keeps its reading bit for bit.
+///
 /// Where the area re-read stands the carrier of `face`: per coordinate, the
 /// centre of the poles rounded to a multiple of the power of two at or above
 /// their extent (a flat coordinate, extent 0, takes the centre itself), when
@@ -472,38 +461,17 @@ fn cell_area_reading(
     face: &FaceRecord,
     cell: [f64; 4],
     rules: &mut rule::SurfaceRules,
-    station_identity: Option<[u64; 2]>,
     stations: &mut usize,
 ) -> Result<f64, String> {
     let (u_panels, v_panels) = rules.panels(&face.surface, cell)?;
     let mut area = [0.0f64];
     for u_panel in &u_panels {
         for v_panel in &v_panels {
-            integrate_block(face, *u_panel, *v_panel, 1.0, &[Integrand::Area], &mut area, station_identity)?;
+            integrate_block(face, *u_panel, *v_panel, 1.0, &[Integrand::Area], &mut area)?;
             *stations += u_panel.order * v_panel.order;
         }
     }
     Ok(area[0])
-}
-
-/// `BREP_MASS_AREA_ADAPTIVE` (default on) re-reads each cell's AREA by quadrant
-/// refinement until a cell and its four quadrants agree to
-/// [`AREA_ADAPTIVE_TOLERANCE`] of the cell's own area. Default ON since the
-/// 2026-11-05 promotion (owner: accuracy beats speed); `=0` restores one
-/// fixed-rule reading per cell for every integrand.
-///
-/// brep-bench 2026-11-05: one 8-point block per knot cell read the degree-15
-/// Bézier dome's patch (`geometry/high-degree-bezier-dome`) 2.3e-5 small and
-/// the twisted sweep's degree 1×3 blade faces (`loft/twisted-thin-blade`)
-/// 1.7e-5 large, while their volumes were exact to round-off; refined, they
-/// read 1.6e-9 and 1.4e-7 of the closed forms.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn area_adaptive_on() -> bool {
-    area_adaptive_switch()
-}
-
-pub(crate) fn area_adaptive_switch() -> bool {
-    switch!("BREP_MASS_AREA_ADAPTIVE", true)
 }
 
 /// How many times a cell may be quartered while its area is re-read.
@@ -513,6 +481,15 @@ const AREA_ADAPTIVE_DEPTH: usize = 6;
 /// that ends the refinement: a few hundred ulps of the cell's own area.
 const AREA_ADAPTIVE_TOLERANCE: f64 = 1e-11;
 
+/// Each cell's AREA is re-read by quadrant refinement until a cell and its
+/// four quadrants agree to [`AREA_ADAPTIVE_TOLERANCE`] of the cell's own area.
+///
+/// brep-bench 2026-11-05: one 8-point block per knot cell read the degree-15
+/// Bézier dome's patch (`geometry/high-degree-bezier-dome`) 2.3e-5 small and
+/// the twisted sweep's degree 1×3 blade faces (`loft/twisted-thin-blade`)
+/// 1.7e-5 large, while their volumes were exact to round-off; refined, they
+/// read 1.6e-9 and 1.4e-7 of the closed forms.
+///
 /// The area over `cell` (unscaled), given the reading `coarse` of the whole
 /// cell: the four quadrants are read on their own panels, and any quadrant
 /// whose own refinement still moves is quartered again, to `depth` levels.
@@ -521,7 +498,6 @@ fn adaptive_cell_area(
     cell: [f64; 4],
     coarse: f64,
     rules: &mut rule::SurfaceRules,
-    station_identity: Option<[u64; 2]>,
     depth: usize,
     stations: &mut usize,
 ) -> Result<f64, String> {
@@ -538,7 +514,7 @@ fn adaptive_cell_area(
     ];
     let mut readings = [0.0f64; 4];
     for (index, quadrant) in quadrants.iter().enumerate() {
-        readings[index] = cell_area_reading(face, *quadrant, rules, station_identity, stations)?;
+        readings[index] = cell_area_reading(face, *quadrant, rules, stations)?;
     }
     let fine: f64 = readings.iter().sum();
     if (fine - coarse).abs() <= AREA_ADAPTIVE_TOLERANCE * fine.abs() {
@@ -546,7 +522,7 @@ fn adaptive_cell_area(
     }
     let mut total = 0.0;
     for (index, quadrant) in quadrants.iter().enumerate() {
-        total += adaptive_cell_area(face, *quadrant, readings[index], rules, station_identity, depth - 1, stations)?;
+        total += adaptive_cell_area(face, *quadrant, readings[index], rules, depth - 1, stations)?;
     }
     Ok(total)
 }
@@ -563,7 +539,7 @@ pub(super) fn integrate_interior_cell_base(
     if us.len() != 1 || vs.len() != 1 || us[0].order != GAUSS_COUNT || vs[0].order != GAUSS_COUNT {
         return Ok(None);
     }
-    integrate_block(face, us[0], vs[0], scale, kinds, totals, rules.station_identity)?;
+    integrate_block(face, us[0], vs[0], scale, kinds, totals)?;
     Ok(Some(GAUSS_COUNT * GAUSS_COUNT))
 }
 
@@ -574,7 +550,6 @@ fn integrate_block(
     scale: f64,
     kinds: &[Integrand],
     totals: &mut [f64],
-    station_identity: Option<[u64; 2]>,
 ) -> Result<(), String> {
     let half_u = (u_panel.hi - u_panel.lo) * 0.5;
     let middle_u = (u_panel.hi + u_panel.lo) * 0.5;
@@ -596,7 +571,7 @@ fn integrate_block(
             u_stations[index] = middle_u + half_u * GAUSS_X[index];
             v_stations[index] = middle_v + half_v * GAUSS_X[index];
         }
-        return super::cell_memo::each(&face.surface, station_identity, &u_stations, &v_stations, |i, j, point, su, sv| {
+        return face.surface.deriv1_tensor_each(&u_stations, &v_stations, |i, j, point, su, sv| {
                 let weighted_normal = su.cross(sv).scale(sign);
                 for (slot, kind) in kinds.iter().enumerate() {
                     totals[slot] += scale
@@ -637,8 +612,7 @@ fn integrate_block(
         for index in 0..v_x.len() {
             v_stations[index] = middle_v + half_v * v_x[index];
         }
-        return super::cell_memo::each(
-            &face.surface, station_identity,
+        return face.surface.deriv1_tensor_each(
             &u_stations[..u_x.len()],
             &v_stations[..v_x.len()],
             |i, j, point, su, sv| {
@@ -705,7 +679,7 @@ pub fn integrate_untrimmed_multi(
 /// own rules on each cell's intersection with the rectangle, so a face whose
 /// single loop is an iso-rectangle (`polygons::iso_rectangle_trim`) is read
 /// without the trimmed route's chord polygons, cell quadtree and triangle
-/// cubature. Lane O, 2026-10-28: the filleted box's outward offset carried
+/// cubature. The filleted box's outward offset carried
 /// its quarter-cylinder image as such a face (the carrier extended past the
 /// walls, the trim v in [0.069, 0.931]) and the trimmed route spent 6.5 ms
 /// on 496 full cells and 31 744 stations for a one-span surface; this sweep
@@ -740,7 +714,7 @@ pub fn integrate_untrimmed(face: &FaceRecord, kind: Integrand) -> Result<f64, St
 
 /// A bi-periodic band face (surface closed in both u and v, exactly two loops
 /// each a full-wrap constant-cross-level rim) whose trim is NOT expressed with a
-/// seam ruling — the fillet-torus bands OCC/STEP emit as two rim circles. Such a
+/// seam ruling — the fillet-torus bands STEP files carry as two rim circles. Such a
 /// face integrates to ZERO on the trimmed path (both loops are degenerate iso
 /// lines in parameter space), so it is handled analytically over the seam-cut
 /// rectangle instead. See [`biperiodic_band_range`].
@@ -756,8 +730,8 @@ pub struct BiBand {
     /// `close_periodic_trim_dir` orientation test).
     pub(super) complement: bool,
     /// The larger of the two rims' cross-parameter extents, as a fraction of
-    /// the cross domain. Zero (to double noise) for the rim circles OCC/STEP
-    /// emit as exact iso lines; a few 1e-3 for a rim PROJECTED from a vendor
+    /// the cross domain. Zero (to double noise) for the rim circles STEP files
+    /// carry as exact iso lines; a few 1e-3 for a rim PROJECTED from a vendor
     /// 3D curve that sits off the carrier, whose pcurve then wanders in the
     /// cross parameter. Decides between the seam-cut rectangle and the
     /// rim-following strip — see [`biperiodic_band_integral`].

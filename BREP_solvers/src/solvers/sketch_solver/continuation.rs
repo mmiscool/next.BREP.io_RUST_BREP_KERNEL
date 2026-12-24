@@ -1,6 +1,5 @@
-//! CONTINUATION (`BREP_SKETCH_CONTINUATION`, default on, `0` restores choosing
-//! between the relaxed and the caller-start polish alone): a solve that has to
-//! move the sketch walks there from the caller's own coordinates.
+//! CONTINUATION: a solve that has to move the sketch walks there from the
+//! caller's own coordinates.
 //!
 //! A sketch has many configurations that meet its rows: an arc's centre on
 //! either side of its tangent line, a triangle's apex above or below its base, a
@@ -31,16 +30,6 @@ use super::*;
 
 /// The shortest step accepted, as a fraction of the whole edit.
 const MIN_STEP: f64 = 1.0 / 4096.0;
-/// The most steps a walk takes. Each step lands next to the last, so the walk
-/// tracks one branch; in an under-constrained sketch it also takes the least
-/// motion step by step, so the walk comes back when the value is set back, and
-/// ends where nudging the value there would. Measured on the stability battery
-/// (444 edits): 32 steps left 24 edits not coming back or ending elsewhere than
-/// the nudged edit, 128 left 11, 512 left 5 (6 with the budget below); with steps of the whole edit a
-/// point of a user's sketch came back 2.9 from where it
-/// started. A dimension edit is one solve, not a frame: 512 steps cost a
-/// keyhole sketch about 20 ms.
-const MAX_STEPS: usize = 512;
 /// The fewest steps.
 const MIN_STEPS: usize = 4;
 /// Each step is a dense polish, `n³` in the free coordinates: a walk takes
@@ -51,26 +40,16 @@ const WALK_WORK: f64 = 3.2e7;
 /// Above this many free coordinates the walk is not tried at all.
 const WALK_MAX_FREE: usize = 600;
 
-/// How many steps the walk of a sketch with `n` free coordinates takes at most.
-/// How many steps the walk takes, and whether along the tangent: a step along
-/// the tangent costs about three polishes (two tangents and the correction),
-/// so it takes three times its share of the budget. Every size walks along the
+/// How many steps the walk of a sketch with `n` free coordinates takes at most,
+/// every one along the tangent: a step along the tangent costs about three
+/// polishes (two tangents and the correction), so it takes three times its share of the budget. Every size walks along the
 /// tangent: above 138 free coordinates (about 70 points) projected steps left
 /// an 80-point chain 0.2 away after three of its edits (`intent-large-equal-chain`
 /// in the battery); the tangent leaves none, and costs up to 2.5 times the old
 /// solve on such chains (`tests/walk_timing.sh`; the integrator's decision,
 /// 2026-12-05, open to the owner's review).
-fn walk_plan(n: usize) -> (usize, bool) {
-    let work = |steps: usize, cost: f64| cost * steps as f64 * (n as f64).powi(3);
-    let tangent = walk_tangent();
-    let (mut steps, cost) = if tangent { (TANGENT_MAX_STEPS, 3.0) } else { (MAX_STEPS, 1.0) };
-    while steps > MIN_STEPS && work(steps, cost) > WALK_WORK {
-        steps /= 2;
-    }
-    (steps, tangent)
-}
-/// `BREP_SKETCH_WALK_TANGENT` (default on; `0` restores steps projected back
-/// onto the rows from where the last one ended): each step of the walk first
+///
+/// Each step of the walk first
 /// moves along the path's own tangent (a second-order Runge-Kutta step of the
 /// minimum-norm tangent, see [`tangent`]), then corrects onto the rows. The
 /// error left along the free directions falls from the order of the step to
@@ -78,13 +57,18 @@ fn walk_plan(n: usize) -> (usize, bool) {
 /// coming back or ending elsewhere than the stepped edit (worst 0.36
 /// on a user's sketch); 64 tangent steps leave none, and a keyhole
 /// sketch's edit takes 3.8 ms, not 19.
-fn walk_tangent() -> bool {
-    brep_geometry::switch!("BREP_SKETCH_WALK_TANGENT", true)
+fn walk_plan(n: usize) -> usize {
+    let work = |steps: usize, cost: f64| cost * steps as f64 * (n as f64).powi(3);
+    let (mut steps, cost) = (TANGENT_MAX_STEPS, 3.0);
+    while steps > MIN_STEPS && work(steps, cost) > WALK_WORK {
+        steps /= 2;
+    }
+    steps
 }
 /// The most work a walk spends, per free coordinate, counted as dense solves
 /// weighted by their size cubed (`spent` in [`Engine::continuation_solve`]).
-/// Past it the walk gives up and the sketch is solved the old way, as with
-/// `BREP_SKETCH_CONTINUATION=0`. The old solve's time grows about linearly
+/// Past it the walk gives up and the sketch is solved the old way (the relaxed
+/// and the caller-start polish alone). The old solve's time grows about linearly
 /// with the coordinates, and so does this budget, so a walk that gives up
 /// adds at most about twice the old solve's time. Measured on zigzag chains of
 /// 40, 80 and 150 points whose lengths all shrink to half (the walk's worst
@@ -457,7 +441,7 @@ impl Engine {
         let solve_work = (n.max(r0.len()) as f64).powi(3);
         let mut x = x0.clone();
         let mut s = signs(&x);
-        let (steps, along_tangent) = walk_plan(n);
+        let steps = walk_plan(n);
         let max_step = 1.0 / steps as f64;
         let (mut t, mut h) = (0.0f64, max_step);
         let mut tries = 0;
@@ -468,15 +452,13 @@ impl Engine {
             }
             let t1 = if t + h >= 1.0 - 1e-12 { 1.0 } else { t + h };
             let offset: Vec<f64> = r0.iter().map(|r| (1.0 - t1) * r).collect();
-            if along_tangent {
-                spent += 2.0 * solve_work;
-            }
+            spent += 2.0 * solve_work;
             // A predicted step longer than a tenth of the sketch is the tangent
             // blowing up where the rows lose rank (an angle through 180°), not
             // the path: the step starts where the last one ended instead. On the
             // battery 99.9% of predicted steps are under 0.032 of the sketch,
             // and some reached 2.
-            let predicted = if along_tangent { predict(&residuals, &x, &free_global, scale, &r0, t1 - t) } else { None }
+            let predicted = predict(&residuals, &x, &free_global, scale, &r0, t1 - t)
                 .filter(|p| p.iter().zip(&x).all(|(a, b)| (a - b).abs() <= PREDICT_MAX_MOVE * scale.max(1.0)));
             // Every step to the polish's own exactness: a step left 1e-9 off
             // lets the free directions wander by that much per step.
@@ -735,4 +717,11 @@ fn lm_minimize_counted(
         }
     }
     (best_coords, best_max)
+}
+
+/// Always, except where a test times the old solve (the test-only key
+/// `test:sketch_continuation` forced false, which no environment variable
+/// reads; `tests/walk_timing.rs`).
+pub(super) fn walk_enabled() -> bool {
+    true
 }

@@ -12,6 +12,7 @@
 
 pub mod action_rail;
 pub mod procedures;
+pub mod weld_qualification;
 pub mod weld_inspections;
 mod spot_point_sets;
 pub mod weld_joint_tree;
@@ -34,7 +35,7 @@ pub fn set_chrome_bottom(ctx: &egui::Context, y: f32) {
 /// toolbar or ribbon, whatever its height. The windows used to name a fixed
 /// y (56, 80, 96, …) that the Ribbon, taller than the old toolbar, now covers:
 /// Settings and Part Properties opened over its buttons and Plugins, with no
-/// default, over the menu bar (lane U audit item 4).
+/// default, over the menu bar.
 /// "1 face" / "2 faces": a count with its noun in the singular for exactly one
 /// and the plural otherwise — the one place the app's panels agree on wording
 /// (BREP_ecad_egui carries the same helper for its inspectors). Zero is plural
@@ -52,6 +53,8 @@ pub mod assembly_components;
 pub mod assembly_constraints;
 pub mod exploded_views;
 pub mod bom;
+mod stock_plan;
+mod weld_clash;
 pub mod bom_plm;
 pub mod bom_columns;
 pub mod bom_configuration;

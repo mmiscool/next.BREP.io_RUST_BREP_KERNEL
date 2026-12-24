@@ -112,7 +112,7 @@ pub fn to_json_schema(entry: &Value) -> Value {
 /// looks the feature up (`feature_schema`, `brep://schema/features/{type}`).
 pub fn design_hint(feature_type: &str) -> Option<&'static str> {
     Some(match feature_type {
-        "E" => "distanceBack defaults to 10 (two-sided): set it, usually 0; the profile needs a closed loop.",
+        "E" => "distanceBack defaults to 10 (two-sided): set it, usually 0; the profile needs a closed loop. Up to faces: list every face it meets.",
         "R" => "Keep the profile on one side of the axis (an edge on the axis is allowed); the axis is `<sketch>:G<line id>` or an edge.",
         "S" => "Segments join only by sharing point ids; loops may nest but never cross; sketch on a planar face or datum plane.",
         "H" => "`face` names a sketch: every non-construction point drills one hole; set boolean.targets to the solid.",
@@ -411,12 +411,12 @@ pub fn sketch_persistent_schema() -> Value {
                     },
                     "geometries": {
                         "type": "array",
-                        "description": "The segments, each naming point ids: line = [start, end]; arc = [centre, start, end] (counter-clockwise start→end); circle = [centre, radiusPoint]; ellipse = [centre, majorEnd, minorEnd]; bezier = [p0, p1, p2, p3, …] (every three ids a further cubic span).",
+                        "description": "The segments, each naming point ids: line = [start, end]; arc = [centre, start, end] (counter-clockwise start→end); circle = [centre, radiusPoint]; ellipse = [centre, majorEnd, minorEnd]; ellipseArc = [centre, majorEnd, minorEnd, start, end] (the ellipse's arc, counter-clockwise start→end, both on the ellipse; fixed: the solver does not move its points); bezier = [p0, p1, p2, p3, …] (every three ids a further cubic span).",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "id": { "description": "Stable id. A revolve axis names a sketch line as `{sketchFeatureId}:G{id}`." },
-                                "type": { "type": "string", "enum": ["line", "arc", "circle", "ellipse", "bezier"] },
+                                "type": { "type": "string", "enum": ["line", "arc", "circle", "ellipse", "ellipseArc", "bezier"] },
                                 "points": { "type": "array", "description": "Point ids, in the order this geometry type defines." },
                                 "construction": { "type": "boolean", "description": "Constrains but never models: excluded from profiles, drawn dashed." }
                             },

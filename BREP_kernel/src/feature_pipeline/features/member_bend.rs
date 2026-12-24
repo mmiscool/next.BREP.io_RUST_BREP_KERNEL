@@ -323,7 +323,7 @@ fn single_arc(
     let length = arc.radius * arc.sweep;
     let stock_plan = stock_plan(allowance, length, length)?;
     let expected = PI * wall * (diameter - wall) * length;
-    let mut result = finish_body(ctx, body, expected)?;
+    let mut result = finish_body(ctx, body, expected, Some(path))?;
     result.member_bend = Some(MemberBend {
         id: ctx.id.clone(), path: path.into(),
         profile: MemberBendProfile::Hollow {
@@ -346,12 +346,21 @@ fn section_circle(start: Vec3, across: Vec3, normal: Vec3, radius: f64) -> Resul
         f64::from(i) * FRAC_PI_2, f64::from(i + 1) * FRAC_PI_2)).collect()
 }
 
-fn finish_body(ctx: &FeatureContext, body: crate::BrepSolid, expected: f64) -> Result<FeatureResult, String> {
-    finish_body_checked(ctx, body, expected, "the pipe must form one valid shell with the expected annular volume")
+const BEND_FACE_PREFIX: &str = "member-bend-path:";
+
+fn finish_body(
+    ctx: &FeatureContext,
+    body: crate::BrepSolid,
+    expected: f64,
+    whole_bend_path: Option<&str>,
+) -> Result<FeatureResult, String> {
+    finish_body_checked(ctx, body, expected,
+        "the pipe must form one valid shell with the expected annular volume", whole_bend_path)
 }
 
 fn finish_body_checked(
     ctx: &FeatureContext, mut body: crate::BrepSolid, expected: f64, invalid_message: &str,
+    whole_bend_path: Option<&str>,
 ) -> Result<FeatureResult, String> {
     let measured = brep_topology::solid_mass_properties(&body)?.volume.abs();
     if body.shells.len() != 1 || !body.validate().is_empty() || !measured.is_finite()
@@ -360,11 +369,15 @@ fn finish_body_checked(
         return Err(invalid_message.into());
     }
     weld::member_clear(ctx.scene, &body, &ctx.id)?;
-    for (index, face) in body.shells[0].faces.iter_mut().enumerate() {
-        face.name = Some(format!("{}:Face{}", ctx.id, index + 1));
-    }
-
     let mut result = FeatureResult::empty(&ctx.id, &ctx.feature_type);
+    for (index, face) in body.shells[0].faces.iter_mut().enumerate() {
+        let name = format!("{}:Face{}", ctx.id, index + 1);
+        let bend_path = whole_bend_path.or_else(|| face.name.as_deref()?.strip_prefix(BEND_FACE_PREFIX));
+        if let Some(path) = bend_path {
+            result.member_bend_faces.entry(path.to_owned()).or_default().push(name.clone());
+        }
+        face.name = Some(name);
+    }
     result.added.push(common::register_added(body, &ctx.id));
     Ok(result)
 }

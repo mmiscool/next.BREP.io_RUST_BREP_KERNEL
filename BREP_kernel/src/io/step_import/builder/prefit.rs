@@ -1,5 +1,5 @@
-//! `BREP_STEP_PREFIT` (default on; `0` off, `check` compares): the projection
-//! fits of a large body's coedges, run on idle threads ahead of the face loop.
+//! The projection fits of a large body's coedges, run on idle threads ahead
+//! of the face loop.
 //!
 //! A body's faces are finished one after another on the thread that builds the
 //! body, and on a large part (a 2171-face duct) the coedges' projection fits
@@ -20,9 +20,7 @@
 //! an edge that the face's own seam stitch changed misses and is fitted fresh.
 //!
 //! Fits made on a helper are not tallied by a fit ledger open on the loop's
-//! thread; no STEP import runs under one. `check` fits every coedge on the
-//! loop's thread as before and compares it with the helper's, printing the
-//! comparison under `BREP_PROFILE` (`step_import.prefit`).
+//! thread; no STEP import runs under one.
 use super::*;
 use std::cell::RefCell;
 
@@ -30,11 +28,10 @@ use std::cell::RefCell;
 /// hand-off cost more than a small body's fits.
 const MIN_FACES: usize = 64;
 
-fn prefit_mode() -> crate::env_read::Mode {
-    #[cfg(not(test))]
-    {
-        crate::mode_switch!("BREP_STEP_PREFIT", true)
-    }
+/// Whether large bodies are prefitted: always, unless a test holds the
+/// helpers off (a test that does not runs them, as production does).
+fn prefit_on() -> bool {
+    true
 }
 
 
@@ -78,7 +75,6 @@ struct Job {
 /// The pending fits of one body; dropping it cancels the jobs not yet started.
 pub(super) struct Prefits {
     slots: crate::claim_slots::ClaimSlots<Job, FaceFits>,
-    check: bool,
     /// The helpers read their faces' aliasing verdicts.
     verdicts: bool,
 }
@@ -86,7 +82,7 @@ pub(super) struct Prefits {
 impl Prefits {
     /// Whether the helpers read aliasing verdicts.
     pub(super) fn verdicts(&self) -> bool {
-        self.verdicts && !self.check
+        self.verdicts
     }
 }
 
@@ -127,12 +123,10 @@ fn fit_job(job: Job) -> FaceFits {
 }
 
 impl<'a> SolidBuilder<'a> {
-    /// Spawn the face jobs for `pending` when the switch is on and the body is
-    /// large ([`crate::claim_slots`]); `None` otherwise (and always without
+    /// Spawn the face jobs for `pending` when the body is large ([`crate::claim_slots`]); `None` otherwise (and always without
     /// the `parallel` feature).
     pub(super) fn spawn_prefits(&self, pending: &[PendingFace]) -> Result<Option<Prefits>, String> {
-        let mode = prefit_mode();
-        if mode == crate::env_read::Mode::Off
+        if !prefit_on()
             || pending.len() < MIN_FACES
             || !crate::claim_slots::helpers_available()
         {
@@ -180,7 +174,7 @@ impl<'a> SolidBuilder<'a> {
             return Ok(None);
         };
         STATS.with(|stats| stats.take());
-        Ok(Some(Prefits { slots, check: mode == crate::env_read::Mode::Check, verdicts }))
+        Ok(Some(Prefits { slots, verdicts }))
     }
 }
 
@@ -189,25 +183,21 @@ impl Prefits {
     /// face so no helper spends time on it. Never waits.
     pub(super) fn claim(&mut self, index: usize) -> Installed {
         let fits = self.slots.claim(index);
-        Installed::install(fits, self.check)
+        Installed::install(fits)
     }
 
     pub(super) fn report(&self, shell_ref: usize) {
         let stats = STATS.with(|stats| stats.take());
         if crate::profile::profile_enabled() {
             profile_line!(
-                "step_import.prefit shell=#{shell_ref} faces={} check={} taken={} claimed={} hits={} misses={} unused={} disagree={} hit_fit_ms={:.2} reading_hits={} reading_disagree={}",
+                "step_import.prefit shell=#{shell_ref} faces={} taken={} claimed={} hits={} misses={} unused={} reading_hits={}",
                 self.slots.len(),
-                u8::from(self.check),
                 self.slots.taken,
                 self.slots.claimed,
                 stats.hits,
                 stats.misses,
                 stats.unused,
-                stats.disagree,
-                stats.hit_fit_ms,
-                stats.reading_hits,
-                stats.reading_disagree
+                stats.reading_hits
             );
         }
     }
@@ -218,34 +208,28 @@ struct Stats {
     hits: usize,
     misses: usize,
     unused: usize,
-    disagree: usize,
-    hit_fit_ms: f64,
-    /// Trim readings taken from a helper, and (under `check`) found to differ.
+    /// Trim readings taken from a helper.
     reading_hits: usize,
-    reading_disagree: usize,
 }
 
 thread_local! {
     /// The fits offered to the face being finished on this thread.
-    static OFFERED: RefCell<Option<(FaceFits, Vec<bool>, bool)>> = const { RefCell::new(None) };
+    static OFFERED: RefCell<Option<(FaceFits, Vec<bool>)>> = const { RefCell::new(None) };
     static STATS: RefCell<Stats> = RefCell::new(Stats::default());
 }
 
 /// The face's offered fits, withdrawn (and its unused ones counted) on drop.
-pub(super) struct Installed(Option<Option<(FaceFits, Vec<bool>, bool)>>);
+pub(super) struct Installed(Option<Option<(FaceFits, Vec<bool>)>>);
 
 impl Installed {
-    fn install(fits: Option<FaceFits>, check: bool) -> Self {
+    fn install(fits: Option<FaceFits>) -> Self {
         let offered = fits.map(|mut fits| {
-            // A helper's verdicts join the body's memo (`check` reads every
-            // scan live instead, as it fits every coedge live).
+            // A helper's verdicts join the body's memo.
             for entry in std::mem::take(&mut fits.unaliased) {
-                if !check {
-                    super::alias_verdicts::record_unaliased(entry);
-                }
+                super::alias_verdicts::record_unaliased(entry);
             }
             let used = vec![false; fits.coedges.len()];
-            (fits, used, check)
+            (fits, used)
         });
         Self(Some(OFFERED.with(|cell| cell.replace(offered))))
     }
@@ -255,7 +239,7 @@ impl Drop for Installed {
     fn drop(&mut self) {
         let previous = self.0.take().flatten();
         let withdrawn = OFFERED.with(|cell| cell.replace(previous));
-        if let Some((_, used, _)) = withdrawn {
+        if let Some((_, used)) = withdrawn {
             let unused = used.iter().filter(|used| !**used).count();
             STATS.with(|stats| stats.borrow_mut().unused += unused);
         }
@@ -288,14 +272,6 @@ pub(super) fn same_surface(a: &NurbsSurface, b: &NurbsSurface) -> bool {
         })
 }
 
-fn same_fit(a: &Result<crate::PcurveFit, String>, b: &Result<crate::PcurveFit, String>) -> bool {
-    match (a, b) {
-        (Ok(a), Ok(b)) => same_curve(&a.curve, &b.curve) && format!("{:?}", a.report) == format!("{:?}", b.report),
-        (Err(a), Err(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// `fit_pcurve_on_surface_range(surface, edge.curve, edge.t0, edge.t1,
 /// forward, tolerance)` as `build_loop` asks for it: from the face's offered
 /// fits when one matches every input bit for bit, else fitted here.
@@ -308,7 +284,7 @@ pub(super) fn fit_range(
     let fresh = || crate::fit_pcurve_on_surface_range(surface, &edge.curve, edge.t0, edge.t1, forward, tolerance);
     let offered = OFFERED.with(|cell| {
         let mut cell = cell.borrow_mut();
-        let (fits, used, check) = cell.as_mut()?;
+        let (fits, used) = cell.as_mut()?;
         if !same_surface(&fits.surface, surface) {
             return None;
         }
@@ -324,29 +300,16 @@ pub(super) fn fit_range(
         used[index] = true;
         let fit = &fits.coedges[index];
         let result = if fit.tolerance.to_bits() == tolerance.to_bits() { fit.ask.clone() } else { fit.floor.clone()? };
-        Some((result, *check))
+        Some(result)
     });
-    let Some((result, check)) = offered else {
+    let Some(result) = offered else {
         if OFFERED.with(|cell| cell.borrow().is_some()) {
             STATS.with(|stats| stats.borrow_mut().misses += 1);
         }
         return fresh();
     };
-    if !check {
-        STATS.with(|stats| stats.borrow_mut().hits += 1);
-        return result;
-    }
-    let started = web_time::Instant::now();
-    let computed = fresh();
-    let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-    let agrees = same_fit(&result, &computed);
-    STATS.with(|stats| {
-        let mut stats = stats.borrow_mut();
-        stats.hits += 1;
-        stats.hit_fit_ms += elapsed;
-        stats.disagree += usize::from(!agrees);
-    });
-    computed
+    STATS.with(|stats| stats.borrow_mut().hits += 1);
+    result
 }
 
 /// [`super::loops::read_trim`] of `fit` as the trim of `edge` in sense
@@ -359,9 +322,7 @@ pub(super) fn fit_range(
 /// the largest part of a 496-face SolidWorks part's face loop left on one
 /// thread (13.7 of 25.8 s, mostly `image_to_foot`'s 1025 global projections
 /// per trim off its bar). A reading is taken only for the very fit the loop
-/// keeps, compared bit for bit, so it is the reading the loop would make;
-/// under `BREP_STEP_PREFIT=check` the loop reads every trim itself and counts
-/// any difference (`reading_disagree`).
+/// keeps, compared bit for bit, so it is the reading the loop would make.
 pub(super) fn read_trim_range(
     surface: &NurbsSurface,
     edge: &EdgeRecord,
@@ -371,7 +332,7 @@ pub(super) fn read_trim_range(
     let fresh = || super::loops::read_trim(surface, &edge.curve, edge.t0, edge.t1, forward, fit);
     let offered = OFFERED.with(|cell| {
         let cell = cell.borrow();
-        let (fits, _, check) = cell.as_ref()?;
+        let (fits, _) = cell.as_ref()?;
         if !same_surface(&fits.surface, surface) {
             return None;
         }
@@ -384,21 +345,11 @@ pub(super) fn read_trim_range(
         })?;
         let (read_fit, reading) = coedge.reading.as_ref()?;
         let same = same_curve(&read_fit.curve, &fit.curve) && format!("{:?}", read_fit.report) == format!("{:?}", fit.report);
-        same.then(|| (reading.clone(), *check))
+        same.then(|| reading.clone())
     });
-    let Some((reading, check)) = offered else {
+    let Some(reading) = offered else {
         return fresh();
     };
-    if !check {
-        STATS.with(|stats| stats.borrow_mut().reading_hits += 1);
-        return reading;
-    }
-    let computed = fresh();
-    let agrees = format!("{reading:?}") == format!("{computed:?}");
-    STATS.with(|stats| {
-        let mut stats = stats.borrow_mut();
-        stats.reading_hits += 1;
-        stats.reading_disagree += usize::from(!agrees);
-    });
-    computed
+    STATS.with(|stats| stats.borrow_mut().reading_hits += 1);
+    reading
 }

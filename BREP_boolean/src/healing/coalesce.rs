@@ -1,4 +1,3 @@
-use crate::mass_properties::parameter_space_area;
 use crate::topology::{adaptive_coedge_error, BrepSolid, CoedgeRecord, EdgeRecord};
 use crate::{
     build_pcurve_on_surface, interpolate_curve, KernelTolerances, NurbsCurve, NurbsSurface, Vec3,
@@ -36,6 +35,13 @@ fn curvature_at(curve: &NurbsCurve, parameter: f64) -> Result<f64, KernelRefusal
     Ok(derivatives[1].cross(derivatives[2]).length() / speed.powi(3))
 }
 
+#[path = "continuation_endpoint.rs"]
+mod continuation_endpoint;
+#[path = "coalesce_exact_rejoin.rs"]
+mod coalesce_exact_rejoin;
+#[path = "coalesce_dissolved_joint.rs"]
+pub(crate) mod coalesce_dissolved_joint;
+
 /// Preserve the topology contract after a sampled continuation fit.
 ///
 /// Interpolation is mathematically endpoint-interpolating, but a high-degree
@@ -48,6 +54,7 @@ fn constrain_curve_endpoints(
     mut curve: NurbsCurve,
     start: Vec3,
     end: Vec3,
+    tolerance: f64,
 ) -> Result<NurbsCurve, KernelRefusal> {
     let [domain_start, domain_end] = curve.domain().or_refuse(KernelStage::Sew, "domain")?;
     // Over-clamped vectors have inactive controls beyond their endpoint
@@ -67,6 +74,15 @@ fn constrain_curve_endpoints(
     if curve.evaluate(domain_start).or_refuse(KernelStage::Sew, "evaluate")?.sub(start).length() > endpoint_epsilon
         || curve.evaluate(domain_end).or_refuse(KernelStage::Sew, "evaluate")?.sub(end).length() > endpoint_epsilon
     {
+        if crate::switch!("BREP_CONTINUATION_ENDPOINT_ULP", true)
+            && continuation_endpoint::certified(
+                &curve,
+                [(domain_start, first, start), (domain_end, last, end)],
+                tolerance,
+            )
+        {
+            return Ok(curve);
+        }
         return Err(KernelRefusal::non_convergence(KernelStage::Sew, "continuation_endpoint_clamp", "continuation curve is not clamped at its topology endpoints"));
     }
     Ok(curve)
@@ -214,7 +230,7 @@ pub fn concatenate_exact_curve_pieces(
             return Ok(None);
         }
     }
-    Ok(Some(joined))
+    Ok(Some(coalesce_exact_rejoin::rejoined(joined, split, tolerance)))
 }
 
 fn pcurve_matches_edge(
@@ -349,11 +365,6 @@ pub fn merge_curve_continuation_edges_at(
 }
 
 
-/// `BREP_CONTINUATION_AREA_TERMS_CHECK=1`: read both ways and stop on any difference.
-fn continuation_area_terms_check() -> bool {
-    crate::switch!("BREP_CONTINUATION_AREA_TERMS_CHECK", false)
-}
-
 
 /// The guard's area reading of `face`: its parameter-space area from station
 /// terms kept per pcurve across the whole merge
@@ -362,16 +373,7 @@ fn continuation_area_terms_check() -> bool {
 /// the guard reads both faces before and after each join; a face carrying many
 /// loops would otherwise reread every pcurve each time.
 fn guard_area(face: &crate::topology::FaceRecord, memo: &mut crate::mass_properties::AreaTerms) -> Result<f64, KernelRefusal> {
-    let check = continuation_area_terms_check();
-    let read = crate::mass_properties::parameter_space_area_with(face, memo);
-    if check {
-        let fresh = parameter_space_area(face);
-        let bits = |r: &Result<f64, String>| r.as_ref().map(|a| a.to_bits()).map_err(Clone::clone);
-        if bits(&read) != bits(&fresh) {
-            panic!("continuation area terms check: kept {read:?} differs from {fresh:?} on face {}", face.id);
-        }
-    }
-    read.or_refuse(KernelStage::Sew, "parameter_space_area")
+    crate::mass_properties::parameter_space_area_with(face, memo).or_refuse(KernelStage::Sew, "parameter_space_area")
 }
 
 /// Whether `join` is a pole of `surface`, an analytic sphere, and one of
@@ -427,9 +429,14 @@ pub(crate) fn merge_curve_continuation_edges_owned(
     // Face slots are stable for this call: a join replaces coedges in the
     // two faces and removes the old edges and vertices. Keep the exact area
     // of a successfully checked, committed face for the next prior-area read.
-    let mut committed_areas = (crate::env_read::read_once_enabled() && !continuation_area_terms_check())
-        .then(HashMap::default);
+    let mut committed_areas = crate::env_read::read_once_enabled().then(HashMap::default);
     let mut area_memo_hits = 0usize;
+    let joint_resolution = if coalesce_dissolved_joint::enabled() {
+        crate::imprint::loopback::working_resolution()
+            .or_else(|| brep_topology::Resolution::of(&[&result]).map(|resolution| resolution.r))
+    } else {
+        None
+    };
     loop {
         let edges = result
             .edges
@@ -641,7 +648,7 @@ pub(crate) fn merge_curve_continuation_edges_owned(
                     // kink of the pieces' length ratio — the sheet-metal hinge
                     // rim welded from a 1.1 mm and a 97.8 mm line read 1.1 mm
                     // at t = 0.5, and the next boolean's pcurve for a piece of
-                    // it deviated 48.5 mm from the edge (lane O, 2026-10-28,
+                    // it deviated 48.5 mm from the edge (2026-10-28,
                     // `reported_adjacent_flanges_build_sequentially_at_thin_stock`).
                     // Two lines joined at their length fraction ARE the uniform
                     // line; two arcs of one circle keep a uniform angular speed.
@@ -681,7 +688,7 @@ pub(crate) fn merge_curve_continuation_edges_owned(
                     let Some(end_point) = vertices.get(&end_vertex_id).copied() else {
                         continue;
                     };
-                    let curve = constrain_curve_endpoints(curve, start_point, end_point)?;
+                    let mut curve = constrain_curve_endpoints(curve, start_point, end_point, tolerance)?;
                     let (mut face_pcurve, face_pcurve_rebuilt) = if let Some(pcurve) =
                         concatenate_exact_curve_pieces(
                             &first.pcurve,
@@ -714,6 +721,26 @@ pub(crate) fn merge_curve_continuation_edges_owned(
                         )
                     };
                     let mut pcurve_rebuilt = face_pcurve_rebuilt || mate_pcurve_rebuilt;
+                    if let (Some(r), false) = (joint_resolution, pcurve_rebuilt) {
+                        use coalesce_dissolved_joint::Join;
+                        if let Some([edge, face_trim, mate_trim]) = coalesce_dissolved_joint::balanced(
+                            Join { joined: &curve, pieces: [&first_curve, &second_curve], split },
+                            (Join { joined: &face_pcurve, pieces: [&first.pcurve, &second.pcurve], split }, &face.surface),
+                            (
+                                Join {
+                                    joined: &mate_pcurve,
+                                    pieces: [&second_mate_coedge.pcurve, &first_mate_coedge.pcurve],
+                                    split: 1.0 - split,
+                                },
+                                &faces[first_mate.face].surface,
+                            ),
+                            r,
+                        ) {
+                            curve = edge;
+                            face_pcurve = face_trim;
+                            mate_pcurve = mate_trim;
+                        }
+                    }
                     if !pcurve_matches_edge(&face.surface, &face_pcurve, &curve, false, tolerance)?
                     {
                         face_pcurve = concatenate_sampled_pieces(

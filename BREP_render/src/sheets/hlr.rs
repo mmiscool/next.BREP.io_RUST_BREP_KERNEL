@@ -915,8 +915,7 @@ impl TrimTests {
 /// query's three period images, otherwise each loop's even-odd count summed
 /// over the images, mod 2. Here the polygon IS the kernel's, every station
 /// kept, and a point is asked of the kernel within twice its band of a chord at
-/// any image. With the kernel's per-image fallback switched on
-/// ([`brep_kernel::horizon_cross_frame`] false) it is not built.
+/// any image.
 ///
 /// Not built for a face in any other lane: the seam band, the sphere cap, the
 /// covering rim strip, or the generic scan where the sphere chart substitutes
@@ -2165,6 +2164,7 @@ pub fn hidden_line_drawing(solid: &BrepSolid, direction: [f64; 3], tolerance: f6
         flatten_text: false,
         stage: None,
         stage_table: false,
+        bend_labels: false,
         three_d: false,
         section: None,
         detail: None,

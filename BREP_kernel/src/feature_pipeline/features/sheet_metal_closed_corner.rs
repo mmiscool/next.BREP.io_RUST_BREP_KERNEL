@@ -21,7 +21,7 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
 }
 
 fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
-    // `bends` (the rounded bend faces, NX style) is the dialog's selection. Documents
+    // `bends` (the rounded bend faces) is the dialog's selection. Documents
     // saved before it picked the flanges' broad faces into `faces`; that field stays
     // a hidden compatibility read and accepts either kind.
     let bend_picks = common::reference_names(ctx.param("bends"));
@@ -220,7 +220,7 @@ enum Joint {
 struct Options {
     treatment: String,
     joint: Joint,
-    /// NX "Bend Centers": U/V reliefs centred where the bend centrelines
+    /// "Bend centers": U/V reliefs centred where the bend centrelines
     /// cross, cutting the base plate, both bend zones and both walls.
     centres: bool,
     reverse: bool,

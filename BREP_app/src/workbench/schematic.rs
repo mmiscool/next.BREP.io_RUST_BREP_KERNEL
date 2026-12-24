@@ -23,9 +23,12 @@ static BUTTONS: &[WorkbenchButton] = &[
     ecad_button!("schematic.sheet.tool.no_connect", "\u{E0C0}", "No-connect", "Home/PCB diagram/No-connect", toggle),
     ecad_button!("schematic.sheet.tool.power_flag", "\u{E0C1}", "Power flag", "Home/PCB diagram/Power flag", toggle),
     ecad_button!("schematic.sheet.tool.power", "\u{E0C2}", "Power symbol", "Home/PCB diagram/Power symbol", toggle),
+    ecad_button!("schematic.sheet.tool.text", "\u{E089}", "Add text", "Home/PCB diagram/Add text", toggle),
+    ecad_button!("schematic.sheet.tool.line", "\u{E06E}", "Add line", "Home/PCB diagram/Add line", toggle),
     ecad_button!("schematic.sheet.place.rotate", "\u{E083}", "Rotate 90°", "Home/PCB diagram/Rotate 90°", command),
     ecad_button!("schematic.sheet.wire.bend", "\u{E084}", "Bend direction", "Home/PCB diagram/Bend direction", command),
     ecad_button!("schematic.sheet.wire.finish", "\u{E087}", "Finish wire", "Home/PCB diagram/Finish wire", command),
+    ecad_button!("schematic.sheet.line.finish", "\u{E087}", "Finish line", "Home/PCB diagram/Finish line", command),
 ];
 
 pub static SCHEMATIC: Workbench = Workbench {

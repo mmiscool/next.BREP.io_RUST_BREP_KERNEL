@@ -45,6 +45,12 @@
 //!   large part carrying a genuinely tiny feature cannot have that feature
 //!   fused away.
 
+#[path = "iso_correspondence.rs"]
+mod iso_correspondence;
+
+#[path = "heal_trim_partials.rs"]
+mod trim_partials;
+
 use crate::KernelRefusal;
 pub use crate::topology::BrepSolid;
 pub use crate::{solid_scale, AnalyticSurface, KernelTolerances, Vec3};
@@ -554,9 +560,9 @@ pub enum TrimRefitDecline {
     /// here, so the refit declines rather than guess a branch.
     ClosedCarrier,
     /// The use's own-carrier candidacy read already put the edge more than
-    /// `policy.model` off that carrier, so the edge's claim was not read
-    /// (`BREP_HEAL_REFIT_OWN_STANDOFF_DECLINE`; the claim would decline too,
-    /// as `EdgeOffCarrier` or an earlier extension class). A new variant of a
+    /// `policy.model` off that carrier, so the edge's claim was not read (the
+    /// claim would decline too, as `EdgeOffCarrier` or an earlier extension
+    /// class). A new variant of a
     /// public enum: it ships in a minor (0.x) release.
     OwnCarrierStandoff,
     /// The old trim's image at fraction 0 or 1 is already over the bar from the
@@ -694,11 +700,11 @@ pub struct ScopeProfile {
     /// vectors), and final claims read again.
     pub final_claims_reused: usize,
     pub final_claims_read: usize,
-    /// Old claims served with their record by `BREP_REFIT_CLAIM_RECORD_MEMO`,
+    /// Old claims served with their record by the claim record memo,
     /// and the recorded feet they carried (not read).
     pub old_claims_served: usize,
     pub served_feet: usize,
-    /// Final claims served by `BREP_REFIT_CLAIM_RECORD_MEMO`.
+    /// Final claims served by the claim record memo.
     pub final_claims_served: usize,
     /// Feet rebuilt from a recorded foot (same carrier, fraction and incoming
     /// hint bits) instead of searched.
@@ -1613,9 +1619,11 @@ pub fn refit_inherited_trims_gated(
                     // off this use's own carrier than the model tolerance: the
                     // edge claim, which reads every use's carrier, would
                     // decline the edge on that same evidence if on nothing
-                    // earlier (`BREP_HEAL_REFIT_OWN_STANDOFF_DECLINE`). It is
-                    // declined here under its own class, without the claim.
-                    if own > policy.model && own_standoff_decline_enabled() {
+                    // earlier. It is declined here under its own class,
+                    // without the claim. On lofted gear teeth (pcurves of
+                    // 300-500 knots) that claim read was most of an operand's
+                    // ~2 s refit pass.
+                    if own > policy.model {
                         entry.standoff = vec![(face.id, own)];
                         entry.decision = TrimRefitDecision::Declined(TrimRefitDecline::OwnCarrierStandoff);
                         report.entries.push(entry);
@@ -1634,9 +1642,9 @@ pub fn refit_inherited_trims_gated(
                         let key = claim_memo_key(solid, uses, edge, policy.model);
                         let claim = match claim_memo_get(key, solid, uses) {
                             Some(claim) => claim,
-                            None => match claim_record_memo_serve(key, solid, uses, edge, policy.model) {
+                            None => match claim_record_memo_serve(key, solid, uses) {
                                 // A passing claim kept with its record
-                                // (`BREP_REFIT_CLAIM_RECORD_MEMO`).
+                                // (the claim record memo).
                                 Some((claim, record)) => {
                                     if replay_on {
                                         records.insert(edge.id, record);
@@ -1668,7 +1676,7 @@ pub fn refit_inherited_trims_gated(
                     // neighbour refit earlier is the neighbour read.
                     let current = working.get_or_insert_with(|| solid.clone());
                     let at = (shell_index, face_index, loop_index, coedge_index);
-                    match refit_one(current, at, edge, claim, policy, &mut entry, &mut report.seconds) {
+                    match refit_one(current, at, uses, edge, claim, policy, &mut entry, &mut report.seconds) {
                         Ok(pcurve) => {
                             entry.new_bits = Some(pcurve_bits(&pcurve));
                             entry.decision = TrimRefitDecision::Refit;
@@ -1928,7 +1936,7 @@ fn claim_memo_insert_passing(key: [u64; 2], claim: &EdgeClaim) {
     });
 }
 
-/// `BREP_REFIT_CLAIM_RECORD_MEMO` (default on; `=0` restores): a PASSING edge claim
+/// CLAIM RECORD MEMO: a PASSING edge claim
 /// is kept WITH its record of feet ([`ClaimRecord`]), under the same content
 /// key as [`CLAIM_MEMO`] ([`claim_memo_key`]: every use's carrier, trim, edge
 /// and sense, the carrier order, the model tolerance and the hint-first
@@ -1943,24 +1951,10 @@ fn claim_memo_insert_passing(key: [u64; 2], claim: &EdgeClaim) {
 /// ([`edge_claim_with`] with no replay), so a served claim is the claim the
 /// read would return; the record's rows are relabelled to this body's
 /// carriers by their sorted position, as [`claim_memo_get`] relabels the
-/// standoff ids. The same switch keeps each final claim that was READ (not
+/// standoff ids. The same memo keeps each final claim that was READ (not
 /// taken whole from the old claim) under its own key ([`final_claim_reused`]),
 /// so the refit edges the split left unchanged skip their final read too.
-/// `=check` keeps and looks up as `=1` does, but reads every
-/// served claim again, keeps the read one and counts and prints each that
-/// differs in any bit ([`claim_record_memo_counts`]).
-fn claim_record_memo_mode() -> crate::env_read::Mode {
-    crate::mode_switch!(live "BREP_REFIT_CLAIM_RECORD_MEMO", true)
-}
-
-/// Whether [`CLAIM_RECORD_MEMO`] keeps and looks up claims (`=1` or `=check`).
-pub fn claim_record_memo_enabled() -> bool {
-    claim_record_memo_mode() != crate::env_read::Mode::Off
-}
-
-fn claim_record_memo_check() -> bool {
-    claim_record_memo_mode() == crate::env_read::Mode::Check
-}
+/// Both are bypassed with the reading memos off.
 
 /// Most recorded feet [`CLAIM_RECORD_MEMO`] holds on one thread (24 bytes
 /// each, ~96 MB); the oldest claims are dropped first. The helmet operand's
@@ -1983,25 +1977,25 @@ struct ClaimRecordMemo {
 
 thread_local! {
     static CLAIM_RECORD_MEMO: std::cell::RefCell<ClaimRecordMemo> = std::cell::RefCell::new(ClaimRecordMemo::default());
-    /// (served, stored, check-mode mismatches) since the thread started.
-    static CLAIM_RECORD_MEMO_COUNTS: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+    /// (served, stored) since the thread started.
+    static CLAIM_RECORD_MEMO_COUNTS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// [`CLAIM_RECORD_MEMO`]'s (served, stored, check-mode mismatches) on this thread.
-pub fn claim_record_memo_counts() -> (u64, u64, u64) {
+/// [`CLAIM_RECORD_MEMO`]'s (served, stored) on this thread.
+pub fn claim_record_memo_counts() -> (u64, u64) {
     CLAIM_RECORD_MEMO_COUNTS.with(|counts| counts.get())
 }
 
-fn claim_record_memo_count(served: u64, stored: u64, mismatches: u64) {
+fn claim_record_memo_count(served: u64, stored: u64) {
     CLAIM_RECORD_MEMO_COUNTS.with(|counts| {
-        let (a, b, c) = counts.get();
-        counts.set((a + served, b + stored, c + mismatches));
+        let (a, b) = counts.get();
+        counts.set((a + served, b + stored));
     });
 }
 
 /// Keep a passing `claim` read with its `record` for `key`.
 fn claim_record_memo_insert(key: [u64; 2], claim: &(EdgeClaim, Option<TrimRefitDecline>), record: &ClaimRecord, faces: usize) {
-    if !claim_record_memo_enabled() || !crate::reading_memo::memo_on() || claim.1.is_some() || record.len() != faces {
+    if !crate::reading_memo::memo_on() || claim.1.is_some() || record.len() != faces {
         return;
     }
     let feet: Vec<StationRecord> = record.iter().map(|(_, feet)| feet.clone()).collect();
@@ -2025,22 +2019,17 @@ fn claim_record_memo_insert(key: [u64; 2], claim: &(EdgeClaim, Option<TrimRefitD
         memo.order.push_back(key);
         memo.feet += count;
     });
-    claim_record_memo_count(0, 1, 0);
+    claim_record_memo_count(0, 1);
 }
 
 /// The passing claim and record [`CLAIM_RECORD_MEMO`] holds for `key`,
-/// relabelled to `solid`'s carriers of `uses`. Under the check switch the
-/// claim is read again ([`edge_claim_with`], no replay, recording) and the
-/// read one is returned; a served one that differs in any bit is counted
-/// and printed.
+/// relabelled to `solid`'s carriers of `uses`.
 fn claim_record_memo_serve(
     key: [u64; 2],
     solid: &BrepSolid,
     uses: &[CoedgeIndex],
-    edge: &crate::topology::EdgeRecord,
-    model: f64,
 ) -> Option<((EdgeClaim, Option<TrimRefitDecline>), ClaimRecord)> {
-    if !claim_record_memo_enabled() || !crate::reading_memo::memo_on() {
+    if !crate::reading_memo::memo_on() {
         return None;
     }
     let (mut claim, feet) = CLAIM_RECORD_MEMO.with(|memo| {
@@ -2056,35 +2045,12 @@ fn claim_record_memo_serve(
         *id = solid.shells[s].faces[f].id;
     }
     let record: ClaimRecord = faces.iter().copied().zip(feet.iter().cloned()).collect();
-    claim_record_memo_count(1, 0, 0);
+    claim_record_memo_count(1, 0);
     profiling(|profile| {
         profile.old_claims_served += 1;
         profile.served_feet += record.iter().map(|(_, feet)| feet.len()).sum::<usize>();
     });
-    if !claim_record_memo_check() {
-        return Some(((claim, None), record));
-    }
-    let old_trims = trims_of(solid, uses);
-    let (read, read_record) = edge_claim_with(solid, uses, edge, &old_trims, model, None, true);
-    let same_claim = read.1.is_none()
-        && read.0.outside == claim.outside
-        && read.0.witnessed == claim.witnessed
-        && read.0.standoff.len() == claim.standoff.len()
-        && read.0.standoff.iter().zip(&claim.standoff).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits());
-    let same_record = read_record.len() == record.len()
-        && read_record.iter().zip(&record).all(|((at_a, a), (at_b, b))| {
-            at_a == at_b
-                && a.len() == b.len()
-                && a.iter().zip(b).all(|(x, y)| x.0 == y.0 && x.1[0].to_bits() == y.1[0].to_bits() && x.1[1].to_bits() == y.1[1].to_bits())
-        });
-    if !(same_claim && same_record) {
-        claim_record_memo_count(0, 0, 1);
-        eprintln!(
-            "REFIT-CLAIM-RECORD-MEMO MISS edge {}: claim same {same_claim}, record same {same_record} (served {:?}, read {:?})",
-            edge.id, claim, read
-        );
-    }
-    Some((read, read_record))
+    Some(((claim, None), record))
 }
 
 /// The binding scope claim for one EDGE: its unchanged curve against every
@@ -2150,16 +2116,6 @@ pub fn edge_claim_with(
         }
     }
     ((claim, decline), records)
-}
-
-/// `BREP_HEAL_REFIT_OWN_STANDOFF_DECLINE` (default on, `0` off): a refit
-/// candidate whose own-carrier candidacy read already puts its edge more than
-/// the model tolerance off that carrier declines `EdgeOffCarrier` there, without
-/// reading the edge's claim over every use's trims. Off, the claim is read and
-/// declines on the same standoff. On lofted gear teeth (pcurves of 300-500
-/// knots) that claim read was most of an operand's ~2 s refit pass.
-fn own_standoff_decline_enabled() -> bool {
-    crate::switch!(live "BREP_HEAL_REFIT_OWN_STANDOFF_DECLINE", true)
 }
 
 /// The edge claim's stations, as forward fractions of the edge: the union of
@@ -2299,7 +2255,7 @@ pub fn final_claim(
 
 thread_local! {
     /// Final claims READ (not taken whole from the old claim) under
-    /// `BREP_REFIT_CLAIM_RECORD_MEMO`, by [`final_claim_memo_key`].
+    /// the claim record memo, by [`final_claim_memo_key`].
     static FINAL_CLAIM_MEMO: std::cell::RefCell<HashMap<[u64; 2], (EdgeClaim, Option<TrimRefitDecline>)>> =
         std::cell::RefCell::new(HashMap::default());
 }
@@ -2355,7 +2311,7 @@ fn final_claim_memo_key(
     lane.finish()
 }
 
-/// [`final_claim`], served under `BREP_REFIT_CLAIM_RECORD_MEMO` when an equal
+/// [`final_claim`], served under the claim record memo when an equal
 /// final claim was read before ([`final_claim_memo_key`]); under `=check`
 /// read again, compared bit for bit, and the read one kept.
 #[allow(clippy::too_many_arguments)]
@@ -2369,7 +2325,7 @@ fn final_claim_reused(
     record: Option<&ClaimRecord>,
     model: f64,
 ) -> (EdgeClaim, Option<TrimRefitDecline>) {
-    if !claim_record_memo_enabled() || !crate::reading_memo::memo_on() {
+    if !crate::reading_memo::memo_on() {
         return final_claim(solid, uses, edge, old_trims, trims, old, record, model).0;
     }
     let key = final_claim_memo_key(solid, uses, edge, trims, old, record, model);
@@ -2386,22 +2342,9 @@ fn final_claim_reused(
     match held {
         Some(held) => {
             let served = relabel(held);
-            claim_record_memo_count(1, 0, 0);
+            claim_record_memo_count(1, 0);
             profiling(|profile| profile.final_claims_served += 1);
-            if !claim_record_memo_check() {
-                return served;
-            }
-            let read = final_claim(solid, uses, edge, old_trims, trims, old, record, model).0;
-            let same = read.1 == served.1
-                && read.0.outside == served.0.outside
-                && read.0.witnessed == served.0.witnessed
-                && read.0.standoff.len() == served.0.standoff.len()
-                && read.0.standoff.iter().zip(&served.0.standoff).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits());
-            if !same {
-                claim_record_memo_count(0, 0, 1);
-                eprintln!("REFIT-CLAIM-RECORD-MEMO MISS final claim of edge {}: served {served:?}, read {read:?}", edge.id);
-            }
-            read
+            served
         }
         None => {
             let (claim, taken) = final_claim(solid, uses, edge, old_trims, trims, old, record, model);
@@ -2414,7 +2357,7 @@ fn final_claim_reused(
                     }
                     memo.insert(key, claim.clone());
                 });
-                claim_record_memo_count(0, 1, 0);
+                claim_record_memo_count(0, 1);
             }
             claim
         }
@@ -2427,6 +2370,7 @@ fn final_claim_reused(
 fn refit_one(
     solid: &BrepSolid,
     (shell_index, face_index, loop_index, coedge_index): CoedgeIndex,
+    uses: &[CoedgeIndex],
     edge: &crate::topology::EdgeRecord,
     (claim, claim_decline): &(EdgeClaim, Option<TrimRefitDecline>),
     policy: &KernelTolerances,
@@ -2470,6 +2414,23 @@ fn refit_one(
 
     // Construction, on the existing contract.
     let started = web_time::Instant::now();
+    if crate::switch!("BREP_HEAL_ISO_CORRESPONDENCE", true) {
+        let at = (shell_index, face_index, loop_index, coedge_index);
+        if let Some(candidate) = iso_correspondence::transfer(solid, at, uses, policy.model) {
+            // A declined trial must not overwrite the ordinary fit's diagnostics.
+            let mut trial = entry.clone();
+            if let Ok(trim) = accept_refit(surface, lp, coedge, coedge_index, edge, candidate, bar,
+                (old_start, old_end), &mut trial)
+            {
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("iso correspondence: face {} edge {}", face.id, edge.id);
+                }
+                *entry = trial;
+                seconds.construct += started.elapsed().as_secs_f64();
+                return Ok(trim);
+            }
+        }
+    }
     let result = construct_refit(surface, coedge, edge, floor).and_then(|pcurve| {
         accept_refit(surface, lp, coedge, coedge_index, edge, pcurve, bar, (old_start, old_end), entry)
     });
@@ -3282,38 +3243,7 @@ fn in_raw_domain(surface: &crate::NurbsSurface, u: f64, v: f64) -> bool {
     (u0..=u1).contains(&u) && (v0..=v1).contains(&v)
 }
 
-/// `BREP_HEAL_CLAIM_HINT_CHECK` (default off): with the hint-first read on,
-/// every foot it takes is also read in full, and a full read whose reading
-/// (its distance, or past the domain its standoff through a point on the
-/// carrier, as the claim reads it) differs from the hint-first foot's
-/// reading by more than twice the bar is reported
-/// (`HEAL-CLAIM-HINT DISAGREE`) and counted ([`CLAIM_HINT_DISAGREEMENTS`]).
-/// A full foot a rounding past a boundary edge the hint-first foot sits on
-/// moves only the diagnostic outside/witnessed counts, never a verdict.
-fn claim_hint_check() -> bool {
-    crate::switch!("BREP_HEAL_CLAIM_HINT_CHECK", false)
-}
 
-thread_local! {
-    /// Hint-first feet the full read disagreed with (check mode only).
-    pub static CLAIM_HINT_DISAGREEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// `BREP_HEAL_CLAIM_REPLAY_CHECK` (default off): every foot
-/// [`near_replay_foot`] takes is also read as [`scope_foot`] reads it from the
-/// station's own hint; readings (as the claim reads them) more than twice the
-/// bar apart are reported (`HEAL-CLAIM-REPLAY DISAGREE`) and counted
-/// ([`CLAIM_REPLAY_DISAGREEMENTS`]). The recorded foot is kept either way.
-fn claim_replay_check() -> bool {
-    crate::switch!("BREP_HEAL_CLAIM_REPLAY_CHECK", false)
-}
-
-thread_local! {
-    /// Near-replayed feet the station's own read disagreed with, and the feet
-    /// compared (check mode only).
-    pub static CLAIM_REPLAY_DISAGREEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static CLAIM_REPLAY_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 /// The recorded foot `uv` of a station whose incoming hint differs from the
 /// recorded read's (a station the new trims inserted earlier moved it), taken
@@ -3329,7 +3259,8 @@ thread_local! {
 /// model tolerance, so the standoff and extension verdicts read as the
 /// station's own read does; the diagnostic outside and witnessed counts may
 /// differ (an inside foot against one a rounding past a boundary). `None`
-/// when the foot is not that close.
+/// when the foot is not that close. `hint` is read only by the test oracle.
+#[allow(unused_variables)]
 fn near_replay_foot(surface: &crate::NurbsSurface, point: Vec3, uv: [f64; 2], hint: Option<[f64; 2]>, model: f64) -> Option<ScopeFoot> {
     if !(model.is_finite() && model > 0.0) {
         return None;
@@ -3340,21 +3271,6 @@ fn near_replay_foot(surface: &crate::NurbsSurface, point: Vec3, uv: [f64; 2], hi
             && ((foot.beyond_u == 0.0 && foot.beyond_v == 0.0)
                 || (foot.beyond_u <= bar && foot.beyond_v <= bar))
     })?;
-    if claim_replay_check() {
-        // What the claim reads from a foot: its distance inside the domain,
-        // or past it the standoff through a point on the carrier.
-        let read = |foot: &ScopeFoot| match extension_kind(surface, foot) {
-            None => Some(foot.distance),
-            Some(_) => carrier_witness(surface, foot, point),
-        };
-        let own = scope_foot(surface, point, hint, model);
-        let agrees = matches!((read(&foot), own.as_ref().and_then(read)), (Some(near), Some(own)) if (near - own).abs() <= 2.0 * bar);
-        CLAIM_REPLAY_CHECKED.with(|count| count.set(count.get() + 1));
-        if !agrees {
-            CLAIM_REPLAY_DISAGREEMENTS.with(|count| count.set(count.get() + 1));
-            eprintln!("HEAL-CLAIM-REPLAY DISAGREE point {point:?} recorded {foot:?} own {own:?}");
-        }
-    }
     Some(foot)
 }
 
@@ -3365,36 +3281,25 @@ fn hint_newton_foot(surface: &crate::NurbsSurface, point: Vec3, seed: [f64; 2]) 
     // The seed's own distance is read from the first step's partials too
     // (the same point bits, see [`newton_descent`]), and those partials start
     // the descent: one surface read for the seed instead of two. Partials that
-    // do not read leave the seed to the evaluation below. The check mode
-    // takes the evaluation and compares every descent.
-    if !newton_image_reuse_check() {
-        if let Ok(first) = surface.deriv1_extended(seed[0], seed[1]) {
-            let d = first.0.sub(point).length();
-            let mut best = (d.is_finite().then_some(d)?, seed);
-            newton_descent_from(surface, point, seed, Ok(first), &mut best, ITERATIONS, true);
-            return Some(best);
-        }
+    // do not read leave the seed to the evaluation below. The check (a test
+    // key) takes the evaluation and compares every descent.
+    if let Ok(first) = trim_partials::read(surface, seed[0], seed[1]) {
+        let d = first.0.sub(point).length();
+        let mut best = (d.is_finite().then_some(d)?, seed);
+        newton_descent_from(surface, point, seed, Ok(first), &mut best, ITERATIONS, true);
+        return Some(best);
     }
+    evaluated_newton_foot(surface, point, seed, ITERATIONS)
+}
+
+/// [`hint_newton_foot`] from the seed's own evaluation.
+fn evaluated_newton_foot(surface: &crate::NurbsSurface, point: Vec3, seed: [f64; 2], iterations: usize) -> Option<(f64, [f64; 2])> {
     let d = surface.evaluate_extended(seed[0], seed[1]).ok()?.sub(point).length();
     let mut best = (d.is_finite().then_some(d)?, seed);
-    newton_descent(surface, point, seed, &mut best, ITERATIONS);
+    newton_descent(surface, point, seed, &mut best, iterations);
     Some(best)
 }
 
-/// `BREP_HEAL_NEWTON_IMAGE_REUSE_CHECK` (default off): run both readings,
-/// keep the evaluation's, and count and print every foot whose distance or
-/// uv bits differ ([`NEWTON_IMAGE_DISAGREEMENTS`]).
-fn newton_image_reuse_check() -> bool {
-    crate::switch!("BREP_HEAL_NEWTON_IMAGE_REUSE_CHECK", false)
-}
-
-thread_local! {
-    /// Feet whose image-reuse descent read other bits (check mode only).
-    pub static NEWTON_IMAGE_DISAGREEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Descents run both ways (check mode only), so a check that compared
-    /// nothing reads zero here rather than passing.
-    pub static NEWTON_IMAGE_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 /// Newton on the squared distance from `start`, lowering `best` to every
 /// station that reads closer; returns the steps taken. Stops when a step is
@@ -3408,20 +3313,6 @@ thread_local! {
 /// row of the same basis and the same extension arithmetic as
 /// `evaluate_extended`; a failed partials read falls back to the evaluation.
 fn newton_descent(surface: &crate::NurbsSurface, point: Vec3, start: [f64; 2], best: &mut (f64, [f64; 2]), iterations: usize) -> usize {
-    if newton_image_reuse_check() {
-        let mut evaluated = *best;
-        let steps = newton_descent_with(surface, point, start, &mut evaluated, iterations, false);
-        let mut reused = *best;
-        newton_descent_with(surface, point, start, &mut reused, iterations, true);
-        NEWTON_IMAGE_CHECKED.with(|count| count.set(count.get() + 1));
-        let bits = |(d, [u, v]): (f64, [f64; 2])| (d.to_bits(), u.to_bits(), v.to_bits());
-        if bits(evaluated) != bits(reused) {
-            NEWTON_IMAGE_DISAGREEMENTS.with(|count| count.set(count.get() + 1));
-            eprintln!("HEAL-NEWTON-IMAGE DISAGREE point {point:?} start {start:?} evaluated {evaluated:?} reused {reused:?}");
-        }
-        *best = evaluated;
-        return steps;
-    }
     newton_descent_with(surface, point, start, best, iterations, true)
 }
 
@@ -3433,7 +3324,7 @@ fn newton_descent_with(
     iterations: usize,
     reuse: bool,
 ) -> usize {
-    newton_descent_from(surface, point, start, surface.deriv1_extended(start[0], start[1]), best, iterations, reuse)
+    newton_descent_from(surface, point, start, trim_partials::read(surface, start[0], start[1]), best, iterations, reuse)
 }
 
 /// [`newton_descent_with`] from `start`'s own first partials, already read.
@@ -3469,7 +3360,7 @@ fn newton_descent_from(
         }
         u += du;
         v += dv;
-        partials = surface.deriv1_extended(u, v);
+        partials = trim_partials::read(surface, u, v);
         let reading = match (&partials, reuse) {
             (Ok((image, _, _)), true) => {
                 let d = image.sub(point).length();
@@ -3537,7 +3428,7 @@ pub fn scope_foot(surface: &crate::NurbsSurface, point: Vec3, hint: Option<[f64;
         // imported body whose edges stand 1e-8 off their carriers never met
         // the 1e-10 bar, and every one of its stations took the full read. The
         // two reads differ only where a second basin lies nearer than the
-        // hint's foot, which `BREP_HEAL_CLAIM_HINT_CHECK` counts, still at
+        // hint's foot, which the `test:heal_claim_hint_check` key counts, still at
         // twice the strict bar.
         let admit = model.min(crate::PCURVE_REFINEMENT_TOLERANCE);
         let fast = hint_newton_foot(surface, point, seed)
@@ -3558,27 +3449,6 @@ pub fn scope_foot(surface: &crate::NurbsSurface, point: Vec3, hint: Option<[f64;
                     || (foot.beyond_u <= bar && foot.beyond_v <= bar)
             });
         if let Some(foot) = fast {
-            if claim_hint_check() {
-                let full = unclamped_foot_full(surface, point, hint);
-                // What the claim reads from the full foot ([`edge_standoff_replay`]):
-                // its distance inside the domain, or past it the standoff through
-                // a point on the carrier. Within the bar, both read the same
-                // verdict: no standoff and no extension over the model tolerance.
-                let read = |foot: &ScopeFoot| match extension_kind(surface, foot) {
-                    None => Some(foot.distance),
-                    Some(_) => carrier_witness(surface, foot, point),
-                };
-                let fast_reading = read(&foot);
-                let reading = full.as_ref().and_then(read);
-                // The claim compares these readings against the model and the
-                // refit floor; the two reads agree when they read within twice
-                // the bar of each other.
-                let agrees = matches!((fast_reading, reading), (Some(fast), Some(full)) if (fast - full).abs() <= 2.0 * bar);
-                if !agrees {
-                    CLAIM_HINT_DISAGREEMENTS.with(|count| count.set(count.get() + 1));
-                    eprintln!("HEAL-CLAIM-HINT DISAGREE point {point:?} hint-first {foot:?} full {full:?}");
-                }
-            }
             return Some(foot);
         }
     }

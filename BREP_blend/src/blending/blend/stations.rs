@@ -6,7 +6,6 @@ pub(in crate::blend) use analytic_rim::net_bound;
 pub mod analytic_network;
 pub mod analytic_arc;
 pub mod stationary_ball;
-mod offset_memo;
 
 use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
 use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord};
@@ -205,8 +204,7 @@ pub struct BlendMate<'a> {
 /// construction needs — contact points, ball center, and the RAW surface
 /// normals the residual computed anyway.  The solvers hand back the LAST
 /// converged evaluation so accepted stations are built without
-/// re-evaluating either surface (OCCT's `ComputeValues` unchanged-argument
-/// guard, filleting study §6 lesson 8).
+/// re-evaluating either surface (an unchanged-argument guard).
 pub(super) struct TangencyState {
     pub(super) residual: [f64; 4],
     pub(super) p1: Vec3,
@@ -318,7 +316,7 @@ fn solve_station_state(
     result
 }
 
-/// Lane G row 3 (2026-10-14, `closed_wall_predict_on`): the station Newton
+/// The station Newton
 /// with its Jacobian CARRIED between neighbouring solves (the chord method).
 /// The closed-edge wall check solves 31 exact ball centres per interval, each
 /// a few thousandths of the edge from the last; the plain solver rebuilds the
@@ -351,15 +349,12 @@ pub(in crate::blend) fn solve_station_state_chord(
     scale: f64,
     jacobian: &mut Option<[[f64; 4]; 4]>,
 ) -> Result<([f64; 4], TangencyState), KernelRefusal> {
-    let memo_enabled = offset_memo::enabled();
-    let mut memo = memo_enabled.then(|| offset_memo::Samples::new([first, second]));
-    let mut read = |uv| match memo.as_mut() {
-        Some(samples) => samples.state(rho, uv, section_point, section_tangent),
-        None => tangency_state(first, second, rho, uv, section_point, section_tangent),
-    };
+    let read = |uv| tangency_state(first, second, rho, uv, section_point, section_tangent);
     let mut uv = seed;
     let tolerance = 1e-11 * (1.0 + scale);
     let mut previous_error = f64::INFINITY;
+    // An instrument: this solve's evaluations of the tangency
+    // system, recorded once at the exit (`count.march.tangency_evals`).
     let mut evaluations = 0u64;
     // Every failure inside the loop (an unreadable state from the
     // extrapolated seed, a chart the plain solver would step in, a singular
@@ -390,9 +385,7 @@ pub(in crate::blend) fn solve_station_state_chord(
                 let mut probe = uv;
                 probe[column] += step;
                 evaluations += 1;
-                let probed = if memo_enabled { read(probe) } else {
-                    tangency_column_state([first, second], rho, probe, column, &state, section_point, section_tangent)
-                };
+                let probed = tangency_column_state([first, second], rho, probe, column, &state, section_point, section_tangent);
                 let Ok(probed) = probed else {
                     readable = false;
                     break;
@@ -504,18 +497,16 @@ fn solve_station_state_sided(
     sided: bool,
     mut trace: Option<&mut NewtonTrace>,
 ) -> Result<([f64; 4], TangencyState), KernelRefusal> {
-    let memo_enabled = offset_memo::enabled();
-    let mut memo = memo_enabled.then(|| offset_memo::Samples::new([first, second]));
-    let mut read = |uv| match memo.as_mut() {
-        Some(samples) => samples.state(rho, uv, section_point, section_tangent),
-        None => tangency_state(first, second, rho, uv, section_point, section_tangent),
-    };
+    let read = |uv| tangency_state(first, second, rho, uv, section_point, section_tangent);
     let mut uv = seed;
     let tolerance = 1e-11 * (1.0 + scale);
     // On the retry, each column's open (non-periodic) parameter domain: a
     // difference that would straddle one of its ends is taken on the
     // iterate's own side.
     let open_domains = if sided { open_column_domains([first, second]) } else { [None; 4] };
+    // An instrument: this solve's
+    // evaluations of the tangency system, recorded once at the exit
+    // (`count.march.tangency_evals`; one Cell read when the ledger is off).
     let mut evaluations = 0u64;
     for _ in 0..NEWTON_ITERATIONS {
         evaluations += 1;
@@ -555,11 +546,7 @@ fn solve_station_state_sided(
             let mut probe = uv;
             probe[column] += step;
             evaluations += 1;
-            let probed = match if memo_enabled {
-                read(probe)
-            } else {
-                tangency_column_state([first, second], rho, probe, column, &state, section_point, section_tangent)
-            } {
+            let probed = match tangency_column_state([first, second], rho, probe, column, &state, section_point, section_tangent) {
                 Ok(probed) => probed,
                 Err(error) => {
                     crate::blend::record_count("count.march.tangency_evals", evaluations);
@@ -580,11 +567,7 @@ fn solve_station_state_sided(
             let mut probe = uv;
             probe[column] = chart.parameter(chart.regular(uv[column]) + step);
             evaluations += 1;
-            let probed = match if memo_enabled {
-                read(probe)
-            } else {
-                tangency_column_state([first, second], rho, probe, column, &state, section_point, section_tangent)
-            } {
+            let probed = match tangency_column_state([first, second], rho, probe, column, &state, section_point, section_tangent) {
                 Ok(probed) => probed,
                 Err(error) => {
                     crate::blend::record_count("count.march.tangency_evals", evaluations);
@@ -1085,16 +1068,12 @@ fn solve_anchored_start(
         uv[free[2]] = x[3];
         uv
     };
-    let mut memo = offset_memo::enabled().then(|| offset_memo::Samples::new([first, second]));
-    let mut state_at = |x: &[f64; 4]| -> Result<TangencyState, KernelRefusal> {
+    let state_at = |x: &[f64; 4]| -> Result<TangencyState, KernelRefusal> {
         let (section_point, section_tangent) = edge
             .curve
             .point_and_unit_tangent_extended(x[0], edge.t0, edge.t1)
             .map_err(|error| format!("blend anchored start: edge {}: {error}", edge.id)).or_refuse(KernelStage::Refine, "point_and_unit_tangent_extended")?;
-        match memo.as_mut() {
-            Some(samples) => samples.state(rho_at(x[0]), assemble(x), section_point, section_tangent),
-            None => tangency_state(first, second, rho_at(x[0]), assemble(x), section_point, section_tangent),
-        }
+        tangency_state(first, second, rho_at(x[0]), assemble(x), section_point, section_tangent)
     };
     for _ in 0..NEWTON_ITERATIONS {
         let state = state_at(&x)?;
@@ -1462,7 +1441,7 @@ impl MarchFrame<'_> {
         }
     }
 
-    /// Lane G row 3 (`closed_wall_predict_on`): the station at `t` as the
+    /// The station at `t` as the
     /// continuation of `left`, solved by the chord solver from an
     /// extrapolated `seed` with the Jacobian `jacobian` carried from the last
     /// solve ([`solve_station_state_chord`]; the plain solver from `left`'s
@@ -1510,8 +1489,7 @@ impl MarchFrame<'_> {
     /// strictly increasing parameter order.  An interval is bisected when
     /// its midpoint sagitta says the fitted rows would miss the tolerance
     /// (the probe becomes a station) or when the continuation Newton cannot
-    /// cross it in one step (OCCT's step-halving retry, walking study §1
-    /// stage 4).  Both recursions share one `depth` budget, so a march can
+    /// cross it in one step (a step-halving retry).  Both recursions share one `depth` budget, so a march can
     /// never exceed SEED_INTERVALS·2^MAX_REFINEMENT_DEPTH = MAX_STATIONS
     /// intervals; at the cap the best-effort grid stands and only a
     /// persistent Newton failure surfaces (named error, no fallback).
@@ -1738,8 +1716,7 @@ pub fn march_model_scale(
 }
 
 /// March the closed edge once around with ADAPTIVE, sagitta-driven station
-/// placement (OCCT `BRepBlend_Walking` deflection control — filleting
-/// study §1 stage 4, §6 lesson 4).  Returns the stations in parameter
+/// placement (deflection control).  Returns the stations in parameter
 /// order; the last is the first again (u-coordinates unwrapped
 /// continuously, so on a closed carrier the final u differs from the first
 /// by the carrier period).  The endpoint stations sit exactly at t_start /
@@ -1830,12 +1807,12 @@ const CLOSED_WALL_CENTRES: usize = 32;
 /// Section-angle probes across the wall, k/8 for k = 1..7.
 const CLOSED_WALL_SECTIONS: usize = 8;
 
-/// `BREP_BLEND_WALL_CENTRE_REUSE` (on unless `=0`/`off`): the closed-edge
+/// The closed-edge
 /// wall verdict's exact centres, kept across the refinement ladder's rounds
 /// of one march. A round re-reads every interval's wall on its refitted rows,
 /// but an interval the round did not split solves the same centres: they are
-/// a function of the interval's left node (t, uv, centre), its right t, the
-/// predict switch and the Jacobian the previous interval left, all read here
+/// a function of the interval's left node (t, uv, centre), its right t and
+/// the Jacobian the previous interval left, all read here
 /// to the bit, and the march frame, which one march does not change. A hit
 /// returns the stored centres and the Jacobian they left, so every later
 /// interval solves from the same state: byte-identical by construction.
@@ -1846,21 +1823,16 @@ pub(super) struct WallCentreCache {
     entries: std::collections::HashMap<Vec<u64>, (Option<Vec<Vec3>>, Option<[[f64; 4]; 4]>)>,
 }
 
-pub(crate) fn wall_centre_reuse_on() -> bool {
-    crate::switch!(live "BREP_BLEND_WALL_CENTRE_REUSE", true)
-}
-
 impl WallCentreCache {
     fn centres(
         &mut self,
         left: &MarchNode,
         right_t: f64,
-        predict: bool,
         jacobian: &mut Option<[[f64; 4]; 4]>,
         solve: impl Fn(&mut Option<[[f64; 4]; 4]>) -> Option<Vec<Vec3>>,
     ) -> Option<Vec<Vec3>> {
         let mut key = Vec::with_capacity(27);
-        key.extend([left.t.to_bits(), right_t.to_bits(), predict as u64]);
+        key.extend([left.t.to_bits(), right_t.to_bits()]);
         key.extend(left.uv.iter().map(|value| value.to_bits()));
         let center = left.station.center;
         key.extend([center.x.to_bits(), center.y.to_bits(), center.z.to_bits()]);
@@ -1899,18 +1871,13 @@ impl WallCentreCache {
     }
 }
 
-/// `BREP_BLEND_CLOSED_REQUEST_STALL` (on unless `=0`/`off`; promoted 2026-11-20): the closed-edge
-/// ladder stops refining an accepted rung toward the construction request
-/// once a round's reading is no longer under [`REQUEST_STALL_RATIO`] of the
-/// best before it. Measured 2026-11-20 on the slant-cut cylinder grown by 1:
-/// the request (1e-7) read 5.0, 2.2, 1.75, 1.59, 1.82, 1.70, 1.92e-7 over
-/// rounds 0..6 and ended unmet after all six, the fitted wall's own reading
-/// plateauing (its uncertainty is 1.5e-11).
-pub(crate) fn closed_request_stall_on() -> bool {
-    crate::switch!(live "BREP_BLEND_CLOSED_REQUEST_STALL", true)
-}
-
-/// A request round must read under this fraction of the best earlier round.
+/// A request round must read under this fraction of the best earlier round:
+/// the closed-edge ladder stops refining an accepted rung toward the
+/// construction request once a round's reading is no longer under it of the
+/// best before it (promoted 2026-11-20). Measured 2026-11-20 on the slant-cut
+/// cylinder grown by 1: the request (1e-7) read 5.0, 2.2, 1.75, 1.59, 1.82,
+/// 1.70, 1.92e-7 over rounds 0..6 and ended unmet after all six, the fitted
+/// wall's own reading plateauing (its uncertainty is 1.5e-11).
 const REQUEST_STALL_RATIO: f64 = 0.8;
 
 /// Every interval's largest DECLARED wall reading (reading + uncertainty)
@@ -1924,26 +1891,26 @@ fn closed_wall_interval_misses(
     parameters: &[f64],
     radius: f64,
     frame: &MarchFrame<'_>,
-    mut reuse: Option<&mut WallCentreCache>,
+    reuse: &mut WallCentreCache,
 ) -> Vec<Option<f64>> {
     let [low, high] = rows.u_domain;
     let [v_low, v_high] = match rows.surface.domain_v() {
         Ok(domain) => domain,
         Err(_) => return vec![None; nodes.len().saturating_sub(1)],
     };
-    // Lane G row 3 (`closed_wall_predict_on`): each centre is solved by the
+    // Each centre is solved by the
     // chord solver from a seed extrapolated through the last three centres
     // (quadratic in t; linear from two, the neighbour's own (u, v) from one),
     // with the Jacobian carried from centre to centre across the whole rim.
-    // Off the switch, the plain continuation from the neighbour, as before.
     let sections: Vec<f64> = (1..CLOSED_WALL_SECTIONS)
         .map(|k| v_low + (v_high - v_low) * k as f64 / CLOSED_WALL_SECTIONS as f64).collect();
     let samples = wall_samples::WallSamples::new(&rows.surface, &sections);
-    let predict = crate::blend::closed_wall_predict_switch();
     let mut jacobian: Option<[[f64; 4]; 4]> = None;
     (0..nodes.len().saturating_sub(1))
         .map(|interval| {
             let (left, right) = (&nodes[interval], &nodes[interval + 1]);
+            // An instrument: the exact
+            // centres' continuation solves apart from the probes they serve.
             let centres_timing = crate::blend::BlendTimer::start("timing.closed.march.ladder.wall.centres_ms");
             // The interval's exact centres, continued from its left node
             // under the Jacobian the previous interval left (`jacobian`, read
@@ -1956,26 +1923,18 @@ fn closed_wall_interval_misses(
                 let mut history: Vec<(f64, [f64; 4])> = vec![(left.t, left.uv)];
                 for step in 1..CLOSED_WALL_CENTRES {
                     let t = left.t + (right.t - left.t) * step as f64 / CLOSED_WALL_CENTRES as f64;
-                    previous = if predict {
-                        let seed = extrapolated_seed(&history, t);
-                        let node = frame.continue_node_predicted(&previous, seed, t, jacobian, &mut previous_section).ok()?;
-                        history.push((t, node.uv));
-                        if history.len() > 3 {
-                            history.remove(0);
-                        }
-                        crate::blend::record_count("count.closed.march.wall_centre_predicted", 1);
-                        node
-                    } else {
-                        frame.continue_node(previous.t, previous.uv, previous.station.center, t, None, true).ok()?
-                    };
+                    let seed = extrapolated_seed(&history, t);
+                    previous = frame.continue_node_predicted(&previous, seed, t, jacobian, &mut previous_section).ok()?;
+                    history.push((t, previous.uv));
+                    if history.len() > 3 {
+                        history.remove(0);
+                    }
+                    crate::blend::record_count("count.closed.march.wall_centre_predicted", 1);
                     centres.push(previous.station.center);
                 }
                 Some(centres)
             };
-            let centres = match reuse.as_deref_mut() {
-                Some(cache) => cache.centres(left, right.t, predict, &mut jacobian, solve),
-                None => solve(&mut jacobian),
-            };
+            let centres = reuse.centres(left, right.t, &mut jacobian, solve);
             centres_timing.stop();
             let mut centres = centres?;
             crate::blend::record_count("count.closed.march.wall_centres", (CLOSED_WALL_CENTRES - 1) as u64);
@@ -1992,10 +1951,7 @@ fn closed_wall_interval_misses(
                         (Some(samples), Some(basis)) => samples.point(basis, section),
                         _ => rows.surface.evaluate(u, v),
                     }.ok()?;
-                    let (reading, uncertainty) = match &prepared {
-                        Some(cache) => cache.read(point, step, step as f64 / CLOSED_WALL_CENTRES as f64, radius),
-                        None => super::chain::declared_wall_probe_located(point, &centres, step, step as f64 / CLOSED_WALL_CENTRES as f64, radius),
-                    }?;
+                    let (reading, uncertainty) = prepared.read(point, step, step as f64 / CLOSED_WALL_CENTRES as f64, radius)?;
                     declared = declared.max(reading + uncertainty);
                 }
             }
@@ -2007,8 +1963,7 @@ fn closed_wall_interval_misses(
 /// The (u, v, a, b) at `t` extrapolated through the last solves in `history`
 /// (at most three, in increasing t): the Lagrange quadratic through three,
 /// the line through two, the last point itself from one. The seed of a
-/// predicted centre ([`closed_wall_interval_misses`] under
-/// `closed_wall_predict_on`); never a result.
+/// predicted centre ([`closed_wall_interval_misses`]); never a result.
 fn extrapolated_seed(history: &[(f64, [f64; 4])], t: f64) -> [f64; 4] {
     match history {
         [.., (ta, a), (tb, b), (tc, c)] if ta < tb && tb < tc => {
@@ -2109,7 +2064,7 @@ fn march_stations_impl(
     // (fillet/edges.rs, fillet/tool.rs pass model = 1e-7).
     // `intersection_fit` is the "maximum geometric error accepted while
     // fitting" band — the accuracy the marched-and-fitted rows commit to —
-    // NOT OCCT's fixed 0.88/0.98 walking constants.  `scale` is this module's
+    // NOT a fixed walking constant.  `scale` is this module's
     // march scale ([`march_model_scale`] — the marched edge's own extent, the
     // same convention the Newton and closure tolerances use); its only effect
     // here is the ladder's scale·1e-8 floor, which the 20·model term dominates
@@ -2129,6 +2084,8 @@ fn march_stations_impl(
         station_solver: torus_plane::Solver::new([surface1, surface2]),
     };
     let mut nodes: Vec<MarchNode> = Vec::with_capacity(SEED_INTERVALS + 1);
+    // An instrument: the seed march with
+    // its sagitta refinement, the fold probes, and the ladder's stages apart.
     let seed_timing = crate::blend::BlendTimer::start("timing.closed.march.seed_ms");
     nodes.push(frame.solve_node(t_start, seed, anchor_u)?);
     for index in 1..=SEED_INTERVALS {
@@ -2187,7 +2144,7 @@ fn march_stations_impl(
     let check_fold = |nodes: &[MarchNode]| -> Result<(), KernelRefusal> {
       let _fold_timing = crate::blend::BlendTimer::start("timing.closed.march.fold_ms");
       if fold == super::chain::FoldPolicy::Refuse {
-        // Lane R1 row 2 (lane B's B2): on coaxial revolution mates with one
+        // On coaxial revolution mates with one
         // ball the centre curve is a parallel circle and each contact runs
         // along a parallel of its mate, so the two things the probe measures
         // (the centre curve's curvature, each mate's normal curvature along
@@ -2224,7 +2181,7 @@ fn march_stations_impl(
         // Analytic revolution rows already carry the exact rail geometry. The
         // rows builder's only `None` is the axis recogniser's, so the gate asks
         // that and does not build (and discard) the exact rows the caller
-        // builds again after the march (lane B row B5, lane R1 row 1).
+        // builds again after the march.
         if closed_revolution_axis(first, second).is_none() {
             refinement_started = true;
             (|| -> Result<(), KernelRefusal> {
@@ -2240,8 +2197,7 @@ fn march_stations_impl(
             // after the ladder reads the nodes it ships, and the seed march's
             // probe already read these very nodes when nothing replaced them.
             let mut nodes_changed = false;
-            let mut wall_centres = wall_centre_reuse_on().then(WallCentreCache::default);
-            let request_stall = closed_request_stall_on();
+            let mut wall_centres = WallCentreCache::default();
             let mut best_request: Option<f64> = None;
             for round in 0..=REFINE_ROUNDS {
                 crate::blend::record_count("count.closed.march.rounds", 1);
@@ -2286,7 +2242,7 @@ fn march_stations_impl(
                         match fillet {
                             Ok(fillet) => {
                                 let wall_read_timing = crate::blend::BlendTimer::start("timing.closed.march.ladder.wall.read_ms");
-                                let walls = closed_wall_interval_misses(&fillet, &nodes, &parameters, check.radius, &frame, wall_centres.as_mut());
+                                let walls = closed_wall_interval_misses(&fillet, &nodes, &parameters, check.radius, &frame, &mut wall_centres);
                                 wall_read_timing.stop();
                                 wall_failing = walls.iter().map(|wall| !matches!(wall, Some(declared) if *declared <= check.bar)).collect();
                                 wall_worst = walls.iter().flatten().copied().fold(0.0_f64, f64::max);
@@ -2339,20 +2295,18 @@ fn march_stations_impl(
                         rails.iter().filter(|rail| !rail.is_finite()).count(),
                         walls.iter().flatten().copied().fold(0.0_f64, f64::max),
                     ))));
-                    // `BREP_BLEND_CLOSED_REQUEST_STALL` (on by default): a round
+                    // The request stall stop (promoted 2026-11-20): a round
                     // whose request reading is not under REQUEST_STALL_RATIO
                     // of the best earlier round's has stalled (the inserted
                     // stations do not lower it), so the rung it reads ships
                     // as the request's last, reported as stalled.
                     // Acceptance is unchanged: this rung passed its bars.
-                    if request_stall {
-                        if best_request.is_some_and(|best| !(declared < REQUEST_STALL_RATIO * best)) {
-                            crate::blend::record_count("count.closed.march.request_stalled", 1);
-                            unmet = Some((declared, crate::BudgetReason::Stalled, round, nodes.len()));
-                            break;
-                        }
-                        best_request = Some(best_request.map_or(declared, |best: f64| best.min(declared)));
+                    if best_request.is_some_and(|best| !(declared < REQUEST_STALL_RATIO * best)) {
+                        crate::blend::record_count("count.closed.march.request_stalled", 1);
+                        unmet = Some((declared, crate::BudgetReason::Stalled, round, nodes.len()));
+                        break;
                     }
+                    best_request = Some(best_request.map_or(declared, |best: f64| best.min(declared)));
                     if round == REFINE_ROUNDS {
                         unmet = Some((declared, crate::BudgetReason::RoundsSpent, round, nodes.len()));
                         break;
@@ -2423,7 +2377,7 @@ fn march_stations_impl(
                 nodes = refined?;
                 nodes_changed = true;
             }
-            // Lane G row 1 (2026-10-14): the fold probe is a pure reading of
+            // The fold probe is a pure reading of
             // the nodes (`fold::check_wall_fold` solves either side of each
             // station from the nodes alone and keeps nothing), so a ladder
             // that inserted no station ships the nodes the seed march's probe
@@ -2462,7 +2416,7 @@ fn march_stations_impl(
 /// angle only for a monotone complete tube circuit on recognized carriers.
 /// The full solved grid, all refinement probes and all acceptance bars stay.
 pub(super) fn closed_station_parameters(stations: &[Station], surfaces: [&NurbsSurface; 2]) -> Vec<f64> {
-    if switch!("BREP_COMPACT_CLOSED_ROWS", true) && stations.len() >= 65 {
+    if stations.len() >= 65 {
         for index in 0..2 {
             let Some(crate::AnalyticSurface::Torus { frame, major_radius, .. }) = surfaces[index].analytic() else { continue; };
             let Some(crate::AnalyticSurface::Plane { u_dir, v_dir, .. }) = surfaces[1-index].analytic() else { continue; };
@@ -2665,22 +2619,6 @@ fn parallel_normal_curvature(surface: &NurbsSurface, uv: [f64; 2], contact: Vec3
     Some(second / first)
 }
 
-/// Preserve the exact rotational geometry of a coaxial analytic blend. The
-/// general closed-row interpolator is intentionally approximate in the marching
-/// direction; when every station is a rigid rotation of one exact section,
-/// rebuilding that section as a revolution preserves exact circular support
-/// rims. Spheres are symmetric about every axis through their centre; other
-/// revolution carriers must expose the same axis line. The axis (origin,
-/// direction) a closed edge's blend revolves about when both mates are
-/// rotationally symmetric about one line: two spheres, or a framed carrier and
-/// a coaxial mate. Decided from the mates alone, before any station is solved.
-/// `None` when the pair is not one. `BREP_BLEND_REVOLUTION_SPHERE_PLANE` (on by
-/// default; `=0` reads a sphere with a plane by the plane's frame, as before):
-/// see `closed_revolution_axis`.
-pub(crate) fn revolution_sphere_plane_on() -> bool {
-    switch!(live "BREP_BLEND_REVOLUTION_SPHERE_PLANE", true)
-}
-
 thread_local! {
     /// Whether the closed rim being built has one section all round (a
     /// constant radius, or a setback law): only then does a sphere with a
@@ -2691,20 +2629,6 @@ thread_local! {
     /// Set while a closed rim whose section varies round it is built (see
     /// [`admit_sphere_plane`]).
     static SECTION_VARIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `BREP_BLEND_REVOLUTION_CONSTANT_SECTION` (on by default since 2026-11-19;
-/// `=0` restores the first section turned): a closed rim
-/// between two carriers revolved about one axis (a cylinder's or cone's cap,
-/// two coaxial carriers, two spheres) is one section turned only when the
-/// section does not vary round it. A varying fillet or chamfer there took the
-/// exact revolution lane, which turned the FIRST station's section: the body
-/// was the constant blend of the first radius (a cylinder's cap rim at 0.5 ->
-/// 1 -> 0.5 built bit-identical to a constant 0.5, 2.7e-3 off its
-/// sliced-section volume). With the switch the axis reader declines every pair
-/// for such a rim, and the march fits it.
-pub(crate) fn revolution_constant_section_on() -> bool {
-    switch!(live "BREP_BLEND_REVOLUTION_CONSTANT_SECTION", true)
 }
 
 /// Admit (or not) the sphere-plane revolution for the closed rim built while
@@ -2722,8 +2646,29 @@ pub(in crate::blend) fn admit_sphere_plane(constant_section: bool) -> impl Drop 
     Restore(previous, varies)
 }
 
+/// Preserve the exact rotational geometry of a coaxial analytic blend. The
+/// general closed-row interpolator is intentionally approximate in the
+/// marching direction; when every station is a rigid rotation of one exact
+/// section, rebuilding that section as a revolution preserves exact circular
+/// support rims. Spheres are symmetric about every axis through their centre;
+/// other revolution carriers must expose the same axis line. The axis (origin,
+/// direction) a closed edge's blend revolves about when both mates are
+/// rotationally symmetric about one line: two spheres, or a framed carrier and
+/// a coaxial mate. Decided from the mates alone, before any station is solved.
+/// `None` when the pair is not one. A sphere with a plane revolves about the
+/// plane's normal through the sphere's centre (before that it was read by the
+/// plane's frame).
+///
+/// A closed rim between two carriers revolved about one axis (a cylinder's or
+/// cone's cap, two coaxial carriers, two spheres) is one section turned only
+/// when the section does not vary round it (since 2026-11-19). A varying
+/// fillet or chamfer there took the exact revolution lane, which turned the
+/// FIRST station's section: the body was the constant blend of the first
+/// radius (a cylinder's cap rim at 0.5 -> 1 -> 0.5 built bit-identical to a
+/// constant 0.5, 2.7e-3 off its sliced-section volume). The axis reader
+/// declines every pair for such a rim, and the march fits it.
 pub(in crate::blend) fn closed_revolution_axis(first: &BlendMate, second: &BlendMate) -> Option<(Vec3, Vec3)> {
-    if revolution_constant_section_on() && SECTION_VARIES.with(|varies| varies.get()) {
+    if SECTION_VARIES.with(|varies| varies.get()) {
         return None;
     }
     let analytic1 = first.face.surface.analytic()?;
@@ -2738,13 +2683,13 @@ pub(in crate::blend) fn closed_revolution_axis(first: &BlendMate, second: &Blend
             let axis = frame2.origin.sub(frame1.origin).normalized().ok()?;
             (frame1.origin, axis)
         }
-        // `BREP_BLEND_REVOLUTION_SPHERE_PLANE`: a sphere and a plane are both
+        // A sphere and a plane are both
         // symmetric about the plane's normal through the sphere's centre,
         // wherever the plane's frame sits (a box face's corner, after a
         // boolean), and the rim between them is a circle about it.
         (crate::AnalyticSurface::Sphere { frame, .. }, crate::AnalyticSurface::Plane { u_dir, v_dir, .. })
         | (crate::AnalyticSurface::Plane { u_dir, v_dir, .. }, crate::AnalyticSurface::Sphere { frame, .. })
-            if revolution_sphere_plane_on() && SPHERE_PLANE_ADMITTED.with(|admitted| admitted.get()) =>
+            if SPHERE_PLANE_ADMITTED.with(|admitted| admitted.get()) =>
         {
             (frame.origin, u_dir.cross(*v_dir).normalized().ok()?)
         }
@@ -3058,7 +3003,7 @@ pub(super) fn fit_closed_rows(
     parameters: &[f64],
     chamfer: bool,
 ) -> Result<FittedRows, KernelRefusal> {
-    if switch!("BREP_COMPACT_CLOSED_ROWS", true) && stations.len() >= 65 {
+    if stations.len() >= 65 {
         // Proposal only: preserve every solved section as a reference, and
         // insert the worst omitted sections until the existing track floor
         // is met. All original rail/wall/trim/soundness gates still run.
@@ -3396,9 +3341,7 @@ pub fn closed_rail_interval_misses_at(
 /// carrier closer, so the reading never exceeds the seed's own distance and
 /// is always the distance to an actual point of the extended carrier.
 pub fn extended_foot_distance(carrier: &NurbsSurface, point: Vec3, seed: [f64; 2]) -> Result<f64, KernelRefusal> {
-    if analytic_foot::enabled() {
-        if let Some(reading) = analytic_foot::distance(carrier, point, seed) { return reading; }
-    }
+    if let Some(reading) = analytic_foot::distance(carrier, point, seed) { return reading; }
     let reading = extended_foot_distance_halving(carrier, point, seed, true);
     reading
 }

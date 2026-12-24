@@ -1,5 +1,56 @@
 use super::*;
 
+pub(super) fn reconciliation_limit(scale: f64) -> f64 {
+    brep_geometry::env_read::var("BREP_RECONCILE_MAX")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(2e-3) * scale
+}
+
+/// The most spans a reconciled edge is given.
+const MOST_RECONCILED_SPANS: usize = 1024;
+
+/// The interpolant of a trim's image that rides the surface between its
+/// stations too. A fixed 33 cut the corners of a trim with short spans: the
+/// edge left the surface by more than the importer itself accepts, and the
+/// body's own export was refused. The spans are halved until the interpolant
+/// is within `bar` of the image halfway along each. The first and last do not
+/// count: they carry the ends back to the vertices, which may stand off it.
+fn reconciled_between_stations(
+    surface: &NurbsSurface,
+    trim: &NurbsCurve,
+    forward: bool,
+    mut points: Vec<Vec3>,
+    mut parameters: Vec<f64>,
+    bar: f64,
+) -> Result<NurbsCurve, String> {
+    let [p0, p1] = trim.domain()?;
+    let (t0, t1) = (parameters[0], parameters[parameters.len() - 1]);
+    let mut curve = crate::interpolate_curve(&points, 3, &parameters)?;
+    while points.len() <= MOST_RECONCILED_SPANS / 2 + 1 {
+        let spans = points.len() - 1;
+        let mut worst = 0.0f64;
+        let (mut finer, mut finer_parameters) = (vec![points[0]], vec![t0]);
+        for index in 1..=spans {
+            let t = 0.5 * (parameters[index - 1] + parameters[index]);
+            let along = (t - t0) / (t1 - t0);
+            let uv = trim.evaluate(p0 + (p1 - p0) * if forward { along } else { 1.0 - along })?;
+            let image = surface.evaluate(uv.x, uv.y)?;
+            if index > 1 && index < spans {
+                worst = worst.max(curve.evaluate(t)?.sub(image).length());
+            }
+            finer.extend([image, points[index]]);
+            finer_parameters.extend([t, parameters[index]]);
+        }
+        if worst <= bar {
+            break;
+        }
+        (points, parameters) = (finer, finer_parameters);
+        curve = crate::interpolate_curve(&points, 3, &parameters)?;
+    }
+    Ok(curve)
+}
+
 impl<'a> SolidBuilder<'a> {
     /// A face on a surface closed in BOTH directions (a whole torus) whose
     /// only bound is a VERTEX_LOOP becomes the torus our own primitive builds:
@@ -107,7 +158,7 @@ impl<'a> SolidBuilder<'a> {
                 let Some(args) = entity.find("TOROIDAL_SURFACE") else {
                     continue;
                 };
-                (self.resolver.placement(args[1].as_ref_id()?)?, self.resolver.length(args[2].as_real()?), self.resolver.length(args[3].as_real()?))
+                (self.resolver.placement(arg(args, 1, "TOROIDAL_SURFACE")?.as_ref_id()?)?, self.resolver.length(arg(args, 2, "TOROIDAL_SURFACE")?.as_real()?), self.resolver.length(arg(args, 3, "TOROIDAL_SURFACE")?.as_real()?))
             };
             if !(minor > 0.0 && major > minor * (1.0 + 1e-6)) {
                 continue;
@@ -225,10 +276,10 @@ impl<'a> SolidBuilder<'a> {
         Ok(())
     }
 
-    /// Pre-pass over all faces: re-seat OCC full-cylinder/cone rim circles onto
+    /// Pre-pass over all faces: re-seat full-cylinder/cone rim circles onto
     /// the surface seam meridian.
     ///
-    /// OCC represents a full periodic wall as TWO rim loops, each a single full
+    /// Many files represent a full periodic wall as TWO rim loops, each a single full
     /// CIRCLE edge with no seam ruling. When the two rim circles' seam vertices
     /// sit at DIFFERENT azimuths (e.g. 0° vs 180°), one circle crosses the
     /// surface u-seam and its loop cannot close in parameter space — the aligned
@@ -257,7 +308,7 @@ impl<'a> SolidBuilder<'a> {
     ///
     /// A point-by-point projected pcurve for a seam-crossing arc jumps the
     /// branch cut mid-span, so the fitted trim folds onto the wrong side of
-    /// the domain and the loop cannot close (OCC writes such arcs freely —
+    /// the domain and the loop cannot close (files carry such arcs freely —
     /// STEP does not require boundary edges to respect a carrier's seam).
     /// Splitting the EDGE at the seam meridian gives each piece a clean
     /// in-domain pcurve; the loop then closes across the seam through the
@@ -313,8 +364,8 @@ impl<'a> SolidBuilder<'a> {
     /// Pre-pass over all faces: pull edges whose 3D curves have drifted OFF a
     /// carrier surface back onto it.
     ///
-    /// OCC SURFACE_CURVEs declare `.PCURVE_S1.` as the MASTER representation:
-    /// the written 3D curve is an approximation within OCC's edge tolerance
+    /// Many files' SURFACE_CURVEs declare `.PCURVE_S1.` as the MASTER representation:
+    /// the written 3D curve is an approximation within the writer's edge tolerance
     /// (near 1e-2 on real exports), while the true edge is the pcurve mapped
     /// through the surface. Our model keeps exact 3D edges, so re-derive the
     /// 3D curve by projecting it onto the surface it should ride. Endpoints
@@ -369,10 +420,7 @@ impl<'a> SolidBuilder<'a> {
         // between edges) narrows on seven of a 2000-file Parasolid sample's
         // bodies and widens on none, there or over the 1026 step-import
         // fixture solids. At 1e-2 two fixture bodies widen.
-        let upper_rel = brep_geometry::env_read::var("BREP_RECONCILE_MAX")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(2e-3);
+        let upper = reconciliation_limit(scale);
         const SAMPLES: usize = 32;
         let preserve_master = switch!("BREP_STEP_CURVE_3D_MASTER", true);
         let mut master_edges = HashSet::default();
@@ -428,7 +476,7 @@ impl<'a> SolidBuilder<'a> {
                         projected.push(on_surface);
                         parameters.push(t);
                     }
-                    if worst <= band || worst > upper_rel * scale {
+                    if worst <= band || worst > upper {
                         continue;
                     }
                     if preserve_master
@@ -468,12 +516,36 @@ impl<'a> SolidBuilder<'a> {
                     let mut reconciled = projected;
                     reconciled[0] = start;
                     reconciled[SAMPLES] = end;
-                    let replacement = crate::interpolate_curve(&reconciled, 3, &parameters)?;
+                    let section = if crate::step_import::clamped_boundary_mode() != crate::env_read::Mode::Off
+                        && !self.reconciled_edges.contains(&edge_id)
+                    {
+                        super::clamped_boundary::shared_row(face, faces, &edge)
+                    } else {
+                        None
+                    };
+                    let shared_row = section.is_some();
+                    let (replacement, domain) = match section {
+                        Some(row) => {
+                            let domain = row.domain()?;
+                            (row, domain)
+                        }
+                        None => (
+                            if switch!("BREP_STEP_RECONCILE_BETWEEN_STATIONS", false) {
+                                reconciled_between_stations(surface, trim, forward, reconciled, parameters.clone(), 0.1 * band)?
+                            } else {
+                                crate::interpolate_curve(&reconciled, 3, &parameters)?
+                            },
+                            [parameters[0], parameters[SAMPLES]],
+                        ),
+                    };
+                    if !shared_row && self.two_face.keep_source(faces, face, &edge, &replacement, band)? {
+                        continue;
+                    }
                     if let Some(record) =
                         self.edges.iter_mut().find(|record| record.id == edge_id)
                     {
                         record.curve = replacement;
-                        [record.t0, record.t1] = [parameters[0], parameters[SAMPLES]];
+                        [record.t0, record.t1] = domain;
                         replaced += 1;
                         // Named by the closure gate: a standoff this edge now has
                         // from another carrier is this pass's, not the file's
@@ -631,7 +703,7 @@ impl<'a> SolidBuilder<'a> {
     fn relocate_face_rim_seams(&mut self, face: &PendingFace) -> Result<(), String> {
         let surface = &face.surface;
         let (closed_u, closed_v) = surface.closed_directions()?;
-        // OCC full walls are u-periodic (angle = u, generatrix = v); the rim
+        // Imported full walls are u-periodic (angle = u, generatrix = v); the rim
         // circles are v-iso curves. A v-only-periodic wall does not occur in the
         // supported inputs, so leave it to the existing paths.
         if !closed_u || closed_v {
@@ -764,7 +836,7 @@ impl<'a> SolidBuilder<'a> {
     /// lands on the wall's seam meridian — geometry untouched (split at the
     /// seam crossing, swap the halves, C0-join at the old vertex azimuth).
     /// Returns false when the edge never crosses the seam (nothing to do).
-    fn rotate_closed_edge_to_seam(
+    pub(super) fn rotate_closed_edge_to_seam(
         &mut self,
         surface: &NurbsSurface,
         edge_id: u64,
@@ -778,7 +850,10 @@ impl<'a> SolidBuilder<'a> {
             return Ok(false); // already anchored at the seam
         }
         let (first, second) = edge.curve.split(t_cross)?;
-        let rotated = concatenate_curves_c0(&second, &first)?;
+        let vertex = (edge.start_vertex_id == edge.end_vertex_id)
+            .then(|| self.vertices.iter().find(|v| v.id == edge.start_vertex_id).map(|v| v.point))
+            .flatten();
+        let rotated = closed_trim::rotate(&first, &second, vertex)?;
         let [t0, t1] = rotated.domain()?;
         let seam_point = rotated.evaluate(t0)?;
         let vertex_id = edge.start_vertex_id;
@@ -850,3 +925,4 @@ impl<'a> SolidBuilder<'a> {
             .count()
     }
 }
+

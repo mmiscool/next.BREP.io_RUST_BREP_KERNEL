@@ -124,7 +124,7 @@ const RULED_BAND_FIRST_STATIONS: usize = 2048;
 /// How the ruled band is offered to this face ([`tessellate_face_watertight`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum BandMode {
-    /// As `BREP_TESS_RULED_BAND` says.
+    /// Not offered: the general road meshes the face.
     Default,
     /// Tried first; the general road follows if it declines (a wall of many stations).
     First,
@@ -143,7 +143,7 @@ pub(super) fn ruled_band_mode() -> BandMode {
     RULED_BAND_MODE.with(|mode| mode.get())
 }
 
-/// Whether the ruled band is tried on this face whatever `BREP_TESS_RULED_BAND` says.
+/// Whether the ruled band is tried on this face.
 pub(super) fn ruled_band_forced() -> bool {
     ruled_band_mode() != BandMode::Default
 }
@@ -178,7 +178,7 @@ pub(super) fn tessellate_face_watertight(
     let (positions, normals, indices, face_ids) =
         (mesh.positions.len(), mesh.normals.len(), mesh.indices.len(), mesh.face_ids.len());
     // The ruled band (`ruled_band.rs`) for the cylinder and cone walls the general road cannot
-    // mesh well, whatever `BREP_TESS_RULED_BAND` says. A wall of [`RULED_BAND_FIRST_STATIONS`]
+    // mesh well. A wall of [`RULED_BAND_FIRST_STATIONS`]
     // boundary stations or more tries the band first and the general road after it; a smaller wall
     // the general road cannot mesh within the face budget (`MAX_FACE_TRIANGLES`) is tried once more
     // as a band, and a band that declines leaves that refusal as it was. Every smaller wall the
@@ -841,7 +841,7 @@ fn tessellate_face_general_impl(
         // boundary ladder, leaving long diagonals for every refinement pass.
         // The constrained triangulator preserves the same authored stations
         // and declines regions whose constraints it cannot reproduce.
-        let dense_chord_boundary = chord_budget::enabled() && outer.len() > 4 * MAX_EDGE_SPANS;
+        let dense_chord_boundary = outer.len() > 4 * MAX_EDGE_SPANS;
         defer_cdt = !dense_chord_boundary && holes.is_empty() && polygon_is_simple(&outer) && !developable;
         cdt_input = Some((outer.clone(), holes.clone()));
         tess_route(Route::Generic);
@@ -854,8 +854,8 @@ fn tessellate_face_general_impl(
     // revolution (its first test); every other face keeps the bridge pending
     // until the CDT has declined it, because `bridge_holes` is the single
     // most expensive stage of a many-holed planar face (113 of the plate's
-    // 166 ms per face) and its polygon is dropped unread whenever
-    // `surface_cdt` succeeds.
+    // 166 ms per face, measured 2026-10-10) and its polygon is
+    // dropped unread whenever `surface_cdt` succeeds.
     let mut bridged = bridged;
     let mut torus_check = None;
     let torus_mode = torus_band::mode();

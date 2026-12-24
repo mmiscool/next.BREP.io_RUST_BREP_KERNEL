@@ -403,7 +403,7 @@ fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, featur
     };
     let after = brep_topology::solid_mass_properties(&current)?.volume;
     let grew = after > before;
-    if grew != (mode == Mode::Emboss) || (after - before).abs() <= 1e-12 * before.abs() {
+    if grew != (mode == Mode::Emboss) || snap::too_small(before, after, &slabs) {
         return Err(format!("emboss: the volume went from {before} to {after}, the wrong way; refused"));
     }
     Ok(current)
@@ -573,7 +573,7 @@ fn name_slab(slab: &mut BrepSolid, region: &FaceRecord, split: &BrepSolid, token
     if base.len() != 1 {
         // A freeform sheet's base cap is a fitted copy of the carrier, not the
         // carrier itself: it is the face whose every corner lies on the region.
-        let snap = 1e3 * split_face::snap_tolerance(split).max(1e-9);
+        let snap = snap::base_band(region, split).unwrap_or_else(|| 1e3 * split_face::snap_tolerance(split).max(1e-9));
         let on_region = |edges: &BTreeSet<u64>| {
             edges.iter().all(|id| {
                 slab.edges.iter().find(|edge| edge.id == *id).is_some_and(|edge| {
@@ -708,6 +708,9 @@ pub fn schema() -> serde_json::Value {
     }
 })
 }
+
+#[path = "emboss_snap.rs"]
+mod snap;
 
 #[path = "emboss_splice.rs"]
 mod splice;

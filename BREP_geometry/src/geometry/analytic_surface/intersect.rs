@@ -2,8 +2,20 @@ use super::*;
 pub use super::recognition::{generatrix_is_meridional_half_ray, surface_scale};
 use super::revolution::{intersect_coaxial_revolutions, intersect_cylinder_radius_invariant, rotate_curve_about_axis};
 
+use super::sine_gate::{self, FrustumBranch, Site};
+use crate::env_read::Mode;
+
 #[path = "cylinder_pair.rs"]
 mod cylinder_pair;
+
+/// The worse of two deviations, where NaN (unreadable) is worst of all.
+fn worse(worst: f64, deviation: f64) -> f64 {
+    if worst.is_nan() || deviation.is_nan() {
+        f64::NAN
+    } else {
+        worst.max(deviation)
+    }
+}
 
 /// Exact plane data extracted from an affine patch.
 struct PlaneData {
@@ -59,102 +71,6 @@ fn map_rational_curve(
     NurbsCurve::new(curve.degree, curve.knots.clone(), controls).ok()
 }
 
-/// `BREP_CONE_PLANE_OPEN_SECTION` (default off, `1` on): a plane cutting a
-/// cone or frustum in a parabola or hyperbola is answered with the section's
-/// arcs inside the carrier's axial band ([`cone_plane_open_section`]) instead
-/// of being left to the marcher.
-fn cone_plane_open_section_enabled() -> bool {
-    crate::switch!(live "BREP_CONE_PLANE_OPEN_SECTION", false)
-}
-
-/// A plane's open (parabolic or hyperbolic) section of a cone or frustum,
-/// exactly, over the carrier's axial band. The section point over the base
-/// circle's angle θ is the circle point projected from the apex onto the
-/// plane: homogeneous-linear in (cos θ, sin θ, 1), with weight
-/// `w(θ) = A + B cos θ + C sin θ` and axial coordinate `z_apex + K / w(θ)`
-/// (every base point sits at one height). The band's ends and `w = 0` (the
-/// section's points at infinity) are each `R cos(θ − φ) = c` in closed form;
-/// between consecutive roots `w` keeps its sign, so a base-circle arc there
-/// maps to an exact rational quadratic. The arcs whose middle lies in the band
-/// are returned.
-#[allow(clippy::too_many_arguments)]
-fn cone_plane_open_section(
-    frame: &RevolutionFrame,
-    height: f64,
-    apex: Vec3,
-    reference_rho: f64,
-    reference_z: f64,
-    k: f64,
-    normal: Vec3,
-    tolerance: f64,
-    project: &dyn Fn(crate::Vec4) -> crate::Vec4,
-) -> Option<Vec<NurbsCurve>> {
-    let center = frame.origin.add(frame.axis.scale(reference_z));
-    let a = center.sub(apex).dot(normal);
-    let b = reference_rho * frame.x_axis.dot(normal);
-    let c = reference_rho * frame.y_axis.dot(normal);
-    let r = (b * b + c * c).sqrt();
-    let z_apex = apex.sub(frame.origin).dot(frame.axis);
-    // `K` in z(θ) = z_apex + K / w(θ): k times the base circle's height over the apex.
-    let big_k = k * (reference_z - z_apex);
-    let (band_low, band_high) = (0.0_f64.min(height), 0.0_f64.max(height));
-    let margin = tolerance.max(1e-12);
-    let axial = |theta: f64| -> Option<f64> {
-        let w = a + b * theta.cos() + c * theta.sin();
-        (w.abs() > 1e-300).then(|| z_apex + big_k / w)
-    };
-    let mut roots: Vec<f64> = Vec::new();
-    let mut solve = |target: f64| {
-        // b cos θ + c sin θ = target − a.
-        if r <= 0.0 {
-            return;
-        }
-        let ratio = (target - a) / r;
-        if ratio.abs() > 1.0 {
-            return;
-        }
-        let phi = c.atan2(b);
-        let spread = ratio.acos();
-        for theta in [phi + spread, phi - spread] {
-            roots.push(theta.rem_euclid(std::f64::consts::TAU));
-        }
-    };
-    solve(0.0);
-    for end in [band_low, band_high] {
-        let offset = end - z_apex;
-        if offset.abs() > 1e-300 {
-            solve(big_k / offset);
-        }
-    }
-    roots.sort_by(f64::total_cmp);
-    roots.dedup();
-    if roots.is_empty() {
-        roots.push(0.0);
-    }
-    let mut arcs = Vec::new();
-    for index in 0..roots.len() {
-        let start = roots[index];
-        let mut end = if index + 1 < roots.len() { roots[index + 1] } else { roots[0] + std::f64::consts::TAU };
-        if roots.len() == 1 {
-            end = start + std::f64::consts::TAU;
-        }
-        // Only an empty interval is skipped: a thin one in angle can be a
-        // long branch (a plane close to a large cone's axis); one too thin to
-        // build an arc on refuses below and leaves the pair to the marcher.
-        if !(end > start) {
-            continue;
-        }
-        let middle = 0.5 * (start + end);
-        let Some(z) = axial(middle) else { continue };
-        if z < band_low - margin || z > band_high + margin {
-            continue;
-        }
-        let arc = make_arc(center, frame.x_axis, frame.y_axis, reference_rho, start, end).ok()?;
-        // Within the interval the weight keeps its sign: the image is exact.
-        arcs.push(map_rational_curve(&arc, project)?);
-    }
-    Some(arcs)
-}
 
 /// The full u-circle of a revolution surface at radial distance `rho` and
 /// axial height `z`, built with the same arc construction as the surface.
@@ -356,6 +272,8 @@ fn intersect_perpendicular_plane_revolution(
         return None;
     }
     let radius_floor = (tolerance * 10.0).max(1e-9 * scale);
+    let gate = sine_gate::perpendicular_mode();
+    let mut worst = 0.0_f64;
     let mut curves = Vec::new();
     for root in roots {
         let derivatives = generatrix.derivatives(root, 1).ok()?;
@@ -369,6 +287,9 @@ fn intersect_perpendicular_plane_revolution(
             return None;
         }
         let center = frame.origin.add(frame.axis.scale(axial));
+        if gate != Mode::Off {
+            worst = worse(worst, sine_gate::circle_off_plane(plane.normal, plane.origin, center, frame.axis, radius));
+        }
         // The crossing turns from ITS azimuth: zero for a profile in the start
         // meridian, not for a straight profile skew to the axis (a hyperboloid).
         let phase = if generatrix_is_meridional_half_ray(generatrix, frame) {
@@ -378,6 +299,10 @@ fn intersect_perpendicular_plane_revolution(
             radial.dot(frame.y_axis).atan2(radial.dot(frame.x_axis))
         };
         curves.push(make_arc(center, frame.x_axis, frame.y_axis, radius, phase, phase + structure.sweep).ok()?);
+    }
+    // Circles square to the axis lie on a tilted plane only within tolerance.
+    if !sine_gate::perpendicular_keeps(gate, Site::PerpendicularRevolution, worst, tolerance) {
+        return None;
     }
     Some(curves)
 }
@@ -390,7 +315,7 @@ fn intersect_perpendicular_plane_revolution(
 fn intersect_axial_plane_revolution(
     plane_surface: &NurbsSurface,
     revolved: &NurbsSurface,
-    _tolerance: f64,
+    tolerance: f64,
 ) -> Option<Vec<NurbsCurve>> {
     let plane = match plane_surface.analytic()? {
         AnalyticSurface::Plane {
@@ -412,16 +337,17 @@ fn intersect_axial_plane_revolution(
     if structure.frame.axis.dot(plane_normal).abs() > 1e-9 {
         return None;
     }
-    if structure
-        .frame
-        .origin
-        .sub(plane_origin)
-        .dot(plane_normal)
-        .abs()
-        > 1e-9 * scale
-    {
+    let axis_offset = structure.frame.origin.sub(plane_origin).dot(plane_normal).abs();
+    if axis_offset > 1e-9 * scale {
         return None;
     }
+    // (`BREP_COAXIAL_SINE_GATE`): a plane that holds the axis within tolerance over the
+    // carrier's reach is admitted as today; any other keeps its meridians only on the plane.
+    let gate = sine_gate::coaxial_mode();
+    let tight = gate == Mode::Off
+        || (structure.frame.axis.dot(plane_normal).abs() * sine_gate::reach_from(structure.frame.origin, &[revolved])
+            <= tolerance
+            && axis_offset <= sine_gate::coaxial_offset_band(tolerance, scale));
     let radial = structure.frame.axis.cross(plane_normal).normalized().ok()?;
     let tau = std::f64::consts::TAU;
     let mut curves = Vec::new();
@@ -441,11 +367,17 @@ fn intersect_axial_plane_revolution(
             )?);
         }
     }
+    if !tight {
+        let worst = sine_gate::worst_off_plane(&curves, plane_origin, plane_normal);
+        sine_gate::note_loose(gate, Site::AxialPlane, worst, tolerance);
+        if !sine_gate::perpendicular_keeps(gate, Site::AxialPlane, worst, tolerance) {
+            return None;
+        }
+    }
     Some(curves)
 }
 
-/// Plane x affine sphere (`geometry/affine_sphere.rs`, under
-/// `BREP_AFFINE_SPHERE`): the exact ellipse, either operand order. Nothing
+/// Plane x affine sphere (`geometry/affine_sphere.rs`): the exact ellipse, either operand order. Nothing
 /// else pairs with an ellipsoid in closed form (sphere, cylinder and cone
 /// sections of it are quartics; the marcher keeps them).
 fn intersect_plane_affine_sphere(
@@ -486,11 +418,6 @@ fn intersect_recognized_pair(
     {
         return intersect_sphere_sphere(center_a, radius_a, center_b, radius_b, tolerance);
     }
-    if let Some(curves) = intersect_sphere_coaxial_ruled(a, b, tolerance, gate)
-        .or_else(|| intersect_sphere_coaxial_ruled(b, a, tolerance, gate))
-    {
-        return Some(curves);
-    }
     if let Some(curves) = intersect_equal_cylinders_meeting_axes(first, second, a, b, tolerance, gate) {
         return Some(curves);
     }
@@ -517,91 +444,10 @@ fn intersect_recognized_pair(
     None
 }
 
-/// `BREP_SPHERE_CONE_COAXIAL` (default off, `1` on): a sphere against a cone,
-/// frustum or cylinder whose axis passes through the sphere's centre
-/// ([`intersect_sphere_coaxial_ruled`]).
-fn sphere_cone_coaxial_enabled() -> bool {
-    crate::switch!(live "BREP_SPHERE_CONE_COAXIAL", false)
-}
-
-/// A sphere (any carrier [`AnalyticSurface::sphere_geometry`] reads, a partial
-/// sweep included under `BREP_PARTIAL_SPHERE`) against a ruled revolution
-/// whose axis passes through its centre: the pair is coaxial, so the section
-/// is the circles about that axis at the heights `z` where the generatrix's
-/// radius `ρ(z) = ρ₀ + m z` reaches the sphere, `(z − z_c)² + ρ(z)² = r²`, a
-/// quadratic. Roots off the generatrix's own nappe or outside its axial band
-/// are dropped; no real root is a proved-empty pair.
-fn intersect_sphere_coaxial_ruled(
-    sphere: &AnalyticSurface,
-    ruled: &AnalyticSurface,
-    tolerance: f64,
-    gate: RuledGate,
-) -> Option<Vec<NurbsCurve>> {
-    if !sphere_cone_coaxial_enabled() {
-        return None;
-    }
-    let (center, radius) = sphere.sphere_geometry()?;
-    let (frame, rho0, rho1, height) = ruled_revolution_data(ruled, tolerance, gate)?;
-    let offset = center.sub(frame.origin);
-    let center_z = offset.dot(frame.axis);
-    let off_axis = offset.sub(frame.axis.scale(center_z)).length();
-    // Bands relative to the sphere, where the section is: never to the
-    // ruled carrier's length or its distance from its frame origin.
-    // The coaxial test is relative to the sphere; the section's own bands
-    // (a circle's radius, the carrier's axial ends) are the tolerance itself.
-    if off_axis > tolerance.max(1e-12) * (1.0 + radius) {
-        return None;
-    }
-    let margin = tolerance.max(1e-12);
-    let slope = (rho1 - rho0) / height;
-    // In the centre's axial frame, z' = z − z_c, with ρ_c the generatrix's
-    // radius at the centre's height: z'² + (ρ_c + m z')² = r² (no cancellation
-    // against a far frame origin).
-    let rho_center = rho0 + slope * center_z;
-    let a = 1.0 + slope * slope;
-    let b = 2.0 * slope * rho_center;
-    let c = rho_center * rho_center - radius * radius;
-    let discriminant = b * b - 4.0 * a * c;
-    let mut heights = Vec::new();
-    if discriminant > 0.0 {
-        let root = discriminant.sqrt();
-        let q = -0.5 * (b + if b >= 0.0 { root } else { -root });
-        if q != 0.0 {
-            heights.push(center_z + q / a);
-            heights.push(center_z + c / q);
-        } else {
-            heights.push(center_z);
-        }
-    }
-    // A tangent contact (a double root, the generatrix touching the sphere
-    // along a circle) is left to the tangent-contact lanes, which place the
-    // circle's seam and its touching vertices; this lane answers transverse
-    // sections only.
-    // Roots closer than 2e-6 of the radius (√disc / a is their separation)
-    // are a tangency up to round-off, e.g. an equator contact about a
-    // rotated axis: as ill-conditioned as an exact one, so left there too.
-    let separation_bar = 2e-6 * radius * a;
-    if discriminant.abs() <= 1e-9 * (b * b + (4.0 * a * c).abs()).max(radius * radius * 1e-24)
-        || (discriminant > 0.0 && discriminant <= separation_bar * separation_bar)
-    {
-        return None;
-    }
-    let (band_low, band_high) = (0.0_f64.min(height), 0.0_f64.max(height));
-    let mut circles = Vec::new();
-    for z in heights {
-        let rho = rho0 + slope * z;
-        if rho < -margin || z < band_low - margin || z > band_high + margin || rho <= margin {
-            continue;
-        }
-        circles.push(frame_circle(&frame, rho, z)?);
-    }
-    Some(circles)
-}
-
 /// `BREP_CONE_SHARED_RULING` (default off, `1` on): two cones tangent along a
 /// shared ruling ([`intersect_cones_sharing_a_ruling`]).
 fn cone_shared_ruling_enabled() -> bool {
-    crate::switch!(live "BREP_CONE_SHARED_RULING", false)
+    crate::switch!(live "BREP_CONE_SHARED_RULING", true)
 }
 
 /// A cone (or frustum) carrier as its double cone: apex, unit axis, and
@@ -1349,6 +1195,52 @@ pub fn plane_ruled_section_arc(
     sweep: f64,
     tolerance: f64,
 ) -> Result<NurbsCurve, String> {
+    let radius_scale = rho0.abs().max(rho1.abs()).max(1.0);
+    let legacy_cylinder = (rho1 - rho0).abs() <= 1e-9 * radius_scale || degenerate_apex_frustum(rho0, rho1, height);
+    // A frustum the error-balance rule reads as a cylinder although its radii differ
+    // by more than the tolerance is built as a cone; the cylinder arc is kept only when it lies
+    // within this function's own band (10 x tolerance, as its station check below) of both
+    // carriers, and otherwise the cone's refusal stands.
+    if legacy_cylinder
+        && (rho1 - rho0).abs() > 1e-9 * radius_scale
+        && sine_gate::frustum_branch(sine_gate::frustum_mode(), Site::FrustumArc, rho0, rho1, tolerance)
+            == FrustumBranch::ConeFirst
+    {
+        let arc = |cylinder| {
+            plane_ruled_section_arc_branch(
+                plane_origin, plane_normal, frame, rho0, rho1, height, start_azimuth, sweep, tolerance, cylinder,
+            )
+        };
+        let cone = arc(false);
+        if cone.is_ok() {
+            return cone;
+        }
+        if let Ok(legacy) = arc(true) {
+            if sine_gate::curve_on_frustum(&legacy, plane_origin, plane_normal, frame, rho0, rho1, height, 10.0 * tolerance) {
+                return Ok(legacy);
+            }
+        }
+        return cone;
+    }
+    plane_ruled_section_arc_branch(
+        plane_origin, plane_normal, frame, rho0, rho1, height, start_azimuth, sweep, tolerance, legacy_cylinder,
+    )
+}
+
+/// [`plane_ruled_section_arc`] with the cylinder or cone construction chosen by the caller.
+#[allow(clippy::too_many_arguments)]
+fn plane_ruled_section_arc_branch(
+    plane_origin: Vec3,
+    plane_normal: Vec3,
+    frame: &RevolutionFrame,
+    rho0: f64,
+    rho1: f64,
+    height: f64,
+    start_azimuth: f64,
+    sweep: f64,
+    tolerance: f64,
+    is_cylinder: bool,
+) -> Result<NurbsCurve, String> {
     let tau = std::f64::consts::TAU;
     if !(start_azimuth.is_finite() && sweep.is_finite()) {
         return Err("plane_ruled_section_arc: non-finite azimuth range".into());
@@ -1360,10 +1252,7 @@ pub fn plane_ruled_section_arc(
         ));
     }
     let normal = plane_normal.normalized()?;
-    let radius_scale = rho0.abs().max(rho1.abs()).max(1.0);
     let axis = frame.axis;
-    let is_cylinder = (rho1 - rho0).abs() <= 1e-9 * radius_scale
-        || degenerate_apex_frustum(rho0, rho1, height);
     let curve = if is_cylinder {
         let alignment = normal.dot(axis);
         if alignment.abs() <= 1e-12 {
@@ -1549,20 +1438,39 @@ fn intersect_plane_quadric(
             let (frame, rho0, rho1, height) = (&frame, &rho0, &rho1, &height);
             let alignment = plane.normal.dot(frame.axis);
             if alignment.abs() >= 1.0 - 1e-12 {
-                // Perpendicular plane: one circle at the plane's height.
+                // Perpendicular plane: one circle at the plane's height. When the
+                // plane's tilt puts that answer more than tolerance off the plane, the pair
+                // falls through to the exact oblique section below.
+                let gate = sine_gate::perpendicular_mode();
                 let z = plane.origin.sub(frame.origin).dot(frame.axis);
                 let t = z / height;
+                let reach = rho0.abs().max(rho1.abs());
+                let band = [height.min(0.0), height.max(0.0)];
                 if !(-1e-9..=1.0 + 1e-9).contains(&t) {
-                    return Some(Vec::new());
+                    if sine_gate::empty_keeps(gate, Site::PerpendicularRuled, plane.normal, plane.origin, frame, z, band, reach, tolerance) {
+                        return Some(Vec::new());
+                    }
+                } else {
+                    let rho = rho0 + (rho1 - rho0) * t.clamp(0.0, 1.0);
+                    if rho <= tolerance {
+                        if sine_gate::empty_keeps(gate, Site::PerpendicularRuled, plane.normal, plane.origin, frame, z, [z, z], reach, tolerance) {
+                            return Some(Vec::new());
+                        }
+                    } else {
+                        let deviation = if gate == Mode::Off {
+                            0.0
+                        } else {
+                            let center = frame.origin.add(frame.axis.scale(z));
+                            sine_gate::circle_off_plane(plane.normal, plane.origin, center, frame.axis, rho)
+                        };
+                        if sine_gate::perpendicular_keeps(gate, Site::PerpendicularRuled, deviation, tolerance) {
+                            return Some(vec![frame_circle(frame, rho, z)?]);
+                        }
+                    }
                 }
-                let rho = rho0 + (rho1 - rho0) * t.clamp(0.0, 1.0);
-                if rho <= tolerance {
-                    return Some(Vec::new());
-                }
-                return Some(vec![frame_circle(frame, rho, z)?]);
             }
             let cylindrical_radii = (rho1 - rho0).abs() <= 1e-12;
-            if cylindrical_radii || degenerate_apex_frustum(*rho0, *rho1, *height) {
+            let cylinder_branch = || -> Option<Vec<NurbsCurve>> {
                 // Cylinder.
                 if alignment.abs() <= 1e-12 {
                     // Plane parallel to the axis: zero, one, or two
@@ -1598,52 +1506,68 @@ fn intersect_plane_quadric(
                     return Some(Vec::new());
                 }
                 return Some(vec![ellipse]);
-            }
-            // Cone/frustum: projective image of a base circle toward the
-            // apex. Weight signs flip for parabolic/hyperbolic sections and
-            // map_rational_curve refuses those (marcher fallback).
-            let apex_t = rho0 / (rho0 - rho1);
-            let apex = frame.origin.add(frame.axis.scale(height * apex_t));
-            let reference_rho = if rho0.abs() > rho1.abs() {
-                *rho0
-            } else {
-                *rho1
             };
-            let reference_z = if rho0.abs() > rho1.abs() {
-                0.0
-            } else {
-                *height
-            };
-            let circle = frame_circle(frame, reference_rho, reference_z)?;
-            let k = plane.origin.sub(apex).dot(plane.normal);
-            if k.abs() <= tolerance {
-                // Plane through the apex: none, one (tangent) or two rulings.
-                return cone_apex_plane_rulings(plane, frame, *rho0, *rho1, *height, apex, apex_t, tolerance);
-            }
-            let normal = plane.normal;
-            let project = |p: crate::Vec4| {
-                let relative =
-                    Vec3::new(p.x - p.w * apex.x, p.y - p.w * apex.y, p.z - p.w * apex.z);
-                let w_new = relative.dot(normal);
-                let scaled = relative.scale(k);
-                crate::Vec4 {
-                    x: apex.x * w_new + scaled.x,
-                    y: apex.y * w_new + scaled.y,
-                    z: apex.z * w_new + scaled.z,
-                    w: w_new,
+            let cone_branch = || -> Option<Vec<NurbsCurve>> {
+                // Cone/frustum: projective image of a base circle toward the
+                // apex. Weight signs flip for parabolic/hyperbolic sections and
+                // map_rational_curve refuses those (marcher fallback).
+                let apex_t = rho0 / (rho0 - rho1);
+                let apex = frame.origin.add(frame.axis.scale(height * apex_t));
+                let reference_rho = if rho0.abs() > rho1.abs() {
+                    *rho0
+                } else {
+                    *rho1
+                };
+                let reference_z = if rho0.abs() > rho1.abs() {
+                    0.0
+                } else {
+                    *height
+                };
+                let circle = frame_circle(frame, reference_rho, reference_z)?;
+                let k = plane.origin.sub(apex).dot(plane.normal);
+                if k.abs() <= tolerance {
+                    // Plane through the apex: none, one (tangent) or two rulings.
+                    return cone_apex_plane_rulings(plane, frame, *rho0, *rho1, *height, apex, apex_t, tolerance);
                 }
-            };
-            let Some(conic) = map_rational_curve(&circle, project) else {
-                // A parabola or hyperbola: its arcs inside the band.
-                if cone_plane_open_section_enabled() {
-                    return cone_plane_open_section(frame, *height, apex, reference_rho, reference_z, k, normal, tolerance, &project);
+                let normal = plane.normal;
+                let project = |p: crate::Vec4| {
+                    let relative =
+                        Vec3::new(p.x - p.w * apex.x, p.y - p.w * apex.y, p.z - p.w * apex.z);
+                    let w_new = relative.dot(normal);
+                    let scaled = relative.scale(k);
+                    crate::Vec4 {
+                        x: apex.x * w_new + scaled.x,
+                        y: apex.y * w_new + scaled.y,
+                        z: apex.z * w_new + scaled.z,
+                        w: w_new,
+                    }
+                };
+                let Some(conic) = map_rational_curve(&circle, project) else {
+                    // A parabola or hyperbola: left to the marcher.
+                    return None;
+                };
+                if !section_within_band(&conic, frame, *height, tolerance) {
+                    return Some(Vec::new());
                 }
-                return None;
+                Some(vec![conic])
             };
-            if !section_within_band(&conic, frame, *height, tolerance) {
-                return Some(Vec::new());
+            let legacy_cylinder = cylindrical_radii || degenerate_apex_frustum(*rho0, *rho1, *height);
+            // Radii that differ by more than the tolerance are a cone, whichever
+            // branch the error-balance rule prefers; each answer is checked on both carriers.
+            if legacy_cylinder
+                && !cylindrical_radii
+                && sine_gate::frustum_branch(sine_gate::frustum_mode(), Site::FrustumSection, *rho0, *rho1, tolerance)
+                    == FrustumBranch::ConeFirst
+            {
+                let on_both = |curve: &NurbsCurve| {
+                    sine_gate::curve_on_frustum(curve, plane.origin, plane.normal, frame, *rho0, *rho1, *height, tolerance)
+                };
+                return sine_gate::choose_frustum_section(cone_branch(), cylinder_branch, on_both);
             }
-            Some(vec![conic])
+            if legacy_cylinder {
+                return cylinder_branch();
+            }
+            cone_branch()
         }
         AnalyticSurface::Sphere { frame, radius } => {
             plane_sphere_section(plane, frame.origin, *radius, tolerance)
@@ -1714,16 +1638,32 @@ fn plane_torus_section(
     if alignment.abs() < 1.0 - 1e-12 {
         return None;
     }
+    // The latitude circles (or the empty verdict) only when a tilted plane keeps
+    // them within tolerance; otherwise the marcher.
+    let gate = sine_gate::perpendicular_mode();
     let z = plane.origin.sub(frame.origin).dot(frame.axis);
     if z.abs() >= minor_radius - tolerance {
+        let band = [-minor_radius, minor_radius];
+        let reach = major_radius.abs() + minor_radius.abs();
+        if !sine_gate::empty_keeps(gate, Site::PerpendicularTorus, plane.normal, plane.origin, frame, z, band, reach, tolerance) {
+            return None;
+        }
         return Some(Vec::new());
     }
     let offset = (minor_radius * minor_radius - z * z).sqrt();
     let mut circles = Vec::new();
+    let mut worst = 0.0_f64;
+    let center = frame.origin.add(frame.axis.scale(z));
     for rho in [major_radius - offset, major_radius + offset] {
         if rho > tolerance {
             circles.push(frame_circle(frame, rho, z)?);
+            if gate != Mode::Off {
+                worst = worse(worst, sine_gate::circle_off_plane(plane.normal, plane.origin, center, frame.axis, rho));
+            }
         }
+    }
+    if !sine_gate::perpendicular_keeps(gate, Site::PerpendicularTorus, worst, tolerance) {
+        return None;
     }
     Some(circles)
 }

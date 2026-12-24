@@ -1,4 +1,4 @@
-//! The CAM simulation player (lane C17, rows 2-3): a section of the CAM pane
+//! The CAM simulation player (rows 2-3): a section of the CAM pane
 //! that loads a setup's generated operations into a program, plays it
 //! against the stock (C7's Z-dexel for 3-axis streams, the tri-dexel when a
 //! tool axis tilts), draws the stock, the tool at the scrub position and the
@@ -346,7 +346,7 @@ impl SimSession {
 }
 
 /// A target body's display mesh as a CAM snapshot in MODEL coordinates.
-fn snapshot_of_solids(state: &EngineState, names: &[String], tolerance: Tolerance) -> Option<MeshSnapshot> {
+pub(super) fn snapshot_of_solids(state: &EngineState, names: &[String], tolerance: Tolerance) -> Option<MeshSnapshot> {
     let mut builder = MeshBuilder::new(tolerance);
     let mut any = false;
     for name in names {
@@ -485,7 +485,7 @@ pub fn build_session(
     let part = snapshot_of_solids(state, &target_names, tolerance).map(|m| brep_cam::mesh::to_machine(setup, &m));
     // A setup continuing from another starts from that setup's simulated
     // stock carried into this frame: the stock generation planned against
-    // (lane C7's job_stock, before this setup's first operation).
+    // (the job_stock, before this setup's first operation).
     let carried = match &resolved {
         brep_cam::ResolvedStock::Rest(_) if start.is_some_and(|s| s.carried.is_some()) => start.and_then(|s| s.carried.clone()),
         brep_cam::ResolvedStock::Rest(_) => {

@@ -222,7 +222,7 @@ pub(crate) struct HybridBrepStats {
     pub(crate) segmentation_sphere_regions: usize,
     pub(crate) segmentation_torus_regions: usize,
     pub(crate) segmentation_unsupported_regions: usize,
-    /// Lane J row 7: freeform regions the split divided into carriers,
+    /// Freeform regions the split divided into carriers,
     /// tried and left as they were, and above its budget (not tried).
     pub(crate) split_freeform_regions: usize,
     pub(crate) split_declined_regions: usize,
@@ -237,10 +237,10 @@ pub(crate) struct HybridBrepStats {
     /// [`HybridSwitches::revolve_ends_first`]: line ends moved onto a vertex
     /// a revolved chain placed, and arcs given their ring's common station.
     pub(crate) moved_line_ends: usize,
-    /// Lane J row 13: row 11's scan on the segmentation's whole sphere or
+    /// Row 11's scan on the segmentation's whole sphere or
     /// torus carrier.
     pub(crate) whole_carrier_scan: crate::stl_conversion::WholeCarrierScanReport,
-    /// Lane V row 1: why each demoted region was demoted.
+    /// Why each demoted region was demoted.
     pub(crate) demotions: Vec<HybridDemotion>,
 }
 
@@ -415,7 +415,7 @@ pub(crate) fn without_promotion_14(switches: HybridSwitches) -> HybridSwitches {
 
 /// `switches` with promotion 15's hybrid switch (2026-11-08) off:
 /// `noisy_crossing`, and promotion 16's with it. Promotion 15's other
-/// switches are not hybrid rows (`BREP_TJUNCTION_STRIP_HYBRID` in the STL
+/// switches are not hybrid rows (the T-junction strip hybrid in the STL
 /// conversion, `BREP_MESH_PLANE_CORNERS` and `BREP_MESH_NOISY_POLYHEDRON` in
 /// the kernel's mesh rebuild), so this leaves them as they are.
 pub(crate) fn without_promotion_15(switches: HybridSwitches) -> HybridSwitches {
@@ -513,13 +513,7 @@ pub fn segment_for_hybrid(
         .map(|(segmentation, _, _, _)| segmentation)
 }
 
-/// Lane J row 7, promoted ON 2026-10-16: the freeform split and the crossing
-/// fixes it relies on; BREP_HYBRID_SPLIT_FREEFORM=0 restores the old path.
-fn split_freeform_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_HYBRID_SPLIT_FREEFORM", true)
-}
-
-/// Lane V's rebuild switches, read from the environment once per rebuild
+/// The rebuild switches, read from the environment once per rebuild
 /// (tests set them directly; `Default` is every switch off, the pre-lane-V
 /// path). Rows 2a, 2b and 2c promoted ON 2026-10-29 as a set (census arm
 /// `all3`: degraded 8.36 -> 7.20 % faceted, coarse 15.40 -> 6.48 %, no row
@@ -556,7 +550,7 @@ fn split_freeform_enabled() -> bool {
 /// none more, no false kind or parameter, no volume flag); each `=0`
 /// restores its old path. Promoted ON 2026-10-31 as a ninth set (owner):
 /// `merge_coplanar_planes`, `cone_stage_budget` and `plane_corners` (with
-/// the STL conversion's `BREP_HYBRID_ROUNDTRIP_FALLBACK`; census pair
+/// the STL conversion's round-trip fallback; census pair
 /// `p8on` against `p8off` in the promotion 8 hand-off), a volume error that
 /// rises within its jittered siblings' range with no false kind or
 /// parameter and the truth carrier unchanged no longer holding a switch
@@ -583,7 +577,7 @@ fn split_freeform_enabled() -> bool {
 /// first.
 /// Promoted ON 2026-11-04 as promotion 14: `retry_join_walls` (census pair
 /// `b216join` against `b216def`: 5 rows fewer, none more, one volume flag on
-/// occt_crossed_cylinders_s1_d0.05_jitter-1.0, whose band cylinders hold
+/// mesher_crossed_cylinders_s1_d0.05_jitter-1.0, whose band cylinders hold
 /// radii 0.998 and 1.002 of 1.0); `=0` restores its old path, and the
 /// round-trip fallback tries the rebuild without it first.
 #[derive(Clone, Copy, Debug, Default)]
@@ -641,7 +635,7 @@ pub(crate) struct HybridSwitches {
     /// under 16 triangles and together at most 2 %) is offered to the whole-primitive fit as one
     /// region: `fit_whole_primitive` over every vertex but stitched
     /// T-junction vertices (`chord_vertices`), taken only when the residual
-    /// reads as noise, then the genus and volume checks. A T-junction OCCT torus held its outer and inner
+    /// reads as noise, then the genus and volume checks. A T-junction torus held its outer and inner
     /// halves as two tori (1 773 and 1 938 triangles) whose separate fits
     /// missed the shared latitude ring's coaxiality bar, and both halves
     /// were demoted (`torus_ring_edge`). BREP_HYBRID_WHOLE_SAME_KIND=0
@@ -711,7 +705,7 @@ pub(crate) struct HybridSwitches {
     /// wall: the region must border exactly two walls that cross. Each piece
     /// joins the member of its wall the source triangle borders (else the
     /// wall's largest). On census record
-    /// occt_crossed_cylinders_s1_d0.005_tjunction each wall came as about
+    /// mesher_crossed_cylinders_s1_d0.005_tjunction each wall came as about
     /// five cylinder pieces of 20-64 triangles, with 4-triangle false tori
     /// and 2-triangle planes on the crease between them; every wall was
     /// demoted (`torus_ring_edge`, `plane_neighbour_edge`).
@@ -722,7 +716,7 @@ pub(crate) struct HybridSwitches {
     /// carrier, whose deviation passes the weld tolerance, takes instead the
     /// whole fit without stitched chord vertices when that fit is exact
     /// (every vertex within the weld tolerance). The segmenter fits the
-    /// chord vertices too: on census record occt_sphere_s1_d0.02_tjunction
+    /// chord vertices too: on census record mesher_sphere_s1_d0.02_tjunction
     /// with [`HybridSwitches::sliver_lean`] a 7-triangle stray joined the
     /// sphere, the strays fell under 1 % of the mesh, and the carrier a
     /// 2.1e-2 deviation biased gave a volume 9.7e-5 off where the exact
@@ -752,7 +746,7 @@ pub(crate) struct HybridSwitches {
     /// A chord vertex is skipped only for a host that holds both ends of its
     /// chord (`chord_spans`): a vertex on a cone's ruling lies between its
     /// ruling neighbours too, and on census record
-    /// occt_countersunk_hole_s1_d0.05_tjunction a cone sliver whose every
+    /// mesher_countersunk_hole_s1_d0.05_tjunction a cone sliver whose every
     /// off-ring vertex was such a vertex joined the bore (220 -> 308 faceted).
     /// BREP_HYBRID_ABSORB_CHORD=0
     /// restores the old path (promoted ON 2026-10-30).
@@ -761,7 +755,7 @@ pub(crate) struct HybridSwitches {
     /// on its vertices other than stitched chord vertices, and takes that
     /// refit when it is exact (every such vertex within the weld tolerance;
     /// `refit_chord_cones`). The segmenter fits the chord vertices too: on
-    /// census record occt_countersunk_hole_s1_d0.05_tjunction 7 chord
+    /// census record mesher_countersunk_hole_s1_d0.05_tjunction 7 chord
     /// vertices sit up to 1.7e-2 off the countersink, whose other 152 are
     /// within 2.2e-16, and the cone fitted at deviation 4.5e-3; its edge
     /// with the bore was refused (`cylinder_cone_edge`).
@@ -779,7 +773,7 @@ pub(crate) struct HybridSwitches {
     /// the region): strips the cone does not hold stay as they are, and row
     /// 7's cylinders that cover less than 19 in 20 of the region wait for
     /// the cone stage. On census record
-    /// occt_countersunk_hole_s1_d0.001_tjunction the segmenter left the
+    /// mesher_countersunk_hole_s1_d0.001_tjunction the segmenter left the
     /// countersink with stray bore slivers as one 3 927-triangle freeform
     /// region; the cone stage fitted one cone holding 3 907 of them, and the
     /// split, which asked for two carriers, declined it.
@@ -800,7 +794,7 @@ pub(crate) struct HybridSwitches {
     /// pieces that border one non-cone region of at most
     /// [`CONE_BRIDGE_TRIANGLES`] between them; row 2d then takes the
     /// slivers between the joined pieces (else `split_revolve_pieces` parts
-    /// them again). On census record occt_countersunk_hole_s1_d0.005_jitter-0.1
+    /// them again). On census record mesher_countersunk_hole_s1_d0.005_jitter-0.1
     /// the countersink came as about 30 one-column strips of 15-16 triangles
     /// with sphere, freeform and plane slivers between them, no two strips
     /// edge-adjacent.
@@ -810,7 +804,7 @@ pub(crate) struct HybridSwitches {
     /// A cone face with no ruling or cylinder seam to follow takes as its
     /// seam the meridian of a boundary endpoint that avoids every open trim,
     /// as a cylinder's frame does; else its axis' arbitrary perpendicular.
-    /// On census record occt_countersunk_hole_s1_d0.005_jitter-0.1 the
+    /// On census record mesher_countersunk_hole_s1_d0.005_jitter-0.1 the
     /// joined countersink met the planar strips of a faceted bore along
     /// 2-point chains, and the arbitrary seam fell inside one ("arc chain ...
     /// crosses the chosen seam: u 0.988 -> 1.012").
@@ -832,11 +826,11 @@ pub(crate) struct HybridSwitches {
     /// triangle normals differ by more than the normal tolerance
     /// (`RecognitionOptions::probe_crease_gate`) and first grows to 32
     /// triangles (`GATED_PROBE_TRIANGLES`). On census
-    /// record occt_crossed_cylinders_s10_d0.001_jitter-0.3 both walls were one
+    /// record mesher_crossed_cylinders_s10_d0.001_jitter-0.3 both walls were one
     /// region of 788 long triangles, every 128-triangle probe spanned the
     /// crossing, and all 400 cylinder samples traced mixed the walls (radii
     /// 9-2 900 against 10, no seed triangle held); stage 1 accepted nothing
-    /// and the region stayed faceted. On occt_crossed_cylinders_s1_d0.005_jitter-0.1
+    /// and the region stayed faceted. On mesher_crossed_cylinders_s1_d0.005_jitter-0.1
     /// each wall piece holds about 103 long triangles, and the default
     /// 128-triangle probe spanned two of them through the gate.
     /// BREP_HYBRID_SPLIT_PROBE_CREASE=0
@@ -846,7 +840,7 @@ pub(crate) struct HybridSwitches {
     /// borders a plane region holding every one of its vertices within the
     /// bar plane and freeform fragments already join at
     /// (`absorb_plane_fragments`) joins that plane. On census record
-    /// occt_frustum_s1_d0.005_jitter-1.0 a flat 4-triangle torus on the top
+    /// mesher_frustum_s1_d0.005_jitter-1.0 a flat 4-triangle torus on the top
     /// cap (all at z 5.00) sat between the cap plane and the 1 638-triangle
     /// cone wall, and the wall was demoted at it (`torus_ring_edge`).
     /// BREP_HYBRID_ABSORB_CURVED_SLIVERS=0
@@ -855,7 +849,7 @@ pub(crate) struct HybridSwitches {
     /// When no plane region of at least 16 triangles measures the mesh's
     /// noise, the noisy-cap join takes it from the largest deviation of any
     /// analytic region that size (`measured_region_noise`). On census record
-    /// occt_pointed_cone_s10_d0.005_jitter-1.0 the 61-triangle base came as
+    /// mesher_pointed_cone_s10_d0.005_jitter-1.0 the 61-triangle base came as
     /// 13 fragments of 1-12 triangles, the plane noise read 0, the join never
     /// ran, and the 1 691-triangle cone (deviation 4.8e-2) was demoted at the
     /// fragments (`plane_neighbour_edge`).
@@ -884,7 +878,7 @@ pub(crate) struct HybridSwitches {
     /// The cap-fragment absorb (`absorb_plane_fragments`, after the noisy
     /// cap join) repeats while a pass joins a fragment, so a fragment that
     /// borders the cap plane only through fragments the last pass joined
-    /// joins too. On census record occt_frustum_s10_d0.005_jitter-1.0 the
+    /// joins too. On census record mesher_frustum_s10_d0.005_jitter-1.0 the
     /// top cap came as 13 fragments; one pass joined eight to the
     /// 8-triangle piece, and a 2-triangle fragment bordering it only through
     /// a 7-triangle one (under the 8-triangle host size), with three more
@@ -898,7 +892,7 @@ pub(crate) struct HybridSwitches {
     /// from a circle fit, `ring_circle_center`) and its opening from both
     /// radii, when the line lies within 0.01 of the normal and the openings
     /// agree within 0.05 rad. On census record
-    /// occt_frustum_s10_d0.005_jitter-1.0 read through the repaired mesh the
+    /// mesher_frustum_s10_d0.005_jitter-1.0 read through the repaired mesh the
     /// top ring came first; its 43-triangle cap's normal tilted 1.2e-3 off,
     /// and 50 below it the base ring read a radial error of 0.106 against a
     /// bar of 0.094 (`chain_edge_cone`), while the record's ring lies within
@@ -913,7 +907,7 @@ pub(crate) struct HybridSwitches {
     /// least 16 triangles each whose vertices all lie within twice the
     /// measured noise of their least-squares plane become one on it
     /// (`merge_coplanar_planes`). On census record
-    /// occt_cylinder_s10_d0.005_jitter-1.0 the bottom cap came as two
+    /// mesher_cylinder_s10_d0.005_jitter-1.0 the bottom cap came as two
     /// coplanar planes of 36 and 25 triangles, both past the fragment size
     /// the join and absorb take, and the cylinder was demoted where they
     /// meet (the cause behind ABSORB_CURVED_SLIVERS' whole-rebuild
@@ -935,7 +929,7 @@ pub(crate) struct HybridSwitches {
     /// as whatever it read: sphere, torus, cone, plane or freeform) is
     /// gathered back into one cone region when one cone fitted to the run
     /// holds every vertex within the radial bar (`gather_cone_strips`). On
-    /// census record occt_countersunk_hole_s10_d0.005_jitter-0.1 (jitter
+    /// census record mesher_countersunk_hole_s10_d0.005_jitter-0.1 (jitter
     /// 0.05 of the split bar) the 738-triangle countersink came as about 48
     /// regions of 15-16 triangles, nearly all demoted, and the row kept 553
     /// faceted triangles. BREP_HYBRID_GATHER_CONE_STRIPS=0
@@ -944,14 +938,14 @@ pub(crate) struct HybridSwitches {
     /// The chain edges on cylinder, cone, sphere or torus regions are built
     /// before the lines between planes, and a line ends at the vertex such an
     /// edge already placed rather than at the mesh vertex. On census record
-    /// occt_frustum_s1_d0.05_jitter-0.1 a line between two top-cap fragments
+    /// mesher_frustum_s1_d0.05_jitter-0.1 a line between two top-cap fragments
     /// placed a ring vertex at its mesh position; the cone's ring arc, the
     /// iso circle at the ring's mean station, then ended 5.2e-3 from it, the
     /// whole solid failed topology validation (`CurveVertexGap`), and the
-    /// cone wall was demoted in the rebuild without CONE_SEAM; four occt and
+    /// cone wall was demoted in the rebuild without CONE_SEAM; four mesher and
     /// kernel frustum rows (440-478 faceted) fail the same way. Arcs of one
     /// cylinder or cone ring also share the ring's station
-    /// (`common_arc_stations`): on occt_frustum_s10_d0.05_jitter-0.1 the top
+    /// (`common_arc_stations`): on mesher_frustum_s10_d0.05_jitter-0.1 the top
     /// ring came as arcs between cap fragments, each the iso circle at its
     /// own mean station, and two of them ended 1.1e-2 apart at their shared
     /// vertex. BREP_HYBRID_REVOLVE_ENDS_FIRST=0
@@ -978,7 +972,7 @@ pub(crate) struct HybridSwitches {
     /// The noisy cap join (`join_noisy_planar_fragments`) cuts a run of small
     /// regions whose one plane fails at its creases (adjacent triangles more
     /// than 30 degrees apart) and joins each piece whose own plane holds. On
-    /// census record occt_crossed_cylinders_s10_d0.02_jitter-0.3 three of the
+    /// census record mesher_crossed_cylinders_s10_d0.02_jitter-0.3 three of the
     /// four 40-triangle caps came as freeform fragments linked through small
     /// wall pieces into one 127-triangle run, its plane missed by 10.3, none
     /// was joined, and the walls were demoted at them (444 faceted).
@@ -1003,7 +997,7 @@ pub(crate) struct HybridSwitches {
     /// `hybrid_freeform_split::assemble_cone_bore` fits one bore on its own
     /// axis through every square-facing triangle the cone's bordering
     /// fragments hold and hands each of them to the cone or the bore. On
-    /// census record occt_countersunk_hole_s1_d0.005_jitter-1.0 the
+    /// census record mesher_countersunk_hole_s1_d0.005_jitter-1.0 the
     /// countersink and its bore were spread over freeform regions of 353,
     /// 159, 53 and 51 triangles and a dozen 15-triangle fragments, the
     /// cone held 92 and 94 % of the two largest (the split wants 19 in 20),
@@ -1015,7 +1009,7 @@ pub(crate) struct HybridSwitches {
     /// The whole-primitive path (`whole_closed_primitive`) admits, beside a
     /// dominant freeform region, strays each under 16 triangles (freeform
     /// ones at most 32) and together at most a tenth of the mesh, and leaves
-    /// them to the whole fit's residual test. On census record occt_torus_s1_d0.1_jitter-1.0
+    /// them to the whole fit's residual test. On census record mesher_torus_s1_d0.1_jitter-1.0
     /// the segmenter chipped about 200 slivers of 1-10 triangles (2-triangle
     /// "spheres", 1-triangle planes, freeform pieces) off the torus's one
     /// freeform region of 3 285, 6.9 % of the mesh against row 10's 1 %,
@@ -1095,7 +1089,7 @@ pub(crate) struct HybridSwitches {
     /// retry declines gives the wall pieces beside it the triangles their
     /// carriers hold at their bars (centroid too), which stay with them, and
     /// is drawn once more, kept only as one carrier. On census record
-    /// occt_frustum_s10_d0.1_jitter-1.0 the dust gather joined the wall chips
+    /// mesher_frustum_s10_d0.1_jitter-1.0 the dust gather joined the wall chips
     /// that reach the rim with the caps', the caps were declined and the
     /// chips left demoted the cone. BREP_HYBRID_RETRY_WALL_CHIPS=0 restores the
     /// old path (promoted ON 2026-11-04).
@@ -1115,7 +1109,7 @@ pub(crate) struct HybridSwitches {
     /// proposal of several carriers is the one of them that holds 19 in 20
     /// of the wall alone within the assignment slack. The proposal ranks
     /// cylinders before cones, so on census record
-    /// occt_pointed_cone_s10_d0.1_jitter-1.0 two false cylinders took 73 of
+    /// mesher_pointed_cone_s10_d0.1_jitter-1.0 two false cylinders took 73 of
     /// the cone's triangles and the builder demoted the wall (378 faceted).
     /// BREP_HYBRID_RETRY_LONE_CARRIER=0 restores the old path (promoted ON
     /// 2026-11-04).
@@ -1133,7 +1127,7 @@ pub(crate) struct HybridSwitches {
     /// With [`HybridSwitches::retry_jittered_walls`]: the retry runs when
     /// the first call left a region over its attempt budget, not only when
     /// it declined one. On census record
-    /// occt_crossed_cylinders_s10_d0.02_jitter-1.0 the crossing walls are
+    /// mesher_crossed_cylinders_s10_d0.02_jitter-1.0 the crossing walls are
     /// one freeform region of 387 whose cone stage exhausted its 2 048
     /// attempts; counted as over budget and not declined, it was never
     /// drawn on the wide ladder and stayed facets.
@@ -1144,7 +1138,7 @@ pub(crate) struct HybridSwitches {
     /// plane/cylinder draw also takes a cylinder for each of its normal
     /// bands, fitted from the triangles' centroids and normals and refitted
     /// over what it holds. On census record
-    /// occt_crossed_cylinders_s10_d0.02_jitter-1.0 the recognizer's seeds
+    /// mesher_crossed_cylinders_s10_d0.02_jitter-1.0 the recognizer's seeds
     /// lie on the coarse wall's long strips and its fits held at most 63 of
     /// 387 at 24 bars. BREP_HYBRID_BAND_CYLINDERS=0 restores the old path
     /// (promoted ON 2026-11-04).
@@ -1152,13 +1146,13 @@ pub(crate) struct HybridSwitches {
     /// With [`HybridSwitches::retry_jittered_walls`]: on the retry of a
     /// jittered body the declined walls and the gathered regions that share
     /// edges are joined into one region before the draw. On census record
-    /// occt_crossed_cylinders_s1_d0.05_jitter-1.0 the crossing is walls of
+    /// mesher_crossed_cylinders_s1_d0.05_jitter-1.0 the crossing is walls of
     /// 107 and 125 and a gathered region of 304; no cylinder's normal band
     /// reached 64 triangles of any one of them. Only as a second rebuild,
     /// made when the first left facets and its retry had such a group, and
     /// kept when it leaves none: joined on every jittered body, a frustum's
     /// or pointed cone's wall took its gathered caps and five census rows
-    /// went to facets (occt_frustum_s1_d0.1_jitter-1.0 0 -> 420).
+    /// went to facets (mesher_frustum_s1_d0.1_jitter-1.0 0 -> 420).
     /// BREP_HYBRID_RETRY_JOIN_WALLS=0 restores the old path (promoted ON
     /// 2026-11-04).
     pub(crate) retry_join_walls: bool,
@@ -1201,7 +1195,7 @@ pub(crate) struct HybridSwitches {
     /// one circle gives its wall, the cylinder on that circle; when such a
     /// wall is chosen the caps are snapped square to their walls and each
     /// triangle is owned by its centroid as well as its vertices
-    /// (occt_crossed_cylinders_s{10,1}_d0.1_jitter-1.0). In any other
+    /// (mesher_crossed_cylinders_s{10,1}_d0.1_jitter-1.0). In any other
     /// gathered region, a triangle that two or more carriers hold by its
     /// vertices goes to the one nearest its centroid as well, so a cap's
     /// fan slivers stay on the cap
@@ -1211,19 +1205,19 @@ pub(crate) struct HybridSwitches {
     /// (kernel_pointed_cone_s10_d0.1_jitter-1.0). A cylinder across two
     /// parallel cylinders of a gathered region is dropped, and a cylinder's
     /// end caps are looked for among the triangles no cylinder parallel to
-    /// it holds (occt_stepped_shaft_s10_d0.1_jitter-1.0). A region the
+    /// it holds (mesher_stepped_shaft_s10_d0.1_jitter-1.0). A region the
     /// normal bands decline climbs the wide noise-bar ladder
     /// (kernel_sphere_s{1,10}_d0.1_jitter-1.0). The joined-wall rebuild is
     /// kept when it leaves at most one in twenty of the facets
-    /// (occt_countersunk_hole_s10_d0.05_jitter-1.0). A gathered region's
+    /// (mesher_countersunk_hole_s10_d0.05_jitter-1.0). A gathered region's
     /// lone cone takes a coaxial bore when the bore, the cone and the
     /// region's other carriers hold 9 in 10 of it
     /// (kernel_countersunk_hole_s1_d0.05_jitter-1.0). A gathered region's
     /// cylinders parallel to its best-held one and inside it are refitted as
-    /// one bore on its axis (occt_annular_tube_s1_d0.1_jitter-1.0). A kept
+    /// one bore on its axis (mesher_annular_tube_s1_d0.1_jitter-1.0). A kept
     /// rebuild that left facets is made once more with a jittered body's
     /// flat freeform chips read as planes, kept when it leaves none
-    /// (occt_countersunk_hole_s10_d0.05_jitter-1.0's side wall).
+    /// (mesher_countersunk_hole_s10_d0.05_jitter-1.0's side wall).
     /// BREP_HYBRID_NOISY_CROSSING=0 restores the old path (promoted ON
     /// 2026-11-08, promotion 15).
     pub(crate) noisy_crossing: bool,
@@ -1368,9 +1362,10 @@ fn segment_for_hybrid_measured(
 ) -> Result<HybridSegmented, String> {
     let mut segmentation = segment_mesh_faces(positions, indices, options)?;
     crate::hybrid_recovery::recover(positions, indices, options, &mut segmentation);
-    // Lane J row 7, promoted ON: a freeform region that holds several
+    // Promoted ON 2026-10-16 with the crossing fixes it relies
+    // on: a freeform region that holds several
     // carriers is split into them (crossing cylinder walls under vertex
-    // noise). BREP_HYBRID_SPLIT_FREEFORM=0 restores the unsplit region.
+    // noise).
     let split_once = |segmentation: &mut MeshSegmentation, retry_walls: bool| {
         crate::hybrid_freeform_split::split(
             positions,
@@ -1397,69 +1392,59 @@ fn segment_for_hybrid_measured(
             switches.chip_rung_groups,
         )
     };
-    let mut split = if split_freeform_enabled() {
-        let mut first = split_once(&mut segmentation, false);
-        // [`HybridSwitches::retry_jittered_walls`]: the walls the split
-        // declined, once more.
-        // [`HybridSwitches::retry_budget_walls`]: and the walls whose
-        // passes ran out of attempts.
-        let budget = switches.retry_budget_walls && first.budget_hit_regions > 0;
-        if switches.retry_jittered_walls && (first.declined_regions > 0 || budget) {
-            let retry = split_once(&mut segmentation, true);
-            first.noise = first.noise.max(retry.noise);
-            first.split_regions += retry.split_regions;
-            first.joinable_walls += retry.joinable_walls;
-            first.crossing_faces.extend(retry.crossing_faces);
-        }
-        first
-    } else {
-        Default::default()
-    };
+    let mut split = split_once(&mut segmentation, false);
+    // [`HybridSwitches::retry_jittered_walls`]: the walls the split
+    // declined, once more.
+    // [`HybridSwitches::retry_budget_walls`]: and the walls whose
+    // passes ran out of attempts.
+    let budget = switches.retry_budget_walls && split.budget_hit_regions > 0;
+    if switches.retry_jittered_walls && (split.declined_regions > 0 || budget) {
+        let retry = split_once(&mut segmentation, true);
+        split.noise = split.noise.max(retry.noise);
+        split.split_regions += retry.split_regions;
+        split.joinable_walls += retry.joinable_walls;
+        split.crossing_faces.extend(retry.crossing_faces);
+    }
     let split_noise = split.noise;
-    // Lane J row 5, promoted ON: BREP_HYBRID_NOISE_PLANES=0 restores the
-    // unjoined fragments.
-    if brep_kernel::switch!(live "BREP_HYBRID_NOISE_PLANES", true) {
-        let mut noise = measured_plane_noise(&segmentation).max(split_noise);
-        if noise == 0.0 && switches.noise_any_region {
-            noise = measured_region_noise(&segmentation);
-        }
-        join_noisy_planar_fragments(&mut segmentation, positions, indices, noise, split_noise > 0.0, switches.join_split_runs, switches.join_lone_freeform);
-        if switches.absorb_unsplit {
-            // The builder's exact-topology bar (twice the plane noise): a
-            // rim fragment is split off because a vertex sits past the
-            // cap's own largest residual.
-            // Under absorb_repeat, a fragment that borders the cap only
-            // through fragments a pass joined takes another pass.
-            while crate::hybrid_freeform_split::absorb_plane_fragments(
-                &mut segmentation,
-                positions,
-                indices,
-                2.0 * noise,
-                switches.absorb_curved_slivers,
-            ) && switches.absorb_repeat
-            {}
-        } else if split_noise > 0.0 {
-            crate::hybrid_freeform_split::absorb_plane_fragments(
-                &mut segmentation,
-                positions,
-                indices,
-                noise,
-                switches.absorb_curved_slivers,
-            );
-        }
-        // After the absorb, a cap is in its final pieces.
-        if switches.merge_coplanar_planes {
-            merge_coplanar_planes(&mut segmentation, positions, indices, 2.0 * noise);
-        }
+    // On by default: noisy planar fragments are joined.
+    let mut noise = measured_plane_noise(&segmentation).max(split_noise);
+    if noise == 0.0 && switches.noise_any_region {
+        noise = measured_region_noise(&segmentation);
+    }
+    join_noisy_planar_fragments(&mut segmentation, positions, indices, noise, split_noise > 0.0, switches.join_split_runs, switches.join_lone_freeform);
+    if switches.absorb_unsplit {
+        // The builder's exact-topology bar (twice the plane noise): a
+        // rim fragment is split off because a vertex sits past the
+        // cap's own largest residual.
+        // Under absorb_repeat, a fragment that borders the cap only
+        // through fragments a pass joined takes another pass.
+        while crate::hybrid_freeform_split::absorb_plane_fragments(
+            &mut segmentation,
+            positions,
+            indices,
+            2.0 * noise,
+            switches.absorb_curved_slivers,
+        ) && switches.absorb_repeat
+        {}
+    } else if split_noise > 0.0 {
+        crate::hybrid_freeform_split::absorb_plane_fragments(
+            &mut segmentation,
+            positions,
+            indices,
+            noise,
+            switches.absorb_curved_slivers,
+        );
+    }
+    // After the absorb, a cap is in its final pieces.
+    if switches.merge_coplanar_planes {
+        merge_coplanar_planes(&mut segmentation, positions, indices, 2.0 * noise);
     }
     let mut absorbed = BTreeMap::new();
     let vertices = positions.chunks_exact(3).map(|p| Vec3::new(p[0], p[1], p[2])).collect::<Vec<_>>();
     let diagonal = mesh_diagonal(&vertices);
     // The exact-topology bar hybrid_plane_cylinder_brep_once uses.
     let mut tolerance = (options.fit_tolerance * diagonal).min(2.0e-6 * diagonal).max(1.0e-10);
-    if brep_kernel::switch!(live "BREP_HYBRID_MESH_NOISE", true) {
-        tolerance = tolerance.max(2.0 * measured_plane_noise(&segmentation).max(split_noise));
-    }
+    tolerance = tolerance.max(2.0 * measured_plane_noise(&segmentation).max(split_noise));
     if switches.gather_cone_strips {
         split.gathered_cone_runs = gather_cone_strips(&mut segmentation, positions, indices, tolerance, switches.split_noise_bar.then_some(options.weld_tolerance));
     }
@@ -1881,7 +1866,7 @@ fn revolve_carrier_distance(carrier: &RegionCarrier, p: Vec3) -> f64 {
     }
 }
 
-/// Lane V row 2d ([`HybridSwitches::absorb_revolve`]): a region joins an
+/// ([`HybridSwitches::absorb_revolve`]): a region joins an
 /// edge-adjacent revolve region at least eight times its size whose carrier
 /// holds every one of its vertices within `accepted_radial_bar(tolerance,
 /// host deviation)` and passes the segmenter's own acceptance gate on every
@@ -2322,7 +2307,7 @@ const GATHER_STRIP_TRIANGLES: usize = 32;
 /// tolerance), the cone is fitted without the vertices the mesh put on a
 /// chord between two of their neighbours (T-junction vertices, which sit
 /// inside the cone by that chord's sag): on census record
-/// occt_pointed_cone_s1_d0.1_tjunction the 21 strips of the wall refitted at
+/// mesher_pointed_cone_s1_d0.1_tjunction the 21 strips of the wall refitted at
 /// 1.65e-2 against a bar of 6.0e-5 and stayed 327 facets.
 fn gather_cone_strips(
     segmentation: &mut MeshSegmentation,
@@ -2459,7 +2444,7 @@ fn gather_cone_strips(
             .filter(|&n| {
                 // With `chord_weld`, a bordering cone region of any size the
                 // cone holds is its own piece too (census record
-                // occt_pointed_cone_s1_d0.1_tjunction: the segmenter's cone
+                // mesher_pointed_cone_s1_d0.1_tjunction: the segmenter's cone
                 // of 67 below the 21 strips, fitted apart through a
                 // T-junction vertex, met the gathered cone in a ring the
                 // builder demoted as not coaxial).
@@ -2619,7 +2604,7 @@ fn join_cone_pieces(
             cone_of(top).unwrap();
             // A one-column strip's own carrier can be all but flat (half
             // angle 1.564 on census record
-            // occt_countersunk_hole_s1_d0.005_jitter-0.1) and the refit
+            // mesher_countersunk_hole_s1_d0.005_jitter-0.1) and the refit
             // diverges from it, so the union starts from its own facets.
             let facets: Vec<[[f64; 3]; 3]> = segmentation
                 .triangle_region_ids
@@ -2744,7 +2729,7 @@ fn join_cone_pieces(
     crate::hybrid_freeform_split::compact(segmentation);
 }
 
-/// Lane V row 2c ([`HybridSwitches::split_revolve_pieces`]): give every
+/// ([`HybridSwitches::split_revolve_pieces`]): give every
 /// edge-connected piece of a revolve region a region of its own on the same
 /// carrier. Triangles that share only a vertex are separate pieces. The
 /// first piece (by lowest triangle) keeps the region id; area is shared out
@@ -2882,7 +2867,7 @@ pub(crate) fn least_squares_plane(points: &[Vec3]) -> Option<(Vec3, Vec3)> {
 /// two planes needs to merge. Smaller plane fragments are the noisy cap
 /// join's and the absorb's; on a coarse jittered cylinder wall two adjacent
 /// 2-triangle facet strips also hold within the bar (census record
-/// occt_stepped_shaft_s10_d0.005_jitter-1.0, whose conversion then failed
+/// mesher_stepped_shaft_s10_d0.005_jitter-1.0, whose conversion then failed
 /// its STEP round trip).
 const COPLANAR_PLANE_TRIANGLES: usize = 16;
 
@@ -3209,7 +3194,7 @@ fn join_noisy_planar_fragments(
     segmentation.regions = kept;
 }
 
-/// Lane J row 10: a stray region beside the whole primitive has fewer
+/// A stray region beside the whole primitive has fewer
 /// triangles than this (row 7's sliver bar), and the strays together hold at
 /// most 1 % of the mesh.
 const WHOLE_STRAY_TRIANGLES: usize = 8;
@@ -3222,12 +3207,6 @@ const WHOLE_SAME_KIND_OTHER: usize = 16;
 /// [`HybridSwitches::whole_freeform_strays`]: the strays beside a dominant
 /// freeform region hold at most one in this many of the mesh's triangles.
 const WHOLE_FREEFORM_STRAY_SHARE: usize = 10;
-
-/// Lane J row 10, promoted ON 2026-10-16: BREP_HYBRID_WHOLE_STRAYS=0 restores
-/// rows 6 and 9's one-region requirement.
-fn whole_strays_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_HYBRID_WHOLE_STRAYS", true)
-}
 
 /// The exact sphere or ring torus for a closed mesh that the segmentation
 /// holds as one region of that carrier, or `None` when any check fails:
@@ -3243,78 +3222,68 @@ fn whole_closed_primitive(
     switches: HybridSwitches,
 ) -> Option<HybridBrepOutput> {
     let triangle_count = indices.len() / 3;
-    // Lane J row 10: besides the whole primitive the segmenter may leave stray
+    // Besides the whole primitive the segmenter may leave stray
     // regions of a few triangles, slivers fitted exactly by any plane or
     // sphere. They join the dominant region; the fit and checks below then run
-    // over the whole mesh as before.
-    let strays_enabled = whole_strays_enabled();
-    let mut whole_fit = false;
-    let mut exact_only = false;
-    let region = if strays_enabled {
-        let region = segmentation.regions.iter().max_by_key(|region| region.triangle_count)?;
-        let strays = segmentation.regions.iter().filter(|other| other.id != region.id);
-        let admitted = !strays.clone().any(|other| other.triangle_count >= WHOLE_STRAY_TRIANGLES)
-            && 100 * strays.clone().map(|other| other.triangle_count).sum::<usize>() <= triangle_count;
-        // [`HybridSwitches::whole_same_kind`]: the strays row 10 declines are
-        // pieces of the dominant region's sphere or torus kind, freeform
-        // regions (no carrier claims them; noise leaves them), and regions
-        // of other carriers each under `WHOLE_SAME_KIND_OTHER` triangles (no
-        // fit that is evidence) and together at most 2 % of the mesh. The
-        // whole fit's residual test, local scan included, decides whether
-        // they are noise.
-        let kind = region.carrier.kind();
-        let revolve = matches!(region.carrier, RegionCarrier::Sphere { .. } | RegionCarrier::Torus { .. });
-        let others = strays
-            .clone()
-            .filter(|other| other.carrier.kind() != kind && !matches!(other.carrier, RegionCarrier::Freeform));
-        whole_fit = switches.whole_same_kind
-            && !admitted
-            && revolve
-            && strays.clone().any(|other| other.carrier.kind() == kind && other.triangle_count >= WHOLE_STRAY_TRIANGLES)
-            && others.clone().all(|other| other.triangle_count < WHOLE_SAME_KIND_OTHER)
-            && 50 * others.map(|other| other.triangle_count).sum::<usize>() <= triangle_count;
-        // [`HybridSwitches::whole_exact`]: any strays, an exact fit only.
-        exact_only = !whole_fit && switches.whole_exact && !admitted && revolve;
-        whole_fit |= exact_only;
-        // [`HybridSwitches::whole_freeform_strays`]: beside a dominant
-        // freeform region, strays with a carrier each under
-        // `WHOLE_SAME_KIND_OTHER` triangles, freeform strays (no carrier,
-        // no evidence) each at most `GATHER_STRIP_TRIANGLES`, together at
-        // most a tenth of the mesh, are left to the whole fit's residual
-        // test (lane J row 9's freeform path).
-        let freeform_strays = switches.whole_freeform_strays
-            && !admitted
-            && !whole_fit
-            && matches!(region.carrier, RegionCarrier::Freeform)
-            && strays.clone().all(|other| {
-                other.triangle_count < WHOLE_SAME_KIND_OTHER
-                    || (matches!(other.carrier, RegionCarrier::Freeform) && other.triangle_count <= GATHER_STRIP_TRIANGLES)
-            })
-            && WHOLE_FREEFORM_STRAY_SHARE * strays.clone().map(|other| other.triangle_count).sum::<usize>() <= triangle_count;
-        let admitted = admitted || whole_fit || freeform_strays;
-        if segmentation.regions.len() > 1 && std::env::var("BREP_DEBUG_SPLIT").is_ok() {
-            let listed: Vec<_> = strays.map(|other| (other.carrier.kind(), other.triangle_count)).collect();
-            eprintln!(
-                "[stray] {} dominant {} tris {} strays {listed:?}",
-                if admitted { "admitted" } else { "declined" },
-                region.carrier.kind(),
-                region.triangle_count
-            );
-        }
-        if !admitted {
-            return None;
-        }
-        region
-    } else {
-        let [region] = segmentation.regions.as_slice() else {
-            return None;
-        };
-        region
-    };
+    // over the whole mesh as before (promoted ON 2026-10-16; rows 6 and 9
+    // required one region).
+    let region = segmentation.regions.iter().max_by_key(|region| region.triangle_count)?;
+    let strays = segmentation.regions.iter().filter(|other| other.id != region.id);
+    let admitted = !strays.clone().any(|other| other.triangle_count >= WHOLE_STRAY_TRIANGLES)
+        && 100 * strays.clone().map(|other| other.triangle_count).sum::<usize>() <= triangle_count;
+    // [`HybridSwitches::whole_same_kind`]: the strays row 10 declines are
+    // pieces of the dominant region's sphere or torus kind, freeform
+    // regions (no carrier claims them; noise leaves them), and regions
+    // of other carriers each under `WHOLE_SAME_KIND_OTHER` triangles (no
+    // fit that is evidence) and together at most 2 % of the mesh. The
+    // whole fit's residual test, local scan included, decides whether
+    // they are noise.
+    let kind = region.carrier.kind();
+    let revolve = matches!(region.carrier, RegionCarrier::Sphere { .. } | RegionCarrier::Torus { .. });
+    let others = strays
+        .clone()
+        .filter(|other| other.carrier.kind() != kind && !matches!(other.carrier, RegionCarrier::Freeform));
+    let mut whole_fit = switches.whole_same_kind
+        && !admitted
+        && revolve
+        && strays.clone().any(|other| other.carrier.kind() == kind && other.triangle_count >= WHOLE_STRAY_TRIANGLES)
+        && others.clone().all(|other| other.triangle_count < WHOLE_SAME_KIND_OTHER)
+        && 50 * others.map(|other| other.triangle_count).sum::<usize>() <= triangle_count;
+    // [`HybridSwitches::whole_exact`]: any strays, an exact fit only.
+    let exact_only = !whole_fit && switches.whole_exact && !admitted && revolve;
+    whole_fit |= exact_only;
+    // [`HybridSwitches::whole_freeform_strays`]: beside a dominant
+    // freeform region, strays with a carrier each under
+    // `WHOLE_SAME_KIND_OTHER` triangles, freeform strays (no carrier,
+    // no evidence) each at most `GATHER_STRIP_TRIANGLES`, together at
+    // most a tenth of the mesh, are left to the whole fit's residual
+    // test (the freeform path).
+    let freeform_strays = switches.whole_freeform_strays
+        && !admitted
+        && !whole_fit
+        && matches!(region.carrier, RegionCarrier::Freeform)
+        && strays.clone().all(|other| {
+            other.triangle_count < WHOLE_SAME_KIND_OTHER
+                || (matches!(other.carrier, RegionCarrier::Freeform) && other.triangle_count <= GATHER_STRIP_TRIANGLES)
+        })
+        && WHOLE_FREEFORM_STRAY_SHARE * strays.clone().map(|other| other.triangle_count).sum::<usize>() <= triangle_count;
+    let admitted = admitted || whole_fit || freeform_strays;
+    if segmentation.regions.len() > 1 && std::env::var("BREP_DEBUG_SPLIT").is_ok() {
+        let listed: Vec<_> = strays.map(|other| (other.carrier.kind(), other.triangle_count)).collect();
+        eprintln!(
+            "[stray] {} dominant {} tris {} strays {listed:?}",
+            if admitted { "admitted" } else { "declined" },
+            region.carrier.kind(),
+            region.triangle_count
+        );
+    }
+    if !admitted {
+        return None;
+    }
     let is_stray = |id: u32| id != region.id && segmentation.regions.iter().any(|other| other.id == id);
     if triangle_count == 0
         || segmentation.triangle_region_ids.len() != triangle_count
-        || segmentation.triangle_region_ids.iter().any(|&id| id != region.id && !(strays_enabled && is_stray(id)))
+        || segmentation.triangle_region_ids.iter().any(|&id| id != region.id && !is_stray(id))
     {
         return None;
     }
@@ -3344,7 +3313,7 @@ fn whole_closed_primitive(
         return None;
     }
     let mut fitted_deviation = None;
-    if switches.whole_refit && strays_enabled && !whole_fit && region.max_deviation > weld_tolerance {
+    if switches.whole_refit && !whole_fit && region.max_deviation > weld_tolerance {
         let genus = match region.carrier {
             RegionCarrier::Sphere { .. } => Some(0),
             RegionCarrier::Torus { .. } => Some(1),
@@ -3376,11 +3345,12 @@ fn whole_closed_primitive(
             minor_radius,
             false,
         ),
-        // Lane J row 9: one freeform region over the whole closed mesh (no
+        // One freeform region over the whole closed mesh (no
         // segmenter carrier met its bar under the jitter). The primitive of
         // the mesh's genus is fitted to its vertices and taken only when the
-        // residual reads as noise (hybrid_whole_freeform.rs).
-        RegionCarrier::Freeform if crate::hybrid_whole_freeform::whole_freeform_enabled() && mesh_volume > 0.0 => {
+        // residual reads as noise (hybrid_whole_freeform.rs). Promoted ON
+        // 2026-10-16.
+        RegionCarrier::Freeform if mesh_volume > 0.0 => {
             let genus = match chi {
                 2 => 0,
                 0 => 1,
@@ -3439,7 +3409,7 @@ fn whole_closed_primitive(
     if chi != 2 - 2 * genus {
         return None;
     }
-    // Lane J row 13: the segmentation's sphere or torus carrier passed only
+    // The segmentation's sphere or torus carrier passed only
     // the segmenter's own distance bar, which the jitter set; a small flat
     // (h = 0.015 on a 0.006-jitter torus tube) passes it. Row 11's local
     // residual scan reads the carrier's vertex residuals, as row 9's fitted
@@ -3449,7 +3419,7 @@ fn whole_closed_primitive(
     // mesh's own positional resolution). On an exact mesh the carrier's
     // residual is the segmenter's fit error (census r13: 1.7e-4 on a clean
     // coarse torus, whose refit reads roundoff), not noise.
-    if fitted_deviation.is_none() && crate::hybrid_whole_freeform::whole_carrier_scan_enabled() {
+    if fitted_deviation.is_none() {
         let residual = |v: u32| match region.carrier {
             RegionCarrier::Sphere { center, radius, .. } => point(v).sub(center).length() - radius,
             RegionCarrier::Torus { center, axis_dir, major_radius, minor_radius, .. } => {
@@ -3519,7 +3489,7 @@ pub(crate) fn hybrid_plane_cylinder_brep_retry(
     // triangles on each).
     // Under `noisy_crossing` it is kept too when it leaves at most one in
     // twenty of the facets: on census record
-    // occt_countersunk_hole_s10_d0.05_jitter-1.0 the first rebuild demotes
+    // mesher_countersunk_hole_s10_d0.05_jitter-1.0 the first rebuild demotes
     // the bore on a ten-triangle stray of the bottom cap, and the cone with
     // it (306 faceted); the joined one leaves a two-triangle side wall (2).
     let mut kept = (best, switches);
@@ -3544,11 +3514,11 @@ pub(crate) fn hybrid_plane_cylinder_brep_retry(
     // Under `noisy_crossing` a kept rebuild that left facets is made once
     // more with a jittered body's flat freeform chips read as planes
     // (`chip_planes_pass`), and that one is kept when it leaves none: on
-    // census record occt_countersunk_hole_s10_d0.05_jitter-1.0 the joined
+    // census record mesher_countersunk_hole_s10_d0.05_jitter-1.0 the joined
     // rebuild left the side wall y = -30 as its two facets, 0.92 degrees
     // apart, and they carried -208 of the row's -246 volume error. A chip
     // read as a plane in a rebuild that stays faceted moves the facets
-    // onto it (census record occt_countersunk_hole_s10_d0.1_jitter-1.0:
+    // onto it (census record mesher_countersunk_hole_s10_d0.1_jitter-1.0:
     // volume error 4.2e-3 -> 7.9e-3), so such a rebuild is not kept.
     if switches.noisy_crossing && !kept.1.chip_planes_pass && kept.0.stats.faceted_triangles > 0 {
         let chips = HybridSwitches { chip_planes_pass: true, ..kept.1 };
@@ -3626,13 +3596,13 @@ fn hybrid_plane_cylinder_brep_retry_once(
 /// every open trim lets a cone's arcs be built that the arbitrary seam had
 /// refused, which demoted only that cone; when such an arc misses its mesh
 /// vertices the whole rebuild fails topology validation (census record
-/// occt_frustum_s1_d0.05_jitter-0.1, a 5e-3 curve/vertex gap). Each rebuild
+/// mesher_frustum_s1_d0.05_jitter-0.1, a 5e-3 curve/vertex gap). Each rebuild
 /// of the retry falls back on its own: a failed absorb retry was dropped
-/// and its gain lost (occt_pointed_cone_s10_d0.02_jitter-0.1 80 -> 88).
+/// and its gain lost (mesher_pointed_cone_s10_d0.02_jitter-0.1 80 -> 88).
 /// A rebuild that still fails is made again without
 /// [`HybridSwitches::absorb_curved_slivers`] too: slivers joined to two
 /// coplanar fragments of one jittered cap left the edge between them 0.04
-/// off its vertices (census record occt_cylinder_s10_d0.005_jitter-1.0, which
+/// off its vertices (census record mesher_cylinder_s10_d0.005_jitter-1.0, which
 /// fell to a faceted repair, 131 -> 248 faceted).
 fn rebuild_with_forbidden_hosts(
     positions: &[f64],
@@ -3672,7 +3642,7 @@ fn rebuild_with_forbidden_hosts(
     // [`HybridSwitches::split_noise_bar`]: a rebuild that still fails is
     // made again without the noise-bar pass, alone and then with the two
     // above: the region goes back to the facets it was. A lone cone the
-    // pass proposed on census record occt_pointed_cone_s10_d0.02_jitter-1.0,
+    // pass proposed on census record mesher_pointed_cone_s10_d0.02_jitter-1.0,
     // whose base cap is dust at this jitter, failed topology validation
     // whole (nonzero periodic boundary winding) and the row fell to a
     // faceted repair, 477 -> 496.
@@ -3705,16 +3675,16 @@ fn rebuild_with_forbidden_hosts(
     // is kept only when it leaves fewer faceted triangles than the rebuild
     // without the gather (a gathered countersink at jitter 0.3 was demoted
     // whole, 524 -> 738 faceted, on census record
-    // occt_countersunk_hole_s10_d0.005_jitter-0.3).
+    // mesher_countersunk_hole_s10_d0.005_jitter-0.3).
     // [`HybridSwitches::revolve_ends_first`]: with the revolved chains built
     // first, a vertex disagreement can blame a revolved region where the
     // line built first had blamed a small one (census record
-    // occt_countersunk_hole_s1_d0.001_tjunction: 20 -> 3 927 faceted). Only
+    // mesher_countersunk_hole_s1_d0.001_tjunction: 20 -> 3 927 faceted). Only
     // a rebuild that failed or holds such a demotion is made again without
     // the switch, and the one with fewer faceted triangles is kept; every
     // other rebuild pays nothing. A solid whose own STEP the import refuses
-    // is the STL conversion's to catch (`hybrid_roundtrip_fallback_enabled`
-    // rebuilds it without this switch before the faceted fallback).
+    // is the STL conversion's to catch (its round-trip fallback rebuilds it
+    // without this switch before the faceted fallback).
     if switches.revolve_ends_first {
         let blamed = rebuilt.as_ref().map_or(true, |(output, _)| {
             output
@@ -3823,23 +3793,21 @@ fn hybrid_brep_from_segmentation(
         output.stats.gathered_cone_runs = split.gathered_cone_runs;
         output
     };
-    // Lane J row 6, promoted ON: a closed mesh the segmentation holds as ONE
+    // On by default: a closed mesh the segmentation holds as ONE
     // sphere or ring-torus region has no boundary ring for the builder below
     // (it failed "not bounded by closed rings" and faceted everything), while
     // raw RANSAC fragmented the same noisy body and never offered the whole
-    // primitive. BREP_HYBRID_WHOLE_PRIMITIVE=0 restores the faceted path.
-    if brep_kernel::switch!(live "BREP_HYBRID_WHOLE_PRIMITIVE", true) {
-        if let Some(mut output) = whole_closed_primitive(
-            positions,
-            index_buffer,
-            &segmentation,
-            options.weld_tolerance,
-            &mut whole_carrier_scan,
-            switches,
-        ) {
-            output.stats.whole_carrier_scan = whole_carrier_scan;
-            return Ok((with_split(output), Forbidden::default()));
-        }
+    // primitive.
+    if let Some(mut output) = whole_closed_primitive(
+        positions,
+        index_buffer,
+        &segmentation,
+        options.weld_tolerance,
+        &mut whole_carrier_scan,
+        switches,
+    ) {
+        output.stats.whole_carrier_scan = whole_carrier_scan;
+        return Ok((with_split(output), Forbidden::default()));
     }
     let mut split_attempted = BTreeSet::new();
     // Start with empty topology. Building, validating and tessellating a full
@@ -4093,14 +4061,9 @@ fn hybrid_plane_cylinder_brep_once(
     let tolerance = (options.fit_tolerance * diagonal)
         .min(2.0e-6 * diagonal)
         .max(1.0e-10);
-    // Lane J row 5, promoted ON: the exact-topology bar is raised to twice
+    // On by default: the exact-topology bar is raised to twice
     // the vertex noise the mesh carries on its large planes.
-    // BREP_HYBRID_MESH_NOISE=0 keeps the bar at the fit tolerance alone.
-    let tolerance = if brep_kernel::switch!(live "BREP_HYBRID_MESH_NOISE", true) {
-        tolerance.max(2.0 * measured_plane_noise(segmentation).max(split_noise))
-    } else {
-        tolerance
-    };
+    let tolerance = tolerance.max(2.0 * measured_plane_noise(segmentation).max(split_noise));
     let incidence = edge_incidence(&triangles)?;
     validate_closed_incidence(&triangles, &incidence)?;
     let local = local_regions(
@@ -4196,9 +4159,7 @@ fn hybrid_plane_cylinder_brep_once(
         &cylinder_carriers,
         tolerance,
     );
-    if split_freeform_enabled() {
-        pin_crossing_chain_ends(&chains, &mut vertices, &cylinder_carriers, tolerance);
-    }
+    pin_crossing_chain_ends(&chains, &mut vertices, &cylinder_carriers, tolerance);
     if switches.pointed_cone_apex {
         apex_at_vertex(&mut cone_carriers, &local.triangle_regions, &triangles, &vertices, tolerance);
     }
@@ -4640,7 +4601,18 @@ fn finish_shell(arena: TopologyArena, stats: HybridBrepStats) -> Result<HybridBr
         ));
     }
     solid.genus = numerator / 2;
-    let issues = solid.validate();
+    let mut issues = solid.validate();
+    // A face whose only loop is two edges on one curve bounds no area; the
+    // kernel's validation reports it (`IssueKind::ZeroAreaFace`, on since
+    // 2026-12-03) and its repair is the fold the boolean runs, which drops
+    // the face and joins its two edges (V, E - 1, F - 1: the genus stands).
+    // A partly faceted rebuild can leave such faces (flat, between two
+    // straight edges); before the report they passed, and the retry ladder
+    // (`retry_join_walls` under the noisy crossing) goes on from that rebuild
+    // to the one that joins the walls.
+    if issues.iter().any(|issue| issue.kind == brep_kernel::IssueKind::ZeroAreaFace) && brep_kernel::fold_zero_area_faces(&mut solid) > 0 {
+        issues = solid.validate();
+    }
     stage_trace("validated");
     if !issues.is_empty() {
         return Err(format!("hybrid BREP: topology validation failed: {issues:?}"));
@@ -5467,7 +5439,7 @@ fn local_regions(
         }
     };
 
-    // Lane V row 1: the first cause that removed each region from
+    // The first cause that removed each region from
     // `retained`. Within one round a direct cause replaces a recursive one,
     // so a recursive demotion is one no direct check would have made.
     let mut causes = BTreeMap::<u32, (DemotionCause, Option<u32>, usize)>::new();
@@ -6283,7 +6255,7 @@ fn rewrite_traversals(boundaries: &mut [RegionBoundary], replacement: &[Vec<usiz
 /// the chain edges beside it. The loop is then split at those two vertices
 /// into two open chains, each kept only if all its points lie on one section
 /// plane; otherwise nothing is changed.
-/// Lane J row 7 (unless BREP_HYBRID_SPLIT_FREEFORM=0): when both crossing
+/// When both crossing
 /// walls are in two pieces each, every seam is already an open chain ending
 /// at a tangent point, which [`split_crossing_cylinder_chains`] never moves.
 /// On a noisy mesh that end sits up to the noise off the point (5e-3 at
@@ -6466,8 +6438,8 @@ fn split_crossing_cylinder_chains(
                 let before = points[(index + count - 1) % count].sub(points[index]).length();
                 let after = points[(index + 1) % count].sub(points[index]).length();
                 // Already on the tangent point: nothing moves, so other
-                // chains through it (the pin) are unaffected. Lane J row 7
-                // (unless BREP_HYBRID_SPLIT_FREEFORM=0): on a noisy mesh "on"
+                // chains through it (the pin) are unaffected.
+                // on a noisy mesh "on"
                 // means within the noise-raised bar, and a pin 5e-3 off the
                 // point at radius 10 left every section curve that gap from
                 // it, past topology validation; the pin then moves onto the
@@ -6517,12 +6489,11 @@ fn split_crossing_cylinder_chains(
                 Chain { vertices: loop_vertices[i..=j].to_vec(), closed: false, adjacent: chain.adjacent },
                 Chain { vertices: tail, closed: false, adjacent: chain.adjacent },
             ];
-            let pin_moves = split_freeform_enabled();
             let moves = corners
                 .iter()
                 .filter(|&&(index, t)| {
                     let off = points[index].sub(t).length();
-                    off > bar || (pin_moves && off > 0.0)
+                    off > 0.0
                 })
                 .map(|&(index, t)| (loop_vertices[index], t))
                 .collect();
@@ -6571,7 +6542,7 @@ fn snap_cylinder_axes(
         // origin on the cone's axis line) keeps that axis. The cone's fit
         // over its wall reads the axis better than one jittered cap's
         // normal, and the cone takes the bore's axis next (census record
-        // occt_countersunk_hole_s1_d0.05_jitter-1.0: the cap normal tilted
+        // mesher_countersunk_hole_s1_d0.05_jitter-1.0: the cap normal tilted
         // 0.17 degrees, and turning the bore to it about its mid-bore origin
         // moved the cone 0.01 off the truth; kept, 0.0016).
         if let Some(cones) = coaxial_cones {
@@ -6623,31 +6594,26 @@ fn snap_cylinder_axes(
         }
         snapped.insert(region, candidates);
     }
-    // Lane J row 7 (unless BREP_HYBRID_SPLIT_FREEFORM=0): regions that carry
+    // Regions that carry
     // one carrier bit for bit are pieces of one wall (the freeform split
     // writes each edge-connected piece of a carrier as its own region) and
     // take one axis: the walls of crossing cylinders meet at tangent points
     // shared by every piece, so pieces snapped to different noisy cap normals
     // imply different tangent points and the section curves miss them.
-    let shared = split_freeform_enabled();
     let original = cylinders.clone();
     let mut regions: Vec<u32> = cylinders.keys().copied().collect();
     regions.sort_unstable();
     for &region in &regions {
         let cylinder = original[&region];
-        let group: Vec<u32> = if shared {
-            regions
-                .iter()
-                .copied()
-                .filter(|other| {
-                    let o = original[other];
-                    let same = |a: Vec3, b: Vec3| a.x == b.x && a.y == b.y && a.z == b.z;
-                    same(o.origin, cylinder.origin) && same(o.axis, cylinder.axis) && o.radius == cylinder.radius
-                })
-                .collect()
-        } else {
-            vec![region]
-        };
+        let group: Vec<u32> = regions
+            .iter()
+            .copied()
+            .filter(|other| {
+                let o = original[other];
+                let same = |a: Vec3, b: Vec3| a.x == b.x && a.y == b.y && a.z == b.z;
+                same(o.origin, cylinder.origin) && same(o.axis, cylinder.axis) && o.radius == cylinder.radius
+            })
+            .collect();
         let candidates: Vec<Vec3> = group.iter().flat_map(|member| snapped[member].iter().copied()).collect();
         if let Some(&axis) = candidates.first() {
             // Independent plane fits to rounded STL rings need not have
@@ -7450,7 +7416,7 @@ fn build_cone_surfaces(
         });
         // Under `gather_cone_strips` a cylinder's seam is only the first
         // candidate (below): the cone gathered on census record
-        // occt_countersunk_hole_s10_d0.005_jitter-0.3 took its bore's seam,
+        // mesher_countersunk_hole_s10_d0.005_jitter-0.3 took its bore's seam,
         // which ran through a two-point arc to a bore strip, and the whole
         // cone was demoted ("crosses the chosen seam").
         let mut from_cylinder = seam.is_some();
@@ -7490,7 +7456,7 @@ fn build_cone_surfaces(
         // run midway between angularly consecutive open-chain endpoints: a
         // seam through a jittered boundary vertex starts the closed rings
         // there, off their exact circle (a 5e-3 curve/vertex gap on census
-        // record occt_frustum_s1_d0.05_jitter-0.1).
+        // record mesher_frustum_s1_d0.05_jitter-0.1).
         let ruled_seam = seam.is_some() && !(from_cylinder && search_past_cylinder);
         let x_axis = if !ruled_seam && !pointed && meridian_search {
             let seam_bar = (tolerance / (TAU * (high * carrier.half_angle.tan()).max(tolerance))).max(1.0e-8);
@@ -8678,7 +8644,7 @@ fn build_chain_edge(
         let stations = points.iter().map(|&p| info.station(p)).collect::<Vec<_>>();
         let station_spread = stations.iter().copied().fold(f64::NEG_INFINITY, f64::max)
             - stations.iter().copied().fold(f64::INFINITY, f64::min);
-        // Lane V row 2b (HybridSwitches::ring_mean_bar).
+        // (HybridSwitches::ring_mean_bar).
         let station_error = if switches.ring_mean_bar
             && matches!(info, RevolveInfoRef::Cylinder(_) | RevolveInfoRef::Cone(_))
         {

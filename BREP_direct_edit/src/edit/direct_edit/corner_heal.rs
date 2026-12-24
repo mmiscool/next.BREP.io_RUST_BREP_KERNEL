@@ -1714,7 +1714,7 @@ pub fn heal_curved_corner_blend_group(
             }
             let edge = &final_edges[&coedge.edge_id];
             // The distance is to the PATCH, so the patch's own edge sets how densely.
-            let intervals = sample_intervals(Some(&face.surface), edge, face.id, op)?;
+            let intervals = sample_intervals(Some(&face.surface), edge, face.id, plane_tolerance, op)?;
             for sample in 0..=intervals {
                 let t = edge.t0 + (edge.t1 - edge.t0) * sample as f64 / intervals as f64;
                 let point = edge.curve.evaluate(t).or_refuse(KernelStage::Validate, "evaluate")?;

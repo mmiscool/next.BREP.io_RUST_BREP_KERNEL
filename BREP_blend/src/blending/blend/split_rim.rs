@@ -1,25 +1,29 @@
 //! A closed rim written as a CHAIN of edges between one face and the halves
-//! of a split carrier (refusal census 2026-10-31 row 2).
+//! of a split carrier (one suite case, refusal census 2026-10-31
+//! row 2): that body splits a boss cylinder into two half faces, so
+//! its base circle arrives as two half-circle edges, each between the plane
+//! it stands on and one half of the boss.
 //!
 //! The ball that blends that base rolls over a tangent round of the plane
 //! (the reach check admits it only through the sided neighbour rule,
 //! `analyze::support_extent`), and only the closed-rim rollover follows a
 //! rolled contact (`edge/closed.rs` → `rollover.rs`). That lane takes ONE
 //! closed edge; the open network's stripes do not roll, and the exact cutter
-//! rides the plane's extension past the round and fills over air (+1.096 on
-//! lCount_409 against the input-only quadrature), so the selection is refused
+//! rides the plane's extension past the round and fills over air (+1.096
+//! against the input-only quadrature), so the selection is refused
 //! by name (`tangent_rollover_only`).
 //!
 //! The same shape built whole (one boss face, one closed base edge) builds to
-//! that quadrature (`fillet::analyze::sided_ball_neighbour_tests`). So when the
-//! ordinary path refuses a selection by that name (and only then: a split rim it
-//! builds, keeps its body, its faces and its per-edge blend names), the body is
-//! CANONICALISED: the halves the chain's far side runs along are merged into the
-//! one face they are (`merge_faces_within`, whose shared-seam ring lane exists
-//! for exactly the halves of a bore written as two faces), which joins the rim's
-//! pieces into one closed edge where they continue each other, and the chain is
-//! selected as that edge. The result keeps the merged face (the surviving half's
-//! id and name): it is the body a face built whole would give.
+//! that quadrature (`fillet::analyze::sided_ball_neighbour_tests`). So when
+//! the ordinary path refuses a selection by that name (and only then: a split
+//! rim it builds, one suite case's four quarter rims, keeps its body, its
+//! faces and its per-edge blend names), the body is CANONICALISED: the halves the
+//! chain's far side runs along are merged into the one face they are
+//! (`merge_faces_within`, whose shared-seam ring lane exists for exactly the
+//! halves of a bore written as two faces), which joins the rim's pieces into
+//! one closed edge where they continue each other, and the chain is selected
+//! as that edge. The result keeps the merged face (the surviving half's id
+//! and name): it is the body a face built whole would give.
 //!
 //! The class is narrow by construction: two or more selected OPEN edges that
 //! close one cycle through shared vertices, every one with the SAME face on
@@ -33,23 +37,9 @@
 //! `_1`, `_2` ..); a later history that names another piece's wall by its own
 //! edge does not resolve. When the merged body refuses too, the refusal keeps
 //! the ordinary path's text and appends the merged attempt's reason.
-//!
-//! Default ON since the promotion 2026-11-05, (lane F, 2026-10-31, behind a switch
-//! until then): `BREP_SPLIT_RIM_MERGE=0` (or `off`) turns it off.
 
 use crate::topology::BrepSolid;
 use crate::{KernelRefusal, Vec3};
-
-/// Whether the split-rim canonicalisation runs: ON unless
-/// `BREP_SPLIT_RIM_MERGE=0` (or `off`), or a test's forced value.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn split_rim_merge_on() -> bool {
-    split_rim_merge_switch()
-}
-
-pub(crate) fn split_rim_merge_switch() -> bool {
-    switch!("BREP_SPLIT_RIM_MERGE", true)
-}
 
 /// The canonicalised body and the selection on it: one point (the first
 /// selected) and its name.

@@ -2,6 +2,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "BREP_engineering",
     "BREP_geometry",
     "BREP_topology",
     "BREP_surface_offset",

@@ -44,7 +44,7 @@ impl Drop for AzimuthCapScope {
 
 /// `BREP_TESS_RULING_SEED`: the seed's diagonal correction with a relative
 /// slack, so a twist at rounding level never opens a station row across a
-/// straight ruling (the plate scan's remaining cost).
+/// straight ruling.
 ///
 /// On a cylinder wall one direction is a straight ruling: its second
 /// derivative is exactly zero, its step is infinite and its cell is the whole
@@ -169,7 +169,7 @@ pub(in crate::watertight_tessellation) fn seed_interior_grid(
             suv = suv.max(derivatives[1][1].length());
         }
     }
-    // OpenCascade-style density: interior stations exist only where the
+    // Curvature-driven density: interior stations exist only where the
     // surface actually curves (chord sag per direction); flat directions
     // keep tall anisotropic strips and planar faces get no interior points
     // at all. The boundary sampling already carries the stations along a
@@ -548,7 +548,7 @@ pub(in crate::watertight_tessellation) fn refine_interior(
             {
                 // Chord sag is within tolerance; the curvature-adaptive
                 // criterion can still force a split where the surface normal
-                // swings too far across this interior edge (OCC angular
+                // swings too far across this interior edge (angular
                 // deflection). Interior edges only — the boundary guard above
                 // means shared/seam edges are never touched, so watertightness
                 // is preserved. The sag floor bounds how far below the chord
@@ -669,6 +669,9 @@ pub(in crate::watertight_tessellation) fn refine_interior(
             &mut memo,
         );
     }
+    // Every pass found edges to split. This exit keeps the display budget
+    // and leaves the resulting mesh without another sampled chord check.
+    tess_profile(|p| p.refine_pass_limit_hits += 1);
     if !converged {
         lawson_flips_guarded_with_memo(
             vertices,

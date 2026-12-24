@@ -161,6 +161,7 @@ pub enum TableSource {
     Cuts,
     Welds,
     Bends,
+    WeldTraveler,
 }
 
 impl TableSource {
@@ -173,6 +174,21 @@ impl TableSource {
 pub struct BomTable {
     #[serde(default,skip_serializing_if="TableSource::is_parts")]
     pub source: TableSource,
+    /// The placement or detail that supplies Bend schedule rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend_view: Option<String>,
+    /// The saved assembly weld job ID or single-setup job's setup ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weld_job: Option<String>,
+    /// Adds planned times, quantities and findings to the saved job traveler.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weld_estimate: bool,
+    /// Adds inspection checkpoints and the explicit release to the traveler.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weld_inspection: bool,
+    /// Show the revision-pinned saw plan below the member cuts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stock_plan: bool,
     pub position: [f64; 2],
     pub column_width_mm: f64,
     pub columns: Vec<String>,
@@ -181,6 +197,11 @@ impl Default for BomTable {
     fn default() -> Self {
         Self {
             source: TableSource::Parts,
+            bend_view: None,
+            weld_job: None,
+            weld_estimate: false,
+            weld_inspection: false,
+            stock_plan: false,
             position: [20., 20.],
             column_width_mm: 32.,
             columns: vec![
@@ -279,6 +300,9 @@ pub struct PlacedView {
     pub stage: Option<String>,
     #[serde(default, rename = "stageTable", skip_serializing_if = "is_false")]
     pub stage_table: bool,
+    /// Label the bent members solved for this placement or its detail source.
+    #[serde(default, rename = "bendLabels", skip_serializing_if = "is_false")]
+    pub bend_labels: bool,
     /// Draw this placement LIVE in the Sheets + 3D PDF as well: a 3D box over the
     /// drawing that Acrobat and Foxit turn and zoom, opening on this
     /// placement's camera and scale ([`pdf3d`]). Every other reader, and the
@@ -665,6 +689,7 @@ pub fn detail_view_schema() -> Value {
             "positionYMm": { "type": "number", "label": "Y (mm)", "default_value": 0.0 },
             "scale": { "type": "number", "label": "Scale (mm per model unit)", "default_value": DEFAULT_SCALE },
             "flattenText": { "type": "boolean", "label": "Flatten text to sheet", "default_value": true },
+            "bendLabels": { "type": "boolean", "label": "Show bend numbers", "default_value": false, "hint": "Label bends whose centreline midpoints are inside the detail circle." },
         }
     })
 }
@@ -716,12 +741,25 @@ pub fn sheet_view_schema(view_ids: &[String]) -> Value {
             "flattenText": { "type": "boolean", "label": "Flatten text to sheet", "default_value": true },
             "stage": {"type":"options","label":"Fabrication stage","options":["DOCUMENT","AS_STOCK","PREPARED","AS_WELDED","AS_MACHINED"],"default_value":"DOCUMENT"},
             "stageTable": {"type":"boolean","label":"Show stage volumes","default_value":false},
+            "bendLabels": {"type":"boolean","label":"Show bend numbers","default_value":false,"hint":"Label the bends solved for this unsectioned view's fabrication stage."},
             "threeD": { "type": "boolean", "label": "Live 3D in PDF", "default_value": false, "hint": "In the Sheets + 3D (PDF) export, Acrobat and Foxit turn and zoom this view; other readers show the drawing" },
         }
     })
 }
 
 impl Sheet {
+    pub fn bend_schedule(&self) -> Option<&BomTable> {
+        self.bom_table.as_ref().filter(|table| table.source == TableSource::Bends)
+    }
+
+    /// The placement whose stage supplies a view's bend data.
+    pub fn bend_view_source<'a>(&'a self, placed: &'a PlacedView) -> Option<&'a PlacedView> {
+        match &placed.detail {
+            Some(detail) => self.find_view(&detail.source),
+            None => Some(placed),
+        }
+    }
+
     /// The params the **Sheet** form edits, as the schema shapes them.
     pub fn params(&self) -> Value {
         let (w, h) = self.millimetres();
@@ -805,8 +843,33 @@ impl Sheet {
         if let Some(value) = params.get("bomTable") {
             self.bom_table = if value.is_null() { None } else {
                 let table: BomTable = serde_json::from_value(value.clone()).map_err(|e| format!("BOM table: {e}"))?;
+                if table.stock_plan && table.source != TableSource::Cuts {
+                    return Err("Include the stock plan on a Member cuts table".into());
+                }
                 if table.columns.is_empty() || table.columns.len() > 32 { return Err("choose between 1 and 32 BOM columns".into()); }
                 if !table.position.iter().all(|v| v.is_finite()) || !table.column_width_mm.is_finite() || table.column_width_mm < 8. { return Err("BOM position must be finite and column width at least 8 mm".into()); }
+                if let Some(view) = table.bend_view.as_deref() {
+                    if table.source != TableSource::Bends {
+                        return Err("A placed view can only scope a Bend schedule table".into());
+                    }
+                    // A saved reference that lost its placement may still be
+                    // moved or resized while the owner chooses a new source.
+                    let retained = self.bom_table.as_ref().and_then(|table| table.bend_view.as_deref()) == Some(view);
+                    if !retained && !self.find_view(view).is_some_and(|placed| placed.section.is_none()) {
+                        return Err(format!("Bend schedule requires a plain placed view or circular detail on this sheet: '{view}'"));
+                    }
+                }
+                if let Some(setup) = table.weld_job.as_deref() {
+                    if table.source != TableSource::WeldTraveler || setup.trim().is_empty() {
+                        return Err("A saved weld job must be named on a Weld traveler table".into());
+                    }
+                }
+                if table.weld_estimate && table.source != TableSource::WeldTraveler {
+                    return Err("A weld estimate requires a Weld traveler table".into());
+                }
+                if table.weld_inspection && table.source != TableSource::WeldTraveler {
+                    return Err("Weld inspection status requires a Weld traveler table".into());
+                }
                 Some(table)
             };
         }
@@ -828,6 +891,12 @@ impl Sheet {
 }
 
 impl PlacedView {
+    pub(crate) const PREPARATION_PREFIX: &str = "@preparation:";
+
+    pub fn preparation_weld(&self) -> Option<&str> {
+        self.view.strip_prefix(Self::PREPARATION_PREFIX)
+    }
+
     /// The params the placement's form edits — the **Placed view**, **Section
     /// view** or **Detail view** schema's, whichever this placement is. A
     /// section's cutting line (`cut`) and a detail's `centre` and `rim` are
@@ -846,6 +915,9 @@ impl PlacedView {
             params["stage"] = json!(self.stage.as_deref().unwrap_or("DOCUMENT"));
             params["stageTable"] = json!(self.stage_table);
             params.as_object_mut().expect("an object").insert("threeD".into(), json!(self.three_d));
+        }
+        if self.section.is_none() {
+            params["bendLabels"] = json!(self.bend_labels);
         }
         let object = params.as_object_mut().expect("an object");
         if let Some(cut) = &self.section {
@@ -888,7 +960,8 @@ impl PlacedView {
     pub fn apply(&mut self, params: &Value, view_ids: &[String]) -> Result<(), String> {
         if let Some(view) = params.get("view").and_then(Value::as_str) {
             let view = view.trim();
-            if !view.is_empty() && !view_ids.iter().any(|id| id == view) {
+            if !view.is_empty() && !(self.preparation_weld().is_some() && view == self.view)
+                && !view_ids.iter().any(|id| id == view) {
                 return Err(format!("no PMI view '{view}'"));
             }
             self.view = view.to_string();
@@ -927,6 +1000,13 @@ impl PlacedView {
             },
         };
         let table = params.get("stageTable").and_then(Value::as_bool).unwrap_or(self.stage_table);
+        let bend_labels = match params.get("bendLabels") {
+            Some(value) => value.as_bool().ok_or("bendLabels must be a boolean")?,
+            None => self.bend_labels,
+        };
+        if bend_labels && self.section.is_some() {
+            return Err("Bend numbers require an unsectioned placed view or detail".into());
+        }
         if stage.is_some() && self.schema_type() != "sheetView" {
             return Err("Set the fabrication stage on the source placement".into());
         }
@@ -938,6 +1018,7 @@ impl PlacedView {
         }
         self.stage = stage;
         self.stage_table = table;
+        self.bend_labels = bend_labels;
         // Live 3D is a PLAIN placement's: a section's clipped model and a
         // detail's circle are not what the 3D box would show, so asking for it
         // there is refused rather than drawn wrong.

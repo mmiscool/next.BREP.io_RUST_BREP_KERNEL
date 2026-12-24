@@ -33,7 +33,7 @@ struct Saved {
     procedure: Option<String>,
 }
 
-fn valid_date(s:&str) -> bool {
+pub(super) fn valid_date(s:&str) -> bool {
     let bytes=s.as_bytes();
     if bytes.len()!=10 || bytes[4]!=b'-' || bytes[7]!=b'-' ||
         !bytes.iter().enumerate().all(|(i,b)| i==4 || i==7 || b.is_ascii_digit()) { return false; }

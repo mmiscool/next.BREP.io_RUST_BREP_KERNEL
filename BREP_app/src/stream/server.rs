@@ -65,6 +65,8 @@ pub struct Client {
     sent_at: std::collections::VecDeque<(u32, std::time::Instant)>,
     /// Smoothed send-to-ack time of this client's frames.
     pub frame_time: Option<std::time::Duration>,
+    /// How this page's touch times compare with this machine's.
+    clock: super::input::PageClock,
 }
 
 impl Client {
@@ -331,6 +333,7 @@ impl Hub {
                 jpeg_quality: 70,
                 sent_at: Default::default(),
                 frame_time: None,
+                clock: Default::default(),
             },
         );
         inner.inbox.joined = true;
@@ -398,7 +401,12 @@ impl Hub {
                     inner.inbox.touch = touch;
                 }
             }
-            other if controller => inner.inbox.input.push(other),
+            mut other if controller => {
+                if let (ClientMsg::Touch { ms: Some(ms), at, .. }, Some(c)) = (&mut other, inner.clients.get_mut(&id)) {
+                    *at = c.clock.sent(*ms, *at);
+                }
+                inner.inbox.input.push(other);
+            }
             _ => return,
         }
         drop(inner);

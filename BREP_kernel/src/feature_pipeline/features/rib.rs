@@ -46,9 +46,9 @@
 //!
 //! `direction` is SolidWorks' "flip material side" for the axis the extrusion
 //! direction chose: `NORMAL` = `+axis`, `-NORMAL` = `-axis`, and `AUTO` picks the
-//! side the part is on. For a parallel rib AUTO MARCHES from points along the
-//! chain and takes the side that meets material — not a centroid test, which
-//! happily aims a rib out of a shelled box's open face.
+//! side the part is on. For a parallel rib AUTO looks for the first wall
+//! in each direction from samples along the chain. When the crossings
+//! are ambiguous it uses the original fixed-step march.
 //!
 //! # Up To Next — there is no depth
 //!
@@ -105,6 +105,9 @@ use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult};
 use crate::{
     rib_from_profile, NurbsCurve, PointClass, RibExtrusion, RibNames, SolidClassifier, Vec3,
 };
+
+#[path = "rib_side.rs"]
+mod rib_side;
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     match build(ctx) {
@@ -296,13 +299,9 @@ fn resolve_extrude_dir(
 
 /// AUTO — which way along `axis` the material goes.
 ///
-/// A rib has to LAND on the part (its only end condition is Up To Next), so the
-/// side to grow into is the side the part is actually on. March out from points
-/// along the chain in both directions and take the side that meets material from
-/// more of them, ties broken by meeting it sooner: a cheap stand-in for
-/// SolidWorks' hemispherical scan that gives the same answer on the shapes a rib
-/// is drawn for, and one that cannot pick the open side of a shelled box the way
-/// a centroid test can.
+/// For a parallel rib, prefer the side that reaches material from more
+/// samples along the chain. Break ties by the mean distance to the first
+/// wall. If the ray test cannot decide, keep the original march.
 ///
 /// `NORMAL_TO_SKETCH` keeps the centroid rule it has always used — that mode
 /// drives a ribbon off its plane, where "toward the part's middle" is exactly
@@ -330,6 +329,11 @@ fn auto_material_side(
             .diagonal();
         if !(part > 0.0) || !part.is_finite() {
             return Err("rib: the target solid has no extent to aim the rib at".into());
+        }
+        if crate::switch!("BREP_RIB_SIDE_FIRST_WALL", true) {
+            if let Some(direction) = rib_side::choose(solid, &samples, axis) {
+                return Ok(direction);
+            }
         }
         let classifier = SolidClassifier::new(solid, 1e-6)?;
         let steps = 48;

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_feat_hull" brep:unicode="E131">
+  <!-- Hull: two blocks wrapped in the convex skin that holds them both. -->
+  <path d="M3 13.5 7 4 20.5 9.5 18 20 5.5 20Z" fill="#ffd977" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2.2 1.4"/>
+  <path d="M5 14.5 7.5 6.5 11 8 9.5 15.5Z" fill="#d4901f" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.5 12 18 11 17 18.5 11.5 18.5Z" fill="#c9871a" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

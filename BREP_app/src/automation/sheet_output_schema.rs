@@ -13,15 +13,15 @@ pub(super) fn sheet_state_schema() -> Value {
     defs["SectionCut"]=closed_object_optional(json!({"source":text,"from":text,"to":text,"label":text,"flip":boolean}), &[]);
     defs["DetailCircle"]=closed_object_optional(json!({"source":text,"centre":text,"rim":text,"label":text}), &[]);
     let stage = json!({"type":"string","enum":["AS_STOCK","PREPARED","AS_WELDED","AS_MACHINED"]});
-    defs["PlacedView"]=closed_object_optional(json!({"id":text,"view":text,"position":v2,"scale":number,"projection":text,"flattenText":boolean,"threeD":boolean,"stage":stage,"stageTable":boolean,
-        "section":reference("SectionCut"),"detail":reference("DetailCircle")}), &["threeD","stage","stageTable","section","detail"]);
+    defs["PlacedView"]=closed_object_optional(json!({"id":text,"view":text,"position":v2,"scale":number,"projection":text,"flattenText":boolean,"threeD":boolean,"stage":stage,"stageTable":boolean,"bendLabels":boolean,
+        "section":reference("SectionCut"),"detail":reference("DetailCircle")}), &["threeD","stage","stageTable","bendLabels","section","detail"]);
     // `angleDeg`: a radial or diametral dimension's leader angle; absent on every other kind and on one written before it was stored.
     let mut dimension=toleranced(json!({"id":text,"kind":text,"alignment":text,"anchors":strings,"offsetMm":number,"precision":precision}));
     dimension["properties"]["angleDeg"]=number.clone();
     defs["Dimension"]=dimension;
     defs["Ordinate"]=toleranced(json!({"id":text,"axis":text,"datum":text,"members":strings,"offsetMm":number,"precision":precision}));
     defs["Revision"]=closed_object_optional(json!({"rev":text,"date":text,"description":text}), &[]);
-    defs["BomTable"]=closed_object_optional(json!({"position":v2,"columnWidthMm":number,"columns":strings,"source":{"type":"string","enum":["parts","cuts","welds","bends"]}}), &["source"]);
+    defs["BomTable"]=closed_object_optional(json!({"position":v2,"columnWidthMm":number,"columns":strings,"source":{"type":"string","enum":["parts","cuts","welds","bends","weldTraveler"]},"bendView":text,"weldJob":text,"weldEstimate":{"type":"boolean"},"weldInspection":{"type":"boolean"},"stockPlan":boolean}), &["source","bendView","weldJob","weldEstimate","weldInspection","stockPlan"]);
     defs["Sheet"]=closed_object_optional(json!({"id":text,"name":text,"size":text,"widthMm":number,"heightMm":number,"border":boolean,"borderInsetMm":number,
         "titleBlock":boolean,"notes":text,"views":array(reference("PlacedView")),"dimensions":array(reference("Dimension")),
         "ordinates":array(reference("Ordinate")),"revisions":array(reference("Revision")),"bomTable":reference("BomTable")}), &["revisions","bomTable"]);
@@ -49,8 +49,11 @@ pub(super) fn sheet_state_schema() -> Value {
         "stations":array(reference("OrdinateMember")),"error":text}), &["error"]);
     defs["RevisionTableDrawing"]=closed_object_optional(json!({"lines":lines,"texts":texts,"rows":uint,"bounds":vector(4),"placement":text}), &[]);
     defs["FrameDrawing"]=closed_object_optional(json!({"lines":lines,"texts":texts,"revisionTable":reference("RevisionTableDrawing")}), &["revisionTable"]);
+    defs["WeldTravelerLink"]=closed_object_optional(json!({"placement":text,"annotation":text,"bounds":vector(4)}), &[]);
+    defs["WeldTravelerRow"]=closed_object_optional(json!({"weld":text,"procedure":text,"status":{"enum":["Current","Stale"]},"findings":strings,"link":reference("WeldTravelerLink"),"estimate":strings}), &["link","estimate"]);
+    defs["WeldTravelerDrawing"]=closed_object_optional(json!({"title":text,"notes":strings,"rows":array(reference("WeldTravelerRow")),"estimateTotals":strings}), &["estimateTotals"]);
     defs["Drawing"]=closed_object_optional(json!({"id":text,"name":text,"widthMm":number,"heightMm":number,"views":array(reference("ViewDrawing")),
-        "dimensions":array(reference("DimensionDrawing")),"ordinates":array(reference("OrdinateDrawing")),"frame":reference("FrameDrawing")}), &["frame"]);
+        "dimensions":array(reference("DimensionDrawing")),"ordinates":array(reference("OrdinateDrawing")),"frame":reference("FrameDrawing"),"weldTraveler":reference("WeldTravelerDrawing")}), &["frame","weldTraveler"]);
     let nullable_text=json!({"type":["string","null"]});
     let mut result=closed_object_optional(json!({"sheets":array(reference("Sheet")),"idCounter":uint,"openSheet":nullable_text,"openObject":nullable_text,
         "selectedObject":nullable_text,"selectedWeldCallout":nullable_text,"drawing":{"anyOf":[reference("Drawing"),{"type":"null"}]}}), &[]);

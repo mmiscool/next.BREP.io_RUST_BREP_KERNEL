@@ -14,11 +14,6 @@ use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, LoopRecor
 use crate::{KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3, Vec4};
 use rustc_hash::FxHashMap as HashMap;
 
-/// `BREP_OFFSET_ROUND_CONVEX` (default on; `=0` restores the refusal).
-fn round_convex_on() -> bool {
-    switch!("BREP_OFFSET_ROUND_CONVEX", true)
-}
-
 /// One source edge: its ends, and the faces that walk it forward and backward.
 struct Ridge {
     ends: [u64; 2],
@@ -34,7 +29,7 @@ pub fn convex_polyhedron_parallel(
     source: &BrepSolid,
     radius: f64,
 ) -> Result<Option<(BrepSolid, Vec<Option<u64>>)>, KernelRefusal> {
-    if !round_convex_on() || radius <= 0.0 {
+    if radius <= 0.0 {
         return Ok(None);
     }
     let [shell] = source.shells.as_slice() else { return Ok(None) };

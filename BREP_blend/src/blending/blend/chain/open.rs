@@ -41,7 +41,7 @@ struct OpenChainRows {
 /// chain, the open chain's ends read the faces and edges round its free ends.
 /// So the key here is the chain's own key (`ladder_memo_key`) for the lookup,
 /// confirmed by a digest of the WHOLE body, plus the radius, chamfer flag,
-/// bar (and the operation's name with `BREP_OPEN_CHAIN_LADDER_NAME_FREE=0`); and the memo answers only in the plain context: no side or
+/// bar; and the memo answers only in the plain context: no side or
 /// setback law, no supplied signed radii, no open-pad network, no radius relief
 /// build and no overshoot reach in force (each of those changes what the
 /// ladder computes without changing the body). Only the
@@ -73,9 +73,6 @@ pub(super) fn blend_open_smooth_chain(
     // rung's measure and no refusal reads it. Without it in the key, one
     // chain the same selection asks for under two names (a corner's and a
     // foot's blend, on the same body) climbs once.
-    if !open_ladder_name_free_on() {
-        key.extend(name.unwrap_or_default().bytes().map(u64::from));
-    }
     // The body digest is read only where the chain's key already matches a
     // stored refusal (and when a new refusal is stored): a fillet that builds
     // never pays for it.
@@ -128,12 +125,6 @@ pub(crate) fn clear_open_ladder_memo() {
     OPEN_LADDER_MEMO.with(|memo| memo.borrow_mut().clear());
 }
 
-/// Whether the open ladder memo's key leaves out the operation's name: ON
-/// unless `BREP_OPEN_CHAIN_LADDER_NAME_FREE=0`.
-fn open_ladder_name_free_on() -> bool {
-    switch!(live "BREP_OPEN_CHAIN_LADDER_NAME_FREE", true)
-}
-
 /// FNV-1a over the serialised body: every vertex, edge, face and loop, bit for bit.
 pub(super) fn body_digest(solid: &BrepSolid) -> u64 {
     let _timer = crate::blend::BlendTimer::start("timing.open_chain.memo_digest_ms");
@@ -153,7 +144,7 @@ fn blend_open_smooth_chain_unmemoized(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    // Dense contacts are kept for this ladder only (`BREP_CHAIN_DENSE_REUSE`).
+    // Dense contacts are kept for this ladder only.
     let _dense_contacts = dense_contact_scope();
     // The open chain climbs the closed chain's ladder, from the same first
     // rung to the same top: a rung is MEASURED before it is built (its rails
@@ -165,7 +156,7 @@ fn blend_open_smooth_chain_unmemoized(
     // stood 2.12e-6 off the exact sweep (4.43e-6 with the fat seam turned
     // 295), read input-free on 871581076 + the section-fit fix.
     let bar = crate::blend::setback::chain_bar(solid, crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit);
-    let mut budget = ChainBudget::for_chain(&chain.segments, CHAIN_PER_SEGMENT)?;
+    let mut budget = ChainBudget::uniform(CHAIN_PER_SEGMENT, chain.segments.len());
     // Every too-coarse rung's reading, for the refusal at the top.
     let mut trend: Vec<(usize, f64)> = Vec::new();
     let mut census = super::march::ClimbCensus::new("open", bar);

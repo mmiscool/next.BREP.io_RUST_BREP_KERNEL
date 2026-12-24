@@ -1,4 +1,4 @@
-//! Whole-body glued patch-grid certificate (lane K2 row b,
+//! Whole-body glued patch-grid certificate (switch
 //! `BREP_SOUNDNESS_TUBE_GRID`, on by default, `=0` to disable): a body made of NURBS WALLS
 //! glued into one ring along their u boundaries and closed by two planar
 //! CAPS, whose control nets prove that no two distinct parameter points meet,

@@ -659,10 +659,22 @@ pub fn finalize_solids(ctx: &FeatureContext, bodies: Vec<(String, BrepSolid)>) -
             Err(error) => return ctx.fail(format!("boolean {} failed: {error}", boolean.operation)),
         }
     }
+    if adds_no_solid(&current) {
+        result.removed = resolved.into_iter().map(|(name, _)| name).collect();
+        return result;
+    }
     name_imprints(&mut current, &imprints);
     result.added.push(register_added(current, &resolved[0].0));
     result.removed = resolved.into_iter().map(|(name, _)| name).collect();
     result
+}
+
+/// Whether a folded boolean result is no solid at all: `BREP_BOOLEAN_EMPTY_ADDS_NONE`
+/// (see `boolean::empty_result_adds_no_solid`) is on and the result has no faces (a
+/// primitive that only touches the body it intersects, or a cut that leaves nothing). The
+/// targets are then removed and nothing is added, as the Boolean feature does.
+fn adds_no_solid(result: &BrepSolid) -> bool {
+    super::boolean::empty_result_adds_no_solid() && result.shells.iter().all(|shell| shell.faces.is_empty())
 }
 
 pub fn finalize_solid(ctx: &FeatureContext, base: BrepSolid, base_name: &str) -> FeatureResult {
@@ -726,6 +738,10 @@ pub fn finalize_solid_grouped(
         }
     }
 
+    if adds_no_solid(&current) {
+        result.removed = resolved.into_iter().map(|(name, _)| name).collect();
+        return result;
+    }
     name_imprints(&mut current, &imprints);
     let result_name = resolved[0].0.clone();
     result
@@ -1223,21 +1239,26 @@ pub(super) fn single_tangent_continuation(candidates: &[(u64, Vec3)], onward: Ve
 
 /// At a saddle, a straight line can run from a ridge into a valley.
 /// Only a definite change of sense stops the walk. A flat, mixed or
-/// unreadable dihedral leaves the usual tangent rule in charge.
+/// unreadable dihedral leaves the usual tangent rule in charge. With
+/// `curved` a curved continuation is read the same way: the foot of a boss standing half over
+/// the front of its block runs on, on one circle, into the overhang's rim.
 fn line_changes_convexity(
     solid: &BrepSolid,
     vertex: u64,
     from: &crate::topology::EdgeRecord,
     to: &crate::topology::EdgeRecord,
+    curved: bool,
 ) -> bool {
     let tol = crate::KernelTolerances::default();
     let line = |edge: &crate::topology::EdgeRecord| {
         let (a, b) = edge.curve.straight_segment(tol.model)?;
         b.sub(a).normalized().ok()
     };
-    let (Some(a), Some(b)) = (line(from), line(to)) else { return false };
-    if a.cross(b).length() > tol.angular {
-        return false;
+    match (line(from), line(to)) {
+        (Some(a), Some(b)) if a.cross(b).length() > tol.angular => return false,
+        (Some(_), Some(_)) => {}
+        _ if curved => {}
+        _ => return false,
     }
     let convex = |edge_id| {
         let angle = brep_blend::fillet::scan_dihedral(solid, edge_id).ok()?;
@@ -1277,7 +1298,19 @@ pub(crate) fn walk_tangent_chains(
     walk: TangentWalk,
 ) -> Result<Vec<(u64, Vec3, String)>, String> {
     let follow = walk != TangentWalk::OpenExtension;
-    let stop_at_flip = walk == TangentWalk::Fillet && crate::switch!("BREP_FILLET_STOP_AT_CONVEXITY_CHANGE", true);
+    // Whether the walk stops where the chain changes convexity, and whether it
+    // reads curved continuations for that too.
+    let (stop_at_flip, curved) = match walk {
+        TangentWalk::Fillet => (
+            crate::switch!("BREP_FILLET_STOP_AT_CONVEXITY_CHANGE", true),
+            crate::switch!("BREP_FILLET_STOP_AT_CURVED_CONVEXITY_CHANGE", true),
+        ),
+        TangentWalk::Chamfer => {
+            let stop = brep_blend::fillet::chamfer_corner_group();
+            (stop, stop)
+        }
+        TangentWalk::OpenExtension => (false, false),
+    };
     let tangent_at = |edge: &crate::topology::EdgeRecord, vertex: u64| -> Result<Vec3, String> {
         // The tangent pointing AWAY from `vertex`, into the edge.
         let at_start = edge.start_vertex_id == vertex;
@@ -1345,7 +1378,7 @@ pub(crate) fn walk_tangent_chains(
                 if !follow && current.id == seed && !changes_carrier(seed, next.id) && !mere_split(vertex) {
                     break;
                 }
-                if stop_at_flip && !taken.contains(&next.id) && line_changes_convexity(solid, vertex, current, next) {
+                if stop_at_flip && !taken.contains(&next.id) && line_changes_convexity(solid, vertex, current, next, curved) {
                     if crate::debug_flag!("BREP_DEBUG_FILLET_CHAIN_STOP") {
                         eprintln!("fillet chain stop at vertex {vertex}, edge {} to {}, seeds {seeds:?}", current.id, next.id);
                     }
@@ -1524,6 +1557,40 @@ pub fn vec3_from_value(
 // ===========================================================================
 // Reference-name + geometric-input resolution shared by profile-consumers
 // ===========================================================================
+
+/// `inputParams.emptyOperands`: how a Boolean or a transform reads an operand
+/// an earlier feature left empty ([`crate::feature_pipeline::SceneMap::emptied`]).
+/// Absent or `"refuse"` (the default): the reference is refused by name
+/// (`emptied_reference`). `"empty-set"`: the operand is the empty set, as in a
+/// CSG language (the OpenSCAD import writes it); the feature drops it from its
+/// `unresolved` list and applies the empty-set rules itself.
+pub(crate) fn empty_operands_as_empty_set(ctx: &FeatureContext) -> Result<bool, String> {
+    match ctx.param("emptyOperands") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::String(mode)) if mode == "refuse" => Ok(false),
+        Some(serde_json::Value::String(mode)) if mode == "empty-set" => Ok(true),
+        Some(other) => Err(format!("param `emptyOperands` must be \"refuse\" or \"empty-set\", found {other}")),
+    }
+}
+
+/// The schema entry of `emptyOperands` (never drawn).
+pub(crate) fn empty_operands_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "options",
+        "label": "Empty operands",
+        "options": ["refuse", "empty-set"],
+        "default_value": "refuse",
+        "hint": "An operand an earlier feature left empty: refuse by name, or read it as the empty set (written by the OpenSCAD import). Never drawn."
+    })
+}
+
+/// Takes the names an earlier feature emptied out of `unresolved`; true when
+/// there were any.
+pub(crate) fn drop_emptied(ctx: &FeatureContext, unresolved: &mut Vec<String>) -> bool {
+    let before = unresolved.len();
+    unresolved.retain(|name| !ctx.scene.emptied.contains_key(name));
+    unresolved.len() != before
+}
 
 /// Resolve exact names in selection order, retaining duplicates and appending misses.
 pub(super) fn resolve_solid_names(
@@ -2532,6 +2599,16 @@ pub fn bounds_of(points: &[Vec3]) -> Option<(Vec3, Vec3)> {
 /// the face boundary AABB center projected onto the plane. **Planar faces only** —
 /// a curved face is not yet migrated (loud error, no-fallback).
 pub fn face_frame(face: FaceRef) -> Result<Frame, String> {
+    face_frame_for(face, false)
+}
+
+/// A sketch made before face maps on a full cylinder explicitly means
+/// the tangent at the domain centre. It must keep its saved placement.
+pub(super) fn sketch_face_frame(face: FaceRef) -> Result<Frame, String> {
+    face_frame_for(face, true)
+}
+
+fn face_frame_for(face: FaceRef, sketch: bool) -> Result<Frame, String> {
     crate::with_registered_solid_str(face.handle, |solid| {
         let record = solid
             .shells
@@ -2554,6 +2631,12 @@ pub fn face_frame(face: FaceRef) -> Result<Frame, String> {
                         .into(),
                 );
             }
+        }
+        if super::face_flatness::enabled()
+            && !(sketch && super::face_flatness::tangent_cylinder(&record.surface))
+            && super::face_flatness::curved(&record.surface, center_normal).unwrap_or(false)
+        {
+            return Err(format!("Face {} is curved and does not define a plane. Pick a planar face or datum, or use a mapped sketch.", face.face_id));
         }
         // Outward face normal (respect the face sense, like `getAverageNormal`).
         let normal = if record.same_sense {

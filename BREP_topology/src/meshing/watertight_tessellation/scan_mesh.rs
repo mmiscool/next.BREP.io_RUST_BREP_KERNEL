@@ -1,6 +1,4 @@
-//! The self-intersection scan's mesh on analytic faces (owner-approved option A,
-//! 2026-11-03), behind `BREP_SOUNDNESS_SCAN_MESH` (default ON since the
-//! 2026-11-03 promotion; `BREP_SOUNDNESS_SCAN_MESH=0` restores the display mesh for a same-binary A/B).
+//! The self-intersection scan's mesh on analytic faces.
 //!
 //! The display refinement splits an interior edge when the surface at its uv
 //! midpoint sags more than the chord from the edge (`refine_interior`): one
@@ -44,26 +42,16 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `BREP_SOUNDNESS_SCAN_MESH` (default ON; `=0` meshes the scan with the display refinement).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn enabled() -> bool {
-    scan_mesh_switch()
-}
-
-pub(crate) fn scan_mesh_switch() -> bool {
-    crate::switch!(live "BREP_SOUNDNESS_SCAN_MESH", true)
-}
-
 /// Open while the soundness scan tessellates: the analytic faces it meshes take
-/// the bounded scan refinement when the switch is on. Display callers never
-/// open it, so their meshes are unchanged.
+/// the bounded scan refinement. Display callers never open it, so their meshes
+/// are unchanged.
 pub struct ScanMeshScope {
     previous: bool,
 }
 
 impl ScanMeshScope {
     pub fn open() -> Self {
-        Self::set(scan_mesh_switch())
+        Self::set(true)
     }
 
     /// Carry the calling thread's mode onto a rayon worker for one face: set
@@ -112,26 +100,11 @@ pub enum FaceBound {
     Sphere { centre: Vec3, radius: f64 },
     Ruled { origin: Vec3, axis: Vec3, rho0: f64, rho1: f64, height: f64 },
     Affine { sphere: crate::affine_sphere::AffineSphere, largest_semi_axis: f64 },
-    /// A polynomial spline carrier (`BREP_SCAN_MESH_SPLINE`). The bound is
+    /// A polynomial spline carrier. The bound is
     /// read from the triangle's uv corners and the net's second differences
     /// ([`SplineBound::triangle`]), plus each corner's residual, in the
     /// interior bounded refinement. The rectangle grid is skipped for it.
     Spline(std::sync::Arc<SplineBound>),
-}
-
-/// `BREP_SCAN_MESH_SPLINE` (default on since the 2026-11-20
-/// promotion, after the boundary sag gate made the Utah teapot neutral; `=0`
-/// restores the display refinement): the scan meshes a polynomial
-/// spline face with a SOUND deviation bound ([`SplineBound::triangle`]) in
-/// the bounded refinement, in place of the display's sampled chord and
-/// angular checks (and its rectangle grid attempt).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn spline_enabled() -> bool {
-    spline_enabled_switch()
-}
-
-pub(crate) fn spline_enabled_switch() -> bool {
-    spline_force().unwrap_or_else(|| crate::switch!(live "BREP_SCAN_MESH_SPLINE", true))
 }
 
 /// `BREP_SCAN_MESH_SPLINE_CHECK=1`: the scan runs twice, the spline bound
@@ -145,7 +118,7 @@ thread_local! {
     static SPLINE_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-/// The check mode's forced reading of the switch on this thread, if any.
+/// The check mode's forced reading of the spline bound on this thread, if any.
 pub fn spline_force() -> Option<bool> {
     SPLINE_FORCE.with(|cell| cell.get())
 }
@@ -695,7 +668,11 @@ pub fn face_bound(face: &FaceRecord) -> Option<FaceBound> {
         }
         return Some(FaceBound::Affine { sphere: affine.clone(), largest_semi_axis: largest });
     }
-    if spline_enabled_switch() && face.surface.analytic().is_none() {
+    // The scan meshes a polynomial spline face with a SOUND deviation bound
+    // ([`SplineBound::triangle`]) in the bounded refinement, in place of the
+    // display's sampled chord and angular checks (and its rectangle grid
+    // attempt), unless the check mode forces it off.
+    if spline_force().unwrap_or(true) && face.surface.analytic().is_none() {
         return SplineBound::new(&face.surface).map(|bound| FaceBound::Spline(std::sync::Arc::new(bound)));
     }
     None

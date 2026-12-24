@@ -96,6 +96,11 @@ struct Inner {
     /// Something may have changed the layout since that pass: a command that
     /// writes, work that finished, a resize.
     layout_dirty: bool,
+    /// That pass built what is published only for a reader
+    /// ([`crate::automation::registry::layout_wanted`]).
+    layout_built: bool,
+    /// The pass now running builds it ([`AutomationQueue::begin_pass`]).
+    pass_built: bool,
     /// The pass now running applied input: what the input changed is laid
     /// out by the pass after it (egui draws once more after input), so this
     /// pass's layout is not the current one for long.
@@ -132,9 +137,20 @@ struct AgentHold {
 pub const AGENT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Inner {
-    /// The last pass's layout still stands ([`Need::Layout`]).
+    /// The last pass's layout still stands ([`Need::Layout`]): it built what
+    /// is published only for a reader ([`crate::automation::registry::layout_wanted`])
+    /// and nothing has changed since.
     fn layout_current(&self) -> bool {
-        !self.layout_dirty && self.layout_at.is_some_and(|at| at.elapsed() < LAYOUT_FRESH)
+        !self.layout_dirty && self.layout_built && self.layout_at.is_some_and(|at| at.elapsed() < LAYOUT_FRESH)
+    }
+
+    /// A queued command will read what a pass publishes: a layout read, or a
+    /// command that reads the published rects as it runs ([`READS_LAYOUT`]).
+    fn wants_layout(&self) -> bool {
+        self.pending.iter().any(|p| {
+            READS_LAYOUT.contains(&p.envelope.cmd.as_str())
+                || lookup(&p.envelope.cmd).is_some_and(|spec| need(spec, &p.envelope.args) == Need::Layout)
+        })
     }
 
     /// What queued command `index` needs.
@@ -225,7 +241,14 @@ pub const PASS_BOUND: &[&str] = &["screenshot", "illustration_presentation", "pi
 /// maps its path through the last pass's viewport rect). `state_get` and
 /// `state_schema` are here only for a name that is not a plain-state blob
 /// (`automation::state_blobs`): those are built from the app at dispatch.
-pub const LAYOUT_BOUND: &[&str] = &["hit_rects", "state_list", "state_get", "state_schema", "locate", "pick", "camera_navigate"];
+/// `ecad_state` reads the status strip's `under`, which the PCB board finds
+/// among the rects a pass builds only for a reader.
+pub const LAYOUT_BOUND: &[&str] = &["hit_rects", "state_list", "state_get", "state_schema", "locate", "pick", "camera_navigate", "ecad_state"];
+
+/// Commands that are not layout reads ([`Need::Layout`]) but read the rects
+/// a pass publishes while they run: `activate_widget` presses the widget at
+/// its published rect, and a capture's annotation rings published widgets.
+pub const READS_LAYOUT: &[&str] = &["activate_widget", "screenshot", "illustration_presentation"];
 
 /// How long the last pass's layout stands for a layout read when nothing has
 /// changed since: one frame at 60 Hz, the age a drawn window's layout has.
@@ -401,11 +424,36 @@ impl AutomationQueue {
         self.inner.lock().unwrap().layout_dirty = true;
     }
 
+    /// A browser client is joining after frames without published layout.
+    /// Even input commands that use the last drawn rects need a new pass.
+    #[cfg(all(target_arch = "wasm32", feature = "mcp"))]
+    pub(crate) fn invalidate_published_layout(&self) {
+        self.inner.lock().unwrap().layout_built = false;
+    }
+
+    /// A queued command will read a pass's layout.
+    pub fn wants_layout(&self) -> bool {
+        self.inner.lock().unwrap().wants_layout()
+    }
+
+    /// A pass begins: whether it builds what is published only for a reader
+    /// ([`crate::automation::registry::layout_wanted`]), decided once, here,
+    /// from what is queued now. A layout read queued later in the pass is not
+    /// answered from it ([`drain_app`](Self::drain_app)) but waits for the next.
+    pub fn begin_pass(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pass_built = inner.wants_layout();
+        inner.pass_built
+    }
+
     /// A pass (drawn or on demand) has just published its layout and answered
-    /// its reads (`BrepApp::drain_reads`).
+    /// its reads (`BrepApp::drain_reads`). A layout read may be answered from
+    /// it unless it left out what is published only for a reader
+    /// ([`crate::automation::registry::skip_layout`]).
     pub fn note_pass(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.layout_at = Some(web_time::Instant::now());
+        inner.layout_built = std::mem::take(&mut inner.pass_built) || !crate::automation::registry::layout_skipped();
         inner.layout_dirty = std::mem::take(&mut inner.input_this_pass);
     }
 
@@ -551,10 +599,16 @@ impl AutomationQueue {
         let mut keep = VecDeque::new();
         let mut events = Vec::new();
         let mut input_clients: Vec<Option<u64>> = Vec::new();
+        // An input command that presses a published rect ([`READS_LAYOUT`])
+        // waits for a pass that built them, and the input after it waits with
+        // it, in order.
+        let mut held = false;
         while let Some(p) = inner.pending.pop_front() {
             if p.expired(frame) { continue; }
             let Some(spec) = lookup(&p.envelope.cmd) else { continue };
+            held |= matches!(spec.handler, Handler::Input(_)) && READS_LAYOUT.contains(&spec.name) && !inner.layout_built;
             match (&spec.handler, spec.phase) {
+                (Handler::Input(_), Phase::Input) if held => keep.push_back(p),
                 (Handler::Input(f), Phase::Input) => {
                     let before = events.len();
                     let result = f(&mut inner.pointer, p.envelope.args.clone(), &mut events);
@@ -656,8 +710,12 @@ impl AutomationQueue {
             inner.frame = frame;
             let mut keep = VecDeque::new();
             let mut batch = Vec::new();
+            // A pass that left out what is published only for a reader answers
+            // no layout read: it waits for one that builds it.
+            let unbuilt = phase == Phase::Read && !inner.pass_built && crate::automation::registry::layout_skipped();
             while let Some(p) = inner.pending.pop_front() {
                 match lookup(&p.envelope.cmd) {
+                    Some(spec) if unbuilt && need(spec, &p.envelope.args) == Need::Layout => keep.push_back(p),
                     Some(spec) if spec.phase == phase => batch.push(p),
                     _ => keep.push_back(p),
                 }

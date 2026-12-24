@@ -190,13 +190,11 @@ async fn main() -> std::io::Result<()> {
 This needs `tokio` (with `macros` and `rt-multi-thread`) and `axum` 0.7 beside
 `BREP_plm` in your own manifest.
 
-## Feature flags
+## Native allocator
 
-- `native-rusty-alloc` (default) — enables
-  [`BREP_kernel`](https://crates.io/crates/BREP_kernel)'s feature of the same
-  name, which installs the `rusty_alloc` global allocator on native builds.
-  Turn it off (`default-features = false`) when embedding the server in a
-  program that already has a global allocator.
+The `brep-plm` executable uses `rusty_alloc`. Programs that embed the
+`brep_plm` library choose their allocator at the executable entry point.
+The `native-rusty-alloc` feature remains accepted for existing build commands.
 
 ## Licence
 

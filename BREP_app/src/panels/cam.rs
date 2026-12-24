@@ -33,6 +33,9 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CamRequest {
     WeldPath,
+    AssemblyWeldJob,
+    MultiSetupWeldJob,
+    SpotWeldJob,
     NewSetup,
     NewTool,
     NewOperation,
@@ -256,7 +259,7 @@ pub fn update_operation(state: &mut EngineState, id: &str, patch: &Value, coales
     let edge_owners = edge_owners(state);
     edit_cam_document(state, coalesce, |doc| {
         let tools = doc.tools.clone();
-        // The multi-axis finish's source designation (lane C17), refused by
+        // The multi-axis finish's source designation, refused by
         // field before anything is applied.
         crate::panels::cam_multiaxis::apply_source(patch, doc, id)?;
         let operation = doc.operation_mut(id).ok_or_else(|| format!("no operation `{id}`"))?;
@@ -628,11 +631,28 @@ pub const IMPORT_TOOLS_TAG: &str = "cam-tools";
 #[path="cam_weld.rs"]
 mod weld;
 pub use weld::review_weld;
+#[path = "cam_weld_job.rs"]
+mod weld_job;
+#[path = "cam_spot_job.rs"]
+pub(crate) mod spot_job;
+pub use weld_job::{review_job, save_job, JobSettings, ReviewPacket};
+pub use weld_job::multi::{JobChoice as MultiJobChoice, MultiJobSettings, MultiReviewPacket, multi_jobs, review_multi_job, save_multi_job};
+pub(crate) use weld_job::{drawing_traveler, quality};
+#[cfg(feature = "automation")]
+pub(crate) use weld_job::machine as weld_machine;
+#[cfg(feature = "automation")]
+pub use weld_job::estimate::{Estimate as WeldJobEstimate, estimate_csv as weld_job_estimate_csv, read_estimate as weld_job_estimate};
 
 pub struct CamPanel {
     weld_setup: Option<String>,
+    weld_job: Option<weld_job::JobPanel>,
+    multi_weld_job: Option<weld_job::multi::Panel>,
+    spot_weld_job: Option<spot_job::Panel>,
     weld_overlay: Option<Value>,
     weld_station: usize,
+    pub(crate) machine_check: weld_job::machine::Runtime,
+    machine_pane: weld_job::machine::ui::Pane,
+    welding_calibration: Option<(String, String)>,
     pub autoprogram: crate::panels::cam_autoprogram::AutoProgramPanel,
     hits: HashMap<String, egui::Rect>,
     /// The selected row's id (a setup, operation, tool or program).
@@ -669,7 +689,7 @@ pub struct CamPanel {
     /// The toolpath preview's scrub position on the selected operation, as a
     /// fraction of its segments; `None` draws no tool marker.
     scrub: Option<f64>,
-    /// The simulation player section (lane C17), drawn under the tree.
+    /// The simulation player section, drawn under the tree.
     pub sim: crate::panels::cam_sim::CamSimPanel,
     /// The NC program post preview (contract C19-27), drawn under the tree.
     pub post: crate::panels::cam_post::CamPostPanel,
@@ -701,7 +721,8 @@ const SECTION_MACHINES: &str = "cam:section:machines";
 impl CamPanel {
     pub fn new() -> Self {
         Self {
-            weld_setup: None, weld_overlay: None, weld_station: 0,
+            weld_job: None, multi_weld_job: None, spot_weld_job: None, weld_setup: None, weld_overlay: None, weld_station: 0,
+            machine_check: Default::default(), machine_pane: Default::default(), welding_calibration: None,
             autoprogram: Default::default(),
             hits: HashMap::new(),
             selected: None,
@@ -879,15 +900,34 @@ impl CamPanel {
             Err(why) => return self.refuse(state, why),
         };
         self.weld_setup = None;
+        self.weld_job = None;
+        self.multi_weld_job = None;
+        self.spot_weld_job = None;
         self.weld_overlay = None;
         let outcome = match request {
-            CamRequest::WeldPath => {
+            CamRequest::WeldPath | CamRequest::AssemblyWeldJob => {
                 let Some(id) = self.target_setup(&doc) else {
                     return self.refuse(state,"Create or select a CAM setup first".into());
                 };
                 self.autoprogram.open = false;
                 self.open = None;
-                self.weld_setup = Some(id);
+                if request == CamRequest::WeldPath {
+                    self.weld_setup = Some(id);
+                } else {
+                    self.weld_job = Some(weld_job::JobPanel::new(id));
+                }
+                return;
+            }
+            CamRequest::MultiSetupWeldJob => {
+                self.autoprogram.open = false;
+                self.open = None;
+                self.multi_weld_job = Some(weld_job::multi::Panel::new(&doc));
+                return;
+            }
+            CamRequest::SpotWeldJob => {
+                self.autoprogram.open = false;
+                self.open = None;
+                self.spot_weld_job = Some(spot_job::Panel::new(state, &doc));
                 return;
             }
             CamRequest::NewSetup => add_setup(state, None),
@@ -955,6 +995,31 @@ impl CamPanel {
                     request = Some(what);
                 }
             }
+            if !doc.weld_jobs.is_empty() || state.history.features().iter().any(|feature| {
+                feature["type"].as_str().is_some_and(brep_render::brep_kernel::is_weld_type)
+            }) {
+                let job = ui.add(ui_kit::Button::new("Assembly weld job"));
+                self.hits.insert("cam:weld-job:open".into(), job.rect);
+                if job.clicked() {
+                    request = Some(CamRequest::AssemblyWeldJob);
+                }
+            }
+            if !doc.multi_setup_weld_jobs.is_empty() || (doc.setups.len() > 1 && state.history.features().iter().any(|feature| {
+                feature["type"].as_str().is_some_and(brep_render::brep_kernel::is_weld_type)
+            })) {
+                let job = ui.add(ui_kit::Button::new("Multi-setup weld job"));
+                self.hits.insert("cam:multi-weld:open".into(), job.rect);
+                if job.clicked() {
+                    request = Some(CamRequest::MultiSetupWeldJob);
+                }
+            }
+            if !doc.spot_weld_jobs.is_empty() || spot_job::spot_welds(state).next().is_some() {
+                let job = ui.add(ui_kit::Button::new("Spot station job"));
+                self.hits.insert("cam:spot-job:open".into(), job.rect);
+                if job.clicked() {
+                    request = Some(CamRequest::SpotWeldJob);
+                }
+            }
             let auto = ui.add(ui_kit::Button::new("Program part automatically"));
             self.hits.insert("cam:auto:open".into(), auto.rect);
             if auto.clicked() {
@@ -1009,6 +1074,54 @@ impl CamPanel {
         }
         ui.add_space(2.0);
 
+        if let Some(job) = self.spot_weld_job.as_mut() {
+            if let Some(next) = request {
+                self.perform(next, state);
+                self.push_overlay(state, &doc, None);
+                return;
+            }
+            let (close, overlay) = job.show(ui, state, &doc, &mut self.hits, &mut self.shell.save_files);
+            self.weld_overlay = overlay;
+            if close {
+                self.spot_weld_job = None;
+            }
+            self.push_overlay(state, &doc, None);
+            return;
+        }
+        if let Some(job) = self.multi_weld_job.as_mut() {
+            if let Some(next) = request {
+                self.perform(next, state);
+                self.push_overlay(state, &doc, None);
+                return;
+            }
+            if job.show(ui, state, &doc, &mut self.hits, &mut self.shell.save_files,
+                &mut self.machine_check, &mut self.machine_pane) {
+                self.multi_weld_job = None;
+            }
+            self.weld_overlay = self.machine_pane.overlay.take();
+            self.push_overlay(state, &doc, None);
+            return;
+        }
+        if let Some(job) = self.weld_job.as_mut() {
+            if let Some(next) = request {
+                self.perform(next, state);
+                self.push_overlay(state, &doc, None);
+                return;
+            }
+            if doc.setup(&job.setup).is_some() && !self.autoprogram.open {
+                let setup = job.setup.clone();
+                let (close, overlay) = job.show(ui, state, &doc, &mut self.hits, &mut self.shell.save_files,
+                    &mut self.machine_check, &mut self.machine_pane);
+                self.weld_overlay = overlay;
+                if close {
+                    self.weld_job = None;
+                }
+                self.push_overlay(state, &doc, Some(setup));
+                return;
+            }
+            self.weld_job = None;
+            self.weld_overlay = None;
+        }
         if let Some(id) = self.weld_setup.clone() {
             if let Some(next) = request {
                 self.perform(next,state);
@@ -1445,7 +1558,7 @@ impl CamPanel {
         if let Some(request) = request {
             self.perform(request, state);
         }
-        // --- the simulation player (lane C17) ---------------------------------
+        // --- the simulation player ---------------------------------
         if error.is_none() {
             ui.separator();
             let setup_hint = self.selected.as_deref().and_then(|id| {
@@ -1473,13 +1586,30 @@ impl CamPanel {
     fn show_setup_form(&mut self, ui: &mut egui::Ui, state: &mut EngineState, doc: &CamDocument, id: &str) {
         let Some(setup) = doc.setup(id) else { return };
         let orientation: SetupOrientation = doc.orientation(id);
-        let fields = cam_setup::setup_form_fields();
+        let mut fields = cam_setup::setup_form_fields();
+        if let Some(field) = fields.iter_mut().find(|field| field.path == ["machine"]) {
+            if let brep_render::style::FieldKind::Enum { variants, labels } = &mut field.kind {
+                labels.extend(variants.iter().cloned());
+                for machine in doc.machines.iter().filter(|m| matches!(m.kind, brep_cam::MachineKind::Welding { .. })) {
+                    variants.push(machine.id.to_string());
+                    labels.push(machine.name.clone());
+                }
+            }
+        }
         let mut params = cam_setup::setup_form_params(setup, &orientation);
         cam_setup::merge_machine_params(&mut params, doc, setup);
-        let hidden = cam_setup::hidden_fields(&params);
+        let mut hidden = cam_setup::hidden_fields(&params);
+        let has_positioner = setup.machine.as_ref()
+            .and_then(|id| doc.machine(id.as_str()))
+            .is_some_and(|machine| matches!(&machine.kind, brep_cam::MachineKind::Welding { model } if model.positioner.is_some()));
+        if !has_positioner && setup.positioner_fixtures.is_empty() {
+            hidden.insert("positionerFixtures".into());
+        }
         let title = format!("Setup {id}");
-        let frame_error = self.geometry.get(id).and_then(|g| g.frame.clone().err());
-        let banner = match (&frame_error, &self.notice) {
+        let mut problems = setup.positioner_fixture_conflicts();
+        problems.extend(self.geometry.get(id).and_then(|g| g.frame.clone().err()));
+        let error = (!problems.is_empty()).then(|| problems.join(". "));
+        let banner = match (&error, &self.notice) {
             (Some(why), _) => Some(FormBanner::error(why.as_str(), ui_kit::status::danger(ui.ctx()))),
             (None, Some(notice)) => Some(FormBanner::note(notice.as_str(), ui_kit::status::warning(ui.ctx()))),
             (None, None) => None,
@@ -1697,9 +1827,48 @@ impl CamPanel {
                 self.refuse(state, why);
             }
         }
+        if let brep_cam::MachineKind::Welding { model } = &machine.kind {
+            self.show_welding_calibration(ui, state, id, model, &machine.collision);
+        }
         if out.exit_clicked {
+            self.welding_calibration = None;
             self.open = None;
         }
+    }
+
+    fn show_welding_calibration(
+        &mut self, ui: &mut egui::Ui, state: &mut EngineState, id: &str,
+        model: &brep_cam::weld::machine::WeldMachine, collision: &brep_cam::model::MachineModel,
+    ) {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Calibration {
+            weld_model: brep_cam::weld::machine::WeldMachine,
+            weld_collision: brep_cam::model::MachineModel,
+        }
+        let section = ui.collapsing("Welding calibration and collision solids", |ui| {
+            ui.label("Enter the calibrated profile and the declared solids in machine units.");
+            if self.welding_calibration.as_ref().is_none_or(|(key, _)| key != id) {
+                let value = json!({ "weldModel": model, "weldCollision": collision });
+                self.welding_calibration = Some((id.into(), serde_json::to_string_pretty(&value).unwrap_or_default()));
+            }
+            let Some((_, draft)) = self.welding_calibration.as_mut() else { return };
+            let response = ui.add(egui::TextEdit::multiline(draft).code_editor().desired_rows(10).desired_width(f32::INFINITY));
+            self.hits.insert("cam:weld-machine:calibration".into(), response.rect);
+            let apply = ui.add(ui_kit::Button::new("Apply welding calibration"));
+            self.hits.insert("cam:weld-machine:apply".into(), apply.rect);
+            if apply.clicked() {
+                let result = serde_json::from_str::<Calibration>(draft).map_err(|err| err.to_string())
+                    .and_then(|calibration| {
+                        let patch = json!({ "weldModel": calibration.weld_model, "weldCollision": calibration.weld_collision });
+                        update_machine(state, id, &patch, None)
+                    });
+                if let Err(error) = result {
+                    self.refuse(state, error);
+                }
+            }
+        });
+        self.hits.insert("cam:weld-machine:details".into(), section.header_response.rect);
     }
 
     fn show_tool_form(&mut self, ui: &mut egui::Ui, state: &mut EngineState, store: &dyn ModelStore, doc: &CamDocument, id: &str) {
@@ -1754,6 +1923,18 @@ impl CamPanel {
             self.user_library = None;
         }
         let _ = store;
+    }
+
+    /// The CAM pane may be closed while the model changes under a review.
+    pub fn clear_stale_job_overlay(&mut self, state: &mut EngineState) {
+        let stale = self.weld_job.as_ref().is_some_and(|job| job.is_stale(state))
+            || self.spot_weld_job.as_ref().is_some_and(|job| job.is_stale(state));
+        if stale && self.weld_overlay.take().is_some() {
+            let _ = state.widgets.set_overlay_json(r#"{"groups":[{"name":"cam-weld"}]}"#);
+            state.dirty = true;
+            self.overlay_key = None;
+            self.overlay.clear();
+        }
     }
 
     /// Push (or clear) the viewport overlay for setup `id`: its stock box and
@@ -1825,6 +2006,17 @@ impl CamPanel {
 }
 
 pub static HIT_KEYS: &[HitKeyDoc] = &[
+    HitKeyDoc { panel: "cam", prefix: "cam:spot-job:", meaning: "spot station job preview and electrode contact selection", command: Some("cam_spot_weld_job_review") },
+    HitKeyDoc { panel: "cam", prefix: "cam:spot-job:save", meaning: "save the fresh complete spot station job", command: Some("cam_spot_weld_job_save") },
+    HitKeyDoc { panel: "cam", prefix: "cam:spot-job:export", meaning: "save the current spot station job as CSV", command: Some("doc_export") },
+    HitKeyDoc { panel: "cam", prefix: "cam:weld-job:", meaning: "Assembly weld job review controls and ordered weld rows", command: Some("cam_weld_job_review") },
+    HitKeyDoc { panel: "cam", prefix: "cam:weld-job:save", meaning: "save the fresh complete assembly weld review", command: Some("cam_weld_job_save") },
+    HitKeyDoc { panel: "cam", prefix: "cam:weld-job:quality", meaning: "read and record checkpoints, waivers and release on the saved weld job", command: Some("cam_weld_job_quality") },
+    HitKeyDoc { panel: "cam", prefix: "cam:multi-weld:quality", meaning: "read and record checkpoints, waivers and release on the saved multi-setup weld job", command: Some("cam_weld_job_quality") },
+    HitKeyDoc { panel: "cam", prefix: "cam:weld-job:estimate", meaning: "saved weld job estimate and CSV export", command: Some("cam_weld_job_estimate") },
+    HitKeyDoc { panel: "cam", prefix: "cam:multi-weld:estimate", meaning: "saved multi-setup weld job estimate and CSV export", command: Some("cam_weld_job_estimate") },
+    HitKeyDoc { panel: "cam", prefix: "cam:multi-weld:", meaning: "multi-setup weld job controls, job and weld setup choices, and refixture checkpoints", command: Some("cam_multi_setup_weld_job_review") },
+    HitKeyDoc { panel: "cam", prefix: "cam:multi-weld:save", meaning: "save the fresh complete multi-setup weld review", command: Some("cam_multi_setup_weld_job_save") },
     HitKeyDoc { panel: "cam", prefix: "cam:auto:", meaning: "automatic programming preview, feature checkboxes, create and close", command: Some("cam_autoprogram") },
     HitKeyDoc { panel: "cam", prefix: "panel:clip", meaning: "the visible region of the pane (scroll_into_view scrolls a cam:* widget inside it)", command: None },
     HitKeyDoc { panel: "cam", prefix: "cam:new:setup", meaning: "add a setup (the toolbar's New setup)", command: Some("cam_add_setup") },
@@ -1836,6 +2028,9 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "cam", prefix: "cam:error", meaning: "why the document's `cam` block cannot be read (every edit is refused until it is repaired)", command: None },
     HitKeyDoc { panel: "cam", prefix: "cam:notice", meaning: "what the last action said that was not a record (a refusal, a count)", command: None },
     HitKeyDoc { panel: "cam", prefix: "cam:section:", meaning: "a section header (cam:section:setups, cam:section:programs, cam:section:tools, cam:section:machines) \u{2014} click folds it", command: None },
+    HitKeyDoc { panel: "cam", prefix: "cam:weld-machine:", meaning: "welding calibration and declared collision geometry in the machine editor", command: Some("cam_update_machine") },
+    HitKeyDoc { panel: "cam", prefix: "cam:weld-job:machine", meaning: "offline machine check controls, phases and selectable findings for a saved weld job", command: Some("cam_weld_machine_start") },
+    HitKeyDoc { panel: "cam", prefix: "cam:multi-weld:machine", meaning: "offline machine check controls, refixture phases and findings for a saved multi-setup job", command: Some("cam_weld_machine_start") },
     HitKeyDoc { panel: "cam", prefix: "cam:machines:", meaning: "the Machines section's New machine menu (cam:machines:new) and, while it is open, one entry per built-in machine to copy (cam:machines:new:<built-in id>)", command: Some("cam_add_machine") },
     HitKeyDoc { panel: "cam", prefix: "cam:row:", meaning: "a setup, operation, NC program, tool or document machine row (cam:row:<id>) \u{2014} a click selects it (again to clear); right-click for its menu", command: Some("cam_select") },
     HitKeyDoc { panel: "cam", prefix: "cam:menuitem:", meaning: "one entry of the OPEN row menu (cam:menuitem:<id>:delete; a setup's or an operation's :edit; an operation's :toolpath = Hide / Show toolpath; a machine's :edit; a tool's :edit, :duplicate and :library) \u{2014} published only while the menu is up", command: Some("cam_remove") },

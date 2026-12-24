@@ -39,6 +39,9 @@ use super::*;
 use crate::{extrude_profile_brep, make_arc, make_line};
 use std::f64::consts::TAU;
 
+#[path = "outward_open_loop.rs"]
+pub(super) mod outward_open_loop;
+
 /// The shrunk rounded parallel body of `source` by `distance` (< 0), or `None`
 /// when the lane does not apply. With `only_new_topology` it answers only
 /// where the erosion drops an edge or leaves more than one body.
@@ -556,6 +559,50 @@ pub(super) fn append_disjoint(solid: &mut BrepSolid, mut other: BrepSolid) {
     solid.genus += other.genus;
 }
 
+/// The caps are unique, but distinct sides can lie in the same oriented
+/// plane. Every side spans the prism height, so overlap in that plane is
+/// decided by the trimmed interval across the wall. A collinear run may
+/// have been merged by recognition and have no single source face.
+fn wall_owner<'a>(
+    source: &BrepSolid,
+    result: &BrepSolid,
+    wall: &FaceRecord,
+    candidates: impl Iterator<Item = &'a FaceRecord>,
+    axis: Vec3,
+    normal: Vec3,
+    tolerance: f64,
+) -> Option<u64> {
+    let along = axis.cross(normal).normalized().ok()?;
+    let corners = loop_corners(result, wall, tolerance).ok()?;
+    let origin = *corners.first()?;
+    let interval = |points: &[Vec3]| {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        for point in points {
+            let t = point.sub(origin).dot(along);
+            if !t.is_finite() {
+                return None;
+            }
+            low = low.min(t);
+            high = high.max(t);
+        }
+        (high - low > tolerance).then_some((low, high))
+    };
+    let (low, high) = interval(&corners)?;
+    let mut owner = None;
+    for candidate in candidates {
+        let (a, b) = interval(&loop_corners(source, candidate, tolerance).ok()?)?;
+        if b.min(high) - a.max(low) <= tolerance {
+            continue;
+        }
+        if owner.is_some() || low < a - tolerance || high > b + tolerance {
+            return None;
+        }
+        owner = Some(candidate.id);
+    }
+    owner
+}
+
 fn prism_erosion_impl(source: &BrepSolid, depth: f64, only_new_topology: bool) -> Result<Option<OffsetShellResultRecord>, String> {
     let scale = crate::solid_scale(source).max(1.0);
     let tolerance = 1e-9 * scale;
@@ -598,22 +645,35 @@ fn prism_erosion_impl(source: &BrepSolid, depth: f64, only_new_topology: bool) -
     }
     // Provenance: a cap or a side on a moved source plane is that face's image;
     // an arc's cylinder rounds a corner and has no single source face.
-    let source_planes: Vec<(u64, Vec3, Vec3)> =
-        prism.faces.iter().filter_map(|face| outward(face).ok().map(|(point, normal)| (face.id, point, normal))).collect();
+    let source_planes: Vec<(&FaceRecord, Vec3, Vec3)> =
+        prism.faces.iter().filter_map(|face| outward(face).ok().map(|(point, normal)| (face, point, normal))).collect();
+    let match_walls = crate::switch!("BREP_PRISM_WALL_PROVENANCE", true);
+    let mut competing = 0;
+    let mut corrected = 0;
     let mut face_images = Vec::new();
     for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
         let mut source_face_id = 0;
         if face.surface.is_affine().unwrap_or(false) {
             if let Ok((point, normal)) = outward(face) {
-                for (id, at, along) in &source_planes {
-                    if normal.dot(*along) >= 1.0 - 1e-9 && (point.sub(*at).dot(*along) + depth).abs() <= 1e-7 * scale {
-                        source_face_id = *id;
-                        break;
+                let mut matching = source_planes.iter().filter_map(|&(candidate, at, along)| {
+                    (normal.dot(along) >= 1.0 - 1e-9 && (point.sub(at).dot(along) + depth).abs() <= 1e-7 * scale)
+                        .then_some(candidate)
+                }).peekable();
+                if let Some(first) = matching.next() {
+                    source_face_id = first.id;
+                    if match_walls && matching.peek().is_some() {
+                        competing += 1;
+                        let candidates = std::iter::once(first).chain(matching);
+                        source_face_id = wall_owner(source, &solid, face, candidates, prism.axis, normal, tolerance).unwrap_or(0);
+                        corrected += usize::from(source_face_id != first.id);
                     }
                 }
             }
         }
         face_images.push(OffsetShellFaceImageRecord { role: OffsetFaceRole::Offset, source_face_id });
+    }
+    if match_walls && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+        eprintln!("prism provenance: competing={competing} corrected={corrected}");
     }
     Ok(Some(OffsetShellResultRecord { solid, face_images }))
 }

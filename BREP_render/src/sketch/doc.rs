@@ -39,6 +39,8 @@ pub struct SketchPoint {
 
 /// A sketch geometry: `line = [p0,p1]`, `circle = [center,radiusPoint]`,
 /// `arc = [center,start,end]` (CCW start→end), `ellipse = [center,majEnd,minEnd]`,
+/// `ellipseArc = [center,majEnd,minEnd,start,end]` (the ellipse's arc CCW
+/// start→end; fixed geometry, drawn, selected and deleted but not trimmed),
 /// `bezier = [p0,p1,p2,p3,…]` (every 3 ids a new cubic span). Point semantics are
 /// the ground truth from the sketch feature's edge builder.
 ///

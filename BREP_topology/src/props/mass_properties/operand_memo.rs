@@ -7,27 +7,22 @@ use crate::env_read::Mode;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reading {
     identity: FaceSetIdentity,
-    caps: Mode,
+    caps: bool,
     properties: MassProperties,
 }
 
-fn policy(solid: &BrepSolid) -> Option<Mode> {
+fn policy(solid: &BrepSolid) -> Option<bool> {
     if solid.kind != crate::BodyKind::Solid
         || !super::solid_props::mass_memo_policy_is_stable(None)
         || crate::profile::profile_enabled()
         // These diagnostics compare a fresh reading with another route.
         || super::solid_props::full_one_read_mode() == Mode::Check
-        || super::solid_props::moments_memo_mode() == Mode::Check
     {
         return None;
     }
-    let caps = super::sphere_caps::sphere_caps_mode();
-    // Check modes ask for a fresh comparison. Sphere cap mode can also
-    // change live, so it is part of the key used on every inherited read.
-    if caps == Mode::Check || super::torus::group_scale_mode() == Mode::Check {
-        return None;
-    }
-    Some(caps)
+    // A test can hold the sphere caps route off, so the route is part of the
+    // key used on every inherited read.
+    Some(super::sphere_caps::sphere_caps_on())
 }
 
 pub(super) fn record(solid: &BrepSolid, identity: FaceSetIdentity, properties: MassProperties) {

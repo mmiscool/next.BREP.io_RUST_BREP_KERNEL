@@ -3,7 +3,7 @@ use super::solids::RULING_INTERIOR_STATIONS;
 
 impl<'a> SolidBuilder<'a> {
     /// Recognise a loop that WRAPS the surface's periodic direction at a
-    /// constant iso value — a rim of a full periodic wall. OCC may emit such a
+    /// constant iso value — a rim of a full periodic wall. A file may state such a
     /// rim as ONE closed circle, or SPLIT it into several arcs where the wall
     /// meets neighbouring features (ABC ad34a3f family: cylinder/torus rims cut
     /// at u=0 and u=0.5). Returns the loop's coedges rotated to START at a
@@ -170,7 +170,7 @@ impl<'a> SolidBuilder<'a> {
         Ok(None)
     }
 
-    /// Merge the two full-circle rim loops of an OCC-style full cylinder/cone
+    /// Merge the two full-circle rim loops of a two-rim full cylinder/cone
     /// wall (each a single closed edge that wraps the surface's periodic
     /// direction) into one loop joined by a synthesized seam ruling — the loop
     /// structure the kernel builders use — so the face closes in parameter space.
@@ -197,7 +197,7 @@ impl<'a> SolidBuilder<'a> {
             return Ok(());
         }
         // Rim loops: any loop that WRAPS the periodic direction at a constant
-        // iso value — whether OCC emitted it as one closed circle or split it
+        // iso value — whether the file states it as one closed circle or split it
         // into several arcs at the seam and interior junctions. Each entry is
         // (bound index, coedges rotated to start on the seam meridian, that
         // seam vertex).
@@ -489,7 +489,7 @@ impl<'a> SolidBuilder<'a> {
         };
         let [e0, e1] = oriented.domain()?;
         // The meridian's endpoints must land on the two rim vertices. A vertex
-        // NOT on the seam meridian (a diagonal / wrong pairing, e.g. an OCC
+        // NOT on the seam meridian (a diagonal / wrong pairing, e.g. an
         // off-seam rim that was never re-seated) leaves an endpoint gap that
         // scales with the ruling; a genuine wall matches to projection noise.
         // Gate at 2% of the ruling — orders below any diagonal, above any noise

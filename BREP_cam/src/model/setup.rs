@@ -39,6 +39,9 @@ pub struct Setup {
     /// Fixtures, vise jaws and other protected bodies (never cut, always checked).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub protected: Vec<TargetRef>,
+    /// Fixtures attached to the workpiece's rotary axis for weld review.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub positioner_fixtures: Vec<TargetRef>,
     /// Program identity for the post (number and/or comment).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<ProgramInfo>,
@@ -52,6 +55,19 @@ impl Setup {
     /// Machine-to-model transform for display conversion.
     pub fn machine_to_model(&self) -> RigidTransform {
         self.model_to_machine.inverse()
+    }
+
+    pub fn positioner_fixture_conflicts(&self) -> Vec<String> {
+        let mut conflicts = Vec::new();
+        for fixture in &self.positioner_fixtures {
+            if self.protected.iter().any(|fixed| fixed.solid == fixture.solid) {
+                conflicts.push(format!("{} is both a fixed and a positioner-carried fixture", fixture.solid));
+            }
+            if matches!(&self.stock, Stock::FromSolid { solid } if solid == fixture.solid.as_str()) {
+                conflicts.push(format!("{} is both stock and a positioner-carried fixture", fixture.solid));
+            }
+        }
+        conflicts
     }
 }
 

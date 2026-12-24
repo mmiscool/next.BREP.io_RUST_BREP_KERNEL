@@ -728,18 +728,19 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers(
     tolerance: f64,
     constructed: &rustc_hash::FxHashSet<u64>,
 ) -> Result<Vec<VertexMove>, KernelRefusal> {
-    settle_vertices_onto_carriers_in(solid, tolerance, constructed, None)
+    settle_vertices_onto_carriers_in(solid, tolerance, constructed, None, &mut Vec::new())
 }
 
 /// [`settle_vertices_onto_carriers`] over the vertices in `scope` only
 /// (`None` reads every vertex): a boolean passes the vertices of the faces
-/// it touched; the rest stand where the operand put them, on carriers the
-/// operation never changed.
+/// it touched; the rest stand where the operand put them, on carriers the operation never changed.
+/// Every vertex found off a carrier is added to `off` with its distance, moved or not.
 pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
     solid: &mut BrepSolid,
     tolerance: f64,
     constructed: &rustc_hash::FxHashSet<u64>,
     scope: Option<&rustc_hash::FxHashSet<u64>>,
+    off: &mut Vec<(u64, f64)>,
 ) -> Result<Vec<VertexMove>, KernelRefusal> {
     let policy = KernelTolerances::for_solid(solid, 1e-7);
     let bar = policy.model.min(tolerance.max(1e-12));
@@ -796,6 +797,7 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
         if before <= bar {
             continue;
         }
+        off.push((vertex.id, before));
         if before > carrier_band {
             declined.push(format!(
                 "vertex {} stands {before:.3e} off a carrier, over the {carrier_band:.3e} contract",

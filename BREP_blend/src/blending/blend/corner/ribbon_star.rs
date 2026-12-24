@@ -1,3 +1,5 @@
+//! The no-common-ball star's fill.
+//!
 //! A convex vertex whose N stripes have no common inscribed ball is not
 //! closed by a sphere.  Each stripe ends on a RIB — a curve on its own blend
 //! surface from its rail/rail point on one mate to its rail/rail point on
@@ -327,36 +329,6 @@ pub(in crate::blend) struct NSidedStar {
     pub(in crate::blend) tangent_normal_angle: f64,
 }
 
-/// The N-sided star: a no-common-ball star of 3, 5 or 6 ribs closed with the
-/// N-sided fill ([`build_n_sided_star`]), and the laws eased to zero slope at
-/// the stations they are held from. On by default; `BREP_BLEND_N_SIDED_STAR=0`
-/// restores the refusal of an unequal tapered star and the laws held with a
-/// slope break.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn n_sided_star_on() -> bool {
-    n_sided_star_switch()
-}
-
-pub(crate) fn n_sided_star_switch() -> bool {
-    switch!(live "BREP_BLEND_N_SIDED_STAR", true)
-}
-
-
-/// `BREP_BLEND_N_SIDED_FOLD_REACH` (on by default; `=0` restores the fold
-/// and spoke-bar refusals and the per-patch sense): a star whose N-sided fill
-/// folds beside a side or misses the angle bars is filled again with its
-/// corner-twist bumps shortened and its spokes kept 15 degrees off their sides
-/// (`n_sided_fill_shortening_reach`), and every patch of a star takes the
-/// sense of its most decisive one.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn n_sided_fold_reach_on() -> bool {
-    n_sided_fold_reach_switch()
-}
-
-pub(crate) fn n_sided_fold_reach_switch() -> bool {
-    switch!(live "BREP_BLEND_N_SIDED_FOLD_REACH", true)
-}
-
 /// The refusal code of a star whose corner stands outside a non-adjacent
 /// rib's blend ([`corner_outside_a_blend`]).
 pub const N_SIDED_UNDERCUT_WHAT: &str = "n_sided_undercut";
@@ -501,7 +473,7 @@ pub(in crate::blend) fn build_n_sided_star_with(
     // A fill that folds beside a side, or misses the angle bars, is tried
     // again with its corner-twist bumps reaching only as far as keeps the
     // across component and its spokes leaving at least 15 degrees off their
-    // sides (`BREP_BLEND_N_SIDED_FOLD_REACH`); kept only when no patch of it
+    // sides; kept only when no patch of it
     // folds and it meets both bars, so a star that fills today is filled as
     // before.
     let meets_bars = |report: &crate::NSidedReport| {
@@ -512,7 +484,7 @@ pub(in crate::blend) fn build_n_sided_star_with(
     // alone do not fill it: that moves the fill further (a 1 -> 3 star's by
     // about 0.02 in volume, against 0.002 for the bumps alone).
     // (the centre-solved fill is not retried: the retries take the plain centre)
-    let (patches, report) = if !centre_solved && n_sided_fold_reach_switch() && !(meets_bars(&report) && regular(&patches)) {
+    let (patches, report) = if !centre_solved && !(meets_bars(&report) && regular(&patches)) {
         let retries: [fn(&[crate::NurbsCurve], &[crate::NurbsCurve]) -> Result<(Vec<crate::NurbsSurface>, crate::NSidedReport), crate::NSidedRefusal>; 2] =
             [crate::n_sided_fill_shortening_reach, crate::n_sided_fill_shortening_reach_spokes_off_sides];
         let refilled = retries.into_iter().find_map(|retry| {
@@ -627,8 +599,8 @@ pub(in crate::blend) fn build_n_sided_star_with(
     // with their normals on one side, so they face one way; on a long thin
     // patch the way from the centre runs nearly along the patch and its sign
     // is noise (a star of radii 1 against 3 turned three patches inside out,
-    // a valid body 2.8 off in volume). With `BREP_BLEND_N_SIDED_FOLD_REACH`
-    // the most decisive patch sets the sense for all of them.
+    // a valid body 2.8 off in volume), so the most decisive patch sets the
+    // sense for all of them.
     let mut leanings = Vec::with_capacity(n);
     for patch in &patches {
         let [u0, u1] = patch.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
@@ -637,11 +609,10 @@ pub(in crate::blend) fn build_n_sided_star_with(
         let middle = patch.evaluate(um, vm).or_refuse(KernelStage::Refine, "evaluate")?;
         let normal = patch.normal(um, vm).or_refuse(KernelStage::Refine, "normal")?;
         let away = middle.sub(center).normalized().or_refuse(KernelStage::Refine, "normalized")?;
-        // the reading as it always was (the switch off), and its cosine
-        // (which patch is most decisive)
-        leanings.push((normal.dot(away), normal.dot(away) / normal.length().max(f64::MIN_POSITIVE)));
+        // its cosine (which patch is most decisive)
+        leanings.push(normal.dot(away) / normal.length().max(f64::MIN_POSITIVE));
     }
-    let decisive = leanings.iter().map(|&(_, cosine)| cosine).fold(0.0_f64, |best, cosine| if cosine.abs() > best.abs() { cosine } else { best });
+    let decisive = leanings.iter().copied().fold(0.0_f64, |best, cosine| if cosine.abs() > best.abs() { cosine } else { best });
     let mut faces = Vec::with_capacity(n);
     for k in 0..n {
         let surface = patches[k].clone();
@@ -663,8 +634,7 @@ pub(in crate::blend) fn build_n_sided_star_with(
                 pcurve: crate::sweep_topology::parameter_line(a, b, c, d).or_refuse(KernelStage::Refine, "parameter_line")?,
             });
         }
-        let leaning = if n_sided_fold_reach_switch() { decisive } else { leanings[k].0 };
-        let same_sense = (leaning > 0.0) == outward;
+        let same_sense = (decisive > 0.0) == outward;
         let loop_id = next_id();
         faces.push(FaceRecord {
             id: next_id(),

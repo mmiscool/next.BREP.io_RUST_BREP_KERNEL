@@ -1,5 +1,6 @@
 use super::{Editor, Tool, View};
-use brep_ecad_core::hierarchy::Page;
+use brep_ecad_core::hierarchy::{Page, PortShape};
+use std::collections::BTreeMap;
 use brep_ecad_core::{Document, Netlist, Point, Uuid};
 use egui::{Color32, PointerButton, Rect, Sense, Stroke, StrokeKind, Vec2};
 
@@ -246,6 +247,20 @@ impl Editor {
         true
     }
 
+    /// The sheet pins drawn on the page open now, by label id, with their
+    /// shapes: the root page shows each child sheet's pins on its edge.
+    pub(crate) fn sheet_pin_shapes(&self) -> BTreeMap<Uuid, PortShape> {
+        let Some(full) = self.hierarchy.full.as_ref() else {
+            return BTreeMap::new();
+        };
+        if self.hierarchy.page != Page::Root {
+            return BTreeMap::new();
+        }
+        full.schematic_children()
+            .flat_map(|child| child.symbol.pins.iter().map(|pin| (pin.id, pin.shape.clone())))
+            .collect()
+    }
+
     pub(crate) fn paint_sheet_symbols(
         &mut self,
         ui: &egui::Ui,
@@ -306,9 +321,11 @@ impl Editor {
         let ink = Color32::from_rgb(126, 188, 219);
         painter.rect_filled(shifted, 2., Color32::from_rgb(30, 49, 65));
         painter.rect_stroke(shifted, 2., Stroke::new(1., ink), StrokeKind::Inside);
+        // The sheet's name sits on its top edge, outside, as KiCad draws it, so
+        // a short sheet's first pin name never runs into it.
         painter.text(
-            shifted.min + Vec2::new(5., 2.),
-            egui::Align2::LEFT_TOP,
+            sheet_name_anchor(shifted),
+            egui::Align2::LEFT_BOTTOM,
             name,
             egui::FontId::proportional(12.),
             ink,
@@ -337,5 +354,11 @@ impl Editor {
             }
         }
     }
+}
+
+/// Where a sheet symbol's name is drawn: the bottom-left corner of the text,
+/// just above the sheet's top-left corner.
+fn sheet_name_anchor(sheet: Rect) -> egui::Pos2 {
+    sheet.left_top() - Vec2::new(0., 2.)
 }
 

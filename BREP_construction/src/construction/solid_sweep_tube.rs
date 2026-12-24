@@ -1,4 +1,4 @@
-//! `BREP_SWEEP_TORUS_TUBE` (default off): the solid a ring (a solid torus)
+//! The torus tube route: the solid a ring (a solid torus)
 //! fills under a two-turn motion, as the set of points within its tube radius
 //! r of the surface Σ(t, ψ) = M(t)·k(ψ) its core circle k sweeps.
 //!
@@ -32,36 +32,6 @@ pub mod boolean;
 #[path = "solid_sweep_tube_unzip.rs"]
 mod unzip;
 use crate::{interpolate_curve, BrepSolid, KernelRefusal, KernelStage, NurbsSurface, OrRefuse, Vec3, Vec4};
-
-/// The switch, default off.
-pub fn torus_tube_on() -> bool {
-    crate::switch!("BREP_SWEEP_TORUS_TUBE", false)
-}
-
-/// `BREP_SWEEP_TORUS_TUBE_RESCUE` (on unless =0): a ring's tumbled sweep that
-/// every other route refuses is tried by the tube route before the refusal
-/// is returned.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn torus_tube_rescue_on() -> bool {
-    torus_tube_rescue_on_switch()
-}
-
-pub(crate) fn torus_tube_rescue_on_switch() -> bool {
-    crate::switch!("BREP_SWEEP_TORUS_TUBE_RESCUE", true)
-}
-
-/// `BREP_SWEEP_TORUS_TUBE_GRAZING` (on unless =0): a ring the lofted walls
-/// refuse because its grazing curves turn too fast goes to the tube route
-/// before the ring's trim route.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn torus_tube_grazing_on() -> bool {
-    torus_tube_grazing_on_switch()
-}
-
-pub(crate) fn torus_tube_grazing_on_switch() -> bool {
-    crate::switch!("BREP_SWEEP_TORUS_TUBE_GRAZING", true)
-}
-
 
 fn decline(what: &'static str, message: String) -> KernelRefusal {
     KernelRefusal::unsupported(KernelStage::Classify, what, format!("sweepSolid torus tube: {message}"))
@@ -438,9 +408,7 @@ fn trimmed_route(tube: &Tube, chunks: [usize; 4], fit: f64, range: f64) -> Resul
     // fixed point, so no face uses an edge twice (a reader that inverts edge
     // points onto the surface cannot tell the two runs apart); a body that
     // would keep such a face is declined.
-    if crate::switch!("BREP_SWEEP_TUBE_UNZIP", true) {
-        unzip::unzip_creases(&mut solid).map_err(|why| decline("tube_crease", why))?;
-    }
+    unzip::unzip_creases(&mut solid).map_err(|why| decline("tube_crease", why))?;
     let issues = solid.validate();
     if !issues.is_empty() {
         return Err(decline("tube_validate", format!("the trimmed tube does not validate: {:?}", issues.first())));

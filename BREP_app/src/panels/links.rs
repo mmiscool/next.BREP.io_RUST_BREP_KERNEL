@@ -36,7 +36,7 @@ pub fn create(docs: &mut Documents, source: &str, target: &str, placement: &str,
     Ok(ids)
 }
 
-fn context_name(docs: &Documents) -> String {
+pub(super) fn context_name(docs: &Documents) -> String {
     docs.active().name().map(str::to_owned).unwrap_or_else(|| {
         let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
         format!("assembly-{}-{}", docs.active_id(), now.as_nanos())
@@ -72,6 +72,13 @@ pub fn linked_part(docs: &mut Documents, name: &str, sources: &[Source]) -> Resu
     Ok((id,ids))
 }
 
+pub fn prepared_part(docs: &mut Documents, name: &str, member: &str, welds: &[String], key: &str) -> Result<(), String> {
+    let context = context_name(docs);
+    let engine = docs.engine_mut();
+    writable(engine)?;
+    engine.create_prepared_variant(&context, name, member, welds, key)
+}
+
 #[derive(serde::Deserialize,serde::Serialize)]
 #[cfg_attr(feature="automation",derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
@@ -96,10 +103,12 @@ pub struct NodeRule {
     pub line:String,
     /// START or END on the named sketch segment.
     pub end:String,
-    /// PRIORITY, MITER or SQUARE.
+    /// PRIORITY, MITER, SQUARE or COMPOUND COPE.
     pub corner:String,
     pub through:Option<String>,
     pub gap:Option<f64>,
+    /// Two ordered neighbour sketch lines for COMPOUND COPE.
+    pub tools:Option<[String;2]>,
 }
 
 #[derive(serde::Deserialize,serde::Serialize)]
@@ -110,6 +119,8 @@ pub struct Members {
     pub sections:Option<std::collections::BTreeMap<String,MemberSection>>,
     /// One rule per meeting node. The layout gap is inherited when omitted.
     pub corners:Option<Vec<NodeRule>>,
+    /// Required to create a frame with a compound cope after preview.
+    pub preview_key:Option<String>,
     /// Prefix for generated part names.
     pub name:String,
     /// Local sketch segment names, in butt priority order.
@@ -129,10 +140,7 @@ pub struct Members {
     pub gap:Option<f64>,
 }
 
-pub fn create_members(docs:&mut Documents,args:Members) -> Result<Vec<String>,String> {
-    let context = context_name(docs);
-    let engine = docs.engine_mut();
-    writable(engine)?;
+fn stage_members(engine:&EngineState,context:&str,args:&Members) -> Result<(Value,Vec<String>,Option<links::members::CompoundReview>),String> {
     let mut staged = engine.history.clone();
     let mut ids = vec![staged.next_feature_id("FL")];
     ids.extend(args.lines.iter().map(|_|staged.next_feature_id("ACOMP")));
@@ -142,22 +150,22 @@ pub fn create_members(docs:&mut Documents,args:Members) -> Result<Vec<String>,St
         "wall":args.wall.unwrap_or(2.),"roll":args.roll.unwrap_or_default(),
         "offsetX":args.offset_x.unwrap_or_default(),"offsetY":args.offset_y.unwrap_or_default()}});
     if args.profile=="COMPANY" {
-        params["section"]["sectionData"]=json!(args.section_data.unwrap_or_default());
-        params["section"]["insertion"]=json!(args.insertion.unwrap_or_else(||"Center".into()));
+        params["section"]["sectionData"]=json!(args.section_data.as_deref().unwrap_or_default());
+        params["section"]["insertion"]=json!(args.insertion.as_deref().unwrap_or("Center"));
     }
-    if let Some(sections)=args.sections {
+    if let Some(sections)=&args.sections {
         for (line,s) in sections {
             let mut value=json!(s);
             value.as_object_mut().unwrap().retain(|_,v| !v.is_null());
             params["sections"][line]=value;
         }
     }
-    if let Some(rules)=args.corners.filter(|r| !r.is_empty()) {
+    if let Some(rules)=args.corners.as_ref().filter(|r| !r.is_empty()) {
         let mut values=Vec::new();
         for rule in rules {
-            if !matches!(rule.corner.as_str(),"PRIORITY"|"MITER"|"SQUARE") ||
-                (rule.through.is_some() && rule.corner!="PRIORITY") {
-                return Err("Choose Priority for a through member, Miter for a pair or Square for uncut ends".into());
+            if !matches!(rule.corner.as_str(),"PRIORITY"|"MITER"|"SQUARE"|"COMPOUND COPE") ||
+                (rule.through.is_some() && !matches!(rule.corner.as_str(),"PRIORITY"|"COMPOUND COPE")) {
+                return Err("Choose Priority, Miter, Square or Compound cope for this end".into());
             }
             let mut value=json!(rule);
             value.as_object_mut().unwrap().retain(|_,v| !v.is_null());
@@ -165,7 +173,27 @@ pub fn create_members(docs:&mut Documents,args:Members) -> Result<Vec<String>,St
         }
         params["corners"]=json!(values);
     }
-    links::members::create(&mut doc,&context,&args.name,&ids,&params)?;
+    let review = links::members::create(&mut doc,context,&args.name,&ids,&params)?;
+    Ok((doc,ids,review))
+}
+
+pub fn preview_members(docs:&Documents,args:Members) -> Result<links::members::CompoundReview,String> {
+    let engine = docs.engine();
+    if engine.run_pending() { return Err("Finish rebuilding before previewing the compound cope".into()); }
+    let (_,_,review) = stage_members(engine,&context_name(docs),&args)?;
+    review.ok_or_else(|| "Choose a compound cope to preview".into())
+}
+
+pub fn create_members(docs:&mut Documents,args:Members) -> Result<Vec<String>,String> {
+    let context = context_name(docs);
+    let engine = docs.engine_mut();
+    writable(engine)?;
+    let (doc,ids,review) = stage_members(engine,&context,&args)?;
+    if let Some(review)=review {
+        if args.preview_key.as_deref()!=Some(review.preview_key.as_str()) {
+            return Err(format!("{} {}: preview the current compound cope before creating members",review.branch,review.end));
+        }
+    }
     engine.next_feature_id("FL");
     for _ in &args.lines { engine.next_feature_id("ACOMP"); }
     engine.edit_document_through_end(doc)?;
@@ -181,7 +209,7 @@ fn qualified(engine: &EngineState, name: String) -> String {
 
 pub fn delay(engine: &mut EngineState, enabled: bool) -> Result<(), String> {
     writable(engine)?;
-    if !engine.history_has_assembly() { return Err("Open an assembly to delay updates".into()); }
+    if !engine.history_has_assembly() && engine.prepared_parts().is_empty() { return Err("Open an assembly to delay updates".into()); }
     engine.history.set_document_block("delayLinkUpdate", enabled.then(|| json!(true)), None);
     engine.rebuild_current_history();
     Ok(())
@@ -259,7 +287,12 @@ pub struct Window {
     part_name: String,
     queued: Vec<Source>,
     lines: Vec<String>,
+    preparation: Value,
+    selected_grooves: std::collections::BTreeSet<String>,
+    members_preview: Option<(Value,links::members::CompoundReview)>,
 }
+
+enum MembersAction { Preview, Create }
 
 fn choice(key: &str, label: &str, variants: Vec<String>) -> FormField {
     FormField { path: vec![key.into()], label: label.into(), group: "Parameters".into(),
@@ -280,6 +313,9 @@ impl Window {
         self.queued.clear();
         self.part_name.clear();
         self.lines.clear();
+        self.preparation = Value::Null;
+        self.selected_grooves.clear();
+        self.members_preview = None;
         let selection = if matches!(mode,"assembly.link_geometry"|"assembly.create_linked_part") {
             qualified(engine,selection)
         } else { selection };
@@ -311,30 +347,61 @@ impl Window {
             "assembly.link_geometry" => "Link geometry",
             "assembly.create_members" => "Create members",
             "assembly.create_linked_part" => "Create linked part",
+            "welding.prepare_variant" => "Create prepared variant",
+            "welding.prepared_parts" => "Prepared variants",
             _ => return,
         };
         let mut open = true;
         egui::Window::new(title).open(&mut open).fit_default_size(ctx,[415.,460.]).vscroll(true).show(ctx, |ui| {
             let engine = docs.engine_mut();
-            if self.mode == "assembly.links" {
+            if matches!(self.mode.as_str(), "assembly.links" | "welding.prepared_parts") {
                 if self.generation != Some(engine.applied_generation()) {
-                    match links::list(&engine.history.request_value()) {
+                    match engine.link_rows() {
                         Ok(rows) => { self.rows = rows; self.error.clear(); }
                         Err(e) => self.error = e,
                     }
                     self.generation = Some(engine.applied_generation());
                 }
-                if let Err(message) = self.manager(ui, engine) { self.error = message; }
+                let mut open_part = None;
+                for part in engine.prepared_parts() {
+                    if ui.add(Button::new(&format!("Open {part}"))).clicked() { open_part = Some(part); }
+                }
+                if let Some(part) = open_part {
+                    match docs.open_prepared_part(&part) {
+                        Ok(_) => self.mode.clear(),
+                        Err(reason) => self.error = reason,
+                    }
+                } else if let Err(message) = self.manager(ui, engine) { self.error = message; }
             } else if self.mode == "assembly.reference_sets" {
                 if let Err(e) = self.sets(ui,engine) { self.error = e; }
             } else if self.mode=="assembly.create_members" {
-                if self.members_form(ui,engine) {
-                    let mut values = self.values.clone();
-                    values["lines"] = json!(self.lines);
-                    values["name"] = json!(self.part_name.trim());
-                    match serde_json::from_value(values).map_err(|e|e.to_string())
-                        .and_then(|args|create_members(docs,args)) {
-                        Ok(_) => self.mode.clear(),
+                if let Some(action)=self.members_form(ui,engine) {
+                    let mut values = self.members_values();
+                    match action {
+                        MembersAction::Preview => {
+                            match serde_json::from_value(values.clone()).map_err(|e|e.to_string())
+                                .and_then(|args|preview_members(docs,args)) {
+                                Ok(review) => { self.members_preview=Some((values,review)); self.error.clear(); }
+                                Err(e) => { self.members_preview=None; self.error=e; }
+                            }
+                        }
+                        MembersAction::Create => {
+                            if let Some((_,review))=&self.members_preview { values["previewKey"]=json!(review.preview_key); }
+                            match serde_json::from_value(values).map_err(|e|e.to_string())
+                                .and_then(|args|create_members(docs,args)) {
+                                Ok(_) => self.mode.clear(),
+                                Err(e) => { self.members_preview=None; self.error=e; }
+                            }
+                        }
+                    }
+                }
+            } else if self.mode == "welding.prepare_variant" {
+                if self.preparation_form(ui, engine) {
+                    let member = self.values["source"].as_str().unwrap_or_default();
+                    let welds: Vec<_> = self.selected_grooves.iter().cloned().collect();
+                    let key = self.preparation["previewKey"].as_str().unwrap_or_default();
+                    match prepared_part(docs, self.part_name.trim(), member, &welds, key) {
+                        Ok(_) => { self.mode = "welding.prepared_parts".into(); self.generation = None; self.error.clear(); }
                         Err(e) => self.error = e,
                     }
                 }
@@ -368,9 +435,65 @@ impl Window {
         }
     }
 
+    fn preparation_form(&mut self, ui: &mut egui::Ui, engine: &mut EngineState) -> bool {
+        if self.previous_filter.is_some() {
+            if let Some(name) = engine.emphasis.selected_solids.iter().next().cloned() {
+                self.values["source"] = json!(name);
+                self.preparation = Value::Null;
+                self.stop_pick(engine);
+            }
+        }
+        let fields = [FormField { path:vec!["source".into()], label:"Member body".into(), group:"References".into(),
+            kind:FieldKind::Reference { filter:vec!["SOLID".into()], multiple:false } }];
+        let spec = FormViewSpec { title:"Groove preparations", subtitle:None, fields:&fields, hidden:None, help:None,
+            banner:None, trailing:None, extra:None, exit_label:"Cancel", rollback:false, hits_prefix:"links:preparation:",
+            read_only:engine.history.locked(), picking:None };
+        let before = self.values["source"].clone();
+        let out = form_view(ui, &spec, &mut self.values, None);
+        if out.exit_clicked { self.mode.clear(); return false; }
+        if out.ref_activate.is_some() && self.previous_filter.is_none() {
+            self.previous_filter = Some(engine.selection_filter());
+            engine.clear_selection();
+            engine.set_selection_filter(SelectionFilter::from_ref_filter(&["SOLID".into()]));
+        }
+        if before != self.values["source"] { self.preparation = Value::Null; }
+        if self.previous_filter.is_some() { ui.label("Pick a component body in the viewport"); }
+        let member = self.values["source"].as_str().unwrap_or_default();
+        if ui.add(Button::new("Review grooves").enabled(!member.is_empty() && !engine.run_pending())).clicked() {
+            match engine.review_prepared_variant(member) {
+                Ok(review) => {
+                    self.preparation = review;
+                    self.selected_grooves = self.preparation["rows"].as_array().into_iter().flatten()
+                        .filter(|row| row["reason"].is_null()).filter_map(|row| row["weld"].as_str().map(str::to_owned)).collect();
+                    self.error.clear();
+                }
+                Err(reason) => { self.preparation = Value::Null; self.error = reason; }
+            }
+        }
+        let Some(rows) = self.preparation["rows"].as_array() else { return false };
+        if rows.is_empty() { ui.label("No groove preparations found on this member"); return false; }
+        for row in rows {
+            let weld = row["weld"].as_str().unwrap_or_default();
+            if let Some(reason) = row["reason"].as_str() { ui.label(reason); continue; }
+            let mut selected = self.selected_grooves.contains(weld);
+            let d = &row["dimensions"];
+            let side = d["side"].as_u64().unwrap_or_default();
+            let label = if let (Some(angle),Some(land)) = (d["bevelDegrees"].as_f64(),d["rootLandMm"].as_f64()) {
+                format!("{weld} · Side {side} · {angle:.3}° bevel · {land:.3} mm land")
+            } else { format!("{weld} · Side {side} · Thickness transition") };
+            if ui_kit::checkbox(ui, &mut selected, &label).changed() {
+                if selected { self.selected_grooves.insert(weld.into()); } else { self.selected_grooves.remove(weld); }
+            }
+        }
+        ui.label("Variant name");
+        crate::form::text_input(ui, &mut self.part_name, 240.);
+        ui.add(Button::primary("Create prepared variant").enabled(!self.selected_grooves.is_empty()
+            && !self.part_name.trim().is_empty() && !engine.run_pending() && engine.history.locked().is_none())).clicked()
+    }
+
     fn manager(&mut self, ui: &mut egui::Ui, engine: &mut EngineState) -> Result<(), String> {
         use links::Action;
-        if engine.history_has_assembly() {
+        if engine.history_has_assembly() || !engine.prepared_parts().is_empty() {
             let mut delayed = engine.history.document_block("delayLinkUpdate") == Some(&Value::Bool(true));
             if ui_kit::checkbox(ui,&mut delayed,"Delay updates until requested").changed() {
                 return delay(engine,delayed);
@@ -385,12 +508,24 @@ impl Window {
             let part = row["part"].as_str().unwrap_or("");
             let id = row["id"].as_str().unwrap_or("");
             let status = row["status"].as_str().unwrap_or("");
+            let prepared = row["source"]["weldPreparation"]["version"] == 1;
+            if self.mode == "welding.prepared_parts" && !prepared { continue; }
             ui.separator();
-            ui.strong(format!("{id} · {} · {status}", row["kind"].as_str().unwrap_or("")));
+            if prepared {
+                let label = match status { "UP TO DATE" => "Current", "CACHED" => "Source unavailable", _ => "Stale" };
+                ui.strong(format!("{}{id} · {label}", if part.is_empty() { String::new() } else { format!("{part} · ") }));
+            } else {
+                ui.strong(format!("{id} · {} · {status}", row["kind"].as_str().unwrap_or("")));
+            }
             let from = row["source"]["occurrence"].as_str().filter(|s| !s.is_empty()).unwrap_or("@assembly");
             ui.label(format!("{}:{} → {}", from,
                 row["source"]["entity"].as_str().unwrap_or(""), row["target"].as_str().unwrap_or("This part")));
             for warning in row["warnings"].as_array().into_iter().flatten() { ui.label(warning.as_str().unwrap_or("")); }
+            if prepared {
+                if !part.is_empty() && status != "CACHED" && row["source"]["weldPreparation"]["cut"].is_null()
+                    && ui.add(Button::new("Update preparation")).clicked() { edit = Some((part,id,Action::Update)); }
+                continue;
+            }
             if status == "COPY" { continue; }
             ui.push_id((part,id), |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -485,12 +620,19 @@ impl Window {
         Ok(())
     }
 
-    fn members_form(&mut self,ui:&mut egui::Ui,engine:&EngineState) -> bool {
+    fn members_values(&self) -> Value {
+        let mut values = self.values.clone();
+        values["lines"] = json!(self.lines);
+        values["name"] = json!(self.part_name.trim());
+        values
+    }
+
+    fn members_form(&mut self,ui:&mut egui::Ui,engine:&EngineState) -> Option<MembersAction> {
         ui.label("Part name prefix");
         crate::form::text_input(ui,&mut self.part_name,220.);
         if self.options.is_empty() {
             ui.label("Finish a 2D or 3D assembly sketch with straight lines first.");
-            return false;
+            return None;
         }
         ui.label("Select lines in order. Butt priority follows the order shown.");
         egui::ScrollArea::vertical().max_height(140.).show(ui,|ui| {
@@ -503,10 +645,22 @@ impl Window {
                 }
             }
         });
-        if !Self::section_form(ui,engine,&mut self.values,true) { self.mode.clear(); return false; }
+        if !Self::section_form(ui,engine,&mut self.values,true) { self.mode.clear(); return None; }
         self.overrides(ui,engine);
         ui.label("Matching members share a part. Save the assembly to write the part files.");
-        ui.add(Button::primary("Create members")).clicked()
+        let compound = self.values["corners"].as_array().into_iter().flatten().any(|rule|rule["corner"]=="COMPOUND COPE");
+        if self.members_preview.as_ref().is_some_and(|(inputs,_)| *inputs!=self.members_values()) {
+            self.members_preview=None;
+        }
+        if compound && ui.add(Button::new("Preview compound cope")).clicked() {
+            return Some(MembersAction::Preview);
+        }
+        if let Some((_,review))=&self.members_preview {
+            ui.label(format!("{} {} · {} and {}",review.branch,review.end,review.neighbours[0],review.neighbours[1]));
+            ui.label(format!("Saw blank {:.4} mm · {:.4} mm³ removed",review.blank_mm,review.removed_mm3));
+        }
+        ui.add(Button::primary("Create members").enabled(!compound || self.members_preview.is_some()))
+            .clicked().then_some(MembersAction::Create)
     }
 
     fn section_form(ui:&mut egui::Ui,engine:&EngineState,values:&mut Value,default:bool) -> bool {
@@ -564,16 +718,30 @@ impl Window {
                             let i=at.unwrap_or(rules.len()-1);
                             let rule=&mut rules[i];
                             egui::ComboBox::from_label("Treatment").selected_text(rule["corner"].as_str().unwrap_or("")).show_ui(ui,|ui| {
-                                for mode in ["PRIORITY","MITER","SQUARE"] { ui.selectable_value(&mut rule["corner"],json!(mode),mode); }
+                                for mode in ["PRIORITY","MITER","SQUARE","COMPOUND COPE"] { ui.selectable_value(&mut rule["corner"],json!(mode),mode); }
                             });
-                            if rule["corner"]=="PRIORITY" {
+                            if rule["corner"]=="PRIORITY" || rule["corner"]=="COMPOUND COPE" {
                                 egui::ComboBox::from_label("Through").selected_text(rule["through"].as_str().unwrap_or("Automatic")).show_ui(ui,|ui| {
                                     ui.selectable_value(&mut rule["through"],Value::Null,"Automatic");
                                     for l in lines { ui.selectable_value(&mut rule["through"],json!(l),l.as_str()); }
                                 });
                             } else { rule["through"]=Value::Null; }
+                            let compound = rule["corner"]=="COMPOUND COPE";
+                            if compound {
+                                if !rule["tools"].is_array() { rule["tools"]=json!(["",""]); }
+                                for (slot,label) in ["First neighbour","Second neighbour"].into_iter().enumerate() {
+                                    egui::ComboBox::from_label(label).selected_text(rule["tools"][slot].as_str().filter(|s|!s.is_empty()).unwrap_or("Choose line"))
+                                        .show_ui(ui,|ui| {
+                                            for neighbour in lines.iter().filter(|neighbour|*neighbour!=line) {
+                                                ui.selectable_value(&mut rule["tools"][slot],json!(neighbour),neighbour);
+                                            }
+                                        });
+                                }
+                            } else {
+                                rule.as_object_mut().unwrap().remove("tools");
+                            }
                             let mut gap=rule["gap"].as_f64().unwrap_or_default();
-                            if rule["corner"]!="SQUARE" {
+                            if rule["corner"]!="SQUARE" && !compound {
                                 ui.add(egui::DragValue::new(&mut gap).speed(0.1).range(0.0..=1e6).prefix("Gap ").suffix(" mm"));
                             } else { gap=0.; }
                             rule["gap"]=json!(gap);

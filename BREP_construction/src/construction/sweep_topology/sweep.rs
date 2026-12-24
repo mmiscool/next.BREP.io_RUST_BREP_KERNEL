@@ -1,4 +1,10 @@
 use super::*;
+#[path = "twist_screw.rs"]
+mod twist_screw;
+#[path = "rigid_disc.rs"]
+mod rigid_disc;
+#[path = "rigid_chain.rs"]
+mod rigid_chain;
 use super::path::{stationary_limit, PathSide, StationaryFault};
 pub use super::stations::{
     StationBudget, StationParam, SweepStationReport, SWEEP_DEFAULT_TOLERANCE, SWEEP_MAX_STATIONS,
@@ -9,9 +15,9 @@ pub use super::stations::{
 /// TRANSPLANTING the profile onto the path — see [`SectionPlacement`] for the
 /// other reading, and for why the choice changes the solid.
 ///
-/// A certified rational quadratic circular arc uses an exact revolution
-/// (`BREP_SWEEP_EXACT_ARC=0` restores the loft), provided the placed section's
-/// control hull stays outside the revolution axis. Other paths use the loft
+/// A certified rational quadratic circular arc uses an exact revolution,
+/// provided the placed section's control hull stays outside the revolution
+/// axis. Other paths use the loft
 /// builder: the path is
 /// sampled at `STATIONS` uniform stations, a rotation-minimizing frame is
 /// propagated along it (double-reflection RMF, Wang et al. 2008 — the frame
@@ -32,10 +38,8 @@ pub fn sweep_profile_along_path(
     path: &NurbsCurve,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    if switch!("BREP_SWEEP_EXACT_ARC", true) {
-        if let Some(solid) = exact_arc_sweep(profile, path)? {
-            return Ok(solid);
-        }
+    if let Some(solid) = exact_arc_sweep(profile, path)? {
+        return Ok(solid);
     }
     // 32 stations is the original fixed sampling — golden parity pins the
     // emitted geometry to it — and it stays the count for every path whose
@@ -59,6 +63,12 @@ pub fn sweep_profile_along_path(
 /// coefficients of |X - centre W|² - radius² W² and of the plane equation
 /// vanish to rounding. Sampled recognition alone cannot establish this.
 fn exact_arc_sweep(profile: &[NurbsCurve], path: &NurbsCurve) -> Result<Option<BrepSolid>, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, true, |profile| {
+        exact_arc_sweep_original(profile, path)
+    })
+}
+
+fn exact_arc_sweep_original(profile: &[NurbsCurve], path: &NurbsCurve) -> Result<Option<BrepSolid>, KernelRefusal> {
     if path.degree != 2 { return Ok(None); }
     let [a, b] = path.domain().or_refuse(KernelStage::Collect, "domain")?;
     let Some(circle) = crate::recognize_circle(path, a, b, 1e-9) else { return Ok(None); };
@@ -108,6 +118,11 @@ fn exact_arc_sweep(profile: &[NurbsCurve], path: &NurbsCurve) -> Result<Option<B
     }
     let solid = crate::revolve_profile_brep_seamed(&section, circle.centre, circle.axis, turn)
         .or_refuse(KernelStage::Fragment, "revolve")?;
+    // The section is clear of the axis and turns through less than a full
+    // turn, so the body passes through itself only where the section does.
+    if crate::star_stack::enabled() && crate::star_stack::turned_section_is_simple(&solid, &section, tangent) {
+        return Ok(Some(crate::accept_proved(solid, "sweepSolid", "star_section_turn")?));
+    }
     Ok(Some(crate::accept_sound(solid, "sweepSolid")?))
 }
 
@@ -146,7 +161,7 @@ pub fn sweep_profile_twisted(
             "sweep_profile_twisted: twist angle must be finite",
         ));
     }
-    if twist_angle == 0.0 && switch!("BREP_SWEEP_EXACT_ARC", true) {
+    if twist_angle == 0.0 {
         if let Some(solid) = exact_arc_sweep(profile, path)? {
             return Ok(solid);
         }
@@ -168,7 +183,7 @@ pub fn sweep_profile_twisted(
     }
     let quarter_turns = (twist_angle.abs() / FRAC_PI_2).ceil() as usize;
     let stations = (quarter_turns * 16).clamp(32, 1024).max(path_turning_stations(path));
-    sweep_profile_along_path_stations(
+    let legacy = || sweep_profile_along_path_stations(
         profile,
         path,
         name,
@@ -180,7 +195,12 @@ pub fn sweep_profile_twisted(
         true,
     )
     .map(|swept| swept.solid)
-    .map_err(|error| error.with_message(|error| format!("sweep_profile_twisted: {error}")))
+    .map_err(|error| error.with_message(|error| format!("sweep_profile_twisted: {error}")));
+    let mode = crate::mode_switch!("BREP_SWEEP_TWIST_SCREW", true);
+    if mode != crate::env_read::Mode::Off && name.is_none() && twist_angle != 0.0 {
+        return twist_screw::screw(profile, path, twist_angle, mode, legacy);
+    }
+    legacy()
 }
 
 /// Twisted path sweep with a SCALING LAW: [`sweep_profile_twisted`], with the
@@ -433,7 +453,7 @@ pub fn sweep_profile_twisted_within(
     if twist_angle.abs() > MAX_TURNS * TAU {
         if placement == SectionPlacement::Rigid && switch!("BREP_SWEEP_STRAIGHT_TWIST", true) {
             if let Ok(tolerance) = sweep_tolerance(tolerance) {
-                if let Some(swept) = sweep_straight_twist(profile, path, twist_angle, tolerance) {
+                if let Some(swept) = sweep_straight_twist(profile, path, twist_angle, tolerance, false) {
                     return Ok(swept);
                 }
             }
@@ -450,6 +470,14 @@ pub fn sweep_profile_twisted_within(
         ));
     }
     let tolerance = sweep_tolerance(tolerance)?.min(SWEEP_DEFAULT_TOLERANCE);
+    if placement == SectionPlacement::Rigid && name.is_none() && anchor.is_none() && twist_angle != 0.0 {
+        let mode = crate::mode_switch!("BREP_SWEEP_RIGID_DISC_ACCURACY", true);
+        if mode != crate::env_read::Mode::Off {
+            if let Some(result) = rigid_disc::sweep(profile, path, twist_angle, tolerance, mode) {
+                return Ok(result);
+            }
+        }
+    }
     let quarter_turns = (twist_angle.abs() / FRAC_PI_2).ceil() as usize;
     let stations = (quarter_turns * 16).clamp(32, 1024).max(path_turning_stations(path));
     sweep_profile_along_path_stations(profile, path, name, stations, twist_angle, anchor, placement, tolerance, true)
@@ -488,6 +516,7 @@ fn sweep_straight_twist(
     path: &NurbsCurve,
     angle: f64,
     tolerance: f64,
+    single_row: bool,
 ) -> Option<SweptChain> {
     let [lo, hi] = path.domain().ok()?;
     let origin = path.evaluate(lo).ok()?;
@@ -520,14 +549,14 @@ fn sweep_straight_twist(
         }
         previous = height;
     }
-    let section = profile_anchor(profile).ok()?;
+    let section = profile_anchor_original(profile).ok()?;
     if !crate::solid_sweep::section_is_simple(profile, direction, reach) {
         return None;
     }
     let (area, _, _) = super::stations::section_moments(profile, section.origin, section.pu, section.pv).ok()?;
     let ideal_volume = area.abs() * length;
     let carried = crate::solid_sweep::sweep_level_screw(
-        profile, origin, direction, length, angle, reach, tolerance * 0.25,
+        profile, origin, direction, length, angle, reach, tolerance * 0.25, single_row,
     )?;
     let wall_deviation = carried.unit_error * reach + roundoff;
     Some(SweptChain {
@@ -842,6 +871,12 @@ pub fn sweep_profile_along_chain_with_stations_reported(
 /// closure at `tolerance`, Newell normal, boundary-sample-mean origin,
 /// planarity at `tolerance * 100`, `pu = np.perpendicular()`, `pv = np × pu`.
 pub fn profile_anchor(profile: &[NurbsCurve]) -> Result<ProfileAnchor, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, true, |profile| {
+        profile_anchor_original(profile)
+    })
+}
+
+fn profile_anchor_original(profile: &[NurbsCurve]) -> Result<ProfileAnchor, KernelRefusal> {
     let tolerance = 1e-6;
     if profile.len() < 2 {
         return Err(KernelRefusal::input(
@@ -937,6 +972,24 @@ fn sweep_profile_along_path_stations(
 /// section's scale at the path's end (see [`StationRun::end_scale`]).
 #[allow(clippy::too_many_arguments)]
 fn sweep_profile_along_path_stations_scaled(
+    profile: &[NurbsCurve],
+    path: &NurbsCurve,
+    name: Option<&str>,
+    stations: usize,
+    twist_angle: f64,
+    anchor: Option<ProfileAnchor>,
+    placement_mode: SectionPlacement,
+    tolerance: f64,
+    measure_report: bool,
+    end_scale: Option<f64>,
+) -> Result<SweptChain, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, true, |profile| {
+        sweep_profile_along_path_stations_scaled_original(profile, path, name, stations, twist_angle, anchor, placement_mode, tolerance, measure_report, end_scale)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_profile_along_path_stations_scaled_original(
     profile: &[NurbsCurve],
     path: &NurbsCurve,
     name: Option<&str>,
@@ -1095,7 +1148,7 @@ fn resolve_placement(
     anchor: Option<ProfileAnchor>,
     placement_mode: SectionPlacement,
 ) -> Result<ProfileAnchor, KernelRefusal> {
-    let computed = profile_anchor(profile)?;
+    let computed = profile_anchor_original(profile)?;
     Ok(match placement_mode {
         // RIGID never transplants, so there is no frame to borrow: every loop
         // keeps its own position already, which is the whole reason the anchor
@@ -1133,6 +1186,24 @@ fn resolve_placement(
 /// measures its own.
 #[allow(clippy::too_many_arguments)]
 fn sweep_profile_along_chain_stations(
+    profile: &[NurbsCurve],
+    path: &SweepPath,
+    stations: usize,
+    twist_angle: f64,
+    anchor: Option<ProfileAnchor>,
+    placement_mode: SectionPlacement,
+    corner_advice: &str,
+    corners: CornerPolicy,
+    tolerance: f64,
+    measure_report: bool,
+) -> Result<SweptChain, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, true, |profile| {
+        sweep_profile_along_chain_stations_original(profile, path, stations, twist_angle, anchor, placement_mode, corner_advice, corners, tolerance, measure_report)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_profile_along_chain_stations_original(
     profile: &[NurbsCurve],
     path: &SweepPath,
     stations: usize,
@@ -1316,7 +1387,7 @@ fn sweep_profile_along_chain_stations(
 
     // --- Sample the chain as ONE trajectory (budget, domains, stations), and
     //     refine it to the requested tolerance.
-    //     With `BREP_SWEEP_JOINT_BREAKS` on (the default), the wall columns are BROKEN at
+    //     With the joint breaks (`stations::joint_breaks_enabled`), the wall columns are BROKEN at
     //     every joint where the path's curvature jumps (G1), so refinement and
     //     loft both fit each run between such joints on its own. Not on a
     //     twisted ring, whose seam-shifted columns run several laps.
@@ -1498,6 +1569,18 @@ pub struct SweepClosure {
 /// refuse, this refuses with the same words, a requested `twist_angle` that does
 /// not close included.
 pub fn sweep_closure(
+    profile: &[NurbsCurve],
+    path: &SweepPath,
+    placement_mode: SectionPlacement,
+    stations: usize,
+    twist_angle: f64,
+) -> Result<Option<SweepClosure>, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, true, |profile| {
+        sweep_closure_original(profile, path, placement_mode, stations, twist_angle)
+    })
+}
+
+fn sweep_closure_original(
     profile: &[NurbsCurve],
     path: &SweepPath,
     placement_mode: SectionPlacement,
@@ -1969,7 +2052,7 @@ enum SamplerLane {
 /// rounds; a round that would pass the [`SWEEP_MAX_STATIONS`] cap refines the
 /// worst spans as far as the cap allows and the budget records `at_cap` — the
 /// sweep still builds and its report says the tolerance was not met.
-/// `BREP_SWEEP_STATION_REFINEMENT=0` switches the rule off (the bite proof).
+/// A test stubs the rule out with `stations::with_refinement_stubbed` (the bite proof).
 ///
 /// The shared endpoint of two adjacent segments is sampled ONCE, not twice — a
 /// duplicated station would land in the RMF's coincident-step branch and waste
@@ -2066,9 +2149,7 @@ fn chain_stations(
     // cap by any distribution. The loft's interpolation solve is O(stations³)
     // per control column, so silently accepting such a path would look like a
     // hang. Refuse with the count instead — the same honesty the twist cap uses.
-    let cap = if lane == SamplerLane::SingleCurve && switch!("BREP_HELIX_FULL_DENSITY", true) {
-        4097
-    } else { SWEEP_MAX_STATIONS };
+    let cap = if lane == SamplerLane::SingleCurve { 4097 } else { SWEEP_MAX_STATIONS };
     if emitted > cap {
         return Err(KernelRefusal::unsupported(
             KernelStage::Collect,
@@ -2514,6 +2595,16 @@ pub fn sweep_bend_profile(
     path: &SweepPath,
     stations: usize,
 ) -> Result<Vec<BendStation>, KernelRefusal> {
+    crate::profile_bands::repair::profile(profile, true, |profile| {
+        sweep_bend_profile_original(profile, path, stations)
+    })
+}
+
+fn sweep_bend_profile_original(
+    profile: &[NurbsCurve],
+    path: &SweepPath,
+    stations: usize,
+) -> Result<Vec<BendStation>, KernelRefusal> {
     let placement = resolve_placement(profile, None, SectionPlacement::Transplant)?;
     let (samples, _) = chain_stations(
         path.curves.as_slice(),
@@ -2666,7 +2757,7 @@ struct StationRun<'a> {
     /// [`sweep_profile_twisted_scaled`]). `None` for every other builder, which
     /// leaves the placement bit-identical to the unscaled one.
     end_scale: Option<f64>,
-    /// The stations the wall's columns break at (`BREP_SWEEP_JOINT_BREAKS`);
+    /// The stations the wall's columns break at (the joint breaks);
     /// `None` keeps one interpolant per column.
     breaks: Option<&'a [usize]>,
 }
@@ -3171,7 +3262,14 @@ fn sweep_sections_through_samples(
         }
         RingFrame::Open => match run.breaks.filter(|breaks| !breaks.is_empty()) {
             Some(breaks) => crate::loft_topology::loft_profile_brep_broken(&sections, breaks),
-            None => loft_profile_brep(&sections),
+            None => {
+                let mode = crate::mode_switch!("BREP_SWEEP_TWIST_UNSCANNED", true);
+                if mode != crate::env_read::Mode::Off && !rigid && chain.is_none() && twist_angle != 0.0 {
+                    twist_screw::station_loft(&sections, profile, &run, twist_angle, mode)
+                } else {
+                    loft_profile_brep(&sections)
+                }
+            }
         }
         .map_err(|error| {
             error.with_message(|error| {
@@ -3180,6 +3278,18 @@ fn sweep_sections_through_samples(
         })?,
     };
 
+    let solid = if crate::switch!("BREP_SWEEP_RIGID_CHAIN_EXACT", false)
+        && rigid
+        && twist_angle == 0.
+        && run.end_scale.is_none()
+        && !run.measure_report
+        && matches!(closure, RingFrame::Open)
+        && chain.is_some()
+    {
+        rigid_chain::reskin(&solid, run.chain, profile.len()).unwrap_or(solid)
+    } else {
+        solid
+    };
     timing.lap("loft");
     if !run.measure_report {
         // The station refinement, tight-bend guard, loft validation and soundness
@@ -3401,8 +3511,7 @@ pub fn fit_helix_curve(
 /// for a constant-radius helix.
 ///
 /// The fitted path drives the path-sweep core at 64 intervals per turn,
-/// retaining that density through 64 turns. `BREP_HELIX_FULL_DENSITY=0`
-/// restores the old 1024-station cap, which reduced the density on long coils.
+/// retaining that density through 64 turns.
 ///
 /// GUARDS beyond the path sweep's own: the path sweep documents
 /// self-intersection as caller responsibility, so the helix variant — which
@@ -3548,22 +3657,16 @@ pub fn sweep_profile_helix(
 
     // --- 4. Drive the existing sweep core; its (or the loft's) failures
     //        propagate with helix context prepended.
-    // `BREP_HELIX_DENSE_STATIONS` (default ON since the 2026-11-05
-    // promotion; `=0` restores 32) skins the tube at 64 stations a turn
-    // instead of 32. At 32 the skinning error is the tube's
-    // largest: brep-bench sweep/helical-pipe (r 1 on R 10, pitch 5, three
+    // The tube is skinned at 64 stations a turn instead of 32. At 32 the
+    // skinning error is the tube's largest: brep-bench sweep/helical-pipe (r 1 on R 10, pitch 5, three
     // turns) reads its volume 4.3e-6 and its area 3.2e-6 under the closed
     // form πr²L, 2πrL; at 64 they read 3.9e-7 and 3.2e-7 (48: 8.8e-7), and
     // swept/ball-thread-groove 2.6e-7 and 2.7e-7. The path fit (64 samples a
     // turn) is already ~2e-8 of R and is unchanged.
-    let per_turn = if switch!("BREP_HELIX_DENSE_STATIONS", true) { 64.0 } else { 32.0 };
-    let stations = if switch!("BREP_HELIX_FULL_DENSITY", true) {
-        // Keep 64 intervals per turn through the supported 64 turns. The
-        // old global cap silently dropped a forty-turn coil to 25.6/turn.
-        ((turns * per_turn).ceil() as usize + 1).clamp(32, 4097)
-    } else {
-        ((turns * per_turn).ceil() as usize).clamp(32, 1024)
-    };
+    let per_turn = 64.0;
+    // Keep 64 intervals per turn through the supported 64 turns. The
+    // old global cap silently dropped a forty-turn coil to 25.6/turn.
+    let stations = ((turns * per_turn).ceil() as usize + 1).clamp(32, 4097);
     // The helix builder places the profile ON the fitted helix (the coil's
     // section is drawn once and carried round), which is `Transplant` by
     // construction — the radius comes from the helix argument, not the profile's

@@ -608,6 +608,11 @@ fn create_members(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
     Ok(Outcome::Done(json!({"ids":ids})))
 }
 
+fn preview_compound_cope(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
+    let review = crate::panels::links::preview_members(&ctx.app.docs,parse_args(args)?)?;
+    Ok(Outcome::Done(json!(review)))
+}
+
 fn create_linked_part(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
     let a: LinkedPartArgs = parse_args(args)?;
     let (id,ids) = crate::panels::links::linked_part(&mut ctx.app.docs,&a.name,&a.sources)?;
@@ -637,13 +642,53 @@ fn cutout(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
 
 fn link_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
     let _: NoArgs = parse_args(args)?;
-    let rows = brep_render::brep_kernel::feature_pipeline::links::list(&ctx.app.docs.engine().history.request_value())?;
+    let rows = ctx.app.docs.engine().link_rows()?;
     Ok(Outcome::Done(json!({"links":rows})))
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReviewPreparationArgs {
+    /// Occurrence-qualified member body such as ACOMP1:Plate.
+    member: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all="camelCase")]
+struct CreatePreparationArgs {
+    name: String,
+    member: String,
+    /// Selected weld ids from the current preparation review.
+    welds: Vec<String>,
+    preview_key: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct PreparedPartCreated { part: String }
+
+#[derive(Serialize, schemars::JsonSchema)]
+struct PreparedPartOpened { index: usize }
+
+fn review_preparation(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: ReviewPreparationArgs = parse_args(args)?;
+    Ok(Outcome::Done(ctx.app.docs.engine().review_prepared_variant(&a.member)?))
+}
+
+fn create_preparation(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: CreatePreparationArgs = parse_args(args)?;
+    crate::panels::links::prepared_part(&mut ctx.app.docs, &a.name, &a.member, &a.welds, &a.preview_key)?;
+    Ok(Outcome::Done(json!({"part":a.name})))
+}
+
+fn open_preparation(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: PartNameArgs = parse_args(args)?;
+    let index = ctx.app.docs.open_prepared_part(&a.part_name)?;
+    Ok(Outcome::Done(json!({"index":index})))
 }
 
 fn link_update(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
     let _: NoArgs = parse_args(args)?;
-    require_assembly(ctx)?;
+    if ctx.app.docs.engine().prepared_parts().is_empty() { require_assembly(ctx)?; }
     crate::panels::links::manage(ctx.app.docs.engine_mut(),"","",
         brep_render::brep_kernel::feature_pipeline::links::Action::UpdateAll)?;
     Ok(Outcome::Done(json!({})))
@@ -702,8 +747,12 @@ fn show_set(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
-    app_command!("assembly", "assembly_create_members", "Create linked FRAME parts from assembly sketch lines such as S1:G2. Choose MITER, BUTT FIRST, BUTT SECOND or SQUARE. Returns layout id followed by occurrence ids. Matching stock shares a part. Save for separate files.", crate::panels::links::Members, create_members, Mutate, MUTATE, schema_of::<LinkIds>),
+    app_command!("assembly", "assembly_create_members", "Create linked FRAME parts from assembly sketch lines. An optional COMPOUND COPE corner needs the preview key and two ordered neighbour lines. Returns layout id followed by occurrence ids. Save for separate part files.", crate::panels::links::Members, create_members, Mutate, MUTATE, schema_of::<LinkIds>),
+    app_command!("assembly", "assembly_preview_compound_cope", "Solve both exact end cuts of a proposed linked FRAME group without editing the assembly. Pass the preview key and the same frame parameters to create_members.", crate::panels::links::Members, preview_compound_cope, Read, READ, super::assembly_output_schema::compound_cope_review),
     app_command!("assembly", "assembly_create_linked_part", "Create a part and occurrence from linked geometry in assembly position. Use @assembly:Layout:G1 for an assembly source. Save for its own file. Returns the occurrence id and link ids.", LinkedPartArgs, create_linked_part, Mutate, MUTATE, schema_of::<LinkedPartAdded>),
+    app_command!("assembly", "assembly_review_prepared_variant", "Review exact groove cuts for one nominal assembly member. Returns a preview key, dimensions and named refusals. The review also works for linked FRAME members.", ReviewPreparationArgs, review_preparation, Read, READ, super::assembly_output_schema::preparation_review),
+    app_command!("assembly", "assembly_create_prepared_variant", "Create an owned linked manufacturing part from checked grooves in the current review. The nominal assembly gains no extra occurrence. Save the assembly to write the prepared part. Query or refresh its stock and cutter links in the Link manager.", CreatePreparationArgs, create_preparation, Mutate, MUTATE, schema_of::<PreparedPartCreated>),
+    app_command!("assembly", "assembly_open_prepared_variant", "Open an assembly-owned prepared part alone in a linked document tab, for drawing or downstream work. Returns the active tab index.", PartNameArgs, open_preparation, Mutate, MUTATE, schema_of::<PreparedPartOpened>),
     app_command!("assembly", "assembly_link_geometry", "Link a body, face, curve chain, sketch, datum or point into another part in assembly position or at its origin. Returns the LINK id in ids. Save the assembly to write the receiving part.", LinkArgs, link_geometry, Mutate, MUTATE, schema_of::<LinkIds>),
     app_command!("assembly", "assembly_link_list", "List linked entities, source, target, status and position warnings. A standalone part uses its cache.", NoArgs, link_list, Read, READ, super::assembly_output_schema::links),
     app_command!("assembly", "assembly_link_delay", "Turn delayed link updates on or off for this assembly. New links still get a cache. Update one with link_manage or all with link_update.", DelayArgs, link_delay, Mutate, MUTATE, super::assembly_output_schema::mutation_empty),

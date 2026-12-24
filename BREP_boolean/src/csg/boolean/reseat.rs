@@ -1,12 +1,15 @@
-//! Operand seam re-seat (lane X row 11b).
+//! Operand seam re-seat.
 //!
 //! A cylinder grazing a planar wall of the other operand from inside touches
 //! it along one generatrix, and the boolean cuts the cylinder's wall there.
 //! When that generatrix is the wall's own seam (`tangent_on_seam_y10`), the
-//! cut costs nothing. Anywhere else (`box_minus_tangent_cylinder`) the wall
-//! comes out in two pieces that touch only across the old seam, 9F/21E/12V.
-//! Moving the operand's seam onto the tangent generatrix BEFORE imprint gives
-//! the first body at the first cost.
+//! cut costs nothing: the wall stays one face, each rim splits once, and the
+//! body carries the tangent line as two edges (a
+//! four-use edge is `OverUsedEdge` for a Solid here), 8F/18E/10V. Anywhere
+//! else (`box_minus_tangent_cylinder`) the wall comes out in two pieces that
+//! touch only across the old seam, 9F/21E/12V. Moving the operand's seam onto
+//! the tangent generatrix BEFORE imprint gives the first body at the first
+//! cost.
 //!
 //! The contact is closed form on the cached analytic carriers: a plane
 //! parallel to a cylinder's axis at the radius from it. The re-seat is exact
@@ -35,14 +38,14 @@ use std::borrow::Cow;
 
 /// Which contacts a re-seat reads: a plane of the other operand along a
 /// generatrix (the original re-seat), and a cylinder of the other operand
-/// tangent from outside (`BREP_SEAM_RESEAT_CYLINDERS`).
+/// tangent from outside (CYLINDER CONTACTS, below).
 #[derive(Clone, Copy)]
 pub(super) struct ContactKinds {
     pub(super) planes: bool,
     pub(super) cylinders: bool,
 }
 
-/// `BREP_SEAM_RESEAT_CYLINDERS` (default on; `off`/`0`, `check`): a
+/// CYLINDER CONTACTS: a
 /// primitive-shaped cylinder wall that one cylinder of the other operand
 /// touches from outside along a generatrix has its seam re-seated onto that
 /// line before imprint, as a plane's contact does. Two holes cut one after
@@ -51,20 +54,13 @@ pub(super) struct ContactKinds {
 /// its Euler check; with the later hole's seam on the contact the line pairs
 /// as the plane case does. Under it the raw API (no later references given)
 /// re-seats these cylinder walls only; the plane re-seat keeps its gate.
-/// `check` builds both ways, prints one `boolean.seam_reseat_cylinders`
-/// line, and returns the body built without it. The boolean runs on the
+/// The boolean runs on the
 /// operands as given first, and the re-seat is computed and built (with
-/// `BREP_COSURFACE_TANGENT_CYLINDERS` on) only when that refuses, so a
-/// boolean that builds as given is never re-seated; `check` prints what the
-/// retry gives and returns the first attempt. Measured on the dense-holes
+/// the tangent cylinder filter on) only when that refuses, so a
+/// boolean that builds as given is never re-seated. Measured on the dense-holes
 /// grids, a re-seat applied at every cut moves seams that a later cut meets,
 /// and that cut then fails where the plain body would have built; every
 /// single step built from a plain operand.
-pub(super) fn seam_reseat_cylinders_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_SEAM_RESEAT_CYLINDERS", true)
-}
-
-
 /// Both operands, each with every tangent cylinder wall the gate admits
 /// re-seated on its contact line; an operand nothing applies to is borrowed.
 pub(super) fn reseat_tangent_seams<'a>(
@@ -73,7 +69,7 @@ pub(super) fn reseat_tangent_seams<'a>(
     later: &[String],
     tolerance: f64,
 ) -> (Cow<'a, BrepSolid>, Cow<'a, BrepSolid>) {
-    reseat_tangent_seams_of(first, second, later, tolerance, ContactKinds { planes: true, cylinders: seam_reseat_cylinders_mode() == crate::env_read::Mode::On })
+    reseat_tangent_seams_of(first, second, later, tolerance, ContactKinds { planes: true, cylinders: true })
 }
 
 /// [`reseat_tangent_seams`] for the given contact kinds.

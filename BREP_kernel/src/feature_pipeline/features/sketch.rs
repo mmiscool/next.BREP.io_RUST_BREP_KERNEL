@@ -34,7 +34,9 @@
 //! sweeping CCW start→end (the pipeline normalizes the sweep into `[0, 2π)`); `circle =
 //! [center, radiusPoint]` (a closed loop by itself); `ellipse = [center,
 //! majorAxisEnd, minorAxisEnd]` (the affine image of the unit circle, a closed
-//! loop by itself); `bezier = [p0, c1, c2, p1, …]`
+//! loop by itself); `ellipseArc = [center, majorAxisEnd, minorAxisEnd, start,
+//! end]` (the ellipse's arc CCW start→end, exact rational-quadratic spans);
+//! `bezier = [p0, c1, c2, p1, …]`
 //! (`3n+1` control points, chained cubic spans) rebuilds as one clamped degree-3
 //! B-spline (see [`SegKind::Bezier`] / [`bezier_chain_curve`]). Any OTHER geometry
 //! type errors loudly (no-fallback); the sketcher's freehand/curve tool emits
@@ -68,6 +70,7 @@ mod project;
 mod loop_ids;
 mod regions;
 mod face;
+mod face_band;
 mod pipeline;
 
 pub use loop_ids::assign_sketch_loop_ids;

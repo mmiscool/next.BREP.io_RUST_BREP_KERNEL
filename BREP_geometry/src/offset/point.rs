@@ -40,6 +40,9 @@
 
 pub use crate::{AnalyticSurface, NurbsSurface, Vec3};
 
+#[path = "pole_normal.rs"]
+pub mod pole_normal;
+
 /// Which unit normal the offset rides, and how it is recovered where the
 /// parametric normal degenerates.
 ///
@@ -864,6 +867,11 @@ fn stable_normal(
     u: f64,
     v: f64,
 ) -> Result<Vec3, String> {
+    if pole_normal::pole_normal_on() {
+        if let Some(normal) = pole_normal::normal_on_pole(surface, u, v) {
+            return Ok(orient(normal, same_sense));
+        }
+    }
     let normal_at = |u, v| surface.normal(u, v).ok();
     let mut normal = normal_at(u, v);
     let ([u0, u1], [v0, v1]) = domains(surface)?;

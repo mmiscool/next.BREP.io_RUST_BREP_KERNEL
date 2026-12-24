@@ -10,7 +10,7 @@
 //! alone, reporting valid, and a cylinder of radius 0.005 would not grow by
 //! 0.001 where the same shape a thousand times larger builds exactly.
 //!
-//! No floor is moved here. Under `BREP_WORKING_SCALE` (default on, `=0` off) an entry whose operands'
+//! No floor is moved here. An entry whose operands'
 //! combined box diagonal is below 1/16 multiplies every coordinate by the power
 //! of two that brings the diagonal into `[1, 2)`, runs, and multiplies the
 //! result by the inverse. A power of two changes exponents only, so both
@@ -38,17 +38,6 @@
 use crate::topology::BrepSolid;
 use crate::{Aabb, KernelRefusal, NurbsCurve, NurbsSurface, Vec4};
 
-/// `BREP_WORKING_SCALE` (default on, `=0` off): operations on a model of box
-/// diagonal below [`FIRING_DIAGONAL`] run at a power-of-two working scale.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn enabled() -> bool {
-    working_scale_switch()
-}
-
-fn working_scale_switch() -> bool {
-    crate::switch!("BREP_WORKING_SCALE", true)
-}
-
 /// The diagonal a scaled model is brought to: into
 /// `[WORKING_DIAGONAL, 2 * WORKING_DIAGONAL)`. It is the floor of
 /// [`crate::solid_tolerance::solid_scale`]: under it the bands stop following the
@@ -68,15 +57,12 @@ const SMALLEST_DIAGONAL: f64 = 1e-150;
 
 /// The power of two an operation over `bounds` is scaled by: the one that
 /// brings the box diagonal into `[1, 2)` when it is below
-/// [`FIRING_DIAGONAL`]; `None` for a diagonal at or above it, with the switch off, or when the bounds are not
+/// [`FIRING_DIAGONAL`]; `None` for a diagonal at or above it, or when the bounds are not
 /// finite. It reads the operands' box and nothing else, so an operation an
 /// outer one runs inside itself is scaled by the same rule whoever called it;
 /// operands already at working scale have a diagonal of at least 1 and are
 /// left alone.
 pub fn guard_factor(bounds: Aabb) -> Option<f64> {
-    if !working_scale_switch() {
-        return None;
-    }
     factor_for_diagonal(bounds.diagonal())
 }
 
@@ -87,7 +73,7 @@ pub fn guard_factor(bounds: Aabb) -> Option<f64> {
 /// carrier parameters and their pcurves through [`scale_operand`].
 pub fn large_guard_factor(bounds: Aabb) -> Option<f64> {
     let diagonal = bounds.diagonal();
-    if !working_scale_switch() || !diagonal.is_finite() || diagonal <= 64.0 {
+    if !diagonal.is_finite() || diagonal <= 64.0 {
         return None;
     }
     let mut factor = 1.0;
@@ -99,7 +85,7 @@ pub fn large_guard_factor(bounds: Aabb) -> Option<f64> {
     Some(factor)
 }
 
-/// See [`guard_factor`]; the switch is not consulted.
+/// See [`guard_factor`].
 pub fn factor_for_diagonal(diagonal: f64) -> Option<f64> {
     if !(diagonal.is_finite() && diagonal >= SMALLEST_DIAGONAL && diagonal < FIRING_DIAGONAL) {
         return None;

@@ -1,4 +1,4 @@
-//! `cam_sim_*` automation (lane C17, row 4): the simulation player of the
+//! `cam_sim_*` automation (row 4): the simulation player of the
 //! CAM pane by command — load, state, play/pause, scrub, step, settings,
 //! the deviation comparison and the STL export.
 

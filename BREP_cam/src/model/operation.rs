@@ -48,7 +48,7 @@ pub struct Operation {
     /// Post-processor properties specific to this operation (free-form, ordered).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub post_properties: BTreeMap<String, String>,
-    /// Feed optimisation and smoothing applied after generation (lane C18); off by default.
+    /// Feed optimisation and smoothing applied after generation; off by default.
     #[serde(default)]
     pub polish: PolishParams,
 }
@@ -146,7 +146,7 @@ impl Operation {
     ];
 }
 
-/// Feed optimisation and smoothing of a generated toolpath (lane C18).
+/// Feed optimisation and smoothing of a generated toolpath.
 /// Disabled settings are inert: their values are not validated.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -660,19 +660,19 @@ pub enum Strategy {
     Flow(FlowParams),
     Morph(MorphParams),
     RestFinish(RestFinishParams),
-    /// Probing a work offset (lane C14).
+    /// Probing a work offset.
     ProbeWcs(super::ProbeWcsParams),
-    /// Probing geometry for inspection (lane C14).
+    /// Probing geometry for inspection.
     ProbeGeometry(super::ProbeGeometryParams),
-    /// Pattern of other enabled operations: linear, circular, mirror or WCS offsets (lane C15).
+    /// Pattern of other enabled operations: linear, circular, mirror or WCS offsets.
     Pattern(PatternParams),
-    /// A manual NC entry: stop, dwell, comment, pass-through text or tool change (lane C15).
+    /// A manual NC entry: stop, dwell, comment, pass-through text or tool change.
     ManualNc(ManualNcParams),
     // --- Multi-axis ---
     Swarf(SwarfParams),
     MultiAxisContour(MultiAxisContourParams),
     RotaryWrap(RotaryWrapParams),
-    /// Rotary finishing: the tool axis radial to a 4th axis, line or spiral passes (lane C10).
+    /// Rotary finishing: the tool axis radial to a 4th axis, line or spiral passes.
     RotaryFinish(RotaryFinishParams),
     /// Multi-axis finishing over an inner 3-axis finishing operation (lane C10b).
     MultiAxisFinish(MultiAxisFinishParams),
@@ -1438,7 +1438,7 @@ impl Default for ParallelParams {
 pub struct Contour3dParams {
     pub step_down: f64,
     /// Add intermediate levels where the slope leaves scallops above tolerance.
-    /// Off by default until the waterline generator supports it (lane C3).
+    /// Off by default until the waterline generator supports it.
     pub adaptive_step_down: bool,
     /// Fiber spacing for the push-cutter sweep before adaptive refinement.
     pub fiber_step: f64,
@@ -2001,7 +2001,7 @@ impl Default for TurnPartOffParams {
 }
 
 // ---------------------------------------------------------------------------
-// Patterns and manual NC (lane C15)
+// Patterns and manual NC
 // ---------------------------------------------------------------------------
 
 /// A pattern of other enabled source operations. Count INCLUDES the original

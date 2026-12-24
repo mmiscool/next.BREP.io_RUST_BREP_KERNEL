@@ -25,9 +25,14 @@ pub mod corner;
 pub mod creased_rim;
 pub mod edge;
 pub mod fold;
+pub(crate) mod free_end_reach;
+pub(crate) mod pcurve_retry;
 pub mod homothetic_crease;
 pub mod miter;
 pub mod network;
+mod patch_shell;
+pub(crate) mod source_resolution;
+mod pole_resolution;
 pub mod consumed_face;
 pub use consumed_face::{consumed_face_limit, ConsumedFace};
 pub use network::STRIPE_PINCH_TAPER_WHAT;
@@ -54,18 +59,6 @@ pub const TANGENTIAL_TRANSVERSE_END: &str = "tangential_transverse_end";
 pub fn is_tangential_transverse_end(refusal: &crate::KernelRefusal) -> bool {
     matches!(&refusal.class, crate::RefusalClass::UnsupportedGeometry { what }
         if what == TANGENTIAL_TRANSVERSE_END)
-}
-
-/// Whether the open march's local station refinement runs. Escape hatch
-/// `BREP_BLEND_REFINE=0` restores the uniform ladder exactly; a test turns it
-/// off for its own thread with `set_refinement_off_for_test`.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn station_refinement_on() -> bool {
-    station_refinement_switch()
-}
-
-pub(crate) fn station_refinement_switch() -> bool {
-    switch!(live "BREP_BLEND_REFINE", true)
 }
 
 thread_local! {
@@ -120,44 +113,6 @@ pub(in crate::blend) fn plain_ladder_context() -> bool {
 /// [`with_open_pad_network`]).
 pub(in crate::blend) fn open_pad_network_on() -> bool {
     OPEN_PAD_NETWORK.with(|flag| flag.get())
-}
-
-/// An equal-radius convex star on four planar faces with no common ball closes
-/// as the rolling ball does: a ridge cylinder between two sphere triangles.
-/// `BREP_BLEND_RIDGE_STAR=0` restores the ribbon fill.
-const RIDGE_STAR_DEFAULT: bool = true;
-
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn ridge_star_on() -> bool {
-    ridge_star_switch()
-}
-
-pub(crate) fn ridge_star_switch() -> bool {
-    switch!(live "BREP_BLEND_RIDGE_STAR", RIDGE_STAR_DEFAULT)
-}
-
-/// The STOPPED-END rollover of an open stripe (user bug F10, 2026-11-02):
-/// a track that leaves its mate across a tangent edge before the stripe's
-/// own vertex and never comes back — the F10 fillet's rails run 1.1e-2 past
-/// faces 13/23's boundaries onto the F8 blend faces 19/26 — has its tail
-/// re-marched on the neighbour from the crossing station and the cap's
-/// legs drawn on the neighbours. Default OFF: `BREP_BLEND_STOPPED_END_ROLLOVER=1`
-/// turns it on. Promotion owes the blend/fillet filters and both censuses
-/// with the switch on.
-const STOPPED_END_ROLLOVER_DEFAULT: bool = false;
-
-pub fn stopped_end_rollover_on() -> bool {
-    switch!(live "BREP_BLEND_STOPPED_END_ROLLOVER", STOPPED_END_ROLLOVER_DEFAULT)
-}
-
-/// Equal-length chains are unchanged either way; unequal ones move their
-/// stations, so it lands behind this switch until its census:
-/// `BREP_BLEND_CHAIN_ARC_STATIONS=1` turns it on, `=0` off;
-/// `set_chain_arc_stations_for_test` forces it on a test's own thread.
-const CHAIN_ARC_STATIONS_DEFAULT: bool = false;
-
-pub fn chain_arc_stations_on() -> bool {
-    switch!(live "BREP_BLEND_CHAIN_ARC_STATIONS", CHAIN_ARC_STATIONS_DEFAULT)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -234,7 +189,6 @@ impl StripeRadius {
         }
     }
 }
-
 
 /// Record what a blend that SHIPS needs its feature to say about it — today,
 /// a march whose rails still stand off their carriers after its station
@@ -523,7 +477,6 @@ pub fn take_blend_approximations(bodies: &[(&str, &crate::BrepSolid)]) -> Vec<cr
     approximations
 }
 
-
 pub use chain::{blend_smooth_chain, blend_smooth_chain_if_closed};
 pub use chain::smooth_chain_members;
 pub use corner::round_concave_chain_corner;
@@ -532,6 +485,7 @@ pub use corner::{is_n_sided_undercut_refusal, N_SIDED_FOLD_WHAT, N_SIDED_UNDERCU
 pub use edge::{blend_closed_edge, blend_closed_edge_knot_aware, blend_edge_variable, blend_open_edge, is_pcurve_floor_refusal, with_pcurve_knot_retry};
 pub(crate) use edge::{blend_closed_edge_reusing, remember_closed_refusal, ClosedRefusalScope};
 pub(crate) use edge::blend_consumed_open_strip;
+pub(crate) use edge::{cutter_stopped, give_room, reflex_end_crossing_on};
 // BREP_FILLET_ROLLOVER_BUILD: a lip ring whose planar strip is consumed whole.
 mod consumed_ring;
 pub(crate) use consumed_ring::{blend_consumed_ring, blend_touching_ring};
@@ -565,70 +519,10 @@ pub use stations::is_ball_off_carrier;
 pub use network::is_ball_does_not_fit;
 pub use network::{body_carries_wrapped_corner, mitre_sharp_corners_on, reject_wrapped_network, with_mitre_sharp_corners, with_wrap_sharp_corners, wrap_sharp_corners_on, WrapOutcome};
 
-/// Off the switch every closed rim's two support pcurves are refitted to their
-/// rail's projected track (`edge/closed.rs::refit_closed_support_pcurve`, the
-/// closed chain's support-piece fitter: a dense track of analytic feet, a
-/// verified fit ladder and the shipped read), 96 of the half torus's 98 ms of
-/// rows. On the switch each trim is first READ as shipped at the same floor
-/// (`track_fit::read_shipped_pcurve`, `PCURVE_REFINEMENT_TOLERANCE`): a plane
-/// mate's trim is the rail's own control points through the plane's affine
-/// chart (exact by construction, the exact revolution lane's rule); any other
-/// mate's trim, or an image that misses, takes the refit as before (the
-/// march's own interpolated pcurve was measured as a candidate and dropped:
-/// 8.5e-5 off on the half torus's torus mate). The shipped contract is
-/// unchanged (every trim read within the floor); the bytes are not, so it
-/// landed OFF and was promoted by its census (the kernel battery, the case
-/// manifest and hlr_tests with the switch on). ON by default;
-/// `BREP_BLEND_CLOSED_TRIM_READ_FIRST=0` is the escape hatch back to the refit
-/// road, `=1` forces it on; `set_closed_trim_read_first_for_test` forces
-/// either way on a test's thread.
-const CLOSED_TRIM_READ_FIRST_DEFAULT: bool = true;
-
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn closed_trim_read_first_on() -> bool {
-    closed_trim_read_first_switch()
-}
-
-pub(crate) fn closed_trim_read_first_switch() -> bool {
-    switch!(live "BREP_BLEND_CLOSED_TRIM_READ_FIRST", CLOSED_TRIM_READ_FIRST_DEFAULT)
-}
-
-
-/// The check solves 31 centres per interval by continuation from the
-/// neighbour, each a full station Newton with a finite-difference Jacobian
-/// rebuilt at every iteration (eleven evaluations of the tangency system a
-/// centre, 89 of the half torus's 169 ms of march). On the switch each centre
-/// is seeded by a quadratic extrapolation through the last three and solved
-/// by the chord method with the Jacobian carried from centre to centre
-/// (`stations::solve_station_state_chord`), to the plain solver's own stop;
-/// the plain solver from the neighbour is the fall-back for anything the
-/// chord cannot finish. The centres are the same roots to the same tolerance,
-/// not the same bits: the declared wall reading moves in its last digits, its
-/// verdict and the body do not, which is why it landed OFF and was promoted
-/// by its census. ON by default; `BREP_BLEND_CLOSED_WALL_PREDICT=0` is the
-/// escape hatch back to the plain continuation solves, `=1` forces it on;
-/// `set_closed_wall_predict_for_test` forces either way on a test's thread.
-const CLOSED_WALL_PREDICT_DEFAULT: bool = true;
-
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn closed_wall_predict_on() -> bool {
-    closed_wall_predict_switch()
-}
-
-pub(crate) fn closed_wall_predict_switch() -> bool {
-    switch!(live "BREP_BLEND_CLOSED_WALL_PREDICT", CLOSED_WALL_PREDICT_DEFAULT)
-}
-
-
-// BREP lane L: begin keyway_floor_open_mixed_corner_20261014
 pub use corner::round_mixed_concave_open_corner;
-// BREP lane L: end keyway_floor_open_mixed_corner_20261014
 
-
-
-// Lane R7 (2026-10-19): the tapered cusp runout; `BREP_BLEND_TAPER_RUNOUT`.
+// The tapered cusp runout.
 pub mod taper_runout;
 
-// 2026-10-21: the local radius relief of a folding constant fillet;
-// `BREP_BLEND_RADIUS_RELIEF`.
+// 2026-10-21: the local radius relief of a folding constant fillet.
 pub mod relief;

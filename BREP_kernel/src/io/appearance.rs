@@ -30,7 +30,7 @@
 //! would make the face records claim a styling the file never authored.
 //!
 //! **Units.** Exchange formats give components as 0..1 doubles with no gamma
-//! statement; OCC, FreeCAD and every viewer that reads them treat the value as
+//! statement; the readers and viewers of these files treat the value as
 //! sRGB and scale it straight to 8 bits, so `round(c * 255)` is the conversion —
 //! no linear/sRGB transfer applied.
 

@@ -41,9 +41,12 @@ mod trimmed_torus;
 mod rational_trim;
 mod skew_cone_trim;
 mod certified_trim;
+mod mesh_ids;
 mod orient;
+mod shared_chords;
 mod sphere_atlas;
 mod sphere_certificate;
+mod sphere_lattice;
 pub mod pole_patch;
 pub mod rectangle;
 mod stride_encode;
@@ -61,53 +64,13 @@ use sphere_atlas::*;
 use pole_patch::*;
 use rectangle::*;
 
-/// `BREP_TESS_PINCH_CUSP` (default on, `=0` restores): the watertight mesher meets a face whose
-/// boundary points touch at zero angle (a cusp) or a shell pinched to a point (
-/// brep-bench tangent/midsphere-common and tangent/viviani-cut). Three parts:
-/// - [`edge_sampling`]: a sphere chart plane an edge only TOUCHES at a sample (its
-///   function is rounding noise there) is not crossed beside that sample, and a span
-///   whose chord and midpoint are under 1e-6(1 + |p|) is not split (a hook at the
-///   end of a tangent-touch edge);
-/// - [`orient`]: two faces that emit the same triangle (the tip of a sliver between
-///   two surfaces tangent at a pinch, spanned by the same three shared samples) are a
-///   zero-thickness slab, and both copies are dropped before orientation.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn pinch_cusp_enabled() -> bool {
-    pinch_cusp_switch()
-}
-
-pub(crate) fn pinch_cusp_switch() -> bool {
-    crate::switch!("BREP_TESS_PINCH_CUSP", true)
-}
-
-/// `BREP_TESS_SINGLE_PRECISION_TWINS` (default on, `=0` restores): the mesh is read at
-/// single precision (STL, glTF, every GPU buffer), where two distinct vertices of different
-/// faces can round to one point and weld, leaving the edges round them used four times. On a
-/// body thinner than a float's spacing at its distance from the origin (brep-bench
-/// tangent/thin-lens: two caps 1e-6 apart at x = 5, where floats are 4.8e-7 apart, meshed
-/// as mirror images so each near-rim sample of one cap lies within 1e-10 of one of the other)
-/// [`orient`] moves one vertex of each such pair a few float spacings along its tangent
-/// plane, never one an edge sample shares, never by more than a tenth of its triangles'
-/// heights.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn single_precision_twins_enabled() -> bool {
-    single_precision_twins_switch()
-}
-
-pub(crate) fn single_precision_twins_switch() -> bool {
-    crate::switch!("BREP_TESS_SINGLE_PRECISION_TWINS", true)
-}
-
 pub use face_tess::triangulate_planar_region;
 pub use orient::{
     tessellate_brep_for_export, tessellate_brep_watertight, tessellate_brep_watertight_checked,
     MAX_EXPORT_MESH_TRIANGLES,
 };
 pub use face_memo::clear as clear_face_memo;
-// `scan_mesh_enabled` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use scan_mesh::{enabled as scan_mesh_enabled, take_counts as take_scan_mesh_counts, ScanMeshScope};
-pub(crate) use scan_mesh::scan_mesh_switch;
+pub use scan_mesh::{take_counts as take_scan_mesh_counts, ScanMeshScope};
 pub use stride_encode::tessellate_brep_watertight_face_stride_keyed;
 pub use stride_encode::{
     sample_edge_polylines, sample_edges_encoded, tessellate_brep_watertight_face_stride,

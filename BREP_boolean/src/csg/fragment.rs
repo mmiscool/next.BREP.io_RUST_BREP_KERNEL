@@ -16,6 +16,12 @@ mod sampling;
 pub mod loops;
 #[path = "fragment/face_split.rs"]
 pub mod face_split;
+#[path = "fragment/snap_resolution.rs"]
+pub(crate) mod snap_resolution;
+#[path = "fragment/true_point.rs"]
+mod true_point;
+#[path = "fragment/curved_end_snap.rs"]
+mod curved_end_snap;
 #[path = "fragment/loop_split.rs"]
 pub mod loop_split;
 
@@ -28,12 +34,11 @@ use web_time::Instant;
 
 /// Per-stage wall-clock accumulators for one operand's `fragment_solid`,
 /// printed to stderr when `BREP_PROFILE` is set (the `imprint.profile`
-/// pattern, "measure before changing"). Stages are the face splitter's in
-/// order: the untouched fast return, the domain and strip-resolution setup
-/// with the band re-base, the cut hints and keys, the boundary chains, the
-/// cut chains, the duplicate drop and bridges, the 2-D arrangement, the
-/// regions (interior points, containment, loops) and the uncut rescue. The
-/// three slowest faces are named with their time.
+/// pattern). Stages are the face splitter's in order: the untouched fast return, the domain and
+/// strip-resolution setup with the band re-base, the cut hints and keys, the
+/// boundary chains, the cut chains, the duplicate drop and bridges, the 2-D
+/// arrangement, the regions (interior points, containment, loops) and the
+/// uncut rescue. The three slowest faces are named with their time.
 #[derive(Default)]
 pub struct FragmentProfile {
     pub enabled: bool,

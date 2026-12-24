@@ -20,17 +20,6 @@ impl CertifiedPrimitive {
     }
 }
 
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn primitive_certificate_enabled() -> bool {
-    primitive_certificate_enabled_switch()
-}
-
-pub(crate) fn primitive_certificate_enabled_switch() -> bool {
-    // Promoted after the 98/144-case byte census. Explicit =0 restores the
-    // full constructor validator; eligibility never changes geometry or errors.
-    switch!(live "BREP_CERTIFIED_PRIMITIVES", true)
-}
-
 // This is an eligibility bound, never a new refusal: every input outside it
 // takes the original validator. Keep floating point conditioning far from the
 // model/edge coincidence bands: dimensions 1e-3..1e3, origin at most 1000
@@ -178,7 +167,7 @@ pub fn make_sphere_brep_framed(
     profile.lap("construct");
     // The pole/seam topology above is fixed. A caller-selected seam keeps the
     // full validator until that separate construction is certified as well.
-    if primitive_certificate_enabled_switch() && seam_direction.is_none()
+    if seam_direction.is_none()
         && primitive_domain(center, &[radius], Some(polar_axis)) {
         return Ok(CertifiedPrimitive { solid }.accept());
     }
@@ -270,8 +259,7 @@ pub fn make_torus_brep(
     profile.lap("construct");
     // Positive clearance makes the periodic tube a ring torus, not a horn or
     // spindle. Near-horn numerics keep the original validation path.
-    if primitive_certificate_enabled_switch()
-        && major_radius - minor_radius >= minor_radius * 1e-3
+    if major_radius - minor_radius >= minor_radius * 1e-3
         && primitive_domain(center, &[major_radius, minor_radius], Some(axis_direction)) {
         return Ok(CertifiedPrimitive { solid }.accept());
     }
@@ -285,9 +273,24 @@ pub fn make_cone_brep(
     radius_top: f64,
     height: f64,
 ) -> Result<BrepSolid, String> {
+    // The apex cut-off (`BREP_CONE_APEX_RELATIVE`, default on; off, 1e-7).
+    crate::band_hygiene::cone_with_cutoff([radius_bottom, radius_top], height, |cutoff| {
+        make_cone_brep_at(base, axis_direction, radius_bottom, radius_top, height, cutoff)
+    })
+}
+
+
+fn make_cone_brep_at(
+    base: Vec3,
+    axis_direction: Vec3,
+    radius_bottom: f64,
+    radius_top: f64,
+    height: f64,
+    cutoff: f64,
+) -> Result<BrepSolid, String> {
     // Pointed at the base (radius 0 there, the rim at the top): the same solid as the apex cone built from
     // the top with the axis reversed, which is the form this builder makes (its apex at the far end).
-    if (0.0..=1e-7).contains(&radius_bottom) && radius_top > 1e-7 && height > 0.0 {
+    if (0.0..=cutoff).contains(&radius_bottom) && radius_top > cutoff && height > 0.0 {
         let axis = axis_direction.normalized()?;
         return make_cone_brep(base.add(axis.scale(height)), axis.scale(-1.0), radius_top, 0.0, height);
     }
@@ -329,7 +332,7 @@ pub fn make_cone_brep(
         name: None,
     };
 
-    if radius_top <= 1e-7 {
+    if radius_top <= cutoff {
         let apex = side.evaluate(0.0, 1.0)?;
         return validated(
             BrepSolid {

@@ -94,7 +94,7 @@ fn nearer_foot(
 /// edge point reads a tangential slip `d` at a station `g` off the carrier as
 /// only `d²/(2g)`; this reads it whole, and is what tells a file's residual
 /// (image on the feet) from a fitter's miss.
-fn image_to_foot(
+pub(super) fn image_to_foot(
     surface: &NurbsSurface,
     pcurve: &NurbsCurve,
     curve: &NurbsCurve,
@@ -238,55 +238,12 @@ fn improved_projected_analytic_trim(surface: &NurbsSurface, edge: &EdgeRecord, f
     Some(if new <= 1e-9 && new < old { candidate } else { standing.curve })
 }
 
-/// The most control points an edge curve may have for its coedges to take
-/// the projected-foot refinement. The refinement's probes and fits grow with
-/// the edge curve's spans: a three-face body of rational patches whose four
-/// trimming curves carry 192-203 control points spent about six release
-/// seconds (ten times that unoptimised) refining them, about five times the
-/// rest of its import. The coedges the refinement measurably improves across
-/// the reviewed corpus are on curves of 128 control points or fewer, apart
-/// from a few at 183-308.
-pub(super) const PROJECTED_FOOT_REFINE_EDGE_CONTROLS: usize = 128;
-
 /// The widest gap (mm) a loop closes at a point at a vertex the file gives a
 /// tolerance of its own: the Parasolid translator's own end snap
 /// (`SNAP_ENDS_MM`), past which it moves the vertex instead.
 const VERTEX_TOLERANCE_BRIDGE_MM: f64 = 0.1;
 
-/// The largest body (faces in the file) the projected-foot refinement runs
-/// on when it is on; `BREP_STEP_REFINE_BODY_FACES` overrides it, and `0` lifts
-/// both this and [`PROJECTED_FOOT_REFINE_EDGE_CONTROLS`] (the refinement on
-/// every freeform coedge).
-/// The refinement re-projects every probe of every coedge it reads, which on
-/// large freeform bodies costs many times the ordinary fit: on a large
-/// production assembly the bodies over this size carried about 99% of the
-/// refinement's time, so they keep the ordinary fit.
-pub(in crate::step_import) const PROJECTED_FOOT_REFINE_BODY_FACES: usize = 60;
-
-pub(crate) fn projected_foot_refine_body_faces() -> usize {
-    env_read!("BREP_STEP_REFINE_BODY_FACES")
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(PROJECTED_FOOT_REFINE_BODY_FACES)
-}
-
 impl<'a> SolidBuilder<'a> {
-    /// Whether a coedge on `surface` along `edge_curve` takes the
-    /// projected-foot refinement (`BREP_STEP_PROJECTED_FOOT_TRACKING`, off by
-    /// default, `1` on): freeform carriers of closed shells only, on bodies
-    /// within the face cap and edge curves within
-    /// [`PROJECTED_FOOT_REFINE_EDGE_CONTROLS`] unless the cap is lifted
-    /// (`BREP_STEP_REFINE_BODY_FACES=0`). Every input is read from the file,
-    /// so the choice is the same on every run and thread count.
-    fn refines_projected_feet(&self, surface: &NurbsSurface, edge_curve: &NurbsCurve) -> bool {
-        if !switch!("BREP_STEP_PROJECTED_FOOT_TRACKING", false) || surface.analytic().is_some() || self.open_shell {
-            return false;
-        }
-        let cap = projected_foot_refine_body_faces();
-        cap == 0
-            || (self.body_faces <= cap
-                && edge_curve.control_points.len() <= PROJECTED_FOOT_REFINE_EDGE_CONTROLS)
-    }
-
     /// Build a loop's coedges, deriving pcurves by projection, placing seam
     /// coedges on opposite domain boundaries and re-synthesising collapsed pole
     /// boundaries as degenerate edges so the parameter loop closes.
@@ -370,6 +327,15 @@ impl<'a> SolidBuilder<'a> {
         // assign every coedge's branch JOINTLY around the loop so the UV polygon
         // does not self-cross. `None` on every other face → old path untouched.
         let joint = self.joint_branch_pcurves(surface, specs, pcurve_tol)?;
+        let boundary = super::clamped_boundary::Chart::new(surface, closed_u, closed_v);
+        // Reconciliation may have replaced the file's curve with a fit to
+        // the opposite face. Only original edges can prove a clamped side.
+        // The closure gate accounts for the fit's standoff on this face.
+        let rectangle = boundary.as_ref().is_some_and(|chart| {
+            specs.len() == 4
+                && specs.iter().all(|(id, _)| !self.reconciled_edges.contains(id))
+                && chart.rectangle(specs.iter().map(|&(id, forward)| (self.edge_record(id), forward)))
+        });
 
         for (index, (edge_id, forward)) in specs.iter().enumerate() {
             if let Some(ref joint_pcurves) = joint {
@@ -406,7 +372,11 @@ impl<'a> SolidBuilder<'a> {
                 None
             };
             loop_lap(5, lap);
-            let mut pcurve = match supplied.or(precision) {
+            let cap = boundary.as_ref()
+                .filter(|_| !self.reconciled_edges.contains(edge_id))
+                .and_then(|chart| chart.cap(&edge, *forward));
+            let exact = cap.as_ref().and_then(|cap| cap.replacement(rectangle));
+            let mut pcurve = match exact.or(supplied).or(precision) {
                 Some(pcurve) => pcurve,
                 None => {
                     // Every read below (the floor fit's challenger, the
@@ -442,10 +412,6 @@ impl<'a> SolidBuilder<'a> {
                         }
                     }
                     let lap = loop_lap(1, lap);
-                    if self.refines_projected_feet(surface, &edge.curve) {
-                        fit = crate::pcurve::refine_import_projected_range(surface, &edge.curve,
-                            edge.t0, edge.t1, *forward, fit);
-                    }
                     let lap = loop_lap(2, lap);
                     // What follows only READS the trim (the import report's bounded-trim
                     // diagnostics and the trim-readings capture): the pcurve is already
@@ -483,6 +449,7 @@ impl<'a> SolidBuilder<'a> {
                             // after; the fitter's miss is the next slice's to fix,
                             // not the body's to lose (2026-09-26 ruling).
                             self.bounded.push(readings::BoundedTrim {
+                                retained_source: self.two_face.retained(*edge_id),
                                 face_ref,
                                 surface_ref,
                                 edge_id: *edge_id,
@@ -526,6 +493,17 @@ impl<'a> SolidBuilder<'a> {
                     fit.curve
                 }
             };
+            if let Some(cap) = cap {
+                if let Err(miss) = cap.check(face_ref, rectangle, &mut pcurve) {
+                    // A retained source curve can stand off this carrier. Its
+                    // trim must still follow the projected feet on both faces.
+                    if !self.two_face.retained(*edge_id)
+                        || !two_face::tracks_foot(surface, &edge, &pcurve, *forward, cap.band())
+                    {
+                        return Err(miss);
+                    }
+                }
+            }
             if edge.degenerate {
                 // Projection at a surface singularity has many equally valid
                 // UV answers and sampling a point-curve can jump between them.
@@ -731,7 +709,7 @@ impl<'a> SolidBuilder<'a> {
             // Periodic-aware connection: a non-seam coedge whose start sits a
             // whole period away from the previous coedge's end (the SAME 3D
             // point across the surface seam — e.g. a ruling projected to the
-            // wrong branch on an OCC full/partial cylinder) is shifted to meet
+            // wrong branch on a full/partial cylinder) is shifted to meet
             // it, provided the shift keeps the whole pcurve inside the domain.
             if seam == Seam::None {
                 if let Some((cu, cv)) = cursor {
@@ -1210,7 +1188,7 @@ impl<'a> SolidBuilder<'a> {
         // the loop wind once, so the face read as the rest of the spindle).
         // A loop that meets the pole closes there and does not wind round it:
         // the one pole edge along that row is run the other way.
-        if switch!("BREP_STEP_POLE_EDGE_KEEPS_WINDING", true) && pole_bridges.len() == 1 {
+        if pole_bridges.len() == 1 {
             let (index, from, to) = pole_bridges[0];
             for (axis, closed, span) in [(0, closed_u, u_span.abs()), (1, closed_v, v_span.abs())] {
                 let along = |p: (f64, f64)| if axis == 0 { p.0 } else { p.1 };
@@ -1377,8 +1355,7 @@ impl<'a> SolidBuilder<'a> {
                 }
             }
         }
-        // TOLERANT VERTEX (`BREP_STEP_BRIDGE_WITHIN_VERTEX_TOLERANCE`, default
-        // on, =0 restores): a vertex the file gives a tolerance of its own (a
+        // TOLERANT VERTEX: a vertex the file gives a tolerance of its own (a
         // Parasolid tolerant vertex, named so by the translator) lies within
         // that tolerance of every curve meeting it, so the gap its edges' ends
         // leave there is closed at it when the bridged row stays within it.
@@ -1387,7 +1364,7 @@ impl<'a> SolidBuilder<'a> {
         // only up to `VERTEX_TOLERANCE_BRIDGE_MM`: a wider gap is a hole a
         // point cannot stand for (a cone's 1.2 mm one fails the pcurve
         // check); the translator's reseat handles those vertices.
-        if bridge_artefact_ok && !bridge_seam_artefact && !row_collapsed && switch!("BREP_STEP_BRIDGE_WITHIN_VERTEX_TOLERANCE", true) {
+        if bridge_artefact_ok && !bridge_seam_artefact && !row_collapsed {
             if let Some(band) = bridge_vertex.and_then(|vertex_id| self.stated_vertex_tolerance(vertex_id)).map(|band| band.min(VERTEX_TOLERANCE_BRIDGE_MM)).filter(|band| *band > coincidence_band) {
                 let deviation = row_from_vertex(band);
                 if deviation.is_some_and(|deviation| deviation <= band) {

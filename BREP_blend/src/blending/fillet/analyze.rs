@@ -1,3 +1,6 @@
+#[path = "wall_grid.rs"]
+mod wall_grid;
+
 use super::*;
 use crate::projection::SurfaceProjection;
 use crate::{parameter_point_in_face, project_point_to_surface, PointClass, PolygonClass, SolidClassifier, Vec2};
@@ -599,16 +602,13 @@ impl DihedralProfile {
     /// **Mixed concavity**: convex along part of the edge and concave along the
     /// rest.  No single local blend rule serves such an edge — a rolling ball
     /// would have to move from inside the material to outside it partway along
-    /// — which is why OCCT classifies it `ChFiDS_Mixed` and aborts the whole
-    /// offset by name (`BRepOffset_Analyse.cxx:149-272`,
-    /// `BRepOffset_MakeOffset.cxx:896-903`).
+    /// — so it is classified as its own kind and refused by name.
     pub fn is_mixed(&self) -> bool {
         self.any_convex && self.any_concave
     }
 }
 
-/// Scan an edge's dihedral along its length — our answer to OCCT's 23-sample
-/// `CheckMixedContinuity`.
+/// Scan an edge's dihedral along its length for a change of concavity.
 ///
 /// At each station the two faces' OUTWARD normals `n1, n2` and the edge tangent
 /// `T` give each face's into-material direction as `d_i = ±(n_i × T)`; the sign
@@ -627,7 +627,7 @@ impl DihedralProfile {
 /// evaluated at every station instead — which is the whole difference between
 /// having this class and not having it.
 ///
-/// Unlike OCCT we do not copy their 23 samples or their 0.1 rad: the count is
+/// Neither the sample count nor the angular band is a fixed constant: the count is
 /// this module's own march seed density and the angular band comes from
 /// [`crate::KernelTolerances`] for the solid, so the test scales with the part
 /// like every other tolerance here.
@@ -784,7 +784,7 @@ fn scan_dihedral_with(
         flip_fraction: None,
     };
     let mut first_sense: Option<bool> = None;
-    // Lane N (2026-10-28): where the angle is the same at every station — a
+    // Where the angle is the same at every station — a
     // straight edge between two affine planes (constant normals, constant
     // tangent), or a plane normal to a coaxial cylinder's axis along that
     // cylinder's parallel circle (rotational symmetry) — one station reads
@@ -872,9 +872,8 @@ fn scan_dihedral_with(
             return scan_dihedral_sampled(solid, edge_id);
         }
     }
-    // OCCT requires at least half its samples to have converged before it
-    // trusts a `Mixed` verdict (`BRepOffset_Analyse.cxx:263-266`); the same
-    // rule keeps a scan that mostly failed to evaluate from naming a class.
+    // At least half the samples must have converged before a `Mixed`
+    // verdict is trusted: the rule keeps a scan that mostly failed to evaluate from naming a class.
     if profile.samples * 2 < SAMPLES {
         return Err(KernelRefusal::internal(
             KernelStage::Classify,
@@ -889,7 +888,7 @@ fn scan_dihedral_with(
     Ok(profile)
 }
 
-/// Refuse a MIXED-concavity edge by name, the way OCCT does.
+/// Refuse a MIXED-concavity edge by name.
 ///
 /// Silent when the scan cannot run (an edge that does not border exactly two
 /// faces is already refused elsewhere, with a better message) and when the edge
@@ -930,7 +929,7 @@ pub(super) fn check_mixed_concavity(
 
 /// An edge whose two faces are analytic carriers rotationally symmetric about
 /// ONE axis, with the interior angle clear of flat, cannot be MIXED, so
-/// [`check_mixed_concavity`] need not scan it (lane R 2026-10-28, the
+/// [`check_mixed_concavity`] need not scan it (the
 /// cylinder rims row: 0.13 ms of the two-rim fillet's 1.6 ms).
 ///
 /// Why it is exact: the edge lies on both carriers, so it lies on their
@@ -1073,7 +1072,7 @@ fn tangent_neighbours<'a>(solid: &'a BrepSolid, face: &FaceRecord) -> Vec<&'a Fa
 /// blended through-hole's far mouth), a concave one for a ball outside. A
 /// ball resting on a convex surface from outside, or on a concave one from
 /// inside, fits at any radius: the census's boss on a box with an existing
-/// round (lCount_407/408/409), whose concave base blend rolls onto a convex
+/// round, whose concave base blend rolls onto a convex
 /// r 1 round from above. The curvatures are read against the neighbour's
 /// OUTWARD normal (convex negative, `principal_curvatures`' convention). With
 /// `None`, the unsigned bound as before.
@@ -1227,7 +1226,7 @@ pub(super) fn check_support_extent(
 }
 
 /// [`check_support_extent`] for a selection of ONE edge, which also admits a
-/// concave overrun the exact cutter clips (lane F row 5): the face outline
+/// concave overrun the exact cutter clips: the face outline
 /// prism of [`concave_clip_face`]. A group keeps the refusal — its network
 /// would build the pad unclipped.
 pub(super) fn check_support_extent_clipping(
@@ -1241,8 +1240,9 @@ pub(super) fn check_support_extent_clipping(
 
 /// The planar support face whose outline clips a concave edge's fill, when
 /// the fill's contact runs past that face's outer boundary into air and
-/// nowhere else (lane F row 5). `None` for every other edge, including one
-/// that fits.
+/// nowhere else (one suite case: a rod standing on a
+/// block face narrower than the rod plus the fill). `None` for every other
+/// edge, including one that fits.
 pub(super) fn concave_clip_face(solid: &BrepSolid, edge_id: u64, size: f64) -> Option<u64> {
     match support_extent(solid, edge_id, size, "") {
         Ok(SupportExtent::ConcaveClip { face, .. }) => Some(face),
@@ -1304,7 +1304,7 @@ pub(super) fn rollover_only_refusal(edge_ids: &[u64]) -> Option<KernelRefusal> {
     ROLLOVER_ONLY.with(|cell| cell.borrow().iter().find(|(id, _)| edge_ids.contains(id)).map(|(_, refusal)| refusal.clone()))
 }
 
-// Lane N (2026-10-28): the support faces' sampled boundaries, per selection
+// The support faces' sampled boundaries, per selection
 // check (`SupportBoundaryScope`, opened around the fillet entry's loop over
 // its selected edges on ONE solid; closed when it drops), keyed by face id,
 // size bits and the ball's side. `None` outside a scope: nothing is kept.
@@ -1334,7 +1334,7 @@ fn support_extent(
     entry: &str,
 ) -> Result<SupportExtent, KernelRefusal> {
     // The unsigned pass first: what it admits, every lane may build. What
-    // only the sided pass admits needs a rollover (lane N census row 5).
+    // only the sided pass admits needs a rollover.
     match support_extent_pass(solid, edge_id, size, entry, false) {
         Ok(SupportExtent::Fits) => Ok(SupportExtent::Fits),
         unsigned => match support_extent_pass(solid, edge_id, size, entry, true) {
@@ -1369,7 +1369,9 @@ fn support_extent_pass(
     entry: &str,
     sided: bool,
 ) -> Result<SupportExtent, KernelRefusal> {
-    // Diagnostic (lane F, 2026-10-15).
+    // Diagnostic: `BREP_NO_SUPPORT_EXTENT=1` skips this
+    // refusal so the lanes behind it can be measured on the kernel suite's
+    // oversized cases.
     if brep_geometry::env_read::var_os("BREP_NO_SUPPORT_EXTENT").is_some() {
         return Ok(SupportExtent::Fits);
     }
@@ -1406,18 +1408,23 @@ fn support_extent_pass(
     };
     let straight = matches!(cross.path, EdgePath::Straight { .. });
     const SAMPLES: usize = 8;
-    // Every station is read before deciding (lane F row 2, 2026-10-15;
-    // `BREP_SUPPORT_EXTENT_STRICT=1` restores the refusal at the first overrun
-    // station, for comparison). A CONVEX edge whose ball runs off ONE support while
-    // it still touches the other is admitted at that station when the overrun leaves
-    // that support across a SHARP CONVEX edge — out of the part into air, so the
-    // overrunning wall removes only material the solid does not have and the third
-    // face it meets clips it. An overrun across a concave or tangent edge hands the
-    // ball to a third face it would cut into (a bore's last wall ending at the far
-    // mouth's blend) and still refuses; so does a station where the ball runs off
-    // BOTH supports, tangent to nothing (the 20-cube at r = 25 below), and a concave
-    // edge at any unsupported station, whose pad overhangs the part unclipped
-    // (lCount_413 +1.0 % volume).
+    // Every station is read before deciding (2026-10-15;
+    // `BREP_SUPPORT_EXTENT_STRICT=1` restores the refusal at the first
+    // overrun station, for comparison). A CONVEX edge whose ball runs off ONE support
+    // while it still touches the other is admitted at that station when the
+    // overrun leaves that support across a SHARP CONVEX edge — out of the
+    // part into air, so the overrunning wall removes only material the solid
+    // does not have and the third face it meets clips it. Measured: the kernel
+    // suite's hole rims (the wall runs off the block's top past
+    // its outer side) build to the suite's volume within 4e-7, and a conical cup's
+    // inner rim at r = 6 on its 4.55-wide annular floor builds to the Pappus
+    // volume of the clipped profile to 1e-9. An overrun across a concave or
+    // tangent edge hands the ball to a third face it would cut into (a bore's
+    // last wall ending at the far mouth's blend) and still refuses; so does a
+    // station where the ball runs off BOTH supports, tangent to nothing (the
+    // 20-cube at r = 25 below), and a concave edge at any unsupported station,
+    // whose pad overhangs the part unclipped (+1.0 % volume, +15 %
+    // area against the suite's body).
     let partial = brep_geometry::env_read::var_os("BREP_SUPPORT_EXTENT_STRICT").is_none();
     let mut overrun = [0u8; SAMPLES + 1];
     let angular = crate::KernelTolerances::for_solid(solid, 1e-7).angular;
@@ -1551,7 +1558,9 @@ fn support_extent_pass(
         if boundary.is_empty() {
             continue;
         }
-        let region = if contact_containment_on() { PlanarRegion::of(solid, face) } else { None };
+        // Each station's contact on a planar support is placed exactly, not
+        // only bounded (see the station loop).
+        let region = PlanarRegion::of(solid, face);
         let classifier = std::cell::OnceCell::new();
         let class_of = |point: Vec3| {
             classifier
@@ -1609,9 +1618,8 @@ fn support_extent_pass(
             if !extent.is_finite() {
                 continue;
             }
-            // `BREP_FILLET_CONTACT_CONTAINMENT`: on a planar support the
-            // contact itself is placed, not bounded. A face that reaches far
-            // enough SOMEWHERE (a ring of underside strip, whose far side is
+            // On a planar support the contact itself is placed, not bounded.
+            // A face that reaches far enough SOMEWHERE (a ring of underside strip, whose far side is
             // always far along the contact direction) passes the bound at a
             // station whose contact lies off it; read exactly, that contact
             // is an overrun unless it leaves across a tangent edge onto a
@@ -1745,7 +1753,7 @@ fn support_extent_pass(
     // a convex edge's overrun has its own admission below, and its cusped
     // ends keep the free end when no taper is planned (the network refuses a
     // concave one instead, `blend/network.rs`).
-    if !cross.convex && crate::blend::taper_runout::taper_runout_switch() && crate::blend::relief::relief_switch() {
+    if !cross.convex {
         if let Some(edge) = solid.edges.iter().find(|edge| edge.id == edge_id) {
             let tapered = (0..=SAMPLES).all(|step| {
                 let bits = overrun_faces[step];
@@ -1795,9 +1803,9 @@ fn support_extent_pass(
 /// loops is a sharp convex edge to a wall parallel to `face`'s normal (a plane
 /// containing it, or a cylinder about an axis along it), so the region's prism
 /// along that normal IS the walls the fill runs into: the outer loop's side
-/// planes and each hole's own wall (lane F). The loops' indices in
-/// `face.loops`, the outer loop (the largest projected area) first, then the
-/// holes.
+/// planes and each hole's own wall (one suite case's through-hole).
+/// The loops' indices in `face.loops`, the outer loop (the largest projected
+/// area) first, then the holes.
 pub(super) fn concave_clip_outline(
     solid: &BrepSolid,
     face: &FaceRecord,
@@ -2012,21 +2020,6 @@ fn revolution_interference_certificate(
     };
     fresh_edges.iter().all(|&edge_id| on_band(edge_id)).then_some(true)
 }
-
-/// Lane N row 1 (2026-10-28): the interference certificate for bands that are
-/// not full-turn revolutions. `BREP_INTERFERENCE_BAND_CERT=1`/`on` turns it
-/// on, `=0`/`off` off; ON by default since lane N's promotion (2026-10-28).
-const BAND_CERT_DEFAULT: bool = true;
-
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn interference_band_cert_on() -> bool {
-    interference_band_cert_switch()
-}
-
-pub(crate) fn interference_band_cert_switch() -> bool {
-    switch!("BREP_INTERFERENCE_BAND_CERT", BAND_CERT_DEFAULT)
-}
-
 
 /// A convex region `A` a grown face lies in — a hull of points or a solid
 /// sector, in the same `FaceExtent` terms an original face's extent is
@@ -2705,7 +2698,7 @@ fn edge_in_region(curve: &crate::NurbsCurve, region: &FaceExtent, tol: f64) -> b
     controls.iter().all(|point| region.contains(*point, tol))
 }
 
-/// The band certificate (lane N row 1, 2026-10-28), one region per grown
+/// The band certificate, one region per grown
 /// face: a full-turn revolution band's meridian box (`revolution_band`, as
 /// before) or the band's region (`band_region`), whose interior must miss
 /// every face of the original — each cleared EXACTLY against its extent
@@ -2994,7 +2987,7 @@ fn check_blend_interference_uncached(
         .iter()
         .filter(|edge| !inherited.contains(&edge.id) && !edge.degenerate && edge.t1 != edge.t0)
         .collect();
-    // Lane R1 row 5: bands that are full-turn revolutions in a box no face of
+    // Bands that are full-turn revolutions in a box no face of
     // the original enters are decided by one classification each
     // (`revolution_interference_certificate`); anything else samples.
     {
@@ -3013,10 +3006,10 @@ fn check_blend_interference_uncached(
         }
         crate::blend::record_count("count.interference.revolution_declined", 1);
     }
-    // Lane N row 1: bands that are arc extrusions, partial revolutions or
+    // Bands that are arc extrusions, partial revolutions or
     // corner patches, each in a convex region every original face is cleared
     // of exactly (`band_interference_certificate`); anything else samples.
-    if interference_band_cert_switch() {
+    {
         let cert_timing = crate::blend::BlendTimer::start("timing.interference.band_cert_ms");
         let band = policy.pcurve_consistency.min(policy.intersection_fit) / 10.0;
         let fresh_ids: Vec<u64> = fresh.iter().map(|edge| edge.id).collect();
@@ -3281,12 +3274,6 @@ pub fn face_grid_classes(
         .collect()
 }
 
-/// `BREP_NEAREST_FACE_ANALYTIC_ONLY=1`: the road until 2026-10-17, on which
-/// a general (NURBS) face within reach of the point hands it back to the ray.
-fn nearest_face_analytic_only() -> bool {
-    switch!("BREP_NEAREST_FACE_ANALYTIC_ONLY", false)
-}
-
 /// `curve` cut to `[low, high]`: no cut at an end that is the domain's own
 /// (within the knot identity `split` itself uses), the curve itself when both
 /// are; `None` when a cut fails or the range is not inside the domain.
@@ -3402,9 +3389,6 @@ impl<'a> NearestFaceSide<'a> {
                 break;
             }
             let face = self.faces[index];
-            if nearest_face_analytic_only() && face.surface.analytic().is_none() {
-                return Err("a general carrier within reach (analytic-only switch)");
-            }
             // The kernel's own nearest-point query: the closed form on an
             // analytic carrier, the certified global stage on a general
             // surface (`projection.rs::project_point_to_surface_general`,
@@ -3679,7 +3663,7 @@ pub(super) fn check_loop_self_crossings(
     ))
 }
 
-/// `BREP_BLEND_LOOP_NESTING_CHECK` (default on; =0 skips): the loops of every
+/// The loops of every
 /// face the blend re-trimmed still bound a face together.
 ///
 /// A contact rail that runs past a HOLE in its support (or past any loop of
@@ -3691,9 +3675,6 @@ pub(super) fn check_loop_self_crossings(
 /// the round carried over the hole's edge, which no lane builds; this is the
 /// refusal. A face whose loops read wrong on the INPUT already is not judged.
 pub fn check_loop_nesting(result: &BrepSolid, input: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
-    if !switch!("BREP_BLEND_LOOP_NESTING_CHECK", true) {
-        return Ok(());
-    }
     let _timing = crate::blend::BlendTimer::start("timing.loop_nesting_ms");
     let edges_of = |face: &FaceRecord| -> Vec<Vec<u64>> {
         face.loops.iter().map(|lp| lp.coedges.iter().map(|coedge| coedge.edge_id).collect()).collect()
@@ -3753,7 +3734,7 @@ thread_local! {
 /// Bound on [`LOOP_FREE_FACES`]; the set is emptied when it would pass it.
 const LOOP_FREE_FACES_CAP: usize = 8192;
 
-/// `BREP_BLEND_CLOSURE_CHECK` (default on; =0 skips): a body the composite or
+/// A body the composite or
 /// the cutter road built closes on itself.
 ///
 /// The trims of a closed shell enclose no vector area ([`crate::shell_vector_areas`]).
@@ -3765,9 +3746,6 @@ const LOOP_FREE_FACES_CAP: usize = 8192;
 /// and both were returned as good. A body whose input was already over its
 /// bar is not judged by it.
 pub fn check_closure(result: &BrepSolid, input: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
-    if !switch!("BREP_BLEND_CLOSURE_CHECK", true) {
-        return Ok(());
-    }
     let _timing = crate::blend::BlendTimer::start("timing.closure_check_ms");
     let report = crate::shell_vector_areas(result);
     let Some(shell) = report.shells.iter().find(|shell| shell.is_over_bar()) else { return Ok(()) };
@@ -3804,11 +3782,7 @@ pub fn check_closure(result: &BrepSolid, input: &BrepSolid, entry: &str) -> Resu
 /// Taken only where the two edges are one curve at matching parameters
 /// within the coincidence floor, the face was in `input` and one of the
 /// edges was not (this blend made the loop what it is).
-/// `BREP_BLEND_FLUSH_END_FACE` (default on; `0` keeps the face).
 pub fn drop_flush_end_faces(result: &mut BrepSolid, input: &BrepSolid) -> usize {
-    if !switch!("BREP_BLEND_FLUSH_END_FACE", true) {
-        return 0;
-    }
     let bar = crate::tolerance::COINCIDENCE_DISTANCE_FLOOR;
     let old_faces: std::collections::HashSet<u64> = input.shells.iter().flat_map(|shell| &shell.faces).map(|face| face.id).collect();
     let old_edges: std::collections::HashSet<u64> = input.edges.iter().map(|edge| edge.id).collect();
@@ -3865,7 +3839,7 @@ pub fn drop_flush_end_faces(result: &mut BrepSolid, input: &BrepSolid) -> usize 
     found.len()
 }
 
-/// `BREP_BLEND_FACE_SENSE_CHECK` (default on; =0 skips): no face the blend
+/// No face the blend
 /// built is inside out.
 ///
 /// A face's loops wind counter-clockwise in its surface's parameters when the
@@ -3887,9 +3861,6 @@ pub fn drop_flush_end_faces(result: &mut BrepSolid, input: &BrepSolid) -> usize 
 /// A loop that does not close in the parameters (it rounds a period) and a
 /// face whose loops enclose next to nothing are not judged.
 pub fn check_face_senses(result: &BrepSolid, input: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
-    if !switch!("BREP_BLEND_FACE_SENSE_CHECK", true) {
-        return Ok(());
-    }
     let _timing = crate::blend::BlendTimer::start("timing.face_senses_ms");
     let old: std::collections::HashSet<u64> = input.shells.iter().flat_map(|shell| &shell.faces).map(|face| face.id).collect();
     'faces: for face in result.shells.iter().flat_map(|shell| &shell.faces) {
@@ -4011,15 +3982,19 @@ pub fn check_blend_wall_loops(result: &BrepSolid, entry: &str) -> Result<(), Ker
         let Ok([u0, u1]) = face.surface.domain_u() else { continue };
         let Ok([v0, v1]) = face.surface.domain_v() else { continue };
         for (along_u, lines_from, lines_to, from, to) in [(true, v0, v1, u0, u1), (false, u0, u1, v0, v1)] {
+            let grid = wall_grid::Grid::prepare(&face.surface, along_u, from, to);
             for l in 0..WALL_LOOP_LINES {
                 let line = lines_from + (lines_to - lines_from) * (l as f64 + 0.5) / WALL_LOOP_LINES as f64;
-                let mut points = Vec::with_capacity(WALL_LOOP_SAMPLES + 1);
-                for k in 0..=WALL_LOOP_SAMPLES {
-                    let t = from + (to - from) * k as f64 / WALL_LOOP_SAMPLES as f64;
-                    let point = if along_u { face.surface.evaluate(t, line) } else { face.surface.evaluate(line, t) };
-                    let Ok(point) = point else { break };
-                    points.push((t, point));
-                }
+                let points = grid.as_ref().and_then(|grid| grid.line(line)).unwrap_or_else(|| {
+                    let mut points = Vec::with_capacity(WALL_LOOP_SAMPLES + 1);
+                    for k in 0..=WALL_LOOP_SAMPLES {
+                        let t = from + (to - from) * k as f64 / WALL_LOOP_SAMPLES as f64;
+                        let point = if along_u { face.surface.evaluate(t, line) } else { face.surface.evaluate(line, t) };
+                        let Ok(point) = point else { break };
+                        points.push((t, point));
+                    }
+                    points
+                });
                 if points.len() != WALL_LOOP_SAMPLES + 1 {
                     continue;
                 }
@@ -4087,9 +4062,6 @@ pub fn check_blend_wall_loops(result: &BrepSolid, entry: &str) -> Result<(), Ker
 
 
 
-/// `BREP_FILLET_CONTACT_CONTAINMENT` (default on; `=0` restores the bound
-/// alone): `support_extent` places
-/// each station's contact on a planar support exactly (see the station loop).
 /// `BREP_FILLET_SAME_CONVEXITY_CREASE` (default on; `0` restores the refusal): a contact carried past
 /// a tangent edge onto a neighbour of the edge's own convexity, over air for a
 /// convex edge or inside the body for a concave one, is not an overrun: the
@@ -4104,10 +4076,6 @@ fn same_convexity_crease_on() -> bool {
 /// (`support_extent_pass`); `0` admits it as before.
 fn concave_fill_over_air_on() -> bool {
     switch!("BREP_FILLET_CONCAVE_FILL_OVER_AIR", true)
-}
-
-fn contact_containment_on() -> bool {
-    switch!("BREP_FILLET_CONTACT_CONTAINMENT", true)
 }
 
 /// The face other than `face` that uses `edge_id`.

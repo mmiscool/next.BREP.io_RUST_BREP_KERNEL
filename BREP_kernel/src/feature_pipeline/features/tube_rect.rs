@@ -307,11 +307,12 @@ fn build(ctx: &FeatureContext, preview: &mut Option<Preview>) -> Result<FeatureR
     }
 
     let (curves, whole_sketches) = super::resolve_path_picks(ctx)?;
+    let band = super::edge::path_resolution(&curves);
     let mut segments: Vec<super::Segment> = Vec::with_capacity(curves.len());
     for curve in &curves {
         // The fold-over radius is the round lane's: a rectangle checks its own
         // bend radii below, so the classification is asked with no radius.
-        match super::classify_edge(curve, 1e-300)? {
+        match super::classify_edge(curve, 1e-300, band)? {
             super::PathEdge::Open(segment) => segments.push(segment),
             super::PathEdge::Ring(_) => {
                 return Err("tube: a closed edge is not built with a rectangular section; select open edges".into())

@@ -36,6 +36,7 @@
 //! dropped keys must not linger); an `inheritsFrom` value is namespaced too so
 //! a sub-part's inheritance chain stays inside the sub-part.
 
+mod snapshot_warnings;
 use std::collections::BTreeMap;
 
 use crate::feature_pipeline::component::{self, create_component, NestedConstraint};
@@ -201,10 +202,11 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     // how the sub-assembly's own mates ended — and an old snapshot that baked
     // them unsolved is re-solved.
     let mut note: Option<String> = None;
+    let mut warnings = snapshot_warnings::saved(&entry);
     let (restored, ports, nested, nested_poses): Decoded = if entry.dirty
         || crate::feature_pipeline::extension::document_uses_extensions(&entry.document)
     {
-        heal(&part_name, &entry.document)?
+        heal(&part_name, &entry.document, &mut warnings)?
     } else if stale && parts_library::defer_stale() {
         // The DEFERRED stale lane: shown as stored, rebuilt by a later run
         // (`HistoryRequest::defer_stale_parts`). The entry keeps its stamp,
@@ -216,12 +218,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 let (rows, poses) = parts_library::stale_saved_rows(&entry);
                 (snapshot, entry.ports.clone(), rows, poses)
             }
-            Err(_) => rebuild_stale(&part_name, &entry, Rebuild::Stale, &mut note)?,
+            Err(_) => rebuild_stale(&part_name, &entry, Rebuild::Stale, &mut note, &mut warnings)?,
         }
     } else if stale {
-        rebuild_stale(&part_name, &entry, Rebuild::Stale, &mut note)?
+        rebuild_stale(&part_name, &entry, Rebuild::Stale, &mut note, &mut warnings)?
     } else if parts_library::needs_constraint_rows(&entry) {
-        rebuild_stale(&part_name, &entry, Rebuild::ConstraintRows, &mut note)?
+        rebuild_stale(&part_name, &entry, Rebuild::ConstraintRows, &mut note, &mut warnings)?
     } else {
         match restore_solids_memoized(&part_name, &entry.snapshot) {
             Ok(snapshot) => (
@@ -230,7 +232,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 entry.nested_constraints.clone().unwrap_or_default(),
                 entry.nested_poses.clone(),
             ),
-            Err(_) => heal(&part_name, &entry.document)?,
+            Err(_) => heal(&part_name, &entry.document, &mut warnings)?,
         }
     };
 
@@ -316,6 +318,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     }
     result.added = added;
     result.components = vec![record];
+    snapshot_warnings::publish(&mut result, &part_name, warnings);
     result.notes.extend(note);
     result.notes.extend(nested_notes);
     for (id, posed) in posed_ports {
@@ -360,13 +363,14 @@ fn mount_part(
 /// The self-heal lane: re-execute the entry's embedded document in isolation,
 /// write the fresh snapshot back into the ACTIVE library entry, and decode it —
 /// from here on the caller proceeds exactly as the fast lane.
-fn heal(part_name: &str, document: &serde_json::Value) -> Result<Decoded, String> {
+fn heal(part_name: &str, document: &serde_json::Value, warnings: &mut Vec<String>) -> Result<Decoded, String> {
     let rebuilt = parts_library::rebuild_part(document).map_err(|error| {
         format!("part '{part_name}': re-executing its document failed: {error}")
     })?;
     let restored = restore_solids(&rebuilt.snapshot)
         .map_err(|error| format!("part '{part_name}': rebuilt snapshot did not decode: {error}"))?;
     parts_library::heal_entry(part_name, &rebuilt);
+    *warnings = rebuilt.snapshot_warnings;
     Ok((restored, rebuilt.ports, rebuilt.nested_constraints, rebuilt.nested_poses))
 }
 
@@ -430,9 +434,10 @@ fn rebuild_stale(
     entry: &parts_library::PartsLibraryEntry,
     why: Rebuild,
     note: &mut Option<String>,
+    warnings: &mut Vec<String>,
 ) -> Result<Decoded, String> {
     let stored = restore_solids(&entry.snapshot);
-    match heal(part_name, &entry.document) {
+    match heal(part_name, &entry.document, warnings) {
         Ok((rebuilt, ports, nested, nested_poses)) => {
             let change = match &stored {
                 Ok(stored) => describe_change(stored, &rebuilt),
@@ -453,6 +458,12 @@ fn rebuild_stale(
                      is used ({error})",
                     why.reason()
                 ));
+                if snapshot_warnings::enabled() {
+                    // Already displayed as the local note, also carry it
+                    // to the caller if this is an isolated part rebuild.
+                    warnings.extend(note.iter().cloned());
+                    *note = None;
+                }
                 Ok((
                     stored,
                     entry.ports.clone(),

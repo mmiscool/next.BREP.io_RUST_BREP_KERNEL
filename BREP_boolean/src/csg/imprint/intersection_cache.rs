@@ -101,18 +101,8 @@ pub fn solve_pierces(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64)
     if let Some(seeds) = crate::exact_line_surface::exact_curve_quadric_seeds(curve, surface, tolerance) {
         return crate::curve_surface_intersection::intersect_curve_surface_from_seeds(curve, surface, tolerance, seeds);
     }
-    // An edge proved clear of the carrier: the general search's answer is known to be empty (the
-    // check mode runs the search anyway and stops on a disagreement).
-    let check = crate::curve_clear::check_mode();
-    let clear = crate::curve_clear::curve_clear_of_surface(curve, surface, tolerance);
-    if check {
-        let hits = crate::intersect_curve_surface(curve, surface, tolerance)?;
-        if clear && !hits.is_empty() {
-            crate::curve_clear::disagreement("imprint pierce", hits.len());
-        }
-        return Ok(hits);
-    }
-    if clear {
+    // An edge proved clear of the carrier: the general search's answer is known to be empty.
+    if crate::curve_clear::curve_clear_of_surface(curve, surface, tolerance) {
         return Ok(Vec::new());
     }
     crate::intersect_curve_surface(curve, surface, tolerance)

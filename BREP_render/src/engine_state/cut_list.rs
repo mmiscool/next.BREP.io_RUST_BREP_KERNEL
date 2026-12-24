@@ -3,6 +3,12 @@ use super::EngineState;
 use brep_kernel::feature_pipeline::{MemberBend, MemberBendEndTrim, MemberBendProfile, MemberBendSection, MemberBendStations};
 use serde_json::{json, Value};
 
+pub(super) const BEND_SCHEDULE_COLUMNS: [&str; 12] = [
+    "Member", "Path", "Bend", "Section", "Radius (mm)", "Turn (deg)",
+    "Start station (mm)", "End station (mm)", "Start trim (mm)", "End trim (mm)",
+    "Finished (mm)", "Blank (mm)",
+];
+
 pub(super) fn csv_text(text: &str) -> String {
     // Keep material names literal even when opened by a spreadsheet.
     let protect = text.trim_start().starts_with(['=', '+', '-', '@']);
@@ -33,14 +39,63 @@ impl EngineState {
         &self.member_bends
     }
 
+    /// A bend row is selectable only where some of its swept faces still draw.
+    pub fn bend_span_selectable(&self, member: &str, path: &str) -> bool {
+        !self.run_pending() && self.bend_display_faces(member, path).next().is_some()
+    }
+
+    /// Select the surviving faces from this directed span using normal emphasis.
+    pub fn select_bend_span(&mut self, member: &str, path: &str) {
+        if self.run_pending() {
+            return;
+        }
+        let faces: Vec<_> = self.bend_display_faces(member, path).cloned().collect();
+        if !faces.is_empty() {
+            self.clear_selection();
+            self.set_selection(&[], &faces, &[], &[]);
+        }
+    }
+
+    /// A viewport face pick uses the same selection as a pick from the schedule.
+    pub fn bend_span_selected(&self, member: &str, path: &str) -> bool {
+        !self.run_pending() && self.bend_display_faces(member, path)
+            .any(|face| self.emphasis.selected_faces.contains(face))
+    }
+
+    fn bend_display_faces<'a>(
+        &'a self, member: &str, path: &str,
+    ) -> impl Iterator<Item = &'a String> {
+        let group = self.member_bend_faces.get(member).and_then(|rows| rows.get(path));
+        self.scene.solid(member).zip(group).filter(|(solid, _)| solid.visible)
+            .into_iter()
+            .flat_map(|(solid, faces)| {
+                solid.faces.iter().enumerate().filter_map(move |(index, face)| {
+                    (solid.visibility.is_face_visible(index) && faces.contains(&face.name))
+                        .then_some(&face.name)
+                })
+            })
+    }
+
+    pub(super) fn clear_bend_face_selection(&mut self) {
+        // Face names can be reused for a different span in a rebuilt member.
+        // A viewport multi-pick can also contain unrelated faces or edges.
+        if self.emphasis.selected_faces.is_empty() || self.selected_feature().is_some() {
+            return;
+        }
+        let count = self.emphasis.selected_faces.len();
+        for face in self.member_bend_faces.values().flat_map(|rows| rows.values()).flatten() {
+            self.emphasis.selected_faces.remove(face);
+        }
+        if self.emphasis.selected_faces.len() != count {
+            self.emphasis.generation = self.emphasis.generation.wrapping_add(1);
+            self.dirty = true;
+        }
+    }
+
     /// The fabrication dimensions of each bend for a drawing table.
-    pub(super) fn bend_schedule_table(&self) -> Vec<Vec<String>> {
-        let mut rows = vec![[
-            "Member", "Path", "Bend", "Section", "Radius (mm)", "Turn (deg)",
-            "Start station (mm)", "End station (mm)", "Start trim (mm)", "End trim (mm)",
-            "Finished (mm)", "Blank (mm)",
-        ].map(str::to_owned).to_vec()];
-        for bend in self.member_bends() {
+    pub(super) fn bend_schedule_table<'a>(bends: impl IntoIterator<Item = &'a MemberBend>) -> Vec<Vec<String>> {
+        let mut rows = vec![BEND_SCHEDULE_COLUMNS.map(str::to_owned).to_vec()];
+        for bend in bends {
             let section = match &bend.profile {
                 MemberBendProfile::Hollow { section, wall_mm } => match section {
                     MemberBendSection::Round { diameter_mm } => format!("Ø{diameter_mm} × {wall_mm}"),
@@ -73,6 +128,10 @@ impl EngineState {
 
     /// The panel's solved bends, in member history order and then directed path order.
     pub fn export_bend_schedule_csv(&self) -> String {
+        Self::bend_schedule_csv(self.member_bends()).0
+    }
+
+    pub(super) fn bend_schedule_csv<'a>(bends: impl IntoIterator<Item = &'a MemberBend>) -> (String, usize) {
         use super::bom::csv_field;
 
         let mut csv = concat!(
@@ -84,7 +143,8 @@ impl EngineState {
             "Start X (mm),Start Y (mm),Start Z (mm),End X (mm),End Y (mm),End Z (mm),",
             "Axis X,Axis Y,Axis Z,Bend plane change (deg)\r\n",
         ).to_owned();
-        for bend in self.member_bends() {
+        let mut count = 0;
+        for bend in bends {
             let [mut code, mut revision, mut insertion, mut diameter, mut width, mut height, mut wall, mut roll] =
                 std::array::from_fn(|_| String::new());
             let section = match &bend.profile {
@@ -130,8 +190,9 @@ impl EngineState {
                  {sx},{sy},{sz},{ex},{ey},{ez},{ax},{ay},{az},{plane_change}\r\n",
                 csv_field(&bend.id), csv_field(&bend.path), bend.radius_mm, bend.angle_deg,
             ).expect("writing to a String succeeds");
+            count += 1;
         }
-        csv
+        (csv, count)
     }
 
     /// Both the native panel and automation consume the same rows, in first-use order.

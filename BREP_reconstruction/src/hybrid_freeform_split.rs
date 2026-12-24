@@ -1,6 +1,6 @@
 //! Split a freeform segmentation region that holds several carriers.
 //!
-//! Lane J row 7 (2026-10-15). Two equal cylinders crossing at right angles
+//! Two equal cylinders crossing at right angles
 //! touch tangentially where their intersection curves cross, so the kernel
 //! region grower joins both walls into one region no single carrier fits.
 //! On an exact mesh the segmenter's precision peel separates them; once the
@@ -44,23 +44,6 @@ const SPLIT_MAX_HYPOTHESES: usize = 128;
 /// split rebuilds stayed rebuilt.
 const SPLIT_KINDS: [crate::SurfaceType; 3] = [crate::SurfaceType::Plane, crate::SurfaceType::Cylinder, crate::SurfaceType::Cone];
 
-/// Lane J row 7c, promoted ON 2026-10-16: a region row 7's plane/cylinder
-/// stage leaves without two cylinders goes on to a stage that draws cones and
-/// proposes by exclusive support ([`propose`]). BREP_HYBRID_SPLIT_CONES=0
-/// restores row 7 alone.
-fn split_cones_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_HYBRID_SPLIT_CONES", true)
-}
-
-
-/// Lane J row 7d, promoted ON 2026-10-16: a region bordered by curved strips of the segmenter's own
-/// is split when the carriers the split accepts hold every triangle of every
-/// strip, and the strips join the pieces. BREP_HYBRID_SPLIT_STRIPS=0 restores
-/// row 7c's decline.
-fn split_strips_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_HYBRID_SPLIT_STRIPS", true)
-}
-
 /// Sized from measurement, not tuned: the most hypotheses an unbudgeted
 /// plane/cylinder pass drew on a region it then divided, over the 190
 /// census rows the split tries, was 1 864 (the radius-10 d0.005 jitter-1.0
@@ -70,7 +53,7 @@ const SPLIT_MAX_ATTEMPTS: usize = 3_840;
 
 /// The cone stage's own budget, by the same rule: the most hypotheses an
 /// unbudgeted cone stage drew on a region it then divided, over the 190
-/// rows, was 78 (`occt_countersunk_hole_s10_d0.001_jitter-1.0`); twice that
+/// rows, was 78 (`mesher_countersunk_hole_s10_d0.001_jitter-1.0`); twice that
 /// rounded up to whole rounds is 256. A crossing jittered past the bar,
 /// which stage 1 leaves with fewer than two cylinders, spent 11.6 s in the
 /// stage at the stage-1 budget and divides nothing.
@@ -200,7 +183,7 @@ pub(super) fn split(
     // reached the split).
     // Only on a body no region of which reaches the split: where one does,
     // the dust beside it is that region's strips, bands and slivers (census
-    // record occt_countersunk_hole_s10_d0.05_jitter-0.1 went from 0 to 272
+    // record mesher_countersunk_hole_s10_d0.05_jitter-0.1 went from 0 to 272
     // faceted with its bands gathered away from its bore).
     if noise_bar && merge_refit && sphere_bands_to_cylinders(segmentation, positions, indices) > 0 {
         changed = true;
@@ -208,7 +191,7 @@ pub(super) fn split(
     let mut gathered = std::collections::HashSet::<u32>::new();
     // A gather the split then declines is undone (its dust goes back to the
     // regions it came from, which later passes join as caps and slivers):
-    // left gathered, census record occt_cylinder_s1_d0.1_jitter-0.3's caps
+    // left gathered, census record mesher_cylinder_s1_d0.1_jitter-0.3's caps
     // stayed facets with the wall, 120 -> 145 faceted.
     let mut gather_undo: Vec<(u32, Vec<(usize, u32)>, Vec<(usize, usize)>, (usize, RegionCarrier))> = Vec::new();
     let mut split_done = std::collections::HashSet::<u32>::new();
@@ -247,7 +230,7 @@ pub(super) fn split(
         // no better than GATHER_NOISY_PLANE of the mesh's diagonal (2-6e-4
         // on the jittered bodies; a T-junction mesh's planes fit exactly, and
         // gathered there its exact cylinders were refitted at the noise bar,
-        // census record occt_crossed_cylinders_s1_d0.05_tjunction 7.7e-7 ->
+        // census record mesher_crossed_cylinders_s1_d0.05_tjunction 7.7e-7 ->
         // 1.9e-5 volume error).
         let mesh_diagonal = {
             let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -354,7 +337,7 @@ pub(super) fn split(
             let floor = if jittered || all_dust { GATHERED_CARRIER_TRIANGLES } else { MIN_SPLIT_TRIANGLES };
             // A group one region already holds three in four of is that
             // region's face with a chip beside it, which the later passes
-            // join (gathered, census record occt_stepped_shaft_s1_d0.005_jitter-1.0's
+            // join (gathered, census record mesher_stepped_shaft_s1_d0.005_jitter-1.0's
             // cap of 59 and one chip were refitted at the noise bar: volume
             // error 5.9e-6 -> 1.0e-4).
             let largest = members.iter().map(|&i| segmentation.regions[i].triangle_count).max().unwrap_or(0);
@@ -396,7 +379,7 @@ pub(super) fn split(
         // makes): on the retry of a jittered body the declined walls and the
         // gathered regions that share edges are one region, drawn as both a
         // wall and a gathered region. The groups are counted either way. On census record
-        // occt_crossed_cylinders_s1_d0.05_jitter-1.0 the crossing is two
+        // mesher_crossed_cylinders_s1_d0.05_jitter-1.0 the crossing is two
         // freeform walls of 107 and 125 and a gathered region of 304 beside
         // them; each cylinder's normal band held under 64 triangles of
         // either wall, and the band draw wrote neither.
@@ -544,14 +527,14 @@ pub(super) fn split(
         // split wall's piece the triangles beside it that its carrier holds
         // at its bar, centroid too (repeated while any moves), and is drawn
         // again: the dust gather joins the wall chips that reach the rim
-        // with the cap's (census record occt_frustum_s10_d0.1_jitter-1.0, and
+        // with the cap's (census record mesher_frustum_s10_d0.1_jitter-1.0, and
         // kernel_frustum_s10_d0.1_jitter-1.0: the top cap's 25 gathered
         // triangles held 20 at 24 bars, the five others wall chips at
         // z 41-50); the cap was declined and the chips left demoted the
         // wall. A cap triangle fanned from its rim has its centroid inside
         // the wall, off it. Given before the first draw, the gathered
         // countersink of 290 triangles of census record
-        // occt_countersunk_hole_s10_d0.005_jitter-1.0 gave 30 and took a
+        // mesher_countersunk_hole_s10_d0.005_jitter-1.0 gave 30 and took a
         // plane 0.87 off its cone, where declined it was assembled later
         // (0 -> 773 faceted).
         let ids = if pass == 1 && !wall_pieces.is_empty() {
@@ -639,10 +622,14 @@ pub(super) fn split(
         // neighbour is the body's wall (a jittered frustum's cap dust beside
         // its cone of 119), which stays as it is.
         let mut frontier = if gathered.contains(&region.id) { Default::default() } else { curved_neighbours(&ids, &strips) };
+        // Promoted ON 2026-10-16: a region bordered by curved
+        // strips of the segmenter's own is split when the carriers the split
+        // accepts hold every triangle of every strip, and the strips join the
+        // pieces.
         let mut strip_declined = None;
         while let Some(r) = frontier.pop_first() {
             let count = segmentation.regions[r as usize].triangle_count;
-            if !split_strips_enabled() || count >= ids.len() {
+            if count >= ids.len() {
                 strip_declined = Some((r, count));
                 break;
             }
@@ -728,7 +715,7 @@ pub(super) fn split(
         // to it, which fits every vertex and tests the residual as noise:
         // drawn here instead, 20 sphere rows that path built moved in
         // volume (under 3x either way, e.g. census record
-        // occt_sphere_s1_d0.1_jitter-0.1 1.1e-4 -> 2.7e-4).
+        // mesher_sphere_s1_d0.1_jitter-0.1 1.1e-4 -> 2.7e-4).
         let band_declined = coverage < BAND_MIN_COVERAGE && !gathered.contains(&region.id);
         let whole_takes_it = {
             let strays = segmentation.regions.iter().filter(|other| other.id != region.id);
@@ -741,7 +728,7 @@ pub(super) fn split(
         }
         // Stage 1 is row 7's pass: planes and cylinders, cylinders holding a
         // tenth of the region. Only a region it leaves without two such
-        // cylinders goes on (row 7c; BREP_HYBRID_SPLIT_CONES=0 turns it off) to a
+        // cylinders goes on (row 7c, promoted ON 2026-10-16) to a
         // pass that draws cones too and proposes by exclusive support, so
         // every region row 7 divides is divided exactly as before.
         // Under `probe_crease` a region the stages divide nothing of is
@@ -771,7 +758,7 @@ pub(super) fn split(
             // A gathered dust region is not drawn at the bar either: the
             // stages spent the region's attempt budget there and the noise
             // draw got 20 attempts (census record
-            // occt_stepped_shaft_s10_d0.1_jitter-0.3, no plane fitted).
+            // mesher_stepped_shaft_s10_d0.1_jitter-0.3, no plane fitted).
             if band_declined || gathered.contains(&region.id) {
                 break;
             }
@@ -779,11 +766,8 @@ pub(super) fn split(
             if gated {
                 recognition.hypothesis_probe_triangles = GATED_PROBE_TRIANGLES;
             }
-            let mut stages = vec![false];
-            if split_cones_enabled() {
-                stages.push(true);
-            }
-            let stages_left = |cones: bool| !cones && split_cones_enabled();
+            let stages = vec![false, true];
+            let stages_left = |cones: bool| !cones;
             let mut fallback = None;
             out_of_budget = false;
             for cones in stages {
@@ -822,8 +806,8 @@ pub(super) fn split(
                 // proposes again into `merged_fallback`; the pass itself goes
                 // on as it is. Taken in the pass's place the merged walls
                 // (assigned at 2 bars) moved crossings the passes already
-                // split: census records occt_crossed_cylinders_s10_d0.02_jitter-0.3
-                // and occt_crossed_cylinders_s1_d0.005_jitter-1.0 went from 0
+                // split: census records mesher_crossed_cylinders_s10_d0.02_jitter-0.3
+                // and mesher_crossed_cylinders_s1_d0.005_jitter-1.0 went from 0
                 // to 396 and 431 faceted, and three rows' volume errors grew
                 // tenfold. A pass whose fits cover the region is not merged
                 // (two fits of 355 and 262 triangles on the 1 889 of
@@ -858,7 +842,7 @@ pub(super) fn split(
                 // Under `cone_budget` the stage runs to the end on regions it
                 // used to run out on, and a cylinder drawn as a cone (half
                 // angle 6.7e-4, apex 1 492 away on the radius-1 crossing of
-                // census record occt_crossed_cylinders_s1_d0.001_jitter-0.3)
+                // census record mesher_crossed_cylinders_s1_d0.001_jitter-0.3)
                 // took the region from the gated pass's two cylinders.
                 if cones && cone_budget {
                     carriers.retain(|(carrier, _)| {
@@ -919,7 +903,7 @@ pub(super) fn split(
                 // Under the lone-cone switch, row 7's cylinders that hold less
                 // than 19 in 20 of the region (two 394-triangle fits on the
                 // 3 925-triangle countersink of census record
-                // occt_countersunk_hole_s10_d0.001_tjunction) wait for the cone
+                // mesher_countersunk_hole_s10_d0.001_tjunction) wait for the cone
                 // stage, and are taken unless it proposes a lone cone (on the
                 // jittered crossings its two-carrier proposals replaced row 7's
                 // and 7 census rows went from 0 to 2 279-11 963 faceted).
@@ -947,7 +931,7 @@ pub(super) fn split(
         }
         // Under `noise_bar` a choice of one cone fitted twice (declined
         // below) goes to the noise-bar draws instead, which may hold the
-        // wall with one cone: on census record occt_frustum_s1_d0.1_jitter-0.1
+        // wall with one cone: on census record mesher_frustum_s1_d0.1_jitter-0.1
         // the cone stage fitted the 258-triangle wall twice and the region
         // stayed 420 facets.
         if noise_bar && merge_refit && chosen.as_ref().is_some_and(|carriers| twin_cones(carriers)) {
@@ -1007,22 +991,22 @@ pub(super) fn split(
             // Planes and cylinders first, as batch 42 drew them; cones join
             // the draw only when that leaves no proposal holding the region
             // (drawn together, the cone hypotheses took the budget on census
-            // record occt_crossed_cylinders_s10_d0.1_jitter-0.3 and the
+            // record mesher_crossed_cylinders_s10_d0.1_jitter-0.3 and the
             // second wall came back as a cone whose edge with the first
             // failed; drawn alone they take a jittered frustum wall).
             // The cylinder draw's carriers at this bar, carried into the cone
             // draw's dedup: the two draws never meet, and on census record
-            // occt_countersunk_hole_s10_d0.05_jitter-0.3 the cylinder draw
+            // mesher_countersunk_hole_s10_d0.05_jitter-0.3 the cylinder draw
             // found the bore (72 of its own) and the cone draw the countersink
             // (180) and the same bore as a cone, each a lone carrier.
             let mut draw_cylinders: Vec<(crate::AnalyticSurface, Vec<bool>)> = Vec::new();
             // The lone kinds are drawn one at a time, each with the whole
             // attempt budget (drawn together, the sphere of census record
-            // occt_sphere_s1_d0.05_jitter-1.0 that holds 804 of 842 at six
+            // mesher_sphere_s1_d0.05_jitter-1.0 that holds 804 of 842 at six
             // bars was not among the hypotheses).
             // A gathered dust region is drawn for planes and cylinders only:
             // with the cone set, a tilted wall fit drawn as a cone joined the
-            // two walls of census record occt_stepped_shaft_s10_d0.1_jitter-0.3
+            // two walls of census record mesher_stepped_shaft_s10_d0.1_jitter-0.3
             // and the builder demoted every cylinder/cone edge (248 -> 313).
             let kind_sets: Vec<&[crate::SurfaceType]> = if band_declined {
                 vec![&NOISE_LONE_KINDS[..1], &NOISE_LONE_KINDS[1..]]
@@ -1065,7 +1049,7 @@ pub(super) fn split(
                     // draws, whatever the kinds asked for (attempts 0): a
                     // whole fit of a kind this draw does not take is fitted
                     // again as each kind it does, cones first. On census
-                    // record occt_pointed_cone_s10_d0.1_jitter-0.1 the wall's
+                    // record mesher_pointed_cone_s10_d0.1_jitter-0.1 the wall's
                     // band of 74 came as a torus centred 854 above the body
                     // at every bar, and no kind of the draw took it.
                     if let [whole] = &mut result.regions[..] {
@@ -1124,9 +1108,9 @@ pub(super) fn split(
                             // is a flat cap too: the recognizer draws a flat
                             // ring as a cone of near-90-degree half angle or a
                             // torus thousands off (census records
-                            // occt_stepped_shaft_s1_d0.1_jitter-0.1,
+                            // mesher_stepped_shaft_s1_d0.1_jitter-0.1,
                             // kernel_stepped_shaft_s1_d0.1_jitter-0.1,
-                            // occt_cylinder_s1_d0.1_jitter-0.1).
+                            // mesher_cylinder_s1_d0.1_jitter-0.1).
                             let flat = gathered.contains(&region.id) && !r.triangle_indices.is_empty() && !matches!(r.surface, crate::AnalyticSurface::Plane(_)) && {
                                 let normals: Vec<crate::Vec3> = r.triangle_indices.iter().filter_map(|&t| {
                                     let [a, b, c] = mesh.triangles[t].map(|v| mesh.vertices[v as usize]);
@@ -1168,7 +1152,7 @@ pub(super) fn split(
                             // On a gathered dust region a cylinder whose
                             // radius exceeds the region's diagonal is a cap
                             // drawn as a cylinder (census record
-                            // occt_stepped_shaft_s1_d0.1_jitter-0.3: a fit of
+                            // mesher_stepped_shaft_s1_d0.1_jitter-0.3: a fit of
                             // radius ~1 000 with its axis across the body held
                             // 53 of 230 and joined the two walls, which the
                             // builder demoted at every edge, 247 -> 270).
@@ -1177,13 +1161,13 @@ pub(super) fn split(
                             // segmenter chipped them into one- and
                             // two-triangle planes), so planes are carriers
                             // there: on census record
-                            // occt_stepped_shaft_s10_d0.1_jitter-0.3 the two
+                            // mesher_stepped_shaft_s10_d0.1_jitter-0.3 the two
                             // walls held 96 and 93 of the 238 gathered and
                             // the proposal of the two was assigned 189, under
                             // 19 in 20, the caps left over.
                             crate::AnalyticSurface::Plane(_) => gathered.contains(&region.id),
                             // A torus only on the band-declined path: on
-                            // census record occt_frustum_s1_d0.1_jitter-0.3
+                            // census record mesher_frustum_s1_d0.1_jitter-0.3
                             // the plane/cylinder draw at six bars returned a
                             // torus holding the whole frustum wall, which
                             // built as a torus (a false kind).
@@ -1195,7 +1179,7 @@ pub(super) fn split(
                             // and three more, 0 -> 384 and 0 -> 866).
                             crate::AnalyticSurface::Torus(torus) => band_declined && torus.major_radius > torus.minor_radius,
                             // A sphere likewise only there (census records
-                            // occt_sphere_s1_d0.05_jitter-1.0 and three more:
+                            // mesher_sphere_s1_d0.05_jitter-1.0 and three more:
                             // one freeform region of 842-856 of the 866 the
                             // segmenter's sphere fit does not hold, a sphere
                             // drawn at six bars holds 804-807 of it, radius
@@ -1207,7 +1191,7 @@ pub(super) fn split(
                             // Not on a gathered dust region (its walls are
                             // cylinders; a wall fit tilted by the noise drawn
                             // as a cone joined the two walls of census record
-                            // occt_stepped_shaft_s10_d0.1_jitter-0.3 and the
+                            // mesher_stepped_shaft_s10_d0.1_jitter-0.3 and the
                             // builder demoted every cylinder/cone edge).
                             crate::AnalyticSurface::Cone(cone) => cone.half_angle >= CONE_STAGE_MIN_HALF_ANGLE_DEG.to_radians() && (!gathered.contains(&region.id) || kinds.len() == 3),
                         })
@@ -1284,7 +1268,7 @@ pub(super) fn split(
                     // a retried wall's plane/cylinder draw takes the
                     // cylinders its normal bands give too ([`normal_band_cylinders`]),
                     // each refitted over what it holds at the bar: on census
-                    // record occt_crossed_cylinders_s10_d0.02_jitter-1.0 the
+                    // record mesher_crossed_cylinders_s10_d0.02_jitter-1.0 the
                     // recognizer's seeds lie on one or two of the coarse
                     // wall's long strips, and its fits held at most 63 of the
                     // 387 at 24 bars.
@@ -1318,7 +1302,7 @@ pub(super) fn split(
                     // all lie within the bar of one circle in it ([`rim_cylinder`])
                     // is a cap, and the cylinder on that circle along the plane's
                     // normal is its wall. On census record
-                    // occt_crossed_cylinders_s10_d0.1_jitter-1.0 the wall is long
+                    // mesher_crossed_cylinders_s10_d0.1_jitter-1.0 the wall is long
                     // slivers spanning it, every cylinder the recognizer drew from
                     // them held 6-104 of 536 at 24 bars, and the four caps held 40
                     // each; their rim circles fit radius 9.93-10.06 against the
@@ -1343,7 +1327,7 @@ pub(super) fn split(
                             let Some(start) = rim_cylinder(&plane, &rim, bar).filter(|w| w.radius <= diagonal) else { continue };
                             // Refitted over what it holds, twice: the cap's
                             // normal leans with its jittered disc (on census
-                            // record occt_crossed_cylinders_s1_d0.1_jitter-1.0
+                            // record mesher_crossed_cylinders_s1_d0.1_jitter-1.0
                             // the two caps of one arm gave walls 3.6 degrees
                             // apart, and the arm came as two cylinders).
                             let mut surface = crate::AnalyticSurface::Cylinder(start);
@@ -1410,7 +1394,7 @@ pub(super) fn split(
                     // kept cone's axis (axes within 2 degrees, the cylinder's
                     // axis line within the bar of the apex) holding at least
                     // [`MIN_BORE_TRIANGLES`] of its own joins the proposal.
-                    // On census record occt_countersunk_hole_s10_d0.05_jitter-0.3
+                    // On census record mesher_countersunk_hole_s10_d0.05_jitter-0.3
                     // the cone held 180 of 252 and the bore 29, under the
                     // carrier floor of 64.
                     // A gathered region whose draw holds one plane and
@@ -1601,7 +1585,7 @@ pub(super) fn split(
                     // the one kept above under the floor, or a draw cylinder
                     // above it) is broken by triangles of the small regions
                     // beside this one (census record
-                    // occt_countersunk_hole_s1_d0.1_jitter-0.3: bore pieces of
+                    // mesher_countersunk_hole_s1_d0.1_jitter-0.3: bore pieces of
                     // 10, 34, 26, 1 and 2, every one within 3e-2 of the bore;
                     // the six full-height strips of its coarse bore are plane
                     // regions of 2-3 triangles); the strips it holds join the
@@ -1613,7 +1597,7 @@ pub(super) fn split(
                     let cones: Vec<crate::ConeSurface> = merged.iter().filter_map(|(s, _)| if let crate::AnalyticSurface::Cone(c) = s { Some(*c) } else { None }).collect();
                     // A bore fitted apart from its cone has its axis a
                     // fraction of a degree off the cone's (0.66 degrees on
-                    // census record occt_countersunk_hole_s10_d0.05_jitter-1.0,
+                    // census record mesher_countersunk_hole_s10_d0.05_jitter-1.0,
                     // against the builder's 0.57-degree gate on a cylinder/cone
                     // edge); it is snapped onto the cone's axis line, as two
                     // crossing cylinders are snapped to one centre below.
@@ -1679,7 +1663,7 @@ pub(super) fn split(
                     // within the assignment slack (the lone proposal's test
                     // below): the proposal ranks cylinders before cones, so
                     // two false cylinders on census record
-                    // occt_pointed_cone_s10_d0.1_jitter-1.0 (supports 79 and
+                    // mesher_pointed_cone_s10_d0.1_jitter-1.0 (supports 79 and
                     // 64) took the triangles of the cone that holds 337 of
                     // the 356, and the builder demoted the wall whole.
                     if retry_lone && retry_walls && jittered_walls.contains(&region.id) && merged.len() >= 2 {
@@ -1700,7 +1684,7 @@ pub(super) fn split(
                     // A band-declined region is one surface (its normals
                     // cover no band, so no wall meets another in it): only
                     // the carrier holding most of it is a proposal (census
-                    // record occt_sphere_s1_d0.05_jitter-1.0: two partial
+                    // record mesher_sphere_s1_d0.05_jitter-1.0: two partial
                     // sphere fits of 384 and 337 at three bars made a
                     // two-carrier proposal that held 623 of 842, and the
                     // lone sphere of 804 at six bars never proposed).
@@ -1714,7 +1698,7 @@ pub(super) fn split(
                     // six bars, 93.6 in 100.
                     // A gathered dust region joins several faces' dust, so a
                     // lone carrier is no proposal there: on census record
-                    // occt_cylinder_s1_d0.1_jitter-0.3 the lone wall took the
+                    // mesher_cylinder_s1_d0.1_jitter-0.3 the lone wall took the
                     // caps' dust with it and the builder demoted it at the cap
                     // chips (120 -> 145 faceted).
                     // Since the gathered normal gate (batch 58) a curved lone
@@ -1788,7 +1772,7 @@ pub(super) fn split(
         let rim_drawn = noisy_crossing && gathered.contains(&region.id) && carriers.iter().any(|(s, _)| rim_surfaces.contains(s));
         // The second pass redraws a cap the wall's rim chips spoiled: one
         // face. A proposal of more is left declined (the gathered countersink
-        // of census record occt_countersunk_hole_s10_d0.005_jitter-1.0 took
+        // of census record mesher_countersunk_hole_s10_d0.005_jitter-1.0 took
         // four carriers, a plane 0.87 off its cone among them, where left
         // declined it was assembled later).
         if pass == 1 && carriers.len() != 1 {
@@ -1885,7 +1869,7 @@ pub(super) fn split(
             // A cylinder across two parallel cylinders of the region (a
             // stepped stack) is a false one chording between the step and
             // the cap beyond it (census record
-            // occt_stepped_shaft_s10_d0.1_jitter-1.0: radius 15.8 across a
+            // mesher_stepped_shaft_s10_d0.1_jitter-1.0: radius 15.8 across a
             // shaft of radii 10 and 20); it is dropped.
             let axes: Vec<crate::Vec3> = carriers.iter().filter_map(|(s, _)| if let crate::AnalyticSurface::Cylinder(k) = s { Some(k.axis) } else { None }).collect();
             let across_a_stack = |a: crate::Vec3| {
@@ -1900,7 +1884,7 @@ pub(super) fn split(
             // median distance from that axis of the vertices of the
             // triangles they hold, and it replaces them when it holds more
             // than any of them (census record
-            // occt_annular_tube_s1_d0.1_jitter-1.0: a bore of radius 1 drawn
+            // mesher_annular_tube_s1_d0.1_jitter-1.0: a bore of radius 1 drawn
             // as fits of radius 0.86 and 0.83 holding 35 and 24 of its 84).
             let wall = carriers.iter().enumerate().filter_map(|(i, (s, n))| if let crate::AnalyticSurface::Cylinder(k) = s { Some((i, *k, *n)) } else { None }).max_by_key(|&(_, _, n)| n);
             if let Some((at, wall, _)) = wall {
@@ -1947,7 +1931,7 @@ pub(super) fn split(
             // The loose triangles at an end of cylinder `k` are those no
             // cylinder parallel to `k` holds: a cylinder across `k` (a false
             // one chording between a step and the cap beyond it, census
-            // record occt_stepped_shaft_s10_d0.1_jitter-1.0) does not hide
+            // record mesher_stepped_shaft_s10_d0.1_jitter-1.0) does not hide
             // `k`'s cap.
             let loose_for = |k: &crate::CylinderSurface| -> Vec<usize> {
                 ids.iter()
@@ -2073,7 +2057,7 @@ pub(super) fn split(
         // its centroid as well as its vertices: a cap fanned from its rim has
         // every vertex on its wall too, and the jitter tilts its slivers past
         // the gate, so the nearer by vertices was noise (census record
-        // occt_crossed_cylinders_s1_d0.1_jitter-1.0: a cap of 40 cut into
+        // mesher_crossed_cylinders_s1_d0.1_jitter-1.0: a cap of 40 cut into
         // pieces of 13 and 8 by the wall). Its centroid lies inside the rim,
         // and a wall sliver's lies off the cap.
         let centroid_too = rim_drawn;
@@ -2223,8 +2207,8 @@ pub(super) fn split(
         // but exactly one holds within NOISE_ASSIGN_SLACK_BARS of it goes to
         // that carrier: at six bars the jitter leaves a few wall triangles
         // just past the bar on their own face (census records
-        // occt_countersunk_hole_s1_d0.05_jitter-1.0 and
-        // occt_countersunk_hole_s1_d0.02_jitter-1.0: 18 and 17 triangles at
+        // mesher_countersunk_hole_s1_d0.05_jitter-1.0 and
+        // mesher_countersunk_hole_s1_d0.02_jitter-1.0: 18 and 17 triangles at
         // 1.05 to 1.3 bars of the bore or the cone, 1.3 off the other, and
         // the proposals held 264 of 282 and 234 of 251, under 19 in 20).
         if noise_region {
@@ -2529,7 +2513,7 @@ pub(super) fn split(
         // A noise-bar carrier is refitted over every triangle it holds (the
         // region's, the strips', the bands' and the slivers'): the draw's fit
         // came from a fraction of its face at the bar (census record
-        // occt_countersunk_hole_s1_d0.02_jitter-1.0: the bore from 31 of the
+        // mesher_countersunk_hole_s1_d0.02_jitter-1.0: the bore from 31 of the
         // 84 triangles it holds, radius 1.036 against the record's 1.0, past
         // its chord bar once built). A refit of the carrier's own kind
         // replaces it, and a cylinder on a kept cone's axis is snapped back
@@ -2537,7 +2521,7 @@ pub(super) fn split(
         // Two crossing cylinders are not refitted: each was refitted as one
         // wall over its fits' union at two bars and snapped to one exact
         // crossing above, and refitted apart over what they hold they come
-        // out of it (census record occt_crossed_cylinders_s10_d0.1_jitter-0.3,
+        // out of it (census record mesher_crossed_cylinders_s10_d0.1_jitter-0.3,
         // volume error 9.7e-4 -> 1.7e-3 with the refit).
         let crossing_pair = matches!(
             &carriers[..],
@@ -2596,7 +2580,7 @@ pub(super) fn split(
                     // carrier's vertices (its least-squares offset for the
                     // fitted normal): the fit reached by refinement from the
                     // carrier sits off it, and on census record
-                    // occt_cylinder_s10_d0.005_jitter-1.0 the gathered base,
+                    // mesher_cylinder_s10_d0.005_jitter-1.0 the gathered base,
                     // fanned from its 63 rim vertices, refitted 0.016 above
                     // their mean (volume error 1.9e-4 -> 5.2e-4).
                     let refit = refit.ok().map(|f| match f.surface {
@@ -2701,7 +2685,7 @@ pub(super) fn split(
         // cylinder's radius of that axis, takes the axis as its normal
         // through its own origin. The wall's axis is fitted over the whole
         // wall, the cap's normal over a disc of a few dozen jittered
-        // triangles (census record occt_crossed_cylinders_s10_d0.1_jitter-1.0:
+        // triangles (census record mesher_crossed_cylinders_s10_d0.1_jitter-1.0:
         // the cap at x = -30 refitted 2.8 degrees off its wall's axis, and
         // the builder refused the rim as not square to the axis and demoted
         // the wall). Only on a region whose walls were read off its caps.
@@ -3156,7 +3140,7 @@ pub(super) fn split(
         // A piece under the floor whose every vertex lies within one bar of
         // its own carrier and that no other carrier holds at the noise bar
         // is on its face, not inside another's wall, and is kept (census
-        // record occt_countersunk_hole_s10_d0.1_jitter-0.1 at three bars:
+        // record mesher_countersunk_hole_s10_d0.1_jitter-0.1 at three bars:
         // two two-triangle pieces of the cone at its rim with the bore, at
         // 8e-3 to 2e-2 of the cone and reaching 2.5 off the bore, against a
         // bar of 0.23; their rim vertices lie on the bore too).
@@ -3170,7 +3154,7 @@ pub(super) fn split(
         // Under `noisy_crossing` such a piece goes, before that, to the
         // carrier beside it that holds all its vertices at the bar (the one
         // it shares the most edges with): on census record
-        // occt_countersunk_hole_s10_d0.1_jitter-1.0 the joined region's
+        // mesher_countersunk_hole_s10_d0.1_jitter-1.0 the joined region's
         // fifth carrier was a plane through a jittered flat of the
         // countersink, its 7 triangles within 0.55 of the cone against a bar
         // of 2.4, and the region of 381 was declined for it.
@@ -3395,7 +3379,7 @@ pub(super) fn split(
         for (t, r) in undo_ids {
             // What a redrawn gathered region gave a wall's piece stays
             // there: its wall chips (census record
-            // occt_frustum_s10_d0.1_jitter-1.0 gave 42 and was declined
+            // mesher_frustum_s10_d0.1_jitter-1.0 gave 42 and was declined
             // again; the wall rebuilt without them beside it).
             if retry_walls && wall_chips && segmentation.triangle_region_ids[t] != host_id {
                 continue;
@@ -3501,17 +3485,17 @@ pub(super) fn split(
     // [`SLIVER_TRIANGLES`]) whose least-squares plane holds every vertex
     // within the first noise bar is a plane: the segmenter's plane test
     // reads its facets' dihedral, which the jitter bends (census record
-    // occt_countersunk_hole_s10_d0.05_jitter-1.0: the side wall y = -30 is
+    // mesher_countersunk_hole_s10_d0.05_jitter-1.0: the side wall y = -30 is
     // two triangles 0.92 degrees apart whose plane holds them within 0.15,
     // and written as its two facets it carried -208 of the row's -246
     // volume error, -55 as one plane). A sphere or torus chip is one the
     // segmenter fitted a curved carrier to by the same jitter (census record
-    // occt_countersunk_hole_s10_d0.1_jitter-1.0: the side wall y = -30, two
+    // mesher_countersunk_hole_s10_d0.1_jitter-1.0: the side wall y = -30, two
     // triangles read as a sphere, failed as one bounded by open arcs and
     // stayed two facets).
     if noisy_crossing && chip_planes {
         // A body the wall retry did not read (no jittered wall to retry:
-        // census record occt_pointed_cone_s10_d0.02_jitter-1.0, one cone
+        // census record mesher_pointed_cone_s10_d0.02_jitter-1.0, one cone
         // region and its base in chips) takes the mesh's own diagonal.
         let mesh_diagonal = || {
             let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -3537,7 +3521,7 @@ pub(super) fn split(
             };
             // The body's own noise, read on its plane regions of
             // CHIP_NOISE_PLANE_TRIANGLES or more, when it is wider than the
-            // first bar (census record occt_countersunk_hole_s1_d0.1_jitter-1.0:
+            // first bar (census record mesher_countersunk_hole_s1_d0.1_jitter-1.0:
             // the caps' planes hold their 46 triangles within 0.09, nine
             // bars, and three of the four two-triangle side walls fit their
             // planes at 3.0-3.5 bars).
@@ -3584,7 +3568,7 @@ pub(super) fn split(
             // Then plane chips beside one another whose least-squares plane
             // together holds every vertex within the bar are one plane, grown
             // from the largest: on census record
-            // occt_pointed_cone_s10_d0.02_jitter-1.0 the base (40 triangles,
+            // mesher_pointed_cone_s10_d0.02_jitter-1.0 the base (40 triangles,
             // its plane within 0.17) is 16 regions of 1-6 triangles, and
             // the cone's boundary along them failed its winding.
             let plane_chip = |i: usize, segmentation: &MeshSegmentation| {
@@ -3677,7 +3661,7 @@ pub(super) fn split(
             // and the plane chips left beside them are one plane when their
             // least-squares plane holds every vertex and they make a face of
             // CHIP_NOISE_PLANE_TRIANGLES or more: on census record
-            // occt_pointed_cone_s10_d0.1_jitter-0.3 the base (40 triangles)
+            // mesher_pointed_cone_s10_d0.1_jitter-0.3 the base (40 triangles)
             // is a freeform region of 26 and chips of 1-4; the truth plane
             // holds it within 0.261 and its least-squares plane within 0.294,
             // over the first bar 0.227, and the cone was read at 6 bars.
@@ -3809,7 +3793,7 @@ pub(super) fn compact(segmentation: &mut MeshSegmentation) {
 
 /// The carriers a region is split into, from the pass's accepted surfaces.
 ///
-/// Lane J row 7c: cylinders and cones, pieces of one carrier merged,
+/// Cylinders and cones, pieces of one carrier merged,
 /// cylinders before cones and each by size. A candidate is kept only when it
 /// holds at least [`MIN_SPLIT_TRIANGLES`] of the region's triangles that no
 /// carrier kept before it holds (all three vertices within the bar, the
@@ -3902,7 +3886,7 @@ fn holds(surface: &crate::AnalyticSurface, t: usize, positions: &[f64], indices:
 
 /// The gated pass of `split_probe_crease`: the triangles a
 /// hypothesis probe first grows to. On census record
-/// occt_crossed_cylinders_s1_d0.005_jitter-0.1 each of the four wall pieces
+/// mesher_crossed_cylinders_s1_d0.005_jitter-0.1 each of the four wall pieces
 /// holds about 103 long triangles, so the default 128 spans two walls even
 /// across the crease gate (near the tangent points the walls meet at a
 /// dihedral under it); 16 and 32 both hold a sample to one wall.
@@ -4077,7 +4061,7 @@ const NOISE_ASSIGN_SLACK_BARS: f64 = 1.5;
 /// torus or a lone sphere (a ring torus holds no sphere 19 in 20, a sphere
 /// no ring torus; the larger hold wins the dedup).
 const NOISE_LONE_KINDS: [crate::SurfaceType; 2] = [crate::SurfaceType::Torus, crate::SurfaceType::Sphere];
-/// `whole_closed_primitive`'s stray bar (lane J row 10): a stray region
+/// `whole_closed_primitive`'s stray bar: a stray region
 /// beside a whole primitive has fewer triangles than this, and the strays
 /// together hold at most 1 % of the mesh.
 const WHOLE_STRAY_TRIANGLES: usize = 8;
@@ -4103,7 +4087,7 @@ const GATHERED_FLAT_DEG: f64 = 30.0;
 /// centroids lie near the cylinder (its chord sag) and inside the sphere by
 /// the band's bulge. A sphere region refitted as a cylinder whose facet
 /// centroids lie under half as far from the cylinder as from the sphere
-/// becomes that cylinder (census record occt_stepped_shaft_s10_d0.1_jitter-0.1:
+/// becomes that cylinder (census record mesher_stepped_shaft_s10_d0.1_jitter-0.1:
 /// the radius-20 wall of 84 came as a sphere, which built once its caps did,
 /// at a volume error of 0.30). Returns how many regions it changed.
 fn sphere_bands_to_cylinders(segmentation: &mut MeshSegmentation, positions: &[f64], indices: &[u32]) -> usize {
@@ -4200,7 +4184,7 @@ const GATHER_NOISY_PLANE: f64 = 1.0e-4;
 /// chip of a few triangles, against the mesh's diagonal: a clean or
 /// T-junction mesh's chips fit to round-off, a jittered one's by its noise,
 /// which on a two-triangle strip is a fraction of a plane region's (census
-/// record occt_annular_tube_s10_d0.1_jitter-0.1: the bore's strips and the
+/// record mesher_annular_tube_s10_d0.1_jitter-0.1: the bore's strips and the
 /// top cap's chips 5e-6 to 2.2e-4 of the diagonal, most under
 /// GATHER_NOISY_PLANE's 1e-4).
 const GATHER_NOISY_CHIP: f64 = 1.0e-6;
@@ -4277,7 +4261,7 @@ fn coaxial_bore(
     // bar of the bore whose jittered normal fails the gate joins it when it
     // shares two edges with the bore's triangles, over and over, as the
     // split's assignment votes gate-tilted triangles (census record
-    // occt_countersunk_hole_s1_d0.1_jitter-1.0: the bore held 71 of its 84
+    // mesher_countersunk_hole_s1_d0.1_jitter-1.0: the bore held 71 of its 84
     // through the gate, in pieces under the floor; every one of the 84 is
     // within the bar, in one piece).
     if vote {
@@ -4333,7 +4317,7 @@ fn coaxial_bore(
     // Each edge-connected piece the bore holds is a whole strip of at least
     // [`MIN_BORE_TRIANGLES`]: smaller pieces are slivers that become regions
     // of their own and fail as rulings (census record
-    // occt_countersunk_hole_s10_d0.02_jitter-0.3: 22 triangles of a
+    // mesher_countersunk_hole_s10_d0.02_jitter-0.3: 22 triangles of a
     // 124-triangle piece of the countersink in pieces of 2-6, which demoted
     // the cone with them).
     // Under `bore_strips` the strips beside the region that the bore holds
@@ -4389,7 +4373,7 @@ fn coaxial_bore(
 /// take only part of its ring and the strips left beside it are plane
 /// edges the builder demotes the bore at (the d0.05 countersinks, whose
 /// 24-strip bores' chords sag past the bar: census record
-/// occt_countersunk_hole_s1_d0.05_jitter-0.1, 242 -> 278 faceted).
+/// mesher_countersunk_hole_s1_d0.05_jitter-0.1, 242 -> 278 faceted).
 #[allow(clippy::too_many_arguments)]
 fn bore_strip_regions(
     bore: &crate::AnalyticSurface,
@@ -4412,7 +4396,7 @@ fn bore_strip_regions(
     // the bore's and its vertices within `near` of the bore: a facing strip
     // the bore does not hold is a ring piece sagging past the bar, not a
     // fragment of another face reached through the ring (the outer-wall
-    // fragment 3.2 away on census record occt_countersunk_hole_s1_d0.1_jitter-0.3).
+    // fragment 3.2 away on census record mesher_countersunk_hole_s1_d0.1_jitter-0.3).
     let faces = |t: usize| {
         let p = [0, 1, 2].map(|c| {
             let at = indices[3 * t + c] as usize * 3;
@@ -4490,7 +4474,7 @@ const NORMAL_RANK_MARGIN: f64 = 0.2;
 /// (in the plane) through `rim`, the vertices of the triangles the cap
 /// holds, and the cylinder on it along the plane's normal. None unless
 /// every vertex lies within `bar` of the circle (a cap whose triangles all
-/// fan from its rim, as an OpenCASCADE or kernel disc does), so a plane
+/// fan from its rim, as a mesher's or kernel disc does), so a plane
 /// with vertices inside its outline gives no wall.
 fn rim_cylinder(plane: &crate::PlaneSurface, rim: &[crate::Vec3], bar: f64) -> Option<crate::CylinderSurface> {
     if rim.len() < RIM_MIN_VERTICES {

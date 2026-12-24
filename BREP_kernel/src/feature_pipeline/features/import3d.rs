@@ -4,9 +4,9 @@
 //! 0. **`inputParams.nativeBrep`** — a native [`crate::snapshot_solids`] payload
 //!    (`io/snapshot.rs`): the exact solids of an earlier import, already carrying their final
 //!    IMPORT3D names. Tried FIRST and EXCLUSIVE — a feature carrying it must not also carry
-//!    `stepText`/`igesText`/`xtText`/`xtBinary` (an error, not a precedence puzzle). The solids
-//!    register VERBATIM under their stored names: re-deriving them would break every
-//!    scene-metadata record and every constraint keyed to a face name. This is the lane a
+//!    `stepText`/`igesText`/`xtText`/`xtBinary`/`opencascadeBrepText` (an error, not a precedence
+//!    puzzle). The solids register VERBATIM under their stored names: re-deriving them would break
+//!    every scene-metadata record and every constraint keyed to a face name. This is the lane a
 //!    STEP-assembly part document rides on, and the reason the snapshot container is a DURABLE
 //!    format, not a cache (§6 there, and the `io/snapshot.rs` module doc).
 //! 1. **`inputParams.stepText`** — the raw ISO-10303-21 document, baked in by the
@@ -85,9 +85,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     //    successful `as_str`, so a non-string `nativeBrep` errors here instead of
     //    falling through to a different source.
     if let Some(native) = ctx.param("nativeBrep").filter(|value| !value.is_null()) {
-        if ["stepText", "igesText", "xtText", "xtBinary"].iter().any(|key| ctx.param(key).is_some()) {
+        if ["stepText", "igesText", "xtText", "xtBinary", "opencascadeBrepText"].iter().any(|key| ctx.param(key).is_some()) {
             return Err(
-                "import3d: `nativeBrep` is exclusive — a feature carrying it must not also carry `stepText`/`igesText`/`xtText`/`xtBinary`"
+                "import3d: `nativeBrep` is exclusive — a feature carrying it must not also carry `stepText`/`igesText`/`xtText`/`xtBinary`/`opencascadeBrepText`"
                     .into(),
             );
         }
@@ -168,6 +168,14 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         return Ok(add_named_bodies(ctx, report.solids, &report.appearances, &feature_name));
     }
 
+    // 1e. Fresh OpenCASCADE BRep text (`.brep`, `.brp`). The format carries no
+    //     names or colours, so the bodies take the feature's.
+    if let Some(text) = ctx.param("opencascadeBrepText").and_then(|v| v.as_str()) {
+        let solids = crate::opencascade_brep::import_opencascade_brep(text)
+            .map_err(|error| format!("import3d: OpenCASCADE BRep import failed: {error}"))?;
+        return Ok(add_named_bodies(ctx, solids, &[], &feature_name));
+    }
+
     // 2. Persisted exact-BREP records from a previous import.
     let cache = ctx.persistent.get("importCache");
     if let Some(cache) = cache {
@@ -230,13 +238,9 @@ fn restore_native_bodies(ctx: &FeatureContext, payload: &str) -> Result<FeatureR
         let mut body = solid.solid;
         // Exactly analytic faces in a foreign parametrisation take the
         // kernel's canonical one (`analytic_surface/canonical.rs`).
-        #[allow(deprecated)]
-        let canonical_carriers = crate::canonical_carriers_enabled();
-        if canonical_carriers {
-            let report = crate::canonicalise_carriers(&mut body);
-            if crate::profile::profile_enabled() && !report.rewritten.is_empty() {
-                profile_line!("import3d.canonical_carriers solid={} rewritten={:?}", solid.name, report.rewritten);
-            }
+        let report = crate::canonicalise_carriers(&mut body);
+        if crate::profile::profile_enabled() && !report.rewritten.is_empty() {
+            profile_line!("import3d.canonical_carriers solid={} rewritten={:?}", solid.name, report.rewritten);
         }
         // A payload encoded straight from `snapshot_solids` (not through
         // `native_import_payload`) can carry faces the import never named;
@@ -373,6 +377,11 @@ fn stamp_color(name: &str, color: ImportedColor) {
 /// arrived.
 fn stamp_imported_names(solids: &mut [BrepSolid], feature_name: &str) -> Vec<String> {
     let body_names = imported_solid_names(solids.len(), feature_name);
+    stamp_names(solids, body_names, feature_name)
+}
+
+/// [`stamp_imported_names`] with the body names given.
+fn stamp_names(solids: &mut [BrepSolid], body_names: Vec<String>, feature_name: &str) -> Vec<String> {
     let multi_body = solids.len() > 1;
     let mut chosen = Vec::with_capacity(solids.len());
     for (index, solid) in solids.iter_mut().enumerate() {
@@ -413,12 +422,9 @@ fn stamp_imported_names(solids: &mut [BrepSolid], feature_name: &str) -> Vec<Str
         // its two edges become one), AFTER the names: a face is named by its
         // place, so folding first would hand the names after it to their
         // neighbours and move every saved reference to them.
-        // `BREP_IMPORT_ZERO_AREA_FACE_FOLD` (default on; `0` keeps the faces).
-        if crate::switch!("BREP_IMPORT_ZERO_AREA_FACE_FOLD", true) {
-            let folded = brep_boolean::boolean::fold_zero_area_faces(solid);
-            if folded > 0 && brep_geometry::env_read::var("BREP_DEBUG_ZERO_AREA_FACE").is_ok() {
-                eprintln!("import3d: folded {folded} faces with no area in {body_name}");
-            }
+        let folded = brep_boolean::boolean::fold_zero_area_faces(solid);
+        if folded > 0 && brep_geometry::env_read::var("BREP_DEBUG_ZERO_AREA_FACE").is_ok() {
+            eprintln!("import3d: folded {folded} faces with no area in {body_name}");
         }
         chosen.push(body_name);
     }
@@ -487,12 +493,42 @@ pub fn native_import_payload_with_appearance(
     }
     let mut bodies = solids.to_vec();
     let body_names = stamp_imported_names(&mut bodies, feature_name);
+    seal(bodies, &body_names, appearances)
+}
+
+/// [`native_import_payload`] for bodies the file names: each is
+/// `{feature}_{its name}`, numbered from the second of a name on, so that it
+/// stays the feature's own and apart from every other import. What separates
+/// the parts of an entity name becomes `_`.
+pub fn native_import_payload_named(feature_name: &str, bodies: &[(String, BrepSolid)]) -> Result<String, String> {
+    if bodies.is_empty() {
+        return Err("import3d: native payload needs at least one solid".into());
+    }
+    let mut taken = std::collections::HashSet::new();
+    let names = bodies.iter().map(|(name, _)| {
+        let clean: String = name.trim().chars().map(|c| if c.is_control() || ":|#,".contains(c) { '_' } else { c }).collect();
+        let base = format!("{feature_name}_{clean}");
+        let mut name = base.clone();
+        let mut number = 1;
+        while !taken.insert(name.clone()) {
+            number += 1;
+            name = format!("{base}_{number}");
+        }
+        name
+    }).collect();
+    let mut solids: Vec<BrepSolid> = bodies.iter().map(|(_, solid)| solid.clone()).collect();
+    let names = stamp_names(&mut solids, names, feature_name);
+    seal(solids, &names, &[])
+}
+
+/// The payload of bodies whose names are chosen.
+fn seal(mut bodies: Vec<BrepSolid>, body_names: &[String], appearances: &[BodyAppearance]) -> Result<String, String> {
     for solid in &mut bodies {
         common::ensure_unique_face_names(solid);
         common::stamp_derived_edge_names(solid);
     }
     // Names are FINAL from here, so this is where colour can be keyed to them.
-    for (index, (solid, body_name)) in bodies.iter().zip(&body_names).enumerate() {
+    for (index, (solid, body_name)) in bodies.iter().zip(body_names).enumerate() {
         if let Some(appearance) = appearances.get(index) {
             stamp_appearance(body_name, &common::collect_face_names(solid), appearance);
         }
@@ -518,7 +554,8 @@ pub fn context_applicable(_probe: &crate::feature_pipeline::SelectionProbe) -> b
 /// ([`EngineState::import_step_feature`] / `import_iges_feature` /
 /// `import_xt_feature`) writes the raw document text into
 /// `inputParams.stepText` / `igesText` / `xtText` (a binary Parasolid file,
-/// base64, into `xtBinary`), and the native lane
+/// base64, into `xtBinary`; OpenCASCADE BRep text into `opencascadeBrepText`),
+/// and the native lane
 /// ([`native_import_payload`], the STEP-assembly part document) writes
 /// `inputParams.nativeBrep`. None of them is form-editable, so none is
 /// exposed. (The former `fileToImport` "file" param was a JS-era vestige: nothing

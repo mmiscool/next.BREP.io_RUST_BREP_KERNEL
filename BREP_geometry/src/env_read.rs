@@ -1,4 +1,4 @@
-//! READ ONCE (lane O row 19, 2026-10-29; on by default since the batch 5
+//! READ ONCE (on by default since the batch 5
 //! promotion, `BREP_ENV_READ_ONCE=0` reads every call).
 //!
 //! The kernel reads its debug and escape-hatch variables at their call sites,
@@ -154,20 +154,22 @@ fn overridden(name: &'static str, value: bool) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Carried {
     forced: Vec<(&'static str, bool)>,
+    /// The legacy rerun's thread-local forcing (`relative_floor::forced_state`).
+    legacy_floor: bool,
 }
 
 impl Carried {
     /// The calling thread's forced switches.
     pub fn here() -> Carried {
         let forced: Vec<(&'static str, bool)> = Vec::new();
-        Carried { forced }
+        Carried { forced, legacy_floor: crate::relative_floor::forced_state() }
     }
 
     /// Runs `job` with the carried switches forced in place of the running thread's own, and
     /// puts the thread's own back after (a pool thread runs other callers' jobs next).
     pub fn run<R>(&self, job: impl FnOnce() -> R) -> R {
         let _ = &self.forced;
-        job()
+        crate::relative_floor::with_forced_state(self.legacy_floor, job)
     }
 }
 

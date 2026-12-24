@@ -106,6 +106,7 @@ const ACT_DELETE_ORD: &str = "delete-ordinate";
 enum Action {
     AddSheet,
     PlaceView(String),
+    PlacePreparation(String),
     Rename(String, String),
     Open(Option<String>),
     Edit(Option<String>),
@@ -164,6 +165,7 @@ fn apply(state: &mut EngineState, action: Action) -> Result<(), String> {
             Ok(())
         }
         Action::PlaceView(view) => state.sheet_place_view(None, &view, None, None).map(|_| ()),
+        Action::PlacePreparation(weld) => state.sheet_add_preparation_section(None, &weld, None, None).map(|_| ()),
         Action::Rename(id, name) => {
             state.sheet_update(&id, &serde_json::json!({ "name": name }).to_string())
         }
@@ -384,9 +386,11 @@ impl SheetsPanel {
                 let (label, index) = match placed.schema_type() {
                     "sectionView" => ("Section view", 4),
                     "detailView" => ("Detail view", 5),
+                    _ if placed.preparation_weld().is_some() => ("Preparation section", 1),
                     _ => ("Placed view", 1),
                 };
-                self.show_form(ui, state, &placed.id, label, &placed.params(), index, None, &mut action, &mut close);
+                let weld = placed.preparation_weld().map(|weld| format!("Groove {weld}"));
+                self.show_form(ui, state, &placed.id, label, &placed.params(), index, weld.as_deref(), &mut action, &mut close);
             }
             Some(id) if sheets.locate_dimension(id).is_some() => {
                 let dimension = sheets.find_dimension(id).expect("just located").clone();
@@ -480,6 +484,18 @@ impl SheetsPanel {
             });
             if let Some(view) = place {
                 *action = Some(Action::PlaceView(view));
+            }
+            if let Some(prepared) = state.preparation_drawing_data() {
+                ui.add_enabled_ui(!sheets.sheets.is_empty(), |ui| {
+                    egui::ComboBox::from_id_salt("sheets-place-preparation").selected_text("+ Preparation section").show_ui(ui, |ui| {
+                        for row in prepared["dimensions"].as_array().into_iter().flatten() {
+                            let Some(weld) = row["weld"].as_str() else { continue };
+                            let item = ui.selectable_label(false, weld);
+                            self.hits.insert(format!("sheets:preparation:{weld}"), item.rect);
+                            if item.clicked() { *action = Some(Action::PlacePreparation(weld.into())); }
+                        }
+                    });
+                });
             }
         });
         let placed: usize = sheets.sheets.iter().map(|sheet| sheet.views.len()).sum();
@@ -823,8 +839,11 @@ impl SheetsPanel {
         // What the chosen options leave unread (the schema's `appliesWhen`): a
         // preset paper's size, a radial leader angle on a linear dimension, a
         // reference dimension's tolerance.
-        let hidden: std::collections::HashSet<String> =
+        let mut hidden: std::collections::HashSet<String> =
             brep_render::brep_kernel::schema_hidden_params(&schema["inputParamsSchema"], &params).into_iter().collect();
+        let prepared = state.sheet_state().sheets.iter().find_map(|sheet| sheet.find_view(id))
+            .is_some_and(|view| view.preparation_weld().is_some());
+        if prepared { hidden.extend(["view", "flattenText", "stage", "stageTable", "bendLabels", "threeD"].map(str::to_owned)); }
         let title = format!("{label} {id}");
         // The SHEET's revision rows: a list of records, drawn as the form's
         // own section. Intent-out like the rest of the form — the drawer edits
@@ -862,6 +881,7 @@ impl SheetsPanel {
                     TableSource::Cuts => "Member cuts",
                     TableSource::Welds => "Welds",
                     TableSource::Bends => "Bend schedule",
+                    TableSource::WeldTraveler => "Weld traveler",
                 };
                 let picker = egui::ComboBox::from_id_salt(("schedule", id)).selected_text(label).show_ui(ui, |ui| {
                     for (source, label, key) in [
@@ -869,13 +889,97 @@ impl SheetsPanel {
                         (TableSource::Cuts, "Member cuts", "cuts"),
                         (TableSource::Welds, "Welds", "welds"),
                         (TableSource::Bends, "Bend schedule", "bends"),
+                        (TableSource::WeldTraveler, "Weld traveler", "weldTraveler"),
                     ] {
                         let option = ui.selectable_value(&mut table.source, source, label);
                         extra_hits.borrow_mut().push((format!("sheets:bom:source:{key}"), option.rect));
                     }
                 });
                 extra_hits.borrow_mut().push(("sheets:bom:source".into(), picker.response.rect));
-                if table.source != before { bom_changed.set(true); }
+                if table.source != before {
+                    if table.source != TableSource::Bends { table.bend_view = None; }
+                    if table.source != TableSource::Cuts { table.stock_plan = false; }
+                    if table.source != TableSource::WeldTraveler {
+                        table.weld_job = None;
+                        table.weld_estimate = false;
+                        table.weld_inspection = false;
+                    }
+                    bom_changed.set(true);
+                }
+                if table.source == TableSource::Cuts {
+                    let plan = crate::ui_kit::checkbox(ui, &mut table.stock_plan, "Include stock plan");
+                    extra_hits.borrow_mut().push(("sheets:bom:stock-plan".into(), plan.rect));
+                    if plan.changed() { bom_changed.set(true); }
+                }
+                if table.source == TableSource::WeldTraveler {
+                    let jobs = crate::panels::cam::cam_document(state).map(|doc| {
+                        doc.setups.iter().filter(|setup| doc.weld_jobs.contains_key(setup.id.as_str()))
+                            .map(|setup| (setup.id.to_string(), setup.name.clone()))
+                            .chain(crate::panels::cam::multi_jobs(&doc).into_iter().map(|job| (job.id, job.name)))
+                            .collect::<Vec<_>>()
+                    }).unwrap_or_default();
+                    let selected = match &table.weld_job {
+                        Some(setup) => jobs.iter().find(|(id, _)| id == setup)
+                            .map_or_else(|| format!("Missing job {setup}"), |(id, name)| format!("{name} · {id}")),
+                        None => "Choose a saved job".into(),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label("Assembly weld job");
+                        let picker = egui::ComboBox::from_id_salt(("weld-job", id)).selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (setup, name) in jobs {
+                                    let option = ui.selectable_value(
+                                        &mut table.weld_job, Some(setup.clone()), format!("{name} · {setup}"),
+                                    );
+                                    extra_hits.borrow_mut().push((format!("sheets:bom:weld-job:{setup}"), option.rect));
+                                    if option.changed() { bom_changed.set(true); }
+                                }
+                            });
+                        extra_hits.borrow_mut().push(("sheets:bom:weld-job".into(), picker.response.rect));
+                    });
+                    let estimate = crate::ui_kit::checkbox(ui, &mut table.weld_estimate, "Include job estimate");
+                    extra_hits.borrow_mut().push(("sheets:bom:weld-estimate".into(), estimate.rect));
+                    if estimate.changed() { bom_changed.set(true); }
+                    let inspection = crate::ui_kit::checkbox(ui, &mut table.weld_inspection, "Include inspection and release");
+                    extra_hits.borrow_mut().push(("sheets:bom:weld-inspection".into(), inspection.rect));
+                    if inspection.changed() { bom_changed.set(true); }
+                }
+                if table.source == TableSource::Bends {
+                    let pmi = state.pmi_state_shared();
+                    let sheets = state.sheet_state();
+                    let placements: Vec<_> = sheets.find_sheet(id).map(|sheet| {
+                        sheet.views.iter().filter(|view| view.section.is_none()).map(|view| {
+                            let name = match &view.detail {
+                                Some(detail) => format!("Detail {}", detail.label),
+                                None => pmi.find_view(&view.view).map_or(&view.view, |pmi| &pmi.name).clone(),
+                            };
+                            let stage = sheet.bend_view_source(view).map_or("Unavailable", |source|
+                                source.stage.as_deref().unwrap_or("Document")).replace('_', " ");
+                            (&view.id, format!("{} · {name} · {stage}", view.id))
+                        }).collect()
+                    }).unwrap_or_default();
+                    let selected = table.bend_view.as_ref().map_or_else(
+                        || "Full document".to_owned(),
+                        |id| placements.iter().find(|(view, _)| *view == id)
+                            .map_or_else(|| format!("Missing view {id}"), |(_, label)| label.clone()),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Bend scope");
+                        let picker = egui::ComboBox::from_id_salt(("bend-scope", id))
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                let all = ui.selectable_value(&mut table.bend_view, None, "Full document");
+                                extra_hits.borrow_mut().push(("sheets:bom:bend-view:document".into(), all.rect));
+                                if all.changed() { bom_changed.set(true); }
+                                for (view, label) in placements {
+                                    let option = ui.selectable_value(&mut table.bend_view, Some(view.clone()), label);
+                                    extra_hits.borrow_mut().push((format!("sheets:bom:bend-view:{view}"), option.rect));
+                                    if option.changed() { bom_changed.set(true); }
+                                }
+                            });
+                        extra_hits.borrow_mut().push(("sheets:bom:bend-view".into(), picker.response.rect));
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.label("Position (mm)");
                     for coordinate in &mut table.position { if ui.add(egui::DragValue::new(coordinate).speed(1.)).changed() { bom_changed.set(true); } }
@@ -905,7 +1009,7 @@ impl SheetsPanel {
         let pmi_view = seed
             .get("view")
             .and_then(Value::as_str)
-            .filter(|view| !is_sheet && !matches!(catalogue_index, 2 | 3) && !view.is_empty())
+            .filter(|view| !prepared && !is_sheet && !matches!(catalogue_index, 2 | 3) && !view.is_empty())
             .map(str::to_owned);
         let show_pmi = std::cell::Cell::new(false);
         let review_weld = std::cell::Cell::new(None);
@@ -1109,10 +1213,15 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "sheets", prefix: "sheets:menu:", meaning: "a row's action-menu trigger cell (sheets:menu:<row id>); a right-click on the row opens the same menu", command: None },
     HitKeyDoc { panel: "sheets", prefix: "sheets:menuitem:", meaning: "one entry of the OPEN row action menu (sheets:menuitem:<row id>:<action>) \u{2014} published only while the menu is up", command: None },
     HitKeyDoc { panel: "sheets", prefix: "sheets:form:", meaning: "the open sheet / placement form (sheets:form:object:<id>, sheets:form:feature, sheets:form:return)", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:preparation:", meaning: "place the chosen linked groove preparation section on the drawing", command: Some("sheet_add_preparation_section") },
     HitKeyDoc { panel: "sheets", prefix: "sheets:form:review-weld:", meaning: "return from a placed weld callout to its weld geometry in Welding", command: None },
     HitKeyDoc { panel: "sheets", prefix: "sheets:field:", meaning: "one schema field of the open form (sheets:field:<path>) \u{2014} the paper size, the placed view, its position and scale, `sheets:field:flattenText`, the checkbox that lays that view's annotation text flat on the sheet, and a sheet dimension's kind, alignment, offset and precision and its tolerance block — `sheets:field:tolMode` (none / symmetric / deviation / limits), `sheets:field:tolUpper`, `sheets:field:tolLower` and the `sheets:field:isReference` checkbox, which an ordinate set's form carries too. `sheets:field:anchors#activate` focuses the field and opens the anchor pick on the paper (anchors are clicked as `sheet/anchor:<ref>`; the same key, now Done, commits a list, and a single field commits on its pick), `sheets:field:anchors#line<n>` is one anchor row and `sheets:field:anchors#x<n>` drops it. An ORDINATE SET's form adds `sheets:field:axis` and its two reference fields `sheets:field:datum` and `sheets:field:members`; a SECTION's form its `sheets:field:cut` (the cutting line), `sheets:field:sectionLabel` and `sheets:field:sectionFlip`; a DETAIL's form its `sheets:field:centre`, `sheets:field:rim` and `sheets:field:detailLabel` \u{2014} each reference field with the same `#activate`, `#line<n>` and `#x<n>` keys", command: Some("sheet_update_dimension") },
     HitKeyDoc { panel: "sheets", prefix: "sheets:group:", meaning: "a collapsible group header of the open form (sheets:group:<name>)", command: None },
-    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:", meaning: "the sheet BOM table toggle, source and column choices: sheets:bom:enabled, sheets:bom:source, sheets:bom:source:<parts|cuts|welds|bends>, sheets:bom:column:<attribute>", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:", meaning: "the sheet BOM table toggle, source and column choices: sheets:bom:enabled, sheets:bom:source, sheets:bom:source:<parts|cuts|welds|bends|weldTraveler>, sheets:bom:column:<attribute> and sheets:bom:stock-plan for Member cuts", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:bend-view", meaning: "Bend schedule scope selector: sheets:bom:bend-view, sheets:bom:bend-view:document, sheets:bom:bend-view:<placement-id>", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:weld-inspection", meaning: "include saved job inspection checks, release status and waivers on the traveler", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:weld-estimate", meaning: "include an estimate in the saved job traveler", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:weld-job", meaning: "choose the saved assembly weld job for the traveler (sheets:bom:weld-job, sheets:bom:weld-job:<job-id>)", command: Some("sheet_update") },
     HitKeyDoc { panel: "sheets", prefix: "sheets:rev:", meaning: "the SHEET dialog's Revisions section: `sheets:rev:add` appends a row (the next letter, today's date), and per row `sheets:rev:<n>:rev`, `sheets:rev:<n>:date` and `sheets:rev:<n>:description` are its three text edits and `sheets:rev:<n>:remove` removes it. Rows keep their order; the sheet draws them as the revision table beside its title block", command: Some("sheet_add_revision") },
 ];
 

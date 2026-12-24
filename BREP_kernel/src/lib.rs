@@ -61,7 +61,7 @@ use brep_solvers::*;
 // The public root API of the kernel, from the crates below.
 pub use brep_solvers::sketch_solver::{
     ground_incoming_sketch_fixed_flags, is_sketch_origin_point_id, sketch_id_key, mint_sketch_id, solve_sketch, solve_sketch_from_json,
-    solve_sketch_drag, solve_sketch_min_change, SketchSolverSettings, SolveSketchRequest, SKETCH_ORIGIN_POINT_ID,
+    solve_sketch_drag, SketchSolverSettings, SolveSketchRequest, SKETCH_ORIGIN_POINT_ID,
 };
 pub use brep_solvers::assembly_solver::{
     solve_assembly, AssemblyBody, AssemblyMate, AssemblySolution, AssemblySolveOptions, BodyFreedom, BodyPose,
@@ -125,8 +125,8 @@ pub use brep_boolean::fragment::{
     FragmentLoop, FragmentOrder,
 };
 pub use brep_boolean::boolean::{
-    boolean_operation, boolean_operation_nary, boolean_operation_nary_with_options, boolean_operation_with_diagnostics, boolean_operation_with_diagnostics_at_offset, boolean_split_operands,
-    BooleanOperation, BooleanOptions,
+    boolean_operation_with_diagnostics, boolean_operation_with_diagnostics_at_offset, boolean_split_operands,
+    fold_zero_area_faces, BooleanOperation, BooleanOptions,
 };
 pub use brep_boolean::oracle::{
     boolean_residual_fusables, boolean_semantic_disagreement, boolean_semantic_disagreement_nary,
@@ -146,16 +146,13 @@ pub use brep_boolean::mesh_segment::{
     SegmentOptions, UNASSIGNED_REGION,
 };
 pub use brep_boolean::spherical_union::reconstruct_spherical_mesh_union;
-// `clip_less_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
 pub use brep_construction::solid_sweep::{
-    clip_less_on, screw_profile_brep, sweep_clip_less, sweep_solid_within, OutlinePiece, ScrewStep, SolidMotion, SweepClip, SweptTool, SOLID_SWEEP_REFUSAL,
+    screw_profile_brep, sweep_clip_less, sweep_solid_within, OutlinePiece, ScrewStep, SolidMotion, SweepClip, SweptTool, SOLID_SWEEP_REFUSAL,
 };
-// `notch_less_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use brep_construction::solid_sweep_notch::{notch_less, notch_less_on};
+pub use brep_construction::solid_sweep_notch::notch_less;
 pub use brep_construction::solid_sweep_upright::sweep_upright_along;
 pub use brep_construction::gears;
+pub use brep_engineering as engineering;
 pub use brep_construction::gears::{helical_solid, Hand, HelicalGear, rack_section, rack_solid, ring_section, ring_solid, sprocket_section, sprocket_solid, spur_section, spur_solid, GearData, GearSection, Rack, RingGear, Sprocket, SprocketForm, SpurGear};
 pub use brep_construction::mill_program::{flat_mill_region_prisms, MillMove, MILL_REGION_REFUSAL};
 pub use brep_construction::{mill_dome, mill_envelope, mill_faces, mill_plan};
@@ -163,16 +160,16 @@ pub use brep_construction::solid_sweep_thread;
 pub use brep_construction::solid_sweep_apex::{sweep_pyramid_within, Pyramid, APEX_SWEEP_REFUSAL};
 pub use brep_construction::solid_sweep_caps::{sweep_solid, sweep_prism_along, sweep_solid_along, sweep_solid_clipped, sweep_solid_parts, sweep_solid_rising, sweep_solid_tumbled, sweep_tube_slid_across, FrameCurve, RisingTurn, TwoTurns, SolidTool, SOLID_SWEEP_WHOLE_REFUSAL};
 pub use brep_construction::closed_curves::{make_ellipse, make_ellipse_arc, make_ellipsoid_brep, make_periodic_bspline, make_periodic_bspline_on_knots};
-// `region_cut_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use brep_construction::planar_region::{cut_planar_sweep_from_prism, region_cut_on, swept_region_holds, target_outline_holds};
+pub use brep_construction::{make_oloid_brep, Oloid};
+pub use brep_construction::planar_region::{cut_planar_sweep_from_prism, swept_region_holds, target_outline_holds};
 pub use brep_construction::surface_faces::{face_from_surface, face_from_surface_trimmed, sheet_from_sheets, solid_from_sheets, SURFACE_FACE_REFUSAL};
 pub use brep_construction::slab::{make_slab_brep, SLAB_REFUSAL};
 pub use brep_construction::polyhedron::{make_polyhedron_brep, POLYHEDRON_REFUSAL};
+pub use brep_construction::convex_hull::{convex_hull_brep, convex_hull_polyhedron, CONVEX_HULL_REFUSAL};
 pub use brep_construction::polygon_solids::{make_pyramid_on_polygon, solid_from_polygons};
 pub use brep_construction::loft_guide_chain::loft_profile_brep_guided_chain;
 pub use brep_construction::loft_guides::{loft_profile_brep_on_guide_chains, loft_profile_brep_on_guides, loft_profile_brep_on_loose_guide_chains, GuideLoftWall, LOFT_ON_GUIDES_REFUSAL};
-pub use brep_construction::extrude_up_to::{extrude_profile_up_to_face, solid_pieces, EXTRUDE_UP_TO_REFUSAL};
+pub use brep_construction::extrude_up_to::{extrude_profile_up_to_face, extrude_profile_up_to_faces, solid_pieces, EXTRUDE_UP_TO_REFUSAL};
 pub use brep_construction::sweep_round_corners::{sweep_profile_round_corners, SWEEP_ROUND_CORNERS_REFUSAL};
 pub use brep_construction::sweep_ellipsoid::sweep_ellipsoid_along_line;
 pub use brep_construction::profile_holes::{extrude_profile_with_holes, revolve_profile_with_holes};
@@ -184,12 +181,12 @@ pub use brep_construction::sweep_topology::{
     SWEEP_TWIST_CLOSURE_REFUSAL,
     build_swept_envelope, recognize_swept_envelope, swept_envelope_volume, SweptEnvelope,
     SWEEP_ENVELOPE_REFUSAL, sweep_envelope_bodies,
-    sweep_profile_along_chain, sweep_profile_along_chain_reported,
+    sweep_profile_along_chain_reported,
     sweep_profile_along_chain_with_stations, sweep_profile_along_chain_with_stations_reported,
     sweep_profile_along_path,
     sweep_profile_along_path_anchored,
     sweep_profile_helix,
-    sweep_profile_twisted, sweep_profile_twisted_anchored, sweep_profile_twisted_within, sweep_profile_twisted_scaled,
+    sweep_profile_twisted, sweep_profile_twisted_anchored, sweep_profile_twisted_scaled,
     sweep_profile_twisted_with_smooth_side,
     ProfileAnchor, SectionPlacement,
     StationBudget, SweepStationReport, SweptChain, SWEEP_DEFAULT_TOLERANCE, SWEEP_MAX_STATIONS,
@@ -209,8 +206,8 @@ pub use brep_blend::blend::{
 };
 pub use brep_blend::fillet::{
     chamfer_edge, chamfer_edge_angle, chamfer_edge_asymmetric, chamfer_edges_angle,
-    chamfer_edges_asymmetric, chamfer_edges_asymmetric_as_selected, chamfer_edges_asymmetric_linear, fillet_edge, fillet_edge_conic, fillet_edges, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
-    fillet_edge_g2, fillet_edge_g2_quartic, fillet_edges_g2, fillet_edges_g2_quartic, fillet_edges_reentrant_miter, fillet_faces, full_round, fillet_edges_radii, fillet_edges_setback, fillet_edges_setback_g2, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_stops, fillet_edges_variable_vertex_radii,
+    chamfer_edges_asymmetric_as_selected, chamfer_edges_asymmetric_linear, fillet_edge, fillet_edge_conic, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
+    fillet_edge_g2, fillet_edge_g2_quartic, fillet_edges_g2, fillet_edges_g2_quartic, fillet_edges_reentrant_miter, fillet_faces, full_round, fillet_edges_setback, fillet_edges_setback_g2, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_stops, fillet_edges_variable_vertex_radii,
     BlendSelection,
 };
 pub use brep_blend::law::{LawSegment, RadiusLaw};
@@ -250,8 +247,8 @@ use brep_topology::*;
 // The public root API of the kernel, from the crates below.
 pub use brep_topology::{display_chord_tolerance, solid_model_scale, solid_scale};
 pub use brep_topology::{
-    nearest_boundary_point, solid_closest_points, solid_gap, solid_least_box, solid_outward_normals, solid_principal_curvatures, BoundaryFoot,
-    BoundaryPlace,
+    nearest_boundary_point, solid_closest_points, solid_gap, solid_least_box, solid_outward_normals, solid_principal_curvatures, solid_separation, BoundaryFoot,
+    BoundaryPlace, Separation,
 };
 pub use brep_geometry::switch;
 pub use brep_geometry::debug_flag;
@@ -330,8 +327,7 @@ pub use brep_geometry::surface_surface_intersection::{
     intersect_surfaces, intersect_surfaces_supplemental, SurfaceIntersectionCurve,
     SurfaceIntersectionOptions,
 };
-#[allow(deprecated)]
-pub use brep_geometry::crossing_node::{crossing_node_split_enabled, split_at_crossing_nodes};
+pub use brep_geometry::crossing_node::split_at_crossing_nodes;
 pub use brep_geometry::tangent_curve::{
     classify_tangent_contact_at, find_tangent_contact, trace_tangent_curve, TangentContact,
     EXTENDED_RANK_FLOOR,
@@ -373,7 +369,7 @@ pub use brep_topology::topology::{
 pub use brep_topology::soundness::{
     face_self_intersections, loop_self_crossings, shell_vector_areas, solid_connectivity,
     solid_euler, solid_self_intersections, ConnectivityReport, CrossingConfirmation, EulerReport,
-    CertificateScope, CertifiedFacePair, FaceCrossing, FaceFold, FaceVectorArea,
+    FaceCrossing, FaceFold, FaceVectorArea,
     LoopCrossing, LoopCrossingReport, SelfIntersectionOptions, SelfIntersectionReport,
     ClosureReading, ShellConnectivity, ShellVectorArea, VectorAreaReport, CrossingUndecidedCause, UndecidedCrossing,
     MAX_LISTED_UNDECIDED,
@@ -406,14 +402,10 @@ pub use brep_topology::watertight_tessellation::{
 pub use brep_topology::watertight_tessellation::chord_audit::{
     audit_mesh_chord, tessellate_brep_for_audited_export, ExportChordCapture, MeshChordAudit,
 };
-// The five `*_SWITCH` names are deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
 pub use brep_topology::classification::{
     classify_point, containment_lane, horizon_cross_frame, parameter_point_in_face,
     trim_sample_count, trim_station, ContainmentLane, PointClass, PointClassification,
-    PolygonClass, SolidClassifier, COVERING_RIM_STRIP_SWITCH, HORIZON_CONTAINMENT_SWITCH,
-    HORIZON_CROSS_FRAME_SWITCH, HORIZON_SINGLE_LOOP_SWITCH, NO_SPHERE_CHART_TRIM_SWITCH,
-    SEAM_BAND_MERGED_SWITCH,
+    PolygonClass, SolidClassifier, NO_SPHERE_CHART_TRIM_SWITCH,
 };
 #[doc(hidden)]
 pub use brep_topology::classification::parameter_point_in_face_scan;
@@ -436,22 +428,138 @@ use wasm_bindgen::prelude::*;
 #[global_allocator]
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
-// The native global allocator, when the `native-rusty-alloc` feature asks for it.
-#[cfg(all(feature = "native-rusty-alloc", not(target_family = "wasm")))]
-#[cfg(not(feature = "profile-wall"))]
-#[global_allocator]
-static RUSTY_ALLOC: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
-
-#[cfg(all(feature = "native-rusty-alloc", not(target_family = "wasm"), feature = "profile-wall"))]
-#[global_allocator]
-static RUSTY_ALLOC: wall_profile::Allocator<rusty_alloc_api::RustyAlloc> = wall_profile::Allocator(rusty_alloc_api::RustyAlloc);
 #[path = "construction/draft_roof.rs"]
 mod draft_roof;
 #[path = "blending/fillet_tangent_chains.rs"]
 mod fillet_tangent_chains;
+#[path = "legacy_rerun.rs"]
+mod legacy_rerun;
+#[doc(hidden)]
+pub use legacy_rerun::legacy_rerun_census;
+use legacy_rerun::{guarded, Entry};
+
+// The facade entries below are [`brep_boolean`], [`brep_blend`], [`brep_construction`] and
+// `fillet_tangent_chains` functions of the same name and signature, run through the
+// legacy rerun (`legacy_rerun.rs`): inert unless one of its four switches is on.
+
+/// [`brep_boolean::boolean::boolean_operation`].
+pub fn boolean_operation(
+    first: &BrepSolid,
+    second: &BrepSolid,
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+) -> Result<BrepSolid, KernelRefusal> {
+    guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation(first, second, operation, options))
+}
+
+/// [`brep_boolean::boolean::boolean_operation_nary`].
+pub fn boolean_operation_nary(operands: &[BrepSolid], operation: BooleanOperation) -> Result<BrepSolid, KernelRefusal> {
+    guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation_nary(operands, operation))
+}
+
+/// [`brep_boolean::boolean::boolean_operation_nary_with_options`].
+pub fn boolean_operation_nary_with_options(
+    operands: &[BrepSolid],
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+) -> Result<BrepSolid, KernelRefusal> {
+    guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation_nary_with_options(operands, operation, options))
+}
+
+/// [`brep_blend::fillet::fillet_edges`].
+pub fn fillet_edges(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let entry = if chamfer { Entry::Chamfer } else { Entry::Fillet };
+    guarded(entry, || brep_blend::fillet::fillet_edges(solid, edge_points, edge_names, radius, chamfer, name))
+}
+
+/// [`brep_blend::fillet::fillet_edges_radii`].
+pub fn fillet_edges_radii(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    sizes: &[f64],
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let entry = if chamfer { Entry::Chamfer } else { Entry::Fillet };
+    guarded(entry, || brep_blend::fillet::fillet_edges_radii(solid, edge_points, edge_names, sizes, chamfer, name))
+}
+
+/// [`brep_blend::fillet::chamfer_edges_asymmetric`].
+pub fn chamfer_edges_asymmetric(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    d1: f64,
+    d2: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    guarded(Entry::Chamfer, || brep_blend::fillet::chamfer_edges_asymmetric(solid, edge_points, edge_names, d1, d2, name))
+}
+
+/// `fillet_tangent_chains::fillet_edges_with_options`: fillet the named edges and their tangent chains.
+pub fn fillet_edges_with_options(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    options: FilletOptions,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    guarded(Entry::Fillet, || fillet_tangent_chains::fillet_edges_with_options(solid, edge_points, edge_names, radius, options, name))
+}
+
+/// `fillet_tangent_chains::chamfer_edges_with_options`: chamfer the named edges and their tangent chains.
+pub fn chamfer_edges_with_options(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    distance: f64,
+    options: ChamferOptions,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    guarded(Entry::Chamfer, || fillet_tangent_chains::chamfer_edges_with_options(solid, edge_points, edge_names, distance, options, name))
+}
+
+/// [`brep_construction::sweep_topology::sweep_profile_along_chain`].
+pub fn sweep_profile_along_chain(
+    profile: &[NurbsCurve],
+    path: &SweepPath,
+    twist_angle: f64,
+    name: Option<&str>,
+    anchor: Option<ProfileAnchor>,
+    placement_mode: SectionPlacement,
+    corner_advice: &str,
+) -> Result<BrepSolid, KernelRefusal> {
+    guarded(Entry::Sweep, || {
+        brep_construction::sweep_topology::sweep_profile_along_chain(profile, path, twist_angle, name, anchor, placement_mode, corner_advice)
+    })
+}
+
+/// [`brep_construction::sweep_topology::sweep_profile_twisted_within`].
+pub fn sweep_profile_twisted_within(
+    profile: &[NurbsCurve],
+    path: &NurbsCurve,
+    twist_angle: f64,
+    name: Option<&str>,
+    placement: SectionPlacement,
+    anchor: Option<ProfileAnchor>,
+    tolerance: Option<f64>,
+) -> Result<SweptChain, KernelRefusal> {
+    guarded(Entry::Sweep, || {
+        brep_construction::sweep_topology::sweep_profile_twisted_within(profile, path, twist_angle, name, placement, anchor, tolerance)
+    })
+}
 #[path = "blending/fillet_adaptive.rs"]
 mod fillet_adaptive;
-pub use fillet_tangent_chains::{chamfer_edges_with_options, fillet_edges_tangent_chains, fillet_edges_with_options, ChamferOptions, FilletCornerStyle, FilletOptions, FilletRim};
+pub use fillet_tangent_chains::{fillet_edges_tangent_chains, ChamferOptions, FilletCornerStyle, FilletOptions, FilletRim};
 pub use draft_roof::{extrude_profile_brep_draft_roof, DRAFT_ROOF_REFUSAL};
 // The Rust feature-history execution engine (migration-plan Stage 4/5 foundation).
 // Deserializes the serialized `{ type, inputParams, ... }` descriptor shape, runs
@@ -539,15 +647,13 @@ pub use feature_pipeline::features::sketch3d::{
     SKETCH3D_REFS_KEY,
 };
 // Sheet-metal flat-pattern (unfold) → 2D vector export, keyed by resident handle.
-pub use feature_pipeline::{flat_pattern_dxf, flat_pattern_svg, is_sheet_metal_handle};
+pub use feature_pipeline::{flat_pattern_dxf, flat_pattern_svg, is_sheet_metal_handle, sheet_metal_thickness};
 // The part Pattern's per-instance suppression list.
 pub use feature_pipeline::{is_pattern_component_id, pattern_component_instance, pattern_parse_suppressed};
-// Observation only: the history cache's shadow early cutoff and read trace (`feature_pipeline::early_cutoff`).
-pub use feature_pipeline::{take_observation_report, ObservationReport};
 // Native IMPORT3D payload: finished solids → the `io/snapshot` container with
 // IMPORT3D's naming stamped on, i.e. the `inputParams.nativeBrep` an import lane
 // bakes into a part document (`features/import3d.rs` reads it back verbatim).
-pub use feature_pipeline::{native_import_payload, native_import_payload_with_appearance};
+pub use feature_pipeline::{native_import_payload, native_import_payload_named, native_import_payload_with_appearance};
 // The scene-metadata isolation bracket a payload producer holds across the
 // encode, so ambient records of the LIVE document never leak into a new part.
 pub use feature_pipeline::IsolatedSceneMetadata;
@@ -676,6 +782,7 @@ pub use solid_display::{solid_display, DisplayEdge, DisplayFace, SolidDisplay};
 #[path = "plane_section.rs"]
 mod plane_section;
 pub use plane_section::{solid_section, solid_section_area};
+pub(crate) use plane_section::solid_section_loops;
 #[path = "io/step_import/mod.rs"]
 mod step_import;
 pub use step_import::{
@@ -702,6 +809,10 @@ pub use iges::{
 };
 #[path = "io/parasolid/mod.rs"]
 pub mod parasolid;
+#[path = "io/opencascade_brep/mod.rs"]
+pub mod opencascade_brep;
+#[path = "io/freecad/mod.rs"]
+pub mod freecad;
 #[path = "io/solidworks/mod.rs"]
 pub mod solidworks;
 #[path = "io/mesh_io.rs"]
@@ -720,6 +831,17 @@ mod three_mf;
 pub use three_mf::{
     read_3mf, write_3mf, write_3mf_bambu, write_3mf_meshes, ThreeMfBambuReport, BAMBU_MODEL_SETTINGS_PART, ThreeMfBeam, ThreeMfBeamLattice, ThreeMfAppearance, ThreeMfTexture, ThreeMfError, ThreeMfInstance, ThreeMfMesh, ThreeMfReadResult,
     ThreeMfSolid, ThreeMfUnit, ThreeMfWriteReport,
+};
+// OpenSCAD programs evaluated to their exact CSG tree (our own lexer, parser
+// and evaluator, written from the public language manual). The feature
+// pipeline turns the tree into a feature history; nothing here facets.
+// The tree's own types (CsgNode, Num, Provenance, ...) stay under
+// `brep_kernel::openscad::`, so their short names do not reach the crate root.
+#[path = "io/openscad/mod.rs"]
+pub mod openscad;
+pub use openscad::{
+    evaluate_openscad, OpenScadError, OpenScadErrorKind, OpenScadEvaluation, OpenScadLimits, OpenScadMessage,
+    OpenScadMessageKind, OpenScadOptions, OpenScadResolver,
 };
 // Binary glTF 2.0 of the DISPLAY mesh — tessellated exchange for viewers, with
 // the axis convention and the unit carried by the root node's transform and the
@@ -745,7 +867,7 @@ pub use abi::*;
 /// The source hashes of the kernel's crates (each crate's `build.rs`); together they are the stamp the
 /// parts library compares snapshots against. Production-file changes in any kernel crate invalidate
 /// them; whole private test-only files proven by the exporter are excluded from each crate hash.
-pub(crate) static KERNEL_SOURCE_HASHES: &[Option<&str>] = &[option_env!("BREP_KERNEL_SOURCE_HASH"), brep_geometry::SOURCE_HASH, brep_topology::SOURCE_HASH, brep_surface_offset::SOURCE_HASH, brep_boolean::SOURCE_HASH, brep_construction::SOURCE_HASH, brep_blend::SOURCE_HASH, brep_offset::SOURCE_HASH, brep_direct_edit::SOURCE_HASH, brep_solvers::SOURCE_HASH];
+pub(crate) static KERNEL_SOURCE_HASHES: &[Option<&str>] = &[option_env!("BREP_KERNEL_SOURCE_HASH"), brep_geometry::SOURCE_HASH, brep_topology::SOURCE_HASH, brep_surface_offset::SOURCE_HASH, brep_boolean::SOURCE_HASH, brep_construction::SOURCE_HASH, brep_blend::SOURCE_HASH, brep_offset::SOURCE_HASH, brep_direct_edit::SOURCE_HASH, brep_solvers::SOURCE_HASH, brep_engineering::SOURCE_HASH];
 
 /// One stamp over the crates' hashes; `None` when any crate could not compute its own.
 pub(crate) fn combined_source_stamp(parts: &[Option<&str>]) -> Option<String> {

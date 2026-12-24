@@ -15,6 +15,10 @@ use std::path::PathBuf;
 mod cli;
 use cli::{Command, SkillCommand, TokenCommand};
 
+#[cfg(not(target_family = "wasm"))]
+#[global_allocator]
+static NATIVE_ALLOCATOR: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
 // Each script gets its own record, including partial sessions that fail during
 // setup. Stderr only: program replies and artifact contracts stay unchanged.
 struct TestSessionTiming<'a> {

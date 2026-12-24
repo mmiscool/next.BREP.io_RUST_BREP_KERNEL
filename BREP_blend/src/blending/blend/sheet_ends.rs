@@ -1,6 +1,6 @@
-//! Blending an edge of a SHEET up to the sheet's free boundary (refusal
-//! census 2026-11-02 row 2: three faces of a cube corner as an open sheet,
-//! the three corner edges filleted).
+//! Blending an edge of a SHEET up to the sheet's free boundary (found
+//! on three faces of a cube
+//! corner as an open sheet, the three corner edges filleted).
 //!
 //! Every lane that ends a stripe on its own closes it on the single face
 //! across the corner (`edge/support.rs` `end_face_id`, the §6.9 transverse
@@ -25,17 +25,6 @@
 
 use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, LoopRecord};
 use crate::Vec3;
-
-/// Whether a sheet's free ends are closed by temporary faces: ON unless
-/// `BREP_SHEET_FREE_END=0` (or `off`), or a test's forced value.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn sheet_free_end_on() -> bool {
-    sheet_free_end_switch()
-}
-
-pub(crate) fn sheet_free_end_switch() -> bool {
-    switch!("BREP_SHEET_FREE_END", true)
-}
 
 /// The name every temporary end face carries, followed by its index.
 const TEMPORARY_FACE: &str = "__sheet_free_end_";

@@ -114,6 +114,24 @@ impl Documents {
         let root = &self.open[self.active].engine;
         let document = root.history_request_value();
         let (_, names, _, part) = super::work_part::resolve_occurrence(root, &document, component_path)?;
+        self.open_linked_definition(assembly, names, part, false)
+    }
+
+    /// Open a manufacturing definition owned by the assembly, without
+    /// placing another occurrence in its product structure.
+    pub fn open_prepared_part(&mut self, name: &str) -> Result<usize, String> {
+        self.finish_work_part()?;
+        let assembly = self.active_id();
+        if !self.tab_engine().prepared_parts().iter().any(|part| part == name) {
+            return Err(format!("No prepared part '{name}' in this assembly"));
+        }
+        let names = vec![name.to_owned()];
+        let document = self.tab_engine().history_request_value();
+        let part = entry_document(&document, &names).ok_or("Prepared part document is unavailable")?;
+        self.open_linked_definition(assembly, names, part, true)
+    }
+
+    fn open_linked_definition(&mut self, assembly: u64, names: Vec<String>, part: Value, preparation_owner_available: bool) -> Result<usize, String> {
         let existing = self.embedded.links.iter().find(|(_, link)| link.assembly == assembly && link.names == names).map(|(id, _)| *id);
         if let Some(id) = existing {
             if let Some(index) = self.index_of_id(id) {
@@ -123,6 +141,7 @@ impl Documents {
         }
         let mut engine = self.spawn_engine();
         engine.load_model_and_fit(&part.to_string())?;
+        engine.set_preparation_owner_available(preparation_owner_available);
         set_part_workbench(&mut engine, &part);
         let mut doc = Document::new(engine);
         let part_name = names.last().cloned().unwrap_or_default();
@@ -224,6 +243,11 @@ impl Documents {
             queue.retain(|(part, _)| *part != id);
         }
         self.embedded.pending.remove(&id);
+        for tab in &mut self.open {
+            if self.embedded.links.get(&tab.id()).is_some_and(|link| link.assembly == id) {
+                tab.engine.set_preparation_owner_available(false);
+            }
+        }
         self.embedded.links.retain(|_, link| link.assembly != id);
     }
 
@@ -246,7 +270,11 @@ impl Documents {
         doc.set_name(Some(key.clone()));
         doc.set_label(None);
         doc.mark_clean();
-        self.embedded.links.remove(&part);
+        // This part still resolves its manufacturing source through this
+        // assembly after promotion. Keep one owner link and one write-back.
+        if !brep_render::brep_kernel::feature_pipeline::links::preparations::is_prepared_part(&copy) {
+            self.embedded.links.remove(&part);
+        }
         self.forget_published();
         Some(key)
     }

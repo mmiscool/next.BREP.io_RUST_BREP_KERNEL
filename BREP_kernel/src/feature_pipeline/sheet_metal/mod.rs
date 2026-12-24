@@ -73,6 +73,11 @@ pub fn is_sheet_metal_handle(handle: u32) -> bool {
     SHEET_TREES.with(|trees| trees.borrow().contains_key(&handle))
 }
 
+/// Nominal thickness of a resident sheet-metal body in model millimetres.
+pub fn sheet_metal_thickness(handle: u32) -> Option<f64> {
+    SHEET_TREES.with(|trees| trees.borrow().get(&handle).map(|tree| tree.thickness))
+}
+
 /// Export the flat pattern of the sheet-metal body `handle` as DXF (R12 ASCII).
 /// Runs the unfold TRANSIENTLY off the resident tree — no feature, no history
 /// mutation. Errors if the handle carries no sheet-metal tree.

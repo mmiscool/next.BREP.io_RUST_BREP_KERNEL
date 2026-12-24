@@ -11,7 +11,7 @@ It is for an application that wants a working schematic or board editor
 inside its own window. **The host owns file I/O and the application chrome**:
 an editor interprets pointer and key input, edits the `Document` it holds, and
 reports that something changed. It opens no files, owns no menus and has no
-GPU or CAD-kernel dependency; its only dependencies are `BREP_ecad_core` and
+GPU or geometry-kernel dependency; its only dependencies are `BREP_ecad_core` and
 `egui`.
 
 ## Example

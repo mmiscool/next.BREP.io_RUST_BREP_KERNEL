@@ -27,6 +27,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static NATIVE_ALLOCATOR: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
+#[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session-root DIR] [--plm-url URL] [--plm-token-file FILE]
        brep-app --stream ADDR [--stream-token-file FILE] [--stream-origin ORIGIN]... [--stream-until-stdin-closes] [--mcp ...] [FILE]
        brep-app --kicad-library
@@ -37,8 +41,9 @@ const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session
   FILE                open this document in a tab at startup (what a file
                       association hands us on a double click): a part (.nbrep),
                       a family seed (.fbrep) or a template (.tbrep); a STEP,
-                      IGES, STL, 3MF, OBJ or KiCad file is IMPORTED (as File >
-                      Import does) into a new untitled tab named after it
+                      IGES, OpenCASCADE BRep (.brep), FreeCAD (.FCStd), STL, 3MF,
+                      OBJ or KiCad file is IMPORTED (as File > Import does) into
+                      a new untitled tab named after it
   --mcp               embed the MCP server: agents drive this window over http://127.0.0.1:PORT/mcp
   --mcp-instance NAME named persistent MCP state (default desktop; also used by the editor)
   --mcp-state-dir DIR explicit MCP journal directory
@@ -70,8 +75,8 @@ const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session
   --install-file-associations
                       make THIS executable the opener for .nbrep, .fbrep and
                       .tbrep files, for the current user, offer it (not as the
-                      default) for STEP, IGES, STL, 3MF and OBJ files, and print
-                      what was written
+                      default) for STEP, IGES, OpenCASCADE BRep, FreeCAD,
+                      STL, 3MF and OBJ files, and print what was written
   --uninstall-file-associations
                       remove that association again
   --plm-url URL       connect this session to the PLM server at URL (overrides

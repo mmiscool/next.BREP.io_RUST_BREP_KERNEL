@@ -36,10 +36,39 @@ pub(super) fn revolved_curved_erosion(source: &BrepSolid, distance: f64) -> Opti
     if !(distance < 0.0) || !distance.is_finite() {
         return None;
     }
-    match curved_erosion_impl(source, -distance) {
-        Ok(result) => Some(result),
+    match curved_erosion_impl(source, -distance, axis_points_on()) {
+        Ok((result, _)) => Some(result),
         Err(reason) => {
             os_debug!("revolved curved erosion declined: {reason}");
+            None
+        }
+    }
+}
+
+/// `BREP_OFFSET_AXIS_POINTS`: an eroded section may end where a moved piece
+/// crosses the axis (off by default).
+fn axis_points_on() -> bool {
+    crate::switch!("BREP_OFFSET_AXIS_POINTS", false)
+}
+
+/// The erosion of `source` by `depth` where a moved piece reaches past the
+/// axis, so that the body ends in a point on it: a long spheroid shrunk by more
+/// than the radius of curvature at its tips. `None` for every other body, which
+/// the caller's own lanes build. The point is the section's own end on the
+/// axis, so the turned face closes there exactly; the pipeline trims the moved
+/// face near it and leaves a small ring.
+pub(super) fn eroded_to_axis_points(source: &BrepSolid, depth: f64) -> Option<OffsetShellResultRecord> {
+    if !axis_points_on() || !(depth > super::MINIMUM_DISTANCE) || !depth.is_finite() {
+        return None;
+    }
+    match curved_erosion_impl(source, depth, true) {
+        Ok((mut result, true)) => {
+            result.face_images = super::revolved_parallel::grown_provenance(source, &result.solid, -depth);
+            Some(result)
+        }
+        Ok(_) => None,
+        Err(reason) => {
+            os_debug!("erosion to a point on the axis declined: {reason}");
             None
         }
     }
@@ -189,6 +218,11 @@ fn curve_source(curve: NurbsCurve) -> Result<Source, String> {
 /// subdivision until a piece's coefficients share a strict sign (none there)
 /// or it is 1e-14 wide; `None` where they do not isolate.
 fn bernstein_roots(f: Bern) -> Option<Vec<f64>> {
+    bernstein_roots_to(f, 1e-14)
+}
+
+/// [`bernstein_roots`] isolated to pieces `width` wide.
+fn bernstein_roots_to(f: Bern, width: f64) -> Option<Vec<f64>> {
     let mut roots = Vec::new();
     let mut leaves = 0usize;
     let mut stack = vec![(f, 0.0f64, 1.0f64)];
@@ -196,7 +230,7 @@ fn bernstein_roots(f: Bern) -> Option<Vec<f64>> {
         if piece.0.iter().all(|c| *c > 0.0) || piece.0.iter().all(|c| *c < 0.0) {
             continue;
         }
-        if b - a <= 1e-14 {
+        if b - a <= width {
             leaves += 1;
             if leaves > 4096 {
                 return None;
@@ -434,8 +468,8 @@ impl Bern {
 /// determinant of (A, A′, A″), V = W·X′ − W′·X and U = W·Y′ − W′·Y, so κ·d = ±1
 /// exactly where F = d²·W⁶·D² − (V² + U²)³ vanishes, a polynomial; its roots are
 /// isolated by subdividing its Bernstein form until a piece's coefficients all
-/// share a sign (none there) or it is 1e-14 wide.
-fn fold_roots(span: &[[f64; 3]], depth: f64) -> Result<Vec<f64>, String> {
+/// share a sign (none there) or it is `width` wide.
+fn fold_roots(span: &[[f64; 3]], depth: f64, width: f64) -> Result<Vec<f64>, String> {
     let coordinate = |i: usize| Bern(span.iter().map(|c| c[i]).collect());
     let (x, y, w) = (coordinate(0), coordinate(1), coordinate(2));
     let (x1, y1, w1) = (x.derivative(), y.derivative(), w.derivative());
@@ -458,7 +492,88 @@ fn fold_roots(span: &[[f64; 3]], depth: f64) -> Result<Vec<f64>, String> {
     // A piece whose coefficients share a strict sign holds no root (its
     // coefficients' rounding scales with its own terms, not the span's
     // largest, which may be twenty orders larger where the curve runs fast).
-    bernstein_roots(f).ok_or_else(|| "the fold polynomial does not isolate its roots (κ·d stays near 1)".to_string())
+    bernstein_roots_to(f, width).ok_or_else(|| "the fold polynomial does not isolate its roots (κ·d stays near 1)".to_string())
+}
+
+/// A cubic through `point` over `[a, b]`, laid by its length: stations even in
+/// the source's parameter, each at the length of the chords up to it. `off`
+/// measures how far a point stands from the true curve; between the stations
+/// it must stay within `bar`, on the material's side of the axis.
+fn fit_by_length(point: &dyn Fn(f64) -> V2, (a, b): (f64, f64), frame: &Frame, bar: f64, off: &dyn Fn(V2) -> f64) -> Result<NurbsCurve, String> {
+    let mut count = 8;
+    loop {
+        let at: Vec<V2> = (0..=count).map(|i| point(if i == count { b } else { a + (b - a) * i as f64 / count as f64 })).collect();
+        let mut lengths = vec![0.0];
+        for pair in at.windows(2) {
+            lengths.push(lengths[lengths.len() - 1] + pair[1].sub(pair[0]).len());
+        }
+        let points: Vec<Vec3> = at.iter().map(|p| frame.place(*p)).collect();
+        let candidate = interpolate_curve(&points, 3, &lengths)?;
+        let mut worst = 0.0f64;
+        for pair in lengths.windows(2) {
+            for q in [0.25, 0.5, 0.75] {
+                let got = frame.to_2d(candidate.evaluate(pair[0] + (pair[1] - pair[0]) * q)?);
+                worst = worst.max(off(got)).max(-got.x);
+            }
+        }
+        if worst <= bar {
+            return Ok(candidate);
+        }
+        if count >= 4096 {
+            return Err(format!("the piece at the axis does not fit within {bar:.1e} by its length (worst {worst:.3e})"));
+        }
+        count *= 2;
+    }
+}
+
+/// The centre and radius of a curved piece that is one circle's arc to rounding:
+/// |C − c|² − r² vanishes on every span, read from its Bernstein coefficients. A
+/// centre on the axis to rounding is put on it.
+fn circle_of(source: &Source) -> Option<(V2, f64)> {
+    let Source::Curve { curve, t0, spans, .. } = source else { return None };
+    let (p, d1, d2) = eval(curve, *t0);
+    let bend = d1.cross(d2) / d1.len().powi(3);
+    let radius = 1.0 / bend.abs();
+    let mut center = p.add(d1.left().scale(1.0 / (d1.len() * bend)));
+    if !radius.is_finite() || !(center.len() + radius).is_finite() {
+        return None;
+    }
+    let size = radius + center.len();
+    if center.x.abs() <= 1e-13 * size {
+        center.x = 0.0;
+    }
+    let round = spans.iter().all(|(_, _, span)| {
+        let coordinate = |i: usize| Bern(span.iter().map(|c| c[i]).collect());
+        let (x, y, w) = (coordinate(0), coordinate(1), coordinate(2));
+        let (x, y) = (x.combine(&w, -center.x), y.combine(&w, -center.y));
+        let heaviest = w.0.iter().fold(0.0f64, |most, c| most.max(c.abs()));
+        let gap = x.mul(&x).combine(&y.mul(&y), 1.0).combine(&w.mul(&w), -radius * radius);
+        gap.0.iter().all(|c| c.abs() <= 1e-13 * size * size * heaviest * heaviest)
+    });
+    round.then_some((center, radius))
+}
+
+/// Whether the section is a ball's: every piece an arc about one point.
+fn is_a_ball(circles: &[Option<(V2, f64)>]) -> bool {
+    let Some(Some((center, radius))) = circles.first() else { return false };
+    circles.iter().all(|circle| circle.is_some_and(|(c, r)| c.sub(*center).len().max((r - radius).abs()) <= 1e-12 * (radius + center.len())))
+}
+
+/// What a tip keeps of its radius of curvature, as a part of it, below which
+/// this module builds the body itself.
+const SHARP_TIP: f64 = 0.05;
+
+/// Refuses a fitted piece that ends on the axis and turns back towards it: its
+/// controls beside that end must stand farther and farther off. A fit within
+/// its tolerance can fail this where the tip has almost no radius left.
+fn leaves_the_axis(piece: &NurbsCurve, frame: &Frame) -> Result<(), String> {
+    let radii: Vec<f64> = piece.control_points.iter().map(|c| c.point().map(|p| frame.to_2d(p).x)).collect::<Result<_, _>>()?;
+    let snap = 1e-12 * radii.iter().fold(0.0f64, |most, r| most.max(*r));
+    let rises = |run: Vec<f64>| run[0] > snap || run.windows(2).all(|pair| pair[1] > pair[0]);
+    if rises(radii.iter().take(5).copied().collect()) && rises(radii.iter().rev().take(5).copied().collect()) {
+        return Ok(());
+    }
+    Err("a fitted piece turns back towards the axis beside its end".into())
 }
 
 /// A frame for the meridian half-plane.
@@ -649,7 +764,9 @@ fn read_section(source: &BrepSolid, tolerance: f64) -> Result<(Frame, Vec<Source
     Ok((frame, chain, touches_axis))
 }
 
-fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResultRecord, String> {
+/// The erosion, and whether a moved piece was cut where it crosses the axis
+/// (`axis_points` only; such a body is declined otherwise).
+fn curved_erosion_impl(source: &BrepSolid, depth: f64, axis_points: bool) -> Result<(OffsetShellResultRecord, bool), String> {
     let scale = crate::solid_scale(source).max(1.0);
     let tolerance = 1e-9 * scale;
     let fit = crate::KernelTolerances::for_solid(source, 1e-7).intersection_fit;
@@ -662,6 +779,15 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
 
     // Candidates: each piece moved inward (a curve only where regular), and an
     // arc about each reflex corner.
+    let axis_points = axis_points && touches_axis;
+    let tangent_pole = axis_points && brep_geometry::surface::tangent_pole_on();
+    // A round piece's offset is an arc, laid as one; a ball's is a ball, which
+    // the general lane returns as a sphere.
+    let circles: Vec<Option<(V2, f64)>> = sources.iter().map(|piece| if tangent_pole { circle_of(piece) } else { None }).collect();
+    if is_a_ball(&circles) {
+        return Err("a ball (the general lane's)".into());
+    }
+    let mut cut_at_axis = false;
     let mut branches: Vec<Branch> = Vec::new();
     for (k, piece) in sources.iter().enumerate() {
         match piece {
@@ -677,11 +803,39 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
                     let (_, d1, d2) = eval(curve, t);
                     d1.cross(d2) / d1.len().powi(3) * depth - 1.0
                 };
+                // A fold whose image is the moved end of the section on the
+                // axis is that end: at the tip's own radius of curvature the
+                // offset closes there without folding. The root is double, so
+                // it is isolated only as far as rounding lets it.
+                let image = |t: f64| {
+                    let (p, d1, _) = eval(curve, t);
+                    p.add(d1.left().scale(depth / d1.len()))
+                };
+                let tips: Vec<V2> = [*t0, *t1].into_iter().map(image).filter(|p| tangent_pole && p.x.abs() <= tolerance).collect();
+                // Rounding may hide that root altogether, and where the tip keeps
+                // next to no radius the general lane's section doubles back beside
+                // it: the curvature at the end tells.
+                cut_at_axis |= [*t0, *t1].into_iter().any(|t| tangent_pole && image(t).x.abs() <= tolerance && g(t) >= -SHARP_TIP);
+                let at_tip = |t: f64| tips.iter().any(|tip| image(t).sub(*tip).len() <= tolerance);
                 let mut cuts = vec![*t0];
                 for (a, b, span) in spans {
                     let (a, b) = (*a, *b);
-                    for root in fold_roots(span, depth)? {
-                        cuts.push(a + (b - a) * root);
+                    let roots = match fold_roots(span, depth, 1e-14) {
+                        Err(_) if !tips.is_empty() => {
+                            let blurred = fold_roots(span, depth, 1e-7)?;
+                            if !blurred.iter().all(|root| at_tip(a + (b - a) * root)) {
+                                return Err("a fold does not isolate away from the axis".into());
+                            }
+                            blurred
+                        }
+                        roots => roots?,
+                    };
+                    for root in roots {
+                        if at_tip(a + (b - a) * root) {
+                            cut_at_axis = true;
+                        } else {
+                            cuts.push(a + (b - a) * root);
+                        }
                     }
                     if b < *t1 {
                         cuts.push(b); // a knot, where κ may jump across 1/d
@@ -797,6 +951,38 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
             }
         }
     }
+    // A moved piece is cut where it crosses the axis. What lies beyond is no
+    // boundary: its mirror image is nearer to the piece's own source point
+    // than d, and the erosion is its own mirror image.
+    if axis_points {
+        for (index, branch) in branches.iter().enumerate() {
+            let mut clear: Option<(f64, f64)> = None;
+            for &(s, p) in &polylines[index] {
+                if p.x.abs() <= tolerance {
+                    continue; // an end on the axis, to rounding
+                }
+                if let Some((before, side)) = clear {
+                    if (side > 0.0) != (p.x > 0.0) {
+                        let (mut a, mut b) = (before, s);
+                        for _ in 0..200 {
+                            let m = 0.5 * (a + b);
+                            if m <= a || m >= b {
+                                break;
+                            }
+                            if (erosion.at(branch, m).0.x > 0.0) == (side > 0.0) {
+                                a = m;
+                            } else {
+                                b = m;
+                            }
+                        }
+                        cuts[index].push((a, V2 { x: 0.0, y: erosion.at(branch, a).0.y }));
+                        cut_at_axis = true;
+                    }
+                }
+                clear = Some((s, p.x));
+            }
+        }
+    }
     // Runs between cuts, kept where their middle is d from the boundary.
     struct Run {
         branch: usize,
@@ -816,13 +1002,21 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
         let end_point = erosion.at(branch, r1).0;
         for cut in own {
             let last = marks[marks.len() - 1];
-            if cut.0 - last.0 > 1e-12 * (r1 - r0) && r1 - cut.0 > 1e-12 * (r1 - r0) && cut.1.sub(last.1).len() > near && cut.1.sub(end_point).len() > near {
+            // A cut on the axis stands however close the fold behind it is.
+            let apart = (tangent_pole && cut.1.x == 0.0) || (cut.1.sub(last.1).len() > near && cut.1.sub(end_point).len() > near);
+            if cut.0 - last.0 > 1e-12 * (r1 - r0) && r1 - cut.0 > 1e-12 * (r1 - r0) && apart {
                 marks.push(cut);
             }
         }
         marks.push((r1, erosion.at(branch, r1).0));
         for pair in marks.windows(2) {
             let middle = erosion.at(branch, 0.5 * (pair[0].0 + pair[1].0)).0;
+            if axis_points && middle.x < -tolerance {
+                continue; // beyond the axis
+            }
+            if tangent_pole && middle.x < 0.0 && pair.iter().all(|end| end.1.x.abs() <= near) && pair[0].1.sub(pair[1].1).len() <= near {
+                continue; // beyond it by rounding: from a fold there to the cut
+            }
             let short = depth - erosion.reach(middle);
             if short > 1e-10 * scale && short < near {
                 return Err(format!("a run ties at ({:.6}, {:.6}), {short:.3e} under the distance", middle.x, middle.y));
@@ -835,7 +1029,12 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
                 // inside its swallowtail): a kept run that does missed the
                 // crossing that trims it.
                 if let Branch::Offset { fold_start, fold_end, .. } = branch {
-                    if (*fold_start && pair[0].0 == r0) || (*fold_end && pair[1].0 == r1) {
+                    // Just past the tip's own radius of curvature the fold is
+                    // the point on the axis.
+                    let at_axis = |p: V2| tangent_pole && p.x.abs() <= tolerance;
+                    let (from_fold, to_fold) = (*fold_start && pair[0].0 == r0, *fold_end && pair[1].0 == r1);
+                    cut_at_axis |= (from_fold && at_axis(pair[0].1)) || (to_fold && at_axis(pair[1].1));
+                    if (from_fold && !at_axis(pair[0].1)) || (to_fold && !at_axis(pair[1].1)) {
                         return Err(format!("a kept run ends at a fold near ({:.6}, {:.6}): a crossing was missed", middle.x, middle.y));
                     }
                 }
@@ -892,6 +1091,11 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
         joints.push(joints[0]);
     }
     let place = |p: V2| frame.place(p);
+    // `by_length`: a fitted piece that ends on the axis is laid by its length
+    // from there. Close past the tip's radius of curvature the piece leaves the
+    // axis as x ~ s³ in its source's parameter s, and a fit in s bunches its
+    // controls on the axis; by length they stand apart, crowding to the tip.
+    let build = |by_length: bool| -> Result<BrepSolid, String> {
     let mut curves: Vec<NurbsCurve> = Vec::new();
     for (slot, &k) in order.iter().enumerate() {
         let run = &runs[k];
@@ -913,12 +1117,37 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
             }
             Branch::Offset { source, .. } => {
                 let Source::Curve { curve, .. } = &sources[*source] else { unreachable!() };
+                if let Some((center, _)) = circles[*source] {
+                    // About the source's own centre, the way the run goes round it.
+                    let (out, along) = (from.sub(center), erosion.at(&branches[run.branch], 0.5 * (run.s0 + run.s1)));
+                    let turn = along.0.sub(center).cross(along.1);
+                    let (start, stop) = (out.y.atan2(out.x), to.sub(center).y.atan2(to.sub(center).x));
+                    let sweep = (if turn > 0.0 { stop - start } else { start - stop }).rem_euclid(std::f64::consts::TAU);
+                    if sweep > std::f64::consts::TAU - 1e-6 {
+                        return Err("a round run of no length".into());
+                    }
+                    let radius = along.0.sub(center).len();
+                    let arc = if turn > 0.0 {
+                        make_arc(place(center), frame.x, frame.axis, radius, start, start + sweep)?
+                    } else {
+                        make_arc(place(center), frame.x, frame.axis, radius, stop, stop + sweep)?.reversed()?
+                    };
+                    curves.push(arc);
+                    continue;
+                }
                 let breaks = span_breaks(curve, run.s0, run.s1);
                 let pieces = breaks.len() - 1;
                 for (index, span) in breaks.windows(2).enumerate() {
                     let (a, b) = (span[0], span[1]);
                     let first_point = if index == 0 { from } else { erosion.at(&branches[run.branch], a).0 };
                     let last_point = if index + 1 == pieces { to } else { erosion.at(&branches[run.branch], b).0 };
+                    if by_length && open && (first_point.x == 0.0 || last_point.x == 0.0) {
+                        let point = |t: f64| if t == a { first_point } else if t == b { last_point } else { erosion.at(&branches[run.branch], t).0 };
+                        let laid = fit_by_length(&point, (a, b), &frame, 0.25 * fit, &|p| (erosion.reach(p) - depth).abs())?;
+                        leaves_the_axis(&laid, &frame)?;
+                        curves.push(laid);
+                        continue;
+                    }
                     let mut count = 8;
                     let fitted = loop {
                         let params: Vec<f64> = (0..=count).map(|i| a + (b - a) * i as f64 / count as f64).collect();
@@ -947,6 +1176,9 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
                         }
                         count *= 2;
                     };
+                    if tangent_pole && open {
+                        leaves_the_axis(&fitted, &frame)?;
+                    }
                     curves.push(fitted);
                 }
             }
@@ -972,17 +1204,35 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
             }
         }
     }
-    let solid = revolve_profile_brep_seamed(&curves, frame.origin, frame.axis, std::f64::consts::TAU)?;
+    // Where every flat face of the source is a plane, with no seam a saved
+    // model could name, so are the result's.
+    let planes = source.shells.iter().flat_map(|shell| &shell.faces).filter(|face| matches!(face.surface.analytic(), Some(AnalyticSurface::Plane { .. }))).count();
+    let flats = sources.iter().filter(|piece| matches!(piece, Source::Line { a, b } if (a.y - b.y).abs() <= tolerance)).count();
+    let flat = tangent_pole && cut_at_axis && planes > 0 && planes == flats;
+    let solid = if flat {
+        crate::revolve_profile_brep(&curves, frame.origin, frame.axis, std::f64::consts::TAU)?
+    } else {
+        revolve_profile_brep_seamed(&curves, frame.origin, frame.axis, std::f64::consts::TAU)?
+    };
     let issues = solid.validate();
     if !issues.is_empty() {
         return Err(format!("the eroded revolution does not validate: {:?}", issues.first()));
     }
+    Ok(solid)
+    };
+    let solid = match build(false) {
+        Err(reason) if tangent_pole && cut_at_axis => {
+            os_debug!("the piece at the axis is laid by its length ({reason})");
+            build(true)?
+        }
+        built => built?,
+    };
     let face_images = solid
         .shells
         .iter()
         .flat_map(|shell| &shell.faces)
         .map(|_| OffsetShellFaceImageRecord { role: OffsetFaceRole::Offset, source_face_id: 0 })
         .collect();
-    Ok(OffsetShellResultRecord { solid, face_images })
+    Ok((OffsetShellResultRecord { solid, face_images }, cut_at_axis))
 }
 

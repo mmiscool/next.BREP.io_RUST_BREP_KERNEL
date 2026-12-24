@@ -220,13 +220,37 @@ pub(super) fn interference() -> Value {
         "continuationToken":null_or(text()),"volumeToleranceMm3":number(),"contactToleranceMm":number(),"contactVerification":text()}))
 }
 
+fn preparation_dimensions() -> Value {
+    let taper = fields(json!({"side":text(), "riseMm":number(), "runMm":number()}));
+    let xyz = || fields(json!({"x":number(), "y":number(), "z":number()}));
+    fields(json!({"weld":text(), "side":count(), "double":boolean(), "bevelDegrees":null_or(number()),
+        "rootLandMm":null_or(number()), "rootRadiusMm":null_or(number()), "depthMm":null_or(number()), "lengthMm":number(),
+        "sectionPoint":xyz(), "sectionNormal":xyz(), "opening":xyz(), "across":xyz(), "tapers":array(taper)}))
+}
+
+pub(super) fn preparation_review() -> Value {
+    let row = closed_object_required(json!({"weld":text(), "dimensions":preparation_dimensions(), "reason":text()}), &["weld"]);
+    fields(json!({"member":text(), "part":text(), "previewKey":text(), "rows":array(row)}))
+}
+
+pub(super) fn compound_cope_review() -> Value {
+    fields(json!({
+        "previewKey":text(), "branch":text(), "end":{"enum":["START","END"]},
+        "neighbours":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},
+        "blankMm":number(), "removedMm3":number()
+    }))
+}
+
 pub(super) fn links() -> Value {
+    let preparation = closed_object_required(json!({"version":{"const":1}, "member":text(), "part":text(),
+        "welds":array(text()), "weld":text(), "cut":count()}), &["version","member","part","welds"]);
     let source = closed_object_required(json!({
-        "document":text(), "occurrence":text(), "entity":text(), "revision":null_or(text()), "lineage":array(text())
+        "document":text(), "occurrence":text(), "entity":text(), "revision":null_or(text()), "lineage":array(text()),
+        "weldPreparation":preparation, "frameCope":fields(json!({"layout":text(),"index":count(),"line":text()}))
     }), &["document","occurrence","entity"]);
     let row = closed_object_required(json!({
         "id":text(), "part":text(), "target":text(), "kind":text(), "placement":text(),
-        "status":text(), "source":source, "warnings":array(text())
+        "status":text(), "source":source, "warnings":array(text()), "preparation":array(preparation_dimensions())
     }), &["id","source","kind","placement","status"]);
     closed_object_required(json!({"links":array(row)}),&["links"])
 }

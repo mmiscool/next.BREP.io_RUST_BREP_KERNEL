@@ -1,5 +1,5 @@
 //! The shared CAM data model: everything the document persists and every
-//! strategy reads or writes. One owner (lane C0); field additions arrive as
+//! strategy reads or writes. One owner; field additions arrive as
 //! hunks through the integrator.
 //!
 //! Serialization is a persistence contract: structs are `camelCase`, enums

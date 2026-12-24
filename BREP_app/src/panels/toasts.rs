@@ -35,7 +35,7 @@
 //!
 //! Each card is drawn in its notice's [`Severity`]: red for an error, amber for
 //! a warning, green for a success. Every card used to be red, so "Updated 2
-//! part(s)" read as a failure (round seven, lane X).
+//! part(s)" read as a failure (round seven).
 
 use brep_render::engine_state::NoticeSeverity as Severity;
 use eframe::egui;

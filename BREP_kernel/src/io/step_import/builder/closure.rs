@@ -12,8 +12,8 @@
 //! them. A shell open by a vector area `A` has no single volume: the
 //! divergence integral about a reference `R` reads `V(0) − R·A/3`, so two
 //! readers with two reference points disagree by `|A| × lever / 3` and neither
-//! is wrong (`importTestWorking` SOLID_03, 0.1016 mm² of residual, moved 0.17
-//! mm³ between this kernel and OpenCASCADE).
+//! is wrong (`importTestWorking` SOLID_03, 0.1016 mm² of residual, moved
+//! 0.17 mm³ between this kernel and an independent reader).
 //!
 //! Until 2026-09-30 the importer accepted such a body silently: the per-trim
 //! bar (`loops.rs`) allows every trim its stations' own standoff from the

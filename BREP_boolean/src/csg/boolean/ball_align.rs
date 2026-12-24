@@ -1,4 +1,4 @@
-//! Ball alignment (`BREP_BALL_ALIGN`): a whole ball operand turned so its
+//! Ball alignment: a whole ball operand turned so its
 //! poles lie on the line the other operand cuts it about.
 //!
 //! A sphere is the same sphere whatever line its poles are on, but its chart
@@ -22,11 +22,12 @@ use super::*;
 use std::borrow::Cow;
 use crate::classification::classify_point;
 
-/// On by default (`BREP_BALL_ALIGN=0` or `off` leaves every ball as built).
-/// A ball whose seam and poles a caller hid in what the boolean removes keeps
-/// its frame ([`seam_hidden`]), and tangent or near-pole cuts decline.
+/// Always, except where a test holds every ball as built (the test-only key
+/// `test:ball_align`, which no environment variable reads). A ball whose seam
+/// and poles a caller hid in what the boolean removes keeps its frame
+/// ([`seam_hidden`]), and tangent or near-pole cuts decline.
 pub(super) fn ball_align_enabled() -> bool {
-    switch!("BREP_BALL_ALIGN", true)
+    true
 }
 
 /// `BREP_BALL_ALIGN_PLANE_REACH` (default on, `=0` off): a plane cut is read
@@ -44,14 +45,7 @@ fn plane_reach_enabled() -> bool {
     switch!("BREP_BALL_ALIGN_PLANE_REACH", true)
 }
 
-/// `BREP_BALL_ALIGN_PLANE_REACH_TRACE=1` (debug): one stderr line for each
-/// ball [`plane_reach_enabled`] turns that the rule without it leaves as built.
-fn plane_reach_trace() -> bool {
-    switch!("BREP_BALL_ALIGN_PLANE_REACH_TRACE", false)
-}
-
-/// `BREP_BALL_ALIGN_POLE_CLEAR` (default on, `=0` off; debug trace
-/// `BREP_BALL_ALIGN_POLE_CLEAR_TRACE=1`): a whole ball the rules above leave
+/// `BREP_BALL_ALIGN_POLE_CLEAR` (default on, `=0` off): a whole ball the rules above leave
 /// as built, with a pole on a planar face of the other operand, is turned
 /// onto the line that keeps both poles farthest from every plane reaching it
 /// ([`pole_clear_line`]). Off, a post whose wall passes 1e-6 from the ball's
@@ -298,15 +292,9 @@ fn aligned(solid: &BrepSolid, other: &BrepSolid, removed_inside: bool, tolerance
             return None;
         }
         let line = pole_clear_line(centre, radius, axis, &[other], tolerance)?;
-        if switch!("BREP_BALL_ALIGN_POLE_CLEAR_TRACE", false) {
-            eprintln!("ball-align pole clear: turned a ball of radius {radius} at {centre:?} from {axis:?} onto {line:?}");
-        }
         let line = oriented(centre, radius, line, other, removed_inside, tolerance);
         return turned_clear(solid, centre, radius, line, other, removed_inside, tolerance);
     };
-    if reach && plane_reach_trace() && turn_line(solid, centre, radius, axis, other, removed_inside, tolerance, false).is_none() {
-        eprintln!("ball-align plane reach: turned a ball of radius {radius} at {centre:?} onto {line:?}");
-    }
     let line = oriented(centre, radius, line, other, removed_inside, tolerance);
     turned_onto(solid, centre, radius, line)
 }
@@ -344,9 +332,6 @@ fn turned_clear(solid: &BrepSolid, centre: Vec3, radius: f64, line: Vec3, other:
     };
     let seams = [first, second, first.scale(-1.0), second.scale(-1.0)];
     let seam = seams.into_iter().find(|&seam| wholly(seam, true)).or_else(|| seams.into_iter().find(|&seam| wholly(seam, false))).unwrap_or(first);
-    if switch!("BREP_BALL_ALIGN_POLE_CLEAR_TRACE", false) {
-        eprintln!("ball-align pole clear: seam {seam:?} (tried {first:?}, {second:?} and their reverses)");
-    }
     turned_with_seam(solid, centre, radius, line, seam)
 }
 
@@ -407,17 +392,10 @@ pub(super) fn align_balls_nary(operands: &[BrepSolid], operation: BooleanOperati
                 return None;
             }
             let others: Vec<&BrepSolid> = operands.iter().enumerate().filter(|&(other, _)| other != index).map(|(_, solid)| solid).collect();
-            let line = pole_clear_line(centre, radius, axis, &others, tolerance)?;
-            if switch!("BREP_BALL_ALIGN_POLE_CLEAR_TRACE", false) {
-                eprintln!("ball-align pole clear: turned a ball of radius {radius} at {centre:?} from {axis:?} onto {line:?}");
-            }
-            Some(line)
+            pole_clear_line(centre, radius, axis, &others, tolerance)
         }) else {
             continue;
         };
-        if reach && plane_reach_trace() && nary_turn_line(operands, index, operation, tolerance, false).is_none() {
-            eprintln!("ball-align plane reach: turned a ball of radius {radius} at {centre:?} onto {line:?}");
-        }
         if let Some(turned) = turned_onto(operand, centre, radius, line) {
             out[index] = turned;
             changed = true;

@@ -1,17 +1,13 @@
-//! The least-motion solve one interactive drag frame tries first.
+//! The held drag frame (`Engine::held_drag_step`) and the least-motion solve it
+//! falls back on when the cursor cannot be met.
 //!
-//! Relaxation satisfies constraints one at a time, each by moving whichever of its
-//! points it picks, so a drag that re-solves every frame from the last frame's result
-//! lets free geometry wander: a point the drag never touches walks a little each
-//! frame, and an unconstrained line grows. Here the free coordinates instead take the
-//! least motion that meets every constraint row exactly, on the same residual model
-//! as the exactness polish, started from where the points stand (the previous
-//! frame's solve). "Least" is measured by soft terms: every line the drag does not
-//! hold by an end keeps its length, and each coordinate is pulled, weakly, back to
-//! where it stood. So a line the drag only turns (a point held on it, a parallel)
-//! turns at its length, and a coordinate nothing needs to move stays put. A frame
-//! this cannot satisfy (a large jump the linearization cannot follow, or rows past
-//! its size limit) leaves the points as they were and falls back to relaxation.
+//! The least-motion solve meets every constraint row exactly, on the same residual
+//! model as the exactness polish, started from where the points stand (the previous
+//! frame's solve). "Least" is measured by soft terms: each freed dragged point is
+//! drawn towards its cursor, and each coordinate is pulled, weakly, back to where it
+//! stood, so a coordinate nothing needs to move stays put. A frame this cannot
+//! satisfy (a large jump the linearization cannot follow, or rows past its size
+//! limit) leaves the points as they were and falls back to relaxation.
 
 use super::dof_polish::{eval_residuals, finite_diff_jacobian, DofResidual};
 use super::*;
@@ -27,11 +23,8 @@ const DRAG_ACCEPT_REL_TOL: f64 = 1e-11;
 const SLIDE_MAX_MOVE: f64 = 0.1;
 /// Above this many free coordinates the dense solve is too slow for a frame.
 const DRAG_MAX_FREE_COORDS: usize = 1200;
-/// Weight of a kept line's length change: the soft terms only choose among the
-/// shapes the constraint rows allow, which the step meets exactly.
-const KEEP_LENGTH_WEIGHT: f64 = 1.0;
-/// Weight of a freed dragged point's distance from the cursor: above the kept
-/// lengths, so the cursor wins where both can be met.
+/// Weight of a freed dragged point's distance from the cursor: the soft terms only
+/// choose among the shapes the constraint rows allow, which the step meets exactly.
 const TARGET_WEIGHT: f64 = 3.0;
 /// Weight of every free coordinate's move from where it stood: small, so it only
 /// settles what the constraints and soft terms leave open (a point nothing touches
@@ -41,63 +34,7 @@ const MOTION_WEIGHT: f64 = 1e-2;
 const DRAG_MAX_HALVING: usize = 12;
 
 impl Engine {
-    /// Move the free coordinates by the least motion that meets every constraint
-    /// row. Returns whether it did; on `false` the coordinates are as they were and
-    /// the caller relaxes instead.
-    ///
-    /// Two tries. First the dragged points are pinned where the caller put them
-    /// (the cursor) and every line the drag does not hold by an end keeps its
-    /// length, so a line the drag only turns (a point held on it, a parallel) turns
-    /// instead of stretching or collapsing. When the cursor position itself
-    /// cannot be met (a point held on a fixed line, dragged off it), the dragged
-    /// points are freed and only drawn towards the cursor, so they slide to the
-    /// nearest place the constraints allow instead of the relaxation pushing other
-    /// geometry out of the way.
-    pub(super) fn min_change_solve(&mut self) -> Result<bool, String> {
-        // The caller's `fixed` flags pin the dragged points for this step only.
-        // Relaxation clears every flag and re-fixes grounded points, so the solved
-        // sketch (and its freedom diagnostics) carries the same flags either way.
-        let pinned: Vec<bool> = self.points.iter().map(|p| p.fixed).collect();
-        for point in &mut self.points {
-            point.fixed = false;
-        }
-        // Grounded points take their pinned place first and drop out of the unknowns,
-        // as they do at the start of relaxation.
-        self.process_constraints_of_type(&Filter::Type(CType::Ground, "⏚"))?;
-        let grounded: Vec<bool> = self.points.iter().map(|p| p.fixed).collect();
-        let dragged: Vec<usize> = (0..self.points.len()).filter(|&i| pinned[i] && !grounded[i]).collect();
-        let before: Vec<(f64, f64)> = self.points.iter().map(|p| (p.x, p.y)).collect();
-        let kept = self.lines_to_keep(&self.riding_with(&dragged));
-        let restore = |engine: &mut Engine| {
-            for (point, &(x, y)) in engine.points.iter_mut().zip(&before) {
-                point.x = x;
-                point.y = y;
-            }
-        };
-
-        // 1) dragged points at the cursor.
-        for (point, &pin) in self.points.iter_mut().zip(&pinned) {
-            point.fixed |= pin;
-        }
-        let mut solved = self.least_motion_step(&kept, &[]) && {
-            self.fix_only(&grounded);
-            self.every_row_met()
-        };
-        // 2) dragged points drawn towards the cursor.
-        if !solved && !dragged.is_empty() {
-            restore(self);
-            self.fix_only(&grounded);
-            let targets: Vec<(usize, f64, f64)> = dragged.iter().map(|&i| (i, before[i].0, before[i].1)).collect();
-            solved = self.least_motion_step(&kept, &targets) && self.every_row_met();
-        }
-        self.fix_only(&grounded);
-        if !solved {
-            restore(self);
-        }
-        Ok(solved)
-    }
-
-    /// One held drag frame (`BREP_SKETCH_DRAG_HOLD`): the exact polish from where
+    /// One held drag frame: the exact polish from where
     /// the points stand (the previous frame's solution), the dragged points held at
     /// the cursor, or, where the rows cannot reach the cursor, drawn towards it.
     /// Returns whether it met every row without closing an arc that was open or
@@ -168,7 +105,7 @@ impl Engine {
                 .filter(|p| p.0.is_finite() && p.1.is_finite())
                 .fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)));
             let size = (size.2 - size.0).max(size.3 - size.1).max(1e-9);
-            solved = self.least_motion_step(&[], &targets) && {
+            solved = self.least_motion_step(&targets) && {
                 let far = self.points.iter().zip(&before).enumerate().any(|(i, (point, &(x, y)))| {
                     !(pinned[i] && !grounded[i]) && (point.x - x).hypot(point.y - y) > SLIDE_MAX_MOVE * size
                 });
@@ -191,78 +128,20 @@ impl Engine {
         }
     }
 
-    /// The dragged points and every point a `≡` holds to one of them (transitively):
-    /// a line whose end is coincident with a dragged point is dragged by that end.
-    fn riding_with(&self, dragged: &[usize]) -> Vec<usize> {
-        let mut riding = dragged.to_vec();
-        loop {
-            let mut grew = false;
-            for c in &self.constraints {
-                if c.ctype != CType::Coincident {
-                    continue;
-                }
-                let ends: Vec<usize> = c.point_idx.iter().flatten().copied().collect();
-                if ends.iter().any(|i| riding.contains(i)) {
-                    for i in ends {
-                        if !riding.contains(&i) {
-                            riding.push(i);
-                            grew = true;
-                        }
-                    }
-                }
-            }
-            if !grew {
-                return riding;
-            }
-        }
-    }
-
-    /// The lines whose length a drag frame keeps, with that length: every line
-    /// segment none of whose ends is a dragged point or rides with one (a line
-    /// dragged by its end is meant to change).
-    fn lines_to_keep(&self, dragged: &[usize]) -> Vec<(usize, usize, f64)> {
-        let mut out = Vec::new();
-        for geo in &self.geometries {
-            let Some(obj) = geo.as_object() else { continue };
-            if obj.get("type").and_then(Value::as_str) != Some("line") {
-                continue;
-            }
-            let Some(ids) = obj.get("points").and_then(Value::as_array) else { continue };
-            if ids.len() != 2 {
-                continue;
-            }
-            let (Some(&a), Some(&b)) =
-                (self.point_index.get(&point_key(&ids[0])), self.point_index.get(&point_key(&ids[1])))
-            else {
-                continue;
-            };
-            if a == b || dragged.contains(&a) || dragged.contains(&b) {
-                continue;
-            }
-            let len = (self.points[b].x - self.points[a].x).hypot(self.points[b].y - self.points[a].y);
-            if len.is_finite() && len > 0.0 {
-                out.push((a, b, len));
-            }
-        }
-        out
-    }
-
     /// The least-motion solve over the free coordinates (points not `fixed`): meet
     /// every constraint row exactly while moving the geometry as little as the soft
-    /// terms ask. The soft terms are each kept line's length change, each target's
-    /// distance from its point, and a small pull of every free coordinate back to
+    /// terms ask. The soft terms are each target's distance from its point, and a small pull of every free coordinate back to
     /// where it stood. Each iteration takes the step of the linearized problem
     ///
     /// `min ½ δᵀWδ + gᵀδ  subject to  Jδ = −r`,  with `W = JₛᵀJₛ + μI`, `g = Jₛᵀs + μ(x − x₀)`,
     ///
     /// which is `δ = −W⁻¹g − W⁻¹Jᵀy` with `(JW⁻¹Jᵀ) y = r − JW⁻¹g`. The constraint rows
-    /// are met by the step itself, not traded against the soft terms, so a parallel
-    /// cannot be met by collapsing a line its length row only asks to keep. Steps are
+    /// are met by the step itself, not traded against the soft terms. Steps are
     /// judged by the exact penalty `soft + ρ‖r‖₁` with `ρ` above the multipliers, so a
     /// line can turn along its arc while the rows are briefly off; a closing pass then
     /// takes the rows' own correction until they are met. Returns whether every row
     /// ended within the frame's acceptance; the points are written either way.
-    fn least_motion_step(&mut self, kept: &[(usize, usize, f64)], targets: &[(usize, f64, f64)]) -> bool {
+    fn least_motion_step(&mut self, targets: &[(usize, f64, f64)]) -> bool {
         let (point_cols, free_global, mut coords, scale) = self.build_free_layout(true);
         let n = free_global.len();
         if n > DRAG_MAX_FREE_COORDS {
@@ -279,7 +158,6 @@ impl Engine {
         let max_abs = |v: &[f64]| v.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
         let sum_abs = |v: &[f64]| v.iter().fold(0.0f64, |acc, &x| acc + x.abs());
         let problem = LeastMotion {
-            kept,
             targets,
             point_cols: &point_cols,
             free_global: &free_global,
@@ -439,7 +317,6 @@ fn cholesky_solve(l: &[Vec<f64>], b: &mut [f64]) {
 
 /// One least-motion problem: the soft terms and the constraint rows over a free layout.
 struct LeastMotion<'a> {
-    kept: &'a [(usize, usize, f64)],
     targets: &'a [(usize, f64, f64)],
     point_cols: &'a [Option<(usize, usize)>],
     free_global: &'a [usize],
@@ -462,10 +339,6 @@ struct Directions {
 impl LeastMotion<'_> {
     fn soft_value(&self, c: &[f64]) -> f64 {
         let mut v = 0.0f64;
-        for &(a, b, len) in self.kept {
-            let d = (c[2 * b] - c[2 * a]).hypot(c[2 * b + 1] - c[2 * a + 1]);
-            v += (KEEP_LENGTH_WEIGHT * (d - len)).powi(2);
-        }
         for &(i, tx, ty) in self.targets {
             v += (TARGET_WEIGHT * (c[2 * i] - tx)).powi(2) + (TARGET_WEIGHT * (c[2 * i + 1] - ty)).powi(2);
         }
@@ -490,21 +363,6 @@ impl LeastMotion<'_> {
                 }
             }
         };
-        for &(a, b, len) in self.kept {
-            let (dx, dy) = (coords[2 * b] - coords[2 * a], coords[2 * b + 1] - coords[2 * a + 1]);
-            let d = dx.hypot(dy).max(1e-300);
-            let (ux, uy) = (KEEP_LENGTH_WEIGHT * dx / d, KEEP_LENGTH_WEIGHT * dy / d);
-            let mut cols = Vec::with_capacity(4);
-            if let Some((cx, cy)) = self.point_cols[a] {
-                cols.push((cx, -ux));
-                cols.push((cy, -uy));
-            }
-            if let Some((cx, cy)) = self.point_cols[b] {
-                cols.push((cx, ux));
-                cols.push((cy, uy));
-            }
-            add_row(&cols, KEEP_LENGTH_WEIGHT * (d - len));
-        }
         for &(i, tx, ty) in self.targets {
             if let Some((cx, cy)) = self.point_cols[i] {
                 add_row(&[(cx, TARGET_WEIGHT)], TARGET_WEIGHT * (coords[2 * i] - tx));

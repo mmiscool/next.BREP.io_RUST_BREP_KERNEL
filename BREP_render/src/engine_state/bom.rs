@@ -31,6 +31,11 @@ struct BomRow {
     mass: Option<MassFields>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     wire: Option<WireFields>,
+    /// `DNP` on the row of a part's occurrences its eCAD part says are not
+    /// fitted ([`brep_ecad_core::Fitting::do_not_populate`]); absent on every
+    /// other part row. A wire row's `status` is its own.
+    #[serde(rename = "status", skip_serializing_if = "Option::is_none")]
+    fitting: Option<&'static str>,
 }
 
 /// A part row's material and mass properties, all read off the PART
@@ -69,7 +74,7 @@ const BOM_CSV_HEADER: &str =
 /// Quote a CSV field only when it needs it (comma / quote / CR / LF),
 /// doubling embedded quotes — minimal RFC-4180 so a part name or store path
 /// with a comma can never shear a row.
-pub(super) fn csv_field(text: &str) -> String {
+pub fn csv_field(text: &str) -> String {
     if text.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
@@ -94,26 +99,35 @@ impl EngineState {
             let library: std::collections::BTreeMap<String, Value> =
                 serde_json::from_str(&brep_kernel::parts_library_json())
                     .map_err(|error| format!("parts library unreadable: {error}"))?;
+            // What the eCAD parts say: an occurrence left out of the bill of
+            // materials is not counted, and one not fitted is counted on a
+            // `DNP` row of its own.
+            let fitting = self.occurrence_fitting();
             rows.extend(
                 library
                     .into_iter()
-                    .map(|(part_name, entry)| {
-                        let quantity = self
-                            .assembly_components
-                            .iter()
-                            .filter(|record| record.part_name == part_name)
-                            .count();
-                        BomRow {
-                            source_key: entry
-                                .get("sourceKey")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            part_name,
+                    .flat_map(|(part_name, entry)| {
+                        let (mut fitted, mut unfitted) = (0, 0);
+                        for record in self.assembly_components.iter().filter(|r| r.part_name == part_name) {
+                            match fitting.get(&record.id) {
+                                Some(f) if f.exclude_from_bom => {}
+                                Some(f) if f.do_not_populate => unfitted += 1,
+                                _ => fitted += 1,
+                            }
+                        }
+                        let source_key = entry
+                            .get("sourceKey")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        [(fitted, None), (unfitted, Some("DNP"))].map(|(quantity, fitting)| BomRow {
+                            source_key: source_key.clone(),
+                            part_name: part_name.clone(),
                             quantity,
                             mass: None,
                             wire: None,
-                        }
+                            fitting,
+                        })
                     })
                     // The kernel GCs zero-instance entries at the end of every
                     // run; the filter keeps the export honest mid-mutation
@@ -146,8 +160,35 @@ impl EngineState {
                 mf_qty: line.mf_qty,
                 status: line.state.as_str().to_string(),
             }),
+            fitting: None,
         }));
         Ok(rows)
+    }
+
+    /// What the eCAD parts say about fitting each top-level occurrence, by ACOMP
+    /// id ([`brep_ecad_core::Fitting`]), read from the documents at BOM time so
+    /// a change on the part shows here with no second copy to drift: the PCB's
+    /// component first, then the wiring diagram's. A nested occurrence
+    /// (`ACOMP9:ACOMP1`) is its own document's business, as in the BOM. An
+    /// occurrence with no eCAD part is not listed and is fitted as usual.
+    pub fn occurrence_fitting(&self) -> std::collections::HashMap<String, brep_ecad_core::Fitting> {
+        let mut out = std::collections::HashMap::new();
+        for block in ["pcb", "diagram"] {
+            let Some(components) = self.history.document_block(block).and_then(|b| b["components"].as_array()) else {
+                continue;
+            };
+            for component in components {
+                let Some(instance) = component["part"]["instance"].as_str().filter(|i| !i.contains(':')) else {
+                    continue;
+                };
+                let fitting = component
+                    .get("fitting")
+                    .and_then(|f| serde_json::from_value(f.clone()).ok())
+                    .unwrap_or_default();
+                out.entry(instance.to_owned()).or_insert(fitting);
+            }
+        }
+        out
     }
 
     /// Export the BOM as CSV: the exact `BOM_CSV_HEADER`, one line per row,
@@ -162,7 +203,7 @@ impl EngineState {
                     wire.mf_qty.map(|qty| format!("{qty:.3}")).unwrap_or_default(),
                     wire.status.clone(),
                 ),
-                None => (String::new(), String::new(), String::new()),
+                None => (String::new(), String::new(), row.fitting.unwrap_or_default().to_string()),
             };
             let number = |value: Option<f64>, places: usize| {
                 value.map(|v| format!("{v:.places$}")).unwrap_or_default()

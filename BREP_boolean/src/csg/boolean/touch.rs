@@ -1,10 +1,11 @@
 //! Which operand faces the boolean TOUCHED.
 //!
-//! A face is touched when the imprint minted a piece on it, split one of its
-//! edges, or read it as one surface with a face of the other operand (a
-//! cosurface pair). Every other face carries no section, keeps every edge
-//! whole and has no coincident partner, so the operation can only hand it on
-//! as the operand held it. The census is read by the pipeline's counters
+//! The operation pays only for what it touched, and post-processes only what
+//! it created. A face is touched when the imprint minted a piece on it, split one of its edges, or
+//! read it as one surface with a face of the other operand (a cosurface
+//! pair). Every other face carries no section, keeps every edge whole and has
+//! no coincident partner, so the operation can only hand it on as the operand
+//! held it. The census is read by the pipeline's counters
 //! (`touch.*`, `fragment.candidates_*`) and, when
 //! `BooleanOptions::untouched_passthrough` is on, decides which faces the
 //! acceptance passes examine.

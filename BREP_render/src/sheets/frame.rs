@@ -112,6 +112,8 @@ pub struct FrameContext {
     pub document: String,
     /// `YYYY-MM-DD`, from [`today_iso`].
     pub date: String,
+    /// Solved section references from the prepared part's ordinary LINK cache.
+    pub preparation: Option<serde_json::Value>,
 }
 
 /// The border, title block and revision table, drawn — polylines and centred

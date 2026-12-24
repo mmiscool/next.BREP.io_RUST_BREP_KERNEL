@@ -1,7 +1,8 @@
 //! A fully selected convex polyhedron with a positive, thin core can be
 //! rounded directly when the corner-station tolerance would collapse its
 //! blend strips. The solid held by the rolling balls is the parallel body
-//! of the polyhedron defined by the inward-shifted support planes.
+//! of the polyhedron defined by the inward-shifted support planes. A core
+//! that lost a face to the shift is `convex_core_reduced`'s to admit.
 
 use brep_construction::solid_sweep_caps::polyhedron_of_planes;
 use rustc_hash::FxHashMap as HashMap;
@@ -72,7 +73,8 @@ pub(super) fn recover(
 
     let inset: Vec<_> = planes.iter().map(|&(normal, level)| (normal, level - radius)).collect();
     let (centres, facets) = polyhedron_of_planes(&inset).ok()?;
-    if facets.len() != planes.len() || centres.len() != vertices.len() {
+    let reduced = super::convex_core_reduced::enabled();
+    if !reduced && (facets.len() != planes.len() || centres.len() != vertices.len()) {
         return None;
     }
     let centre = centres.iter().fold(Vec3::default(), |sum, &p| sum.add(p)).scale(1.0 / centres.len() as f64);
@@ -81,6 +83,9 @@ pub(super) fn recover(
     // sewing can identify them in one placement and separate them in another.
     let clearance = tolerance.max(crate::tolerance::DEFAULT_MODEL);
     if inset.iter().any(|(normal, level)| level - normal.dot(centre) <= clearance) {
+        return None;
+    }
+    if reduced && !super::convex_core_reduced::resolved(&centres, &facets, clearance) {
         return None;
     }
     let core = crate::make_polyhedron_brep(&centres, &facets).ok()?;
@@ -111,7 +116,8 @@ pub(super) fn recover(
         }
     }
     let mut walls = HashMap::default();
-    for (face, image) in rounded_shell.faces.iter_mut().zip(images.iter()) {
+    let mut unpicked = Vec::new();
+    for (index, (face, image)) in rounded_shell.faces.iter_mut().zip(images.iter()).enumerate() {
         if image.is_some() {
             continue;
         }
@@ -122,14 +128,23 @@ pub(super) fn recover(
         }
         supports.sort_unstable();
         let [first, second] = supports[..] else { return None };
-        let pick = picks_by_faces.remove(&[first, second])?;
+        let Some(pick) = picks_by_faces.remove(&[first, second]) else {
+            if !reduced {
+                return None;
+            }
+            unpicked.push((index, [first, second]));
+            continue;
+        };
         face.name = super::edges::per_edge_name(edge_names, name, pick).map(str::to_owned);
         for coedge in face.loops.iter().flat_map(|lp| &lp.coedges) {
             walls.insert(coedge.edge_id, pick);
         }
     }
-    if !picks_by_faces.is_empty() {
+    if !reduced && !picks_by_faces.is_empty() {
         return None;
+    }
+    for (index, supports) in unpicked {
+        rounded_shell.faces[index].name = corner_name(&super::convex_core_reduced::replaced_picks(&picks_by_faces, supports));
     }
     for (face, image) in rounded_shell.faces.iter_mut().zip(images.iter()) {
         if image.is_none() && face.loops.iter().flat_map(|lp| &lp.coedges).all(|coedge| !rails.contains_key(&coedge.edge_id)) {

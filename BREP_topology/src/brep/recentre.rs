@@ -1,9 +1,11 @@
 //! Recentring.
 //!
-//! The catalogue's decision is to EXTEND our translation control first — the
-//! four-operation vendor control passes at offsets 0, 10, 100 and 1000 — and
-//! wrap the boolean and fillet entries in a recentre guard only if an offset
-//! moves a result.
+//! Translating both operands of a far-off operation to the origin and
+//! restoring the result afterwards makes every downstream `(1 + |p|)`
+//! tolerance term read as if the work were at the origin. The decision was to
+//! EXTEND the translation control first — the four-operation vendor control passes at offsets 0, 10, 100 and
+//! 1000 — and wrap the boolean and fillet entries in a recentre guard only if
+//! an offset moves a result.
 //!
 //! This module is that control, applied at the kernel's own entry points so
 //! every case document of the manifest exercises it: with
@@ -22,12 +24,12 @@
 //! operation whose operands' combined box centre lies further from the
 //! origin than [`RECENTRE_FACTOR`] times the box diagonal, by translating
 //! the operands so that centre is the origin, running, and translating the
-//! result back. The threshold is relative to the body's own size, as the
-//! catalogue decides; a body at the origin, or one whose distance is within
-//! a few diagonals, never fires it. `BREP_RECENTRE` sets its mode
-//! ([`GuardMode`]: on by default since its promotion, `0` off, `always` for
-//! the census). The control and the guard nest: a translated control entry
-//! still lets the guard fire.
+//! result back. The threshold is relative to the body's own size,
+//! not an absolute distance; a body at the origin, or one whose distance is within a few diagonals,
+//! never fires it. `BREP_RECENTRE` sets its mode ([`GuardMode`]: on by
+//! default since its promotion, `0` off, `always` for the census). The
+//! control and the guard nest: a translated control entry still lets the
+//! guard fire.
 //!
 //! A guard that moves a body to the origin changes its placement, and the
 //! kernel is not placement-invariant at small offsets: box ∪ sphere at the

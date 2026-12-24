@@ -69,12 +69,73 @@ pub(super) fn seams(
     Ok(Some([(1 + 4 - shift) % 4, (3 + 4 - shift) % 4]))
 }
 
+/// `loops` with the rims of a closed strip written as the two-point lines they
+/// are, or None when there is nothing to rewrite.
+///
+/// A boolean writes the rims it imprints as fitted cubic pcurves, also where
+/// the rim is one parameter line of the carrier (a bore's circle). A rim whose
+/// control points all lie at one v and run one way in u, with positive weights,
+/// lies on that line and covers it once, so the line between its neighbours'
+/// ends is the same trim; as a line, its images on both sheets are exact iso
+/// curves instead of fits. A rim that leaves the line is not rewritten.
+fn straight_rims(
+    surface: &NurbsSurface,
+    loops: &[Vec<NurbsCurve>],
+) -> Result<Option<Vec<Vec<NurbsCurve>>>, KernelRefusal> {
+    let (closed_u, closed_v) = surface.closed_directions().or_refuse(KernelStage::Collect, "closed_directions")?;
+    if !closed_u || closed_v || loops.len() != 1 || loops[0].len() != 4 {
+        return Ok(None);
+    }
+    let [u0, u1] = surface.domain_u().or_refuse(KernelStage::Collect, "domain_u")?;
+    let [v0, v1] = surface.domain_v().or_refuse(KernelStage::Collect, "domain_v")?;
+    let (eps_u, eps_v) = (1e-9 * (u1 - u0), 1e-9 * (v1 - v0));
+    let strip = &loops[0];
+    let mut straight = strip.clone();
+    let mut rewritten = false;
+    for (index, rim) in strip.iter().enumerate() {
+        if rim.degree == 1 && rim.control_points.len() == 2 {
+            continue;
+        }
+        // The neighbours are the seam meridians; `seams` checks that they are.
+        let (before, after) = (&strip[(index + 3) % 4], &strip[(index + 1) % 4]);
+        let (Some(from), Some(to)) = (before.control_points.last(), after.control_points.first()) else {
+            return Ok(None);
+        };
+        let from = from.point().or_refuse(KernelStage::Collect, "point")?;
+        let to = to.point().or_refuse(KernelStage::Collect, "point")?;
+        let mut points = Vec::with_capacity(rim.control_points.len());
+        for control in &rim.control_points {
+            if !(control.w > 0.0) {
+                return Ok(None);
+            }
+            points.push(control.point().or_refuse(KernelStage::Collect, "point")?);
+        }
+        let (Some(first), Some(last)) = (points.first(), points.last()) else {
+            return Ok(None);
+        };
+        let direction = (to.x - from.x).signum();
+        if (first.x - from.x).abs() > eps_u
+            || (last.x - to.x).abs() > eps_u
+            || (from.y - to.y).abs() > eps_v
+            || points.iter().any(|point| (point.y - from.y).abs() > eps_v)
+            || points.windows(2).any(|pair| (pair[1].x - pair[0].x) * direction <= 0.0)
+        {
+            return Ok(None);
+        }
+        straight[index] = parameter_line(from.x, from.y, to.x, to.y).or_refuse(KernelStage::Collect, "parameter_line")?;
+        rewritten = true;
+    }
+    Ok(rewritten.then(|| vec![straight]))
+}
+
 pub(super) fn build(
     surface: &NurbsSurface,
     loops: &[Vec<NurbsCurve>],
     bottom_distance: f64,
     top_distance: f64,
 ) -> Result<Option<BrepSolid>, KernelRefusal> {
+    let straight = straight_rims(surface, loops)?;
+    let loops = straight.as_deref().unwrap_or(loops);
     if seams(surface, loops)?.is_none() {
         return Ok(None);
     }

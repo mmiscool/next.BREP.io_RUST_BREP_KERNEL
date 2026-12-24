@@ -135,10 +135,11 @@ pub fn body_bounds(solid: &BrepSolid, chord_tolerance: f64) -> Result<Bounds3, A
     Ok(bounds)
 }
 
-// Lane C5: exact planar regions and chains from bodies and sketches.
+// Exact planar regions and chains from bodies and sketches.
 pub mod planar;
-// Lane C13: the face-adjacency graph for feature recognition.
+// The face-adjacency graph for feature recognition.
 pub mod features;
+pub(crate) mod solid_clearance;
 
 
 /// Exact recognized ruled-revolution carriers; trim/void checks are in holes.

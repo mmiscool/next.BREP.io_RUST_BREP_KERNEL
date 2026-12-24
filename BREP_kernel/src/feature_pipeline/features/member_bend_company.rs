@@ -183,7 +183,7 @@ pub(super) fn build(
     if body.genus != holes.len() as i64 {
         return Err(invalid);
     }
-    let mut result = finish_body_checked(ctx, body, volume_mm3, &invalid)?;
+    let mut result = finish_body_checked(ctx, body, volume_mm3, &invalid, Some(path_name))?;
     result.member_bend = Some(MemberBend {
         id: ctx.id.clone(),
         path: path_name.into(),
@@ -292,6 +292,7 @@ fn build_chain(
         } else {
             span.mark_caps(&mut piece, None, !first, !last).map_err(span_error)?;
         }
+        span.label_bend_faces(&mut piece);
         pieces.push(piece);
     }
     let chain_error = |error| format!("{label} on '{path_name}': {error}");
@@ -314,7 +315,7 @@ fn build_chain(
         row.end_trim = end_trim;
         row.stock_plan = stock_plan;
     }
-    let mut result = finish_body_checked(ctx, body, expected, &invalid)?;
+    let mut result = finish_body_checked(ctx, body, expected, &invalid, None)?;
     result.member_bend_rows = rows;
     Ok(result)
 }

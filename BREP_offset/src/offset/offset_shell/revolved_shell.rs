@@ -24,13 +24,16 @@
 //! net recognised); what [`super::revolved_parallel`] reads as a solid of
 //! revolution with every section piece a segment; each run on exactly one face of the
 //! source and every face on a run; a convex section; a cavity with one
-//! stretch of contact, wholly on its side of the axis. Anything else, a
-//! cavity that does not reach an opening and a cavity that is empty decline to
-//! the pipeline.
+//! stretch of contact, wholly on its side of the axis. An optional check
+//! also handles a section covered entirely by retained walls. Other cases
+//! decline to the pipeline.
 use super::prism_erosion::P2;
 use super::revolved_parallel::half_section_polygon_reading;
 use super::*;
 use crate::{make_line, project_point_to_surface};
+
+#[path = "empty_cavity.rs"]
+mod empty_cavity;
 
 /// The shell when the source is a convex revolved body this lane reads (see
 /// the module); `None` declines to the pipeline.
@@ -103,7 +106,20 @@ fn revolved_shell_impl(source: &BrepSolid, opening_face_ids: &[u64], depth: f64)
             return Err("the section has a reflex corner".into());
         }
     }
-    let chain = clipped_cavity(&outline, &real, depth, tolerance)?;
+    let chain = match clipped_cavity(&outline, &real, depth, tolerance) {
+        Ok(chain) => chain,
+        Err(reason) => {
+            if crate::switch!("BREP_REVOLVED_EMPTY_CAVITY", true) {
+                // Allow for the section reader's snap and for cancellation
+                // when placing the meridian far from the world origin.
+                let margin = 8.0 * snap + 32.0 * f64::EPSILON * section.origin.length();
+                if let Some(kept) = empty_cavity::unchanged(source, &outline, &real, depth - margin) {
+                    return Ok(kept);
+                }
+            }
+            return Err(reason);
+        }
+    };
     if chain.iter().any(|&(a, b, _, _)| a.x < -snap || b.x < -snap) {
         return Err("the cavity crosses the axis".into());
     }

@@ -3,6 +3,9 @@
 //! the two directed polyline distances, including their interiors.
 use crate::{NurbsCurve, Vec3};
 
+#[path = "displacement_bound.rs"]
+mod bound;
+
 fn distance(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     let d = b.sub(a);
     let t = if d.length_squared() == 0.0 {
@@ -140,6 +143,14 @@ pub(super) fn certify(
     }
     if t1.min(t0) > lo + 1e-12 {
         old = old.split(t1.min(t0))?.1;
+    }
+    if crate::switch!("BREP_RETRIM_CONTROL_BOUND", true)
+        && bound::certifies(&old, t0, t1, replacement, movement)
+    {
+        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+            eprintln!("retrim control bound accepted");
+        }
+        return Ok(());
     }
     let flatness = movement / 64.0;
     let mut before = Vec::new();

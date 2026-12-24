@@ -111,26 +111,10 @@ impl SketchSession {
         Ok(())
     }
 
-    /// Re-solve one interactive drag frame: with `BREP_SKETCH_DRAG_MIN_CHANGE` on,
-    /// the smallest change from the current coordinates
-    /// ([`resolve_min_change`](Self::resolve_min_change)); otherwise a solve that
-    /// keeps the pinned (dragged) points at the cursor
-    /// ([`solve::solve_held_drag_with`]).
+    /// Re-solve one interactive drag frame: a solve that keeps the pinned
+    /// (dragged) points at the cursor ([`solve::solve_held_drag_with`]).
     pub fn resolve_drag(&mut self) -> Result<(), String> {
-        if solve::drag_min_change() {
-            self.resolve_min_change()
-        } else {
-            let (solved, diagnostics) = solve::solve_held_drag_with(&self.doc, &self.solver_settings, &self.pins)?;
-            self.doc = solved;
-            self.diagnostics = diagnostics;
-            Ok(())
-        }
-    }
-
-    /// Re-solve by the smallest change of the free coordinates that meets every
-    /// constraint ([`solve::solve_drag_with`]), relaxing only when that fails.
-    pub fn resolve_min_change(&mut self) -> Result<(), String> {
-        let (solved, diagnostics) = solve::solve_drag_with(&self.doc, &self.solver_settings, &self.pins)?;
+        let (solved, diagnostics) = solve::solve_held_drag_with(&self.doc, &self.solver_settings, &self.pins)?;
         self.doc = solved;
         self.diagnostics = diagnostics;
         Ok(())

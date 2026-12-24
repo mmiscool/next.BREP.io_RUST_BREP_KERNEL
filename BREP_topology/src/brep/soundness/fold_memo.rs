@@ -23,7 +23,6 @@ pub fn counts() -> (usize, usize) { (HITS.with(Cell::get), READS.with(Cell::get)
 pub fn key(face: &FaceRecord, triangles: usize, points: &[(f64, Vec3)], options: SelfIntersectionOptions) -> [u64; 2] {
     let mut hash = TwoLane::new();
     hash_face(&mut hash, face);
-    hash.f64(crate::classification::lane_switches());
     // Containment distinguishes slit/seam uses of the SAME edge. Preserve
     // that equivalence relation while allowing a harmless ID renumbering.
     let mut edges = FxHashMap::default();
@@ -37,6 +36,7 @@ pub fn key(face: &FaceRecord, triangles: usize, points: &[(f64, Vec3)], options:
     hash.f64(options.min_crossing_length);
     hash.f64(options.weld);
     hash.usize(options.max_triangles);
+    if super::scan_chord::budget_on() { hash.bool(true); }
     hash.usize(points.len());
     for (_, point) in points {
         hash.f64(point.x); hash.f64(point.y); hash.f64(point.z);

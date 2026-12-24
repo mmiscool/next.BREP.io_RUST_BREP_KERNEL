@@ -203,13 +203,15 @@ pub(crate) fn context_prepared_components() -> BTreeMap<String, String> {
         if let Some(session) = slot.borrow().as_ref() {
             let scene = &session.scene;
             for (member,chain) in &scene.weld_prepared {
-                let (Some(entry), Some(record)) = (scene.context_member(member), scene.owning_component(member)) else { continue };
+                let Some(record) = scene.owning_component(member).filter(|record| record.solids.contains(member)) else { continue };
                 // A flexible occurrence (`ACOMP1:ACOMP2`) is written with the
                 // root instance that places it.
                 let root = record.id.split(':').next().unwrap_or(&record.id).to_string();
                 let [welds,cuts] = prepared.entry(root).or_default();
-                if !entry.machined { welds.push(entry.weld.clone()); }
-                cuts.extend(chain.iter().filter(|step| step.machined).map(|step| step.weld.clone()));
+                for step in chain {
+                    let group = if step.machined { &mut *cuts } else { &mut *welds };
+                    group.push(step.weld.clone());
+                }
             }
         }
         prepared.into_iter().map(|(root,mut groups)| {
@@ -227,6 +229,14 @@ pub(crate) fn context_prepared_components() -> BTreeMap<String, String> {
     })
 }
 
+
+pub(in crate::feature_pipeline) fn with_settled_scene<T>(f: impl FnOnce(&SceneMap) -> Result<T, String>) -> Result<T, String> {
+    SESSION.with(|slot| {
+        let session = slot.borrow();
+        let session = session.as_ref().ok_or("Run the assembly before reviewing preparations")?;
+        f(&session.scene)
+    })
+}
 
 fn with_session<T>(f: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     SESSION.with(|session| {

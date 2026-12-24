@@ -1,4 +1,4 @@
-//! 3D adaptive clearing (lane C6 row 3): constant-engagement roughing of a
+//! 3D adaptive clearing: constant-engagement roughing of a
 //! part from its stock, level by level (depth levels, flat-area levels, fine
 //! step-downs above flats). Per level the material is the stock slice minus
 //! the part shadow and its allowance (or what the simulated stock still

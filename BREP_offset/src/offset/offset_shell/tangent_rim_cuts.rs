@@ -224,6 +224,7 @@ pub(super) fn imprint_tangent_rim_cuts(
     distance: f64,
     tolerance: f64,
     scale: f64,
+    merge_band: f64,
 ) -> Result<HashSet<u64>, KernelRefusal> {
     let mut minted = HashSet::default();
     // Every rim planned on one carrier, as planned: a rim that ends on another
@@ -240,8 +241,8 @@ pub(super) fn imprint_tangent_rim_cuts(
         let rim = &planned.edge;
         let start = rim.curve.evaluate(rim.t0).or_refuse(KernelStage::Refine, "evaluate")?;
         let end = rim.curve.evaluate(rim.t1).or_refuse(KernelStage::Refine, "evaluate")?;
-        let start_vertex_id = merge_vertex(&mut imprint.vertices, start, next_vertex_id, tolerance, scale);
-        let end_vertex_id = merge_vertex(&mut imprint.vertices, end, next_vertex_id, tolerance, scale);
+        let start_vertex_id = merge_vertex(&mut imprint.vertices, start, next_vertex_id, merge_band);
+        let end_vertex_id = merge_vertex(&mut imprint.vertices, end, next_vertex_id, merge_band);
         let id = *next_piece_id;
         *next_piece_id += 1;
         minted.insert(id);

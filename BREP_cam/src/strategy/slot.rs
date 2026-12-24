@@ -1,4 +1,4 @@
-//! Slot (lane C5 row 6): the cutter follows the slot centre line when the
+//! Slot: the cutter follows the slot centre line when the
 //! slot is the cutter's width, else clears the slot's capsule outline
 //! (centre line grown by half the width) like a pocket, in depth levels.
 

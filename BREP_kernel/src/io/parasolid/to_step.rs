@@ -1709,7 +1709,7 @@ impl<'a> Translator<'a> {
         // within it (`crate::step_import::VERTEX_TOLERANCE_NAME`).
         let tolerance = self.node(index, "vertex")?.real("tolerance").filter(|t| t.is_finite() && *t > 0.0);
         let name = match tolerance {
-            Some(t) if crate::switch!("BREP_XT_VERTEX_TOLERANCE_NAMED", true) => {
+            Some(t) => {
                 format!("{}{}", crate::step_import::VERTEX_TOLERANCE_NAME, real(t * MM_PER_METRE))
             }
             _ => String::new(),
@@ -2055,10 +2055,8 @@ impl<'a> Translator<'a> {
                 // edge that runs on through that point: restarted in the
                 // stretch the edge leaves, as a closed intersection chart is.
                 if let (Curve::Nurbs(nurbs), Some((begin, finish))) = (&curve, self.anchor) {
-                    if crate::switch!("BREP_XT_CLOSED_BCURVE_RESTARTS", true) {
-                        if let Some(restarted) = restart_closed_bcurve(nurbs, begin, finish) {
-                            curve = Curve::Nurbs(restarted);
-                        }
+                    if let Some(restarted) = restart_closed_bcurve(nurbs, begin, finish) {
+                        curve = Curve::Nurbs(restarted);
                     }
                 }
                 Ok((self.emit_curve(&curve)?, closing))
@@ -2200,8 +2198,7 @@ impl<'a> Translator<'a> {
                 let [t0, t1] = uv.domain()?;
                 let open = uv.evaluate(t0)?.sub(uv.evaluate(t1)?).length() > 1e-9;
                 // A trim past a straight 2D curve's own knots: Parasolid runs
-                // the line on to it (`BREP_XT_SP_TRIM_PAST_LINE`, default on,
-                // =0 restores the clamp). Clamped, the edge stopped short of
+                // the line on to it. Clamped, the edge stopped short of
                 // its vertex by the overrun (ABC 00007876 Yoke_00: trim
                 // 0.892..1.108 on a line of knots 0..1, its vertex 3.6 mm past
                 // the clamped end). 60 of the 183 files refused as open loops
@@ -2213,7 +2210,7 @@ impl<'a> Translator<'a> {
                 // Watch Stand, trim 0.2396..-0.7392: a closed solid of 210,330
                 // mm³ against its twin's 130,783).
                 let uv = match trim {
-                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) && crate::switch!("BREP_XT_SP_TRIM_PAST_LINE", true) => {
+                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) => {
                         extend_line_to(&uv, [a, b]).unwrap_or(uv)
                     }
                     _ => uv,
@@ -2248,8 +2245,7 @@ impl<'a> Translator<'a> {
                 let [t0, t1] = uv.domain()?;
                 let open = uv.evaluate(t0)?.sub(uv.evaluate(t1)?).length() > 1e-9;
                 // A trim past a straight 2D curve's own knots: Parasolid runs
-                // the line on to it (`BREP_XT_SP_TRIM_PAST_LINE`, default on,
-                // =0 restores the clamp). Clamped, the edge stopped short of
+                // the line on to it. Clamped, the edge stopped short of
                 // its vertex by the overrun (ABC 00007876 Yoke_00: trim
                 // 0.892..1.108 on a line of knots 0..1, its vertex 3.6 mm past
                 // the clamped end). 60 of the 183 files refused as open loops
@@ -2261,19 +2257,17 @@ impl<'a> Translator<'a> {
                 // Watch Stand, trim 0.2396..-0.7392: a closed solid of 210,330
                 // mm³ against its twin's 130,783).
                 let ran_on = match trim {
-                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) && crate::switch!("BREP_XT_SP_TRIM_PAST_LINE", true) => extend_line_to(&uv, [a, b]),
+                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) => extend_line_to(&uv, [a, b]),
                     _ => None,
                 };
                 // A trim past a 2D curve that runs once round a closed
                 // direction of its surface (its ends a whole period apart)
-                // goes on round it: the curve again, a period on
-                // (`BREP_XT_SP_TRIM_ROUND_CLOSED`, default on, =0 restores
-                // the clamp). ABC 00002123 Wristband: trim 0.4996..1.4996 on
+                // goes on round it: the curve again, a period on. ABC 00002123 Wristband: trim 0.4996..1.4996 on
                 // a degree-2 curve of knots 0..1 from v = 0 to v = −6.0242,
                 // the surface's period in v. Clamped, the edge was half the
                 // loop and the face's loop open by half a period.
                 let ran_on = ran_on.or_else(|| match trim {
-                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) && crate::switch!("BREP_XT_SP_TRIM_ROUND_CLOSED", true) => {
+                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) => {
                         wrap_closed_to(&uv, [a, b], closed_directions(&surface))
                     }
                     _ => None,
@@ -2284,14 +2278,12 @@ impl<'a> Translator<'a> {
                 // a period of 0.0798 in v).
                 let wraps = if ran_on.is_some() { closed_directions(&surface) } else { [None, None] };
                 // A 2D curve that lies past a closed B-surface's parameter
-                // range goes round it as well, run on or not
-                // (`BREP_XT_SP_CURVE_ROUND_CLOSED`, default on, =0 restores
-                // the clamp). ABC 00009446 Dumie hand: a band face's two
+                // range goes round it as well, run on or not. ABC 00009446 Dumie hand: a band face's two
                 // circles are 2D lines once round v, one from v = 4.712 to
                 // 10.996 on a surface clamped to 0..2π; clamped at 2π, the
                 // edge was a quarter turn and the loop open by three.
                 let wraps = match ran_on {
-                    None if crate::switch!("BREP_XT_SP_CURVE_ROUND_CLOSED", true) => leaves_closed(&uv, closed_directions(&surface)),
+                    None => leaves_closed(&uv, closed_directions(&surface)),
                     _ => wraps,
                 };
                 let uv = ran_on.unwrap_or(uv);
@@ -2304,14 +2296,13 @@ impl<'a> Translator<'a> {
                 let trimmed = range != [t0, t1];
                 if let Some(exact) = exact_sp_curve(&surface, &uv) {
                     let closing = sp_curve_points(&surface, &uv, 1, uv.domain()?)?.first().copied();
-                    // TOLERANT SP-CONIC (`BREP_XT_TOLERANT_SP_CONIC`, default
-                    // on, =0 restores): an SP-curve that is exactly a circle or
+                    // TOLERANT SP-CONIC: an SP-curve that is exactly a circle or
                     // ellipse, on an edge whose tolerant vertices stand off it,
                     // is the arc between them with its ends on them, as an edge
                     // curve's conic is ([`Self::tolerant_conic`]). ABC 00006483
                     // SEDILE_SX_14 (692): a tolerant edge's fin circle passes
                     // 0.0056 mm from vertices of tolerance 0.0057 and 0.0055.
-                    if matches!(exact, Curve::Circle { .. } | Curve::Ellipse { .. }) && crate::switch!("BREP_XT_TOLERANT_SP_CONIC", true) {
+                    if matches!(exact, Curve::Circle { .. } | Curve::Ellipse { .. }) {
                         if let Some((from, to)) = self.anchor {
                             let middle = uv.evaluate(0.5 * (range[0] + range[1]))?;
                             let through = surface.point(middle.x, middle.y)?;
@@ -2350,18 +2341,15 @@ impl<'a> Translator<'a> {
                 // exactly vertex to vertex and nothing is left to trim.
                 // Taken whole, an open SP-curve's ends are where the file's
                 // fin ends it, which a tolerant vertex stands off by up to its
-                // tolerance just the same (`BREP_XT_WHOLE_SP_CURVE_SNAPS`,
-                // default on, =0 restores). Only past the STEP lane's identity
+                // tolerance just the same. Only past the STEP lane's identity
                 // band: an end nearer than that already meets its vertex, and
                 // moving it bends the curve's end span by as much, which on a
                 // sliver face as wide as the tolerance is a share of its area
                 // (ABC 00003086 `SM23165x - Surface 1`, 0.002 mm wide: −12.5%).
-                let whole_open = open && !trimmed && crate::switch!("BREP_XT_WHOLE_SP_CURVE_SNAPS", true);
+                let whole_open = open && !trimmed;
                 let fitted = match self.edge_ends {
                     Some(ends) if trimmed || extended => snap_ends(fitted, ends),
-                    // Snapped within a short reach of each end
-                    // (`BREP_XT_WHOLE_SNAP_LOCAL`, default on, =0 restores
-                    // the floor): the sliver keeps its area and an end
+                    // Snapped within a short reach of each end: the sliver keeps its area and an end
                     // inside the band still meets its vertex.
                     // Not in a two-edge loop: its two edges run between
                     // the same two vertices, and snapping both pinches the
@@ -2376,13 +2364,11 @@ impl<'a> Translator<'a> {
                     Some(ends)
                         if whole_open
                             && self.edge_in_digon
-                            && end_gap(&fitted, ends) <= WHOLE_SNAP_FLOOR_MM
-                            && crate::switch!("BREP_XT_WHOLE_SNAP_LOCAL", true) =>
+                            && end_gap(&fitted, ends) <= WHOLE_SNAP_FLOOR_MM =>
                     {
                         fitted
                     }
-                    Some(ends) if whole_open && crate::switch!("BREP_XT_WHOLE_SNAP_LOCAL", true) => snap_ends_locally(fitted, ends, (tolerance_of(ends.0), tolerance_of(ends.1))),
-                    Some(ends) if whole_open && end_gap(&fitted, ends) > WHOLE_SNAP_FLOOR_MM => snap_ends(fitted, ends),
+                    Some(ends) if whole_open => snap_ends_locally(fitted, ends, (tolerance_of(ends.0), tolerance_of(ends.1))),
                     _ => fitted,
                 };
                 self.fitted_curves += 1;
@@ -4927,8 +4913,11 @@ pub(super) fn blend_section(supports: &[Support; 2], radius: f64, spine: &Curve,
     };
     let (a, b) = (foot(&supports[0])?.sub(centre), foot(&supports[1])?.sub(centre));
     let (la, lb) = (a.length(), b.length());
-    let cos = (a.dot(b) / (la * lb)).clamp(-1.0, 1.0);
-    let angle = cos.acos();
+    let angle = if super::section_guard::collapsed(la, lb) {
+        0.0
+    } else {
+        (a.dot(b) / (la * lb)).clamp(-1.0, 1.0).acos()
+    };
     let at = |p: Vec3, w: f64| crate::Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w };
     if angle <= 1e-9 {
         // Where the supports touch tangentially the blend runs out to a

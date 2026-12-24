@@ -138,6 +138,91 @@ pub fn face_axial_span(scene: &SceneMap, name: &str, origin: Vec3, direction: Ve
     })
 }
 
+/// The rim a hole's wall is pointed at by.
+pub struct WallRim {
+    pub center: Vec3,
+    /// Unit axis, out of the hole at this rim.
+    pub outward: Vec3,
+    /// The wall's length when its other end is open too, else zero.
+    pub depth: f64,
+}
+
+/// The open rim of the cylindrical face `name` on the axis `(origin,
+/// direction)` (unit direction). An end whose neighbouring faces have no
+/// boundary but that rim is closed (a blind hole's floor); of two open ends
+/// the one nearer `origin` is the rim (a Hole feature's axis starts at its
+/// entry), and `depth` reaches the other. A rim that is not flat counts at its
+/// station deepest in the hole, where the wall goes all the way round.
+pub fn wall_rim(scene: &SceneMap, name: &str, origin: Vec3, direction: Vec3) -> Result<WallRim, String> {
+    let face = scene
+        .resolve_face(name)
+        .ok_or_else(|| format!("'{name}' is not a face"))?;
+    crate::with_registered_solid_str(face.handle, |solid| {
+        let faces = || solid.shells.iter().flat_map(|shell| shell.faces.iter());
+        let edge_ids = |record: &crate::FaceRecord| -> Vec<u64> {
+            record.loops.iter().flat_map(|lp| lp.coedges.iter()).map(|coedge| coedge.edge_id).collect()
+        };
+        let wall = faces()
+            .find(|record| record.id == face.face_id)
+            .ok_or_else(|| format!("face '{name}' has no record"))?;
+        // Each boundary edge's station range, the wall's own seam and rulings
+        // (the edges running along the axis) left out.
+        let mut rims: Vec<(u64, f64, f64)> = Vec::new();
+        for id in edge_ids(wall) {
+            let Some(edge) = solid.edges.iter().find(|edge| edge.id == id) else {
+                continue;
+            };
+            const SAMPLES: usize = 16;
+            let points = (0..=SAMPLES)
+                .map(|k| edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * k as f64 / SAMPLES as f64))
+                .collect::<Result<Vec<_>, _>>()?;
+            let chord = points[SAMPLES].sub(points[0]);
+            if chord.length() > 1e-9 && chord.cross(direction).length() < 1e-6 * chord.length() {
+                continue;
+            }
+            let stations = points.iter().map(|point| point.sub(origin).dot(direction));
+            let (low, high) = stations.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), s| (low.min(s), high.max(s)));
+            rims.push((id, low, high));
+        }
+        let low = rims.iter().map(|rim| rim.1).fold(f64::INFINITY, f64::min);
+        let high = rims.iter().map(|rim| rim.2).fold(f64::NEG_INFINITY, f64::max);
+        let (bottom, top): (Vec<_>, Vec<_>) = rims.into_iter().partition(|rim| rim.1 + rim.2 < low + high);
+        if bottom.is_empty() && top.is_empty() {
+            return Err(format!("face '{name}' has no rim to point at"));
+        }
+        let closed = |end: &[(u64, f64, f64)]| {
+            let on_rim = |id: &u64| end.iter().any(|rim| rim.0 == *id);
+            let mut neighbours = faces()
+                .filter(|record| record.id != wall.id)
+                .map(edge_ids)
+                .filter(|ids| ids.iter().any(on_rim))
+                .peekable();
+            // A floor's own seam is used twice by it; a cone tip's apex edge is degenerate.
+            let degenerate = |id: &u64| solid.edges.iter().any(|edge| edge.id == *id && edge.degenerate);
+            neighbours.peek().is_some()
+                && neighbours.all(|ids| ids.iter().all(|id| on_rim(id) || degenerate(id) || ids.iter().filter(|other| *other == id).count() == 2))
+        };
+        let bottom_station = bottom.iter().map(|rim| rim.2).fold(f64::NEG_INFINITY, f64::max);
+        let top_station = top.iter().map(|rim| rim.1).fold(f64::INFINITY, f64::min);
+        // An end without a rim of its own is no end to point at either.
+        let one_rim = bottom.is_empty() || top.is_empty();
+        let (bottom_closed, top_closed) = match one_rim {
+            true => (bottom.is_empty(), top.is_empty()),
+            false => (closed(&bottom), closed(&top)),
+        };
+        let at_bottom = match bottom_closed == top_closed {
+            true => bottom_station.abs() <= top_station.abs(),
+            false => top_closed,
+        };
+        let (station, outward) = if at_bottom { (bottom_station, direction.scale(-1.0)) } else { (top_station, direction) };
+        Ok(WallRim {
+            center: origin.add(direction.scale(station)),
+            outward,
+            depth: if bottom_closed == top_closed { (top_station - bottom_station).max(0.0) } else { 0.0 },
+        })
+    })
+}
+
 /// Whether `name` resolves to a straight edge.
 pub fn is_straight_edge(geometry: &SelectionGeometry) -> bool {
     matches!(geometry, SelectionGeometry::Line { .. })

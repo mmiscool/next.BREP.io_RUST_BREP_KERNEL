@@ -1,4 +1,4 @@
-//! Lane J row 9: the sphere or ring torus of a closed mesh that the
+//! The sphere or ring torus of a closed mesh that the
 //! segmentation holds as one freeform region.
 //!
 //! Under vertex jitter no segmenter carrier meets its bar, so the whole mesh
@@ -27,7 +27,7 @@
 const STRUCTURE_FUNCTIONS: usize = 25;
 /// Standard normal deviate of p = 1e-6, one-sided.
 const STRUCTURE_Z: f64 = 4.753;
-/// Lane J row 11: the local residual scan reads every vertex's 1- to
+/// The local residual scan reads every vertex's 1- to
 /// `LOCAL_RINGS`-ring neighbourhood (along mesh edges), the scale between one
 /// vertex and the global harmonics' reach.
 const LOCAL_RINGS: usize = 4;
@@ -56,7 +56,7 @@ pub(crate) struct WholeFitReport {
     pub(crate) statistic: f64,
     /// The chi-square quantile it must not exceed.
     pub(crate) quantile: f64,
-    /// Lane J row 11: the largest |sum of residuals| / (sigma * sqrt(n)) over
+    /// The largest |sum of residuals| / (sigma * sqrt(n)) over
     /// the vertex neighbourhoods, sigma the residual's spread left after the
     /// structure functions.
     pub(crate) local_statistic: f64,
@@ -67,23 +67,13 @@ pub(crate) struct WholeFitReport {
 }
 
 impl WholeFitReport {
+    /// The global test, and the local test with it (promoted ON
+    /// 2026-10-16).
     pub(crate) fn residual_is_noise(&self) -> bool {
         self.statistic.is_finite()
             && self.statistic <= self.quantile
-            && !(whole_local_enabled() && !(self.local_statistic <= self.local_threshold))
+            && self.local_statistic <= self.local_threshold
     }
-}
-
-/// Lane J row 11, promoted ON 2026-10-16: BREP_HYBRID_WHOLE_LOCAL=0 restores
-/// row 9's global test alone.
-pub(crate) fn whole_local_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_HYBRID_WHOLE_LOCAL", true)
-}
-
-/// Lane J row 9, promoted ON 2026-10-16: BREP_HYBRID_WHOLE_FREEFORM=0 restores
-/// row 6 alone.
-pub(crate) fn whole_freeform_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_HYBRID_WHOLE_FREEFORM", true)
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -307,13 +297,7 @@ fn normal_deviate(tail: f64) -> f64 {
     high
 }
 
-/// Lane J row 13: `BREP_WHOLE_CARRIER_SCAN=0` restores the direct analytic
-/// builders and row 6's whole primitive without the local residual scan.
-pub(crate) fn whole_carrier_scan_enabled() -> bool {
-    brep_kernel::switch!(live "BREP_WHOLE_CARRIER_SCAN", true)
-}
-
-/// Lane J row 12: the row 11 local scan read on one carrier's own vertex
+/// The row 11 local scan read on one carrier's own vertex
 /// residuals, `residual(v)` for every vertex of the triangles `indices`
 /// (flattened), against the same Bonferroni-split threshold. `sigma` is the
 /// residual spread left by the carrier's `parameters`, sqrt(RSS / (N - p)).
@@ -330,7 +314,7 @@ pub(crate) fn carrier_local_scan(indices: &[u32], residual: impl Fn(u32) -> f64,
     (statistic, normal_deviate(LOCAL_FALSE_ALARM / patches.max(1) as f64))
 }
 
-/// Lane J row 13: what the local scan says about one carrier.
+/// What the local scan says about one carrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScanVerdict {
     /// The scan reads at or under its threshold.
@@ -344,7 +328,7 @@ pub(crate) enum ScanVerdict {
     Abstained,
 }
 
-/// Lane J row 13: the pre-test refuses to call residuals independent on
+/// The pre-test refuses to call residuals independent on
 /// fewer outside edges than this. Below it a 1e-6 lower tail of the edge
 /// mean is not carried by the normal approximation (a few dozen correlated
 /// terms), so the scan abstains.
@@ -362,9 +346,9 @@ pub(crate) struct CarrierScanReading {
     pub(crate) verdict: ScanVerdict,
 }
 
-/// Lane J row 13: row 11's local scan on one carrier's vertex residuals, with
-/// the independence pre-test its threshold assumes. The threshold is derived
-/// for independent residuals; a mesh whose residuals are coherent along whole
+/// Row 11's local scan on one carrier's vertex residuals, with the
+/// independence pre-test its threshold assumes. The threshold is derived for
+/// independent residuals; a mesh whose residuals are coherent along whole
 /// rings (an OpenSCAD sphere's per-latitude coordinate encoding) reads as
 /// flats everywhere. Every vertex of every patch above the threshold is
 /// excluded, and over the mesh edges with neither end excluded, D = mean (r_a
@@ -444,7 +428,7 @@ pub(crate) fn carrier_scan_verdict(indices: &[u32], residual: impl Fn(u32) -> f6
     reading
 }
 
-/// Lane J row 11: a flat or dimple too small for the degree <= 4 harmonics
+/// A flat or dimple too small for the degree <= 4 harmonics
 /// (a 26-triangle cap on a 988-triangle ball) moves a few neighbouring
 /// vertices the same way. Under independent jitter the residual summed over
 /// n neighbouring vertices is about N(0, n sigma^2); every 1- to
@@ -512,7 +496,7 @@ fn vertex_neighbours(indices: &[u32], used: &[u32]) -> Vec<Vec<usize>> {
 /// Vertices lying within `tolerance` of the segment between two of their own
 /// edge neighbours: a stitched T-junction's vertex, on the chord of the edge
 /// it split. Such a vertex sits inside a convex surface by the chord's sag
-/// (to 1.6e-2 on a T-junction OCCT torus whose other vertices stay within
+/// (to 1.6e-2 on a T-junction torus whose other vertices stay within
 /// 6.4e-4) and carries no reading of the surface. A genuine small flat or
 /// dimple moves coplanar vertex patches, not collinear triples.
 pub(crate) fn chord_vertices(positions: &[f64], indices: &[u32], tolerance: f64) -> std::collections::BTreeSet<u32> {

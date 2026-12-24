@@ -64,7 +64,7 @@ impl EngineState {
                     return Err("Incomplete stage geometry".into());
                 }
             }
-            Ok(StageModel { scene, report: report.pmi, volumes })
+            Ok(StageModel { scene, report: report.pmi, volumes, member_bends: report.member_bends })
         }).map_err(|e| e.to_string())?.join().map_err(|_| "Stage replay failed".to_string())?
     }
 }

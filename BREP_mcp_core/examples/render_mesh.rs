@@ -4,8 +4,8 @@
 //! triangle mesh `{positions, indices}` to a PNG with the same isometric Z-up
 //! camera, framing modes and silhouette/inside-out measurements as the
 //! three.js renderer it replaces (`brep_mcp_core::render_mesh`). The same
-//! command is available as `brep-mcp render-mesh`; this binary exists so the
-//! step-validation scripts can call it without building the MCP server's app
+//! command is available as `brep-mcp render-mesh`; this binary exists so
+//! scripts can call it without building the MCP server's app
 //! host.
 //!
 //!     cargo build --release --manifest-path BREP_mcp_core/Cargo.toml --example render_mesh

@@ -33,7 +33,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // A selection none of whose references resolve is refused by name (see
     // the fillet feature); a partial blends what resolved and reports the
     // misses, which stay in `unresolved` for the engine's rename hint.
-    let Some(target) = selection.target else {
+    let Some(mut target) = selection.target else {
         if result.unresolved.is_empty() {
             return Ok(result);
         }
@@ -59,6 +59,19 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     let d2 = (distance2.is_finite() && distance2 > 0.0).then_some(distance2);
     let angle_rad = (d2.is_none() && angle_deg.is_finite() && angle_deg > 0.0)
         .then(|| angle_deg * PI / 180.0);
+
+    // "Follow tangent": every selected edge, a picked face's included, grows to
+    // its whole tangent chain, as a fillet's does. An arc cut in two at its
+    // cylinder's seam shows as one edge and is named as its first half; the
+    // chain is what takes the chamfer round all of it. A chamfer saved before
+    // the option carries no key and cuts the edges it names.
+    if super::fillet::follow_tangent(ctx) {
+        let (followed, smooth) = super::fillet::follow_tangent_chains(&mut target, true)?;
+        if !smooth.is_empty() {
+            result.notes.push(format!("Chamfer: the tangent chain runs on smoothly (no corner to cut) along {}, not added", smooth.join(", ")));
+        }
+        super::fillet::report_followed(ctx, &mut result, followed);
+    }
 
     // Names parallel the sampled edge points; the base also names corner patches.
     let blend_base = common::blend_face_base(&ctx.id);
@@ -147,13 +160,19 @@ pub fn schema() -> serde_json::Value {
             "type": "number",
             "step": 0.1,
             "default_value": 0,
-            "hint": "Optional second setback for an ASYMMETRIC (two-distance) chamfer, measured along the second face. 0 = symmetric. When > 0, the edge gets a lopsided distance × distance2 bevel, on straight or curved edges between planar or curved faces (setbacks are chords in the edge's normal plane, as OpenCASCADE measures them)."
+            "hint": "Optional second setback for an ASYMMETRIC (two-distance) chamfer, measured along the second face. 0 = symmetric. When > 0, the edge gets a lopsided distance × distance2 bevel, on straight or curved edges between planar or curved faces (setbacks are chords in the edge's normal plane)."
         },
         "angle": {
             "type": "number",
             "step": 1,
             "default_value": 0,
             "hint": "Optional chamfer angle in DEGREES between the chamfer face and the first face, for a distance-angle chamfer. 0 = unused. Ignored when distance2 > 0. The second setback is computed from distance and this angle (kernel-exact path)."
+        },
+        "followTangent": {
+            "type": "boolean",
+            "default_value": true,
+            "label": "Follow tangent",
+            "hint": "Grow each selected edge, and each edge of a selected face, to its whole tangent (G1) chain: pick one edge of a rounded rectangle and the chamfer runs around the whole loop. An edge along which the faces meet smoothly is not added. A chain stops at a sharp corner and at a vertex where more than one edge continues it tangentially. The added edges are listed on the feature. New chamfers start with it on; a chamfer saved before the option existed reads as off."
         },
         "direction": {
             "type": "options",

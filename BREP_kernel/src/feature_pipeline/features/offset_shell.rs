@@ -102,6 +102,38 @@ fn unique_name(counts: &mut HashMap<String, usize>, base: String) -> String {
     name
 }
 
+fn name_shell_faces(
+    shell: &mut crate::BrepSolid,
+    images: &[crate::OffsetShellFaceImageRecord],
+    source_names: &HashMap<u64, String>,
+    target_name: &str,
+) -> Result<(), FeatureRefusal> {
+    // Faithful naming: walk the shell's faces in iteration order (the kernel
+    // returns `face_images` positionally parallel to this order — do NOT re-index
+    // by `face.id`, that mapping is already applied) and stamp each from its
+    // image's role + source-face name.
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut face_index = 0usize;
+    for shell_record in &mut shell.shells {
+        for face in &mut shell_record.faces {
+            let image = images.get(face_index).ok_or_else(|| {
+                "offset_shell: result face has no matching image (provenance lost)".to_string()
+            })?;
+            let source_name = source_names
+                .get(&image.source_face_id)
+                .cloned()
+                .unwrap_or_else(|| format!("{target_name}_Face"));
+            let base = match image.role {
+                OffsetFaceRole::Offset => format!("{source_name}_Offset"),
+                OffsetFaceRole::Source | OffsetFaceRole::Wall => source_name,
+            };
+            face.name = Some(unique_name(&mut counts, base));
+            face_index += 1;
+        }
+    }
+    Ok(())
+}
+
 fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     let mut result = FeatureResult::empty(ctx.id.clone(), ctx.feature_type.clone());
 
@@ -115,9 +147,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
 
     // ONE reference field (owner 2026-11-01): `faces` admits FACE and SOLID
     // names. Faces are the openings; a solid names the body to shell, which
-    // with no opening face asks for the CLOSED hollow (lane O row 34).
-    // Documents saved with the separate `solid` field (2026-10-31 to
-    // 2026-11-01) fold it in here.
+    // with no opening face asks for the CLOSED hollow (a shell with an
+    // empty face list). Documents saved with the separate
+    // `solid` field (2026-10-31 to 2026-11-01) fold it in here.
     let mut names = common::unique_reference_names(ctx.param("faces"));
     if let Some(legacy) = common::first_reference_name(ctx.param("solid")) {
         if !names.contains(&legacy) {
@@ -274,29 +306,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     let mut shell = record.solid;
     let images = record.face_images;
 
-    // Faithful naming: walk the shell's faces in iteration order (the kernel
-    // returns `face_images` positionally parallel to this order — do NOT re-index
-    // by `face.id`, that mapping is already applied) and stamp each from its
-    // image's role + source-face name.
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut face_index = 0usize;
-    for shell_record in &mut shell.shells {
-        for face in &mut shell_record.faces {
-            let image = images.get(face_index).ok_or_else(|| {
-                "offset_shell: result face has no matching image (provenance lost)".to_string()
-            })?;
-            let source_name = source_names
-                .get(&image.source_face_id)
-                .cloned()
-                .unwrap_or_else(|| format!("{target_name}_Face"));
-            let base = match image.role {
-                OffsetFaceRole::Offset => format!("{source_name}_Offset"),
-                OffsetFaceRole::Source | OffsetFaceRole::Wall => source_name,
-            };
-            face.name = Some(unique_name(&mut counts, base));
-            face_index += 1;
-        }
-    }
+    name_shell_faces(&mut shell, &images, &source_names, &target_name)?;
 
     let feature_id = if ctx.id.is_empty() {
         ctx.feature_type.as_str()

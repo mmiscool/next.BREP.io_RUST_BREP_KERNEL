@@ -5,10 +5,6 @@
 use crate::{BrepSolid, KernelRefusal, KernelStage, OrRefuse, Vec3};
 use std::f64::consts::FRAC_PI_2;
 
-pub(super) fn mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_FILLET_PLATE_LIMIT", true)
-}
-
 fn unsupported(what: &'static str, message: &str) -> KernelRefusal {
     KernelRefusal::unsupported(KernelStage::Classify, what, message)
 }

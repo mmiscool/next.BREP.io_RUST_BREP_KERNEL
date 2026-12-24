@@ -47,6 +47,11 @@
 //! the floating-point floors stay tight.
 
 use serde::{Deserialize, Serialize};
+pub use crate::scale_frame::{
+    carried_magnitude, carry_magnitude, feature_capped, legacy_forced, legacy_rerun_count,
+    legacy_rerun_on_refusal, sine_between, singular_2x2, tilt_within, tilt_within_same_sense,
+    CarriedMagnitudeGuard, ScaleFrame,
+};
 
 /// Ordered accuracy targets plus deliberately separate geometric search radii.
 ///
@@ -194,7 +199,7 @@ impl KernelTolerances {
     /// MAY — and, for imported geometry, MUST — size-couple with the part: a
     /// vendor STEP file routinely commits an edge's 3D curve and its face
     /// surface as INDEPENDENT approximations that disagree by a small fraction
-    /// of the model, and (like Parasolid/OCC, which absorb the gap in a widened
+    /// of the model, and (where the gap is not absorbed in a widened
     /// per-edge tolerance) a coincidence band floored to a tight ABSOLUTE
     /// `pcurve_consistency` wrongly rejects such a shared edge on a sub-unit
     /// part.  The gap is intrinsic to the vendor data (it is the closest-point
@@ -504,16 +509,12 @@ pub fn report_scale_migration(site: &str, model_form: f64, origin_form: impl FnO
 /// (or, far more often, far less) than the derived band assumed, and today that
 /// number is either thrown away or never taken.
 ///
-/// This is the other half, and it is the half OCCT has and we did not:
-/// `BRepOffset_SimpleOffset::FillEdgeData` sets an edge's tolerance to the
-/// *measured* maximum distance between its new 3D curve and its pcurve on the
-/// offset surface, over every adjacent face
-/// (`BRepOffset_SimpleOffset.cxx:296-310`), and `UpdateTolerance`
-/// (`BRepOffset_MakeOffset.cxx:4196-4302`) re-measures and raises after the
-/// whole pipeline has run.  Their model throughout is *measure, do not
-/// assume*: no tolerance in that pipeline is predicted from a size heuristic,
-/// each is measured off the geometry that was actually built and then
-/// propagated up the entity hierarchy.
+/// This is the other half, the *measured* one: an edge's deviation is the
+/// maximum distance between its new 3D curve and its pcurve on the offset
+/// surface, over every adjacent face.  The model is *measure, do not assume*:
+/// the number is not predicted from a size heuristic, it is measured off the
+/// geometry that was actually built and then propagated up the entity
+/// hierarchy.
 ///
 /// # The direction rule — this may never loosen anything
 ///
@@ -706,23 +707,19 @@ pub fn offset_construction_band(scale: f64) -> f64 {
 /// themselves — because a point that sits exactly on a curve which is itself
 /// `d` off its intended locus is `d` off that locus too.
 ///
-/// # On OCCT's 1.001 factor — assessed, and deliberately NOT copied
+/// # On a 1.001 factor — assessed, and deliberately NOT used
 ///
-/// `BRepOffset_SimpleOffset::FillVertexData` sets the vertex tolerance to
-/// `1.001 × max(adjacent edge tolerances, endpoint spread)`
-/// (`BRepOffset_SimpleOffset.cxx:398-424`).  That factor is not geometry.  OCCT
-/// requires the ordering `Tol(V) ≥ Tol(E) ≥ Tol(F)` to hold as a *validity
-/// invariant* on the persisted shape, re-checked by `BRepCheck_Vertex` /
-/// `BRepCheck_Edge` and re-imposed by `BRepLib::UpdateTolerances` after
-/// operations that recompute either side.  A vertex tolerance set exactly equal
-/// to its edge's can be inverted by nothing more than a recomputation's last
-/// bit, so they pad by a tenth of a percent.  It is an invariant fudge, and it
-/// is theirs because their tolerances are persisted, grow-only, and re-derived
-/// by checkers that compare them with `>`.
+/// The vertex tolerance could be set to
+/// `1.001 × max(adjacent edge tolerances, endpoint spread)`.  That factor is
+/// not geometry.  It serves a model whose tolerances are persisted, grow-only
+/// and held to the ordering `Tol(V) ≥ Tol(E) ≥ Tol(F)` as a *validity
+/// invariant*: there a vertex tolerance set exactly equal to its edge's can be
+/// inverted by nothing more than a recomputation's last bit, and a tenth of a
+/// percent of padding prevents it.
 ///
 /// We have no such consumer.  Nothing in this kernel stores a per-entity
 /// tolerance (see [`MeasuredTolerance`]'s "where it lives") and therefore
-/// nothing re-derives one and compares it strictly against another.  Copying
+/// nothing re-derives one and compares it strictly against another.  Applying
 /// the factor here would make the record *false* — it would report 0.1% more
 /// deviation than was observed — for a benefit that does not exist.  So there is
 /// no factor, and this function returns exactly the worst thing it saw.

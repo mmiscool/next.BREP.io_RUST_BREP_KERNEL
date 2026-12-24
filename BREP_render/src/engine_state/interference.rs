@@ -29,7 +29,7 @@ use crate::camera::Aabb;
 
 /// Interference counts only above this intersection volume (mm³): exact face
 /// contact (mated components) integrates to ~0 and must read as clear.
-const VOLUME_EPSILON: f64 = 1e-6;
+pub(super) const VOLUME_EPSILON: f64 = 1e-6;
 
 /// The viewport overlay group carrying the interference volumes (red
 /// triangles) and the near-miss gaps (amber segment + end points).
@@ -113,6 +113,16 @@ fn note_boolean_call() {
 /// freed. The OPERAND handles are owned by the incremental cache + scene —
 /// never free them here.
 fn intersect_volume(a: u32, b: u32, mesh_lod: Option<f64>) -> Result<(f64, Vec<[f32; 3]>), String> {
+    intersection_volume(a, b, mesh_lod, false)
+}
+
+/// Geometry review must recognize a successful empty intersection separately
+/// from an intersection the kernel refused to build.
+pub(super) fn weld_intersection_volume(a: u32, b: u32) -> Result<(f64, Vec<[f32; 3]>), String> {
+    intersection_volume(a, b, Some(1.0), true)
+}
+
+fn intersection_volume(a: u32, b: u32, mesh_lod: Option<f64>, allow_empty: bool) -> Result<(f64, Vec<[f32; 3]>), String> {
     note_boolean_call();
     let result = brep_kernel::boolean_handle_native(
         a,
@@ -124,7 +134,12 @@ fn intersect_volume(a: u32, b: u32, mesh_lod: Option<f64>) -> Result<(f64, Vec<[
     // as well, as much work again on a curved result, for numbers this check
     // never reads. The volume is bit for bit the full entry's (both read the
     // same `solid_mass_properties`), and an empty result is refused the same.
-    let volume = brep_kernel::mass_measures_handle_native(result).map(|p| p.volume);
+    let mut volume = brep_kernel::mass_measures_handle_native(result).map(|p| p.volume);
+    if allow_empty && volume.is_err() && brep_kernel::registered_solid_clone(result)
+        .is_ok_and(|solid| solid.shells.iter().all(|shell| shell.faces.is_empty()))
+    {
+        volume = Ok(0.0);
+    }
     let mut triangles = Vec::new();
     if let (Ok(v), Some(lod)) = (&volume, mesh_lod) {
         if *v > VOLUME_EPSILON {
@@ -753,7 +768,7 @@ impl EngineState {
 /// A positive-weight rational surface lies inside its Euclidean control hull.
 /// Unlike tessellation bounds this cannot miss a curved extremum. Refuse the
 /// shortcut when any weight is nonpositive or geometry is unavailable.
-fn conservative_bounds(solid: &brep_kernel::BrepSolid) -> Option<Aabb> {
+pub(super) fn conservative_bounds(solid: &brep_kernel::BrepSolid) -> Option<Aabb> {
     let mut bounds = Aabb::empty();
     let mut count = 0;
     for face in solid.shells.iter().flat_map(|s| &s.faces) {
@@ -771,7 +786,7 @@ fn conservative_bounds(solid: &brep_kernel::BrepSolid) -> Option<Aabb> {
 
 /// Positive evidence only: a topological vertex on the other solid's boundary
 /// within 1e-6 mm. No witness is not evidence of clearance.
-fn contact_witness(a: &brep_kernel::BrepSolid, b: &brep_kernel::BrepSolid) -> Result<bool, String> {
+pub(super) fn contact_witness(a: &brep_kernel::BrepSolid, b: &brep_kernel::BrepSolid) -> Result<bool, String> {
     for (vertices, target) in [(&a.vertices, b), (&b.vertices, a)] {
         for v in vertices {
             if brep_kernel::classify_point(v.point, target, 1e-6)?.class == brep_kernel::PointClass::On { return Ok(true); }

@@ -16,5 +16,5 @@ pub use seam_wall::{
     close_periodic_recut_wall, polygon_is_simple, seam_straddle_wall_polygons,
     unwrap_seam_crossing_trim,
 };
-pub(super) use trim::{close_periodic_trim, tessellate_full_biperiodic_face};
+pub(super) use trim::{close_periodic_trim, pole_loop_split, tessellate_full_biperiodic_face};
 pub(super) use wrap_wavy::{close_periodic_wavy_band, close_periodic_wrap_wall};

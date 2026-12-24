@@ -1,3 +1,5 @@
+//! Radial-sector classification at the intersection edge.
+//!
 //! A fragment that borders a section already knows which side of the other
 //! operand it lies on: at a point of the section, the fragment's own surface
 //! leaves the section in its in-material direction (the binormal, the
@@ -11,12 +13,12 @@
 //! Where the two carriers are tangent at the section (the binormal within
 //! 10° of the other face's tangent plane) the reading is taken further from
 //! the section, on a ladder of step-off distances: the weld band, twice it,
-//! then a third more per step for at most twenty steps, until the fragment's
+//! then three times more per step for at most twenty steps, until the fragment's
 //! surface has separated from the other carrier by the band, in which
 //! direction it did so being the verdict. Eight consecutive readings that
-//! stay inside the band declare the carriers coincident ("4 is not enough",
-//! the one constant copied as a number), and a coincident reading is left to
-//! the ray cast and the cosurface rules.
+//! stay flat against the other carrier (`COINCIDENT_READINGS`) declare the
+//! carriers coincident, and a coincident reading is left to the ray cast and
+//! the cosurface rules.
 //!
 //! The sector decides In/Out only. It declines a fragment whose face has a
 //! cosurface partner, a section that rides an existing edge (`shared_edge`,
@@ -25,9 +27,8 @@
 //! cannot read), a sample it cannot evaluate (a pole, a degenerate tangent),
 //! two sections of one fragment that disagree, and a coincident ladder. Every declined
 //! fragment takes the ray-cast path exactly as before. Fragments that
-//! border no section inherit by adjacency as before (the catalogue's
-//! `CollectFaces`; `side_keep_decisions` already floods only across operand
-//! coedges and never across a barrier).
+//! border no section inherit by adjacency as before (`side_keep_decisions`
+//! already floods only across operand coedges and never across a barrier).
 //!
 //! Behind `sector_classification` ([`BooleanOptions`], on by default since
 //! the 2026-10-11 census) with `BREP_SECTOR_CLASS` overriding either way:
@@ -58,27 +59,34 @@ pub(super) fn sector_mode(options: &BooleanOptions) -> SectorMode {
 /// Consecutive step-off readings whose chord stays within
 /// [`COINCIDENT_ANGLE_SIN`] of the other carrier before the carriers are
 /// declared coincident.
+///
+/// Measured 2026-12-21 on the sector suites and the case gate: the smallest
+/// count that changes no result. A radius 2 wall tangent to a plane
+/// (`the_ladder_decides_a_tangent_contact`, band 1e-6) reads flat seven times
+/// before it parts, so seven calls it coincident and that test fails; the
+/// case gate takes no ladder reading. There is no margin above that: with
+/// that band a contact of radius above about 4.2 reads flat eight times, is
+/// declared coincident one step before it parts, and goes to the ray cast.
 const COINCIDENT_READINGS: usize = 8;
 /// sin 0.01°: a step-off chord that leaves the other carrier's tangent plane
 /// by less than this reads as lying on it.
+///
+/// Measured 2026-12-22: the sector tests pass from 0.0001° to 0.02° and
+/// `the_ladder_decides_a_tangent_contact` fails from 0.05°; the full boolean
+/// tests pass at 0.001° and 0.02°. No lower limit was found.
 const COINCIDENT_ANGLE_SIN: f64 = 1.745_329_243_133_368e-4;
 /// sin 10°: binormal pairs closer than this to the other carrier's tangent
 /// plane are read on the step-off ladder.
+///
+/// A choice inside a tested range, not an edge: on 2026-12-22 bands from 0.05°
+/// to 45° changed no boolean test and no case-gate reading, though the boolean
+/// tests read angles on both sides of 10°. No case of ours fixes the value.
 const TANGENT_BAND_SIN: f64 = 0.173_648_177_666_930_33;
 /// The least `side` an exact section's reading takes as a crossing (EXACT
 /// SIDE in [`sample`]): far above the round-off of two unit normals on a
 /// section that lies on both carriers, far below any crossing a model draws.
 const EXACT_SIDE_FLOOR: f64 = 1e-9;
 
-/// Whether EXACT SIDE in [`sample`] reads: only with
-/// [`crate::feature_scale::imprint_enabled`], as the selection's feature-scale
-/// cap does: a crossing below the band read right on a sliver the imprint never
-/// split out is still a sliver the assembly sews shut, and without the
-/// feature-scale imprint the wedge a millionth steep built a valid two-face
-/// solid a third short of its volume where it had refused.
-fn exact_side_enabled() -> bool {
-    crate::feature_scale::imprint_switch()
-}
 /// Most step-off readings before the ladder gives up.
 const LADDER_STEPS: usize = 20;
 /// Growth of the step-off distance per ladder step after the first two.
@@ -257,7 +265,6 @@ fn sample(
     pcurve: &NurbsCurve,
     t: f64,
     other: &FaceRecord,
-    refine_projection: bool,
     traced_tangent: bool,
 ) -> Result<Sample, KernelRefusal> {
     let Ok(derivatives) = pcurve.derivatives(t, 1) else {
@@ -301,12 +308,12 @@ fn sample(
     // Fitting can slightly tilt the sampled normals of a traced tangent run
     // even when the point is on both carriers. Only a transverse section can
     // use that small angle as crossing evidence.
-    let exact_crossing = !traced_tangent && exact_side_enabled();
+    let exact_crossing = !traced_tangent;
     // A nearest-foot query can stop at the model's on-carrier band while
     // this sector needs a round-off-sized residual. Refine only that existing
     // branch, and retain every original fallback unless it meets the same
     // exact-side admission test.
-    if refine_projection && exact_crossing && side.abs() >= EXACT_SIDE_FLOOR {
+    if exact_crossing && side.abs() >= EXACT_SIDE_FLOOR {
         if let Some(foot) = precise_sector_foot(&other.surface, point, projection) {
             if let Some(n) = oriented_normal(other, foot.u, foot.v) {
                 if let Ok(n) = n.sub(tangent.scale(n.dot(tangent))).normalized() {
@@ -385,44 +392,6 @@ fn sample(
 /// The sector's verdict for one fragment: In or Out against the other
 /// operand, or declined with the reason.
 pub fn sector_class(context: &SectorContext<'_>, fragment: &FaceFragmentRecord) -> Result<SectorVerdict, KernelRefusal> {
-    let check=crate::switch!("BREP_SECTOR_PRECISE_FOOT_CHECK",false);
-    let result=sector_class_with_precision(context,fragment,true);
-    if check {
-        let alternate=sector_class_with_precision(context,fragment,false);
-        let changed=match (&result,&alternate) {
-            (Ok(a),Ok(b))=>a.class!=b.class || a.route!=b.route,
-            (Err(_),Err(_))=>false,
-            _=>true,
-        };
-        if changed {
-            let (old,new)=(&alternate,&result);
-            eprintln!("SECTOR_PRECISE_FOOT operand={} face={} old={old:?} new={new:?} applied=true",
-                fragment.operand,fragment.source_face_id);
-        }
-    }
-    result
-}
-
-fn sector_class_with_precision(context:&SectorContext<'_>,fragment:&FaceFragmentRecord,refine_projection:bool)->Result<SectorVerdict,KernelRefusal> {
-    let check = crate::switch!("BREP_SECTOR_PARTIAL_BOUNDARY_CHECK", false);
-    if !check {
-        return sector_class_impl(context, fragment, true, refine_projection);
-    }
-    let old = sector_class_impl(context, fragment, false, refine_projection);
-    let new = sector_class_impl(context, fragment, true, refine_projection);
-    let changed = match (&old, &new) {
-        (Ok(a), Ok(b)) => a.class != b.class || a.route != b.route,
-        (Err(_), Err(_)) => false,
-        _ => true,
-    };
-    if changed {
-        eprintln!("SECTOR_PARTIAL_BOUNDARY operand={} face={} old={old:?} new={new:?} applied=true",
-            fragment.operand, fragment.source_face_id);
-    }
-    new
-}
-
-fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord, partial_boundary: bool, refine_projection: bool) -> Result<SectorVerdict, KernelRefusal> {
     let own = FaceKey { operand: fragment.operand, face_id: fragment.source_face_id };
     if context.cosurface.contains(&own) {
         return Ok(SectorVerdict::declined("cosurface", 0, 0));
@@ -463,25 +432,17 @@ fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord,
                     // can still classify the connected fragment. Keep those
                     // readings, requiring agreement as below; without any
                     // usable reading the result remains undecided.
-                    if partial_boundary {
-                        continue;
-                    }
-                    return Ok(SectorVerdict::declined("on_boundary", ladder_steps, samples));
+                    continue;
                 }
             }
         }
         let mut coedge_verdict = None;
-        // RULING SIDE (`BREP_SECTOR_EXTRUSION_RULING_SIDE`, default on, `=0` restores;
-        // `_CHECK` logs only): a crossing ruling of two exact extrusions
-        // carries a certified crossing sign from the imprint; the side reads
-        // from it, not from samples, which cannot resolve a crossing angle
-        // below their own foot residual.
-        let (ruling_on, ruling_check) = ruling_side_mode();
-        let ruling = if ruling_on || ruling_check { certified_ruling_class(context, fragment, own, other_key, piece, coedge) } else { None };
-        if ruling_on {
-            if let Some(class) = ruling {
-                coedge_verdict = Some(class);
-            }
+        // RULING SIDE: a crossing ruling of two exact extrusions carries a
+        // certified crossing sign from the imprint; the side reads from it,
+        // not from samples, which cannot resolve a crossing angle below their
+        // own foot residual.
+        if let Some(class) = certified_ruling_class(context, fragment, own, other_key, piece, coedge) {
+            coedge_verdict = Some(class);
         }
         if coedge_verdict.is_none() {
         let traced_tangent = context.tangent_pieces.contains(&piece_id);
@@ -497,7 +458,7 @@ fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord,
             samples += 1;
             let reading = sample(
                 context, fragment, &coedge.pcurve, t0 + (t1 - t0) * fraction,
-                other, refine_projection, traced_tangent,
+                other, traced_tangent,
             )?;
             let reading = match reading {
                 Sample::Skip => continue,
@@ -526,12 +487,6 @@ fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord,
             Some(Sample::Skip) | None => {}
         }
         }
-        if ruling_check && ruling.is_some() && ruling != coedge_verdict {
-            eprintln!(
-                "BREP_SECTOR_EXTRUSION_RULING_SIDE check: operand {} face {} piece {piece_id}: certified {:?}, sampled {:?}",
-                fragment.operand, fragment.source_face_id, ruling, coedge_verdict
-            );
-        }
         let Some(class) = coedge_verdict else {
             return Ok(SectorVerdict::declined("undecided", ladder_steps, samples));
         };
@@ -547,15 +502,6 @@ fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord,
         return Ok(SectorVerdict::declined("no_section", 0, 0));
     }
     Ok(SectorVerdict { class: verdict, route, ladder_steps, samples })
-}
-
-/// (applied, check-only) for `BREP_SECTOR_EXTRUSION_RULING_SIDE` (default on,
-/// `=0` restores the sampled reading): on applies the certified ruling side;
-/// with it `=0`, `_CHECK=1` only logs where the two differ.
-fn ruling_side_mode() -> (bool, bool) {
-    let on = crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE", true);
-    let check = crate::switch!("BREP_SECTOR_EXTRUSION_RULING_SIDE_CHECK", false);
-    (on, check && !on)
 }
 
 /// The side of `fragment` at its section coedge `coedge` (imprint piece

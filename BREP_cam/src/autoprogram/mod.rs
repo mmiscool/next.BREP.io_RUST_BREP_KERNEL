@@ -1,6 +1,6 @@
-//! Automatic programming (lane C13 rows 3 and 4): recognised features ->
+//! Automatic programming: recognised features ->
 //! a setup's ordered operations through the technology table, tools from
-//! the library, feeds from lane C12, generation through the existing
+//! the library, feeds from the calculator, generation through the existing
 //! strategies, program assembly, and the report of what was recognised,
 //! programmed and skipped.
 //!
@@ -465,7 +465,7 @@ fn plan_operation(input: &AutoInput<'_>, feature: &Feature, rule: &OperationRule
     Ok(PlannedOperation { operation: op, tool: tool.id.clone(), geometry: OperationGeometry::Planar(geometry), feature: feature.id.clone(), role: rule.role.clone(), notes })
 }
 
-/// Feeds from lane C12 for the tool and material; the tool's own feeds
+/// Calculated feeds for the tool and material; the tool's own feeds
 /// (with a note) when the library tool carries no cutting data.
 fn feeds_for(tool: &Tool, machine: &Machine, input: &AutoInput<'_>, engagement: Option<f64>, notes: &mut Vec<String>) -> Option<crate::model::FeedsSpeeds> {
     match crate::feeds::calculate(tool, machine, input.units, input.material, engagement) {

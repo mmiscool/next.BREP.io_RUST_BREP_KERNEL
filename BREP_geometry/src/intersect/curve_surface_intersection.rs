@@ -73,15 +73,23 @@ fn fit_parameter(value: f64, minimum: f64, maximum: f64, closed: bool) -> f64 {
     crate::projection::fit_parameter(value, minimum, maximum, closed)
 }
 
-fn solve_three(matrix: [[f64; 3]; 3], rhs: Vec3) -> Option<[f64; 3]> {
+/// The 3x3 solve and whether the legacy bar would have called it singular (switch
+/// `BREP_CS_SOLVE_RELATIVE_SINGULAR`: with the switch on a small, well-conditioned system the
+/// legacy bar rejects is solved, and the caller compares the two steps).
+fn solve_three(matrix: [[f64; 3]; 3], rhs: Vec3, mode: crate::env_read::Mode) -> (Option<[f64; 3]>, bool) {
     let a = matrix;
     let determinant = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
         - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
         + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
     let scale: f64 = a.iter().flatten().map(|value| value.abs()).sum();
-    if determinant.abs() <= 1e-14 * scale.max(1.0).powi(3) {
-        return None;
+    let (singular, legacy_singular) = crate::relative_floor::cs_singular(mode, determinant, scale);
+    if singular {
+        return (None, legacy_singular);
     }
+    (solve_three_at(a, rhs, determinant), legacy_singular)
+}
+
+fn solve_three_at(a: [[f64; 3]; 3], rhs: Vec3, determinant: f64) -> Option<[f64; 3]> {
     let x = (rhs.x * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
         - a[0][1] * (rhs.y * a[2][2] - a[1][2] * rhs.z)
         + a[0][2] * (rhs.y * a[2][1] - a[1][1] * rhs.z))
@@ -97,67 +105,48 @@ fn solve_three(matrix: [[f64; 3]; 3], rhs: Vec3) -> Option<[f64; 3]> {
     Some([x, y, z])
 }
 
-/// `BREP_CS_NEWTON_LOCAL_START` (default on; =0 opens from the global foot): on a classifier's ray
-/// ([`intersect_ray_surface`]), each seed's Newton opens from
-/// the local foot of its curve point ([`crate::projection::project_point_to_surface_local`]:
-/// Newton from the seed grid's nearest sample) instead of the nearest point of
-/// the whole surface. The opening foot is only a start: the Newton then solves
+/// The Newton's opening foot of `point`: local or the whole surface's nearest.
+///
+/// On a classifier's ray ([`intersect_ray_surface`]), each seed's Newton opens
+/// from the local foot of its curve point
+/// ([`crate::projection::project_point_to_surface_local`]: Newton from the
+/// seed grid's nearest sample) instead of the nearest point of the whole
+/// surface. The opening foot is only a start: the Newton then solves
 /// curve = surface on its own, and the gap filter and duplicate guard read its
 /// answer as before. On a ray through a winding carrier the global stage was
 /// nine tenths of each Newton's cost.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn newton_local_start_enabled() -> bool {
-    switch!("BREP_CS_NEWTON_LOCAL_START", true)
-}
-
-/// `BREP_CS_NEWTON_LOCAL_START_CHECK=1` (with the start switch on): solve every
-/// call from both starts, return the local one's answer, and count (and print)
-/// each opening foot more than the model tolerance from the global one's and
-/// each call whose hits differ ([`newton_start_check_counts`]).
-fn newton_local_start_check() -> bool {
-    switch!("BREP_CS_NEWTON_LOCAL_START_CHECK", false)
-}
-
-static START_CHECK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static START_CHECK_FEET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static START_CHECK_FOOT_DISAGREEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static START_CHECK_HIT_DISAGREEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// What the check mode has compared in this process: `(calls, opening feet,
-/// feet apart by more than the model tolerance, calls whose hits differ)`.
-pub fn newton_start_check_counts() -> (u64, u64, u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (
-        START_CHECK_CALLS.load(Relaxed),
-        START_CHECK_FEET.load(Relaxed),
-        START_CHECK_FOOT_DISAGREEMENTS.load(Relaxed),
-        START_CHECK_HIT_DISAGREEMENTS.load(Relaxed),
-    )
-}
-
-/// The Newton's opening foot of `point`: local or the whole surface's nearest.
-/// In check mode the local start also reads the global foot and counts the two
-/// apart by more than the model tolerance.
-fn opening_foot(surface: &NurbsSurface, point: Vec3, local: bool, check: bool) -> Result<[f64; 2], String> {
+fn opening_foot(surface: &NurbsSurface, point: Vec3, local: bool) -> Result<[f64; 2], String> {
     if !local {
         let projection = project_point_to_surface(surface, point)?;
         return Ok([projection.u, projection.v]);
     }
     let projection = crate::projection::project_point_to_surface_local(surface, point)?;
-    if check {
-        use std::sync::atomic::Ordering::Relaxed;
-        START_CHECK_FEET.fetch_add(1, Relaxed);
-        let nearest = project_point_to_surface(surface, point)?;
-        let apart = projection.point.sub(nearest.point).length();
-        if apart > crate::tolerance::DEFAULT_MODEL {
-            START_CHECK_FOOT_DISAGREEMENTS.fetch_add(1, Relaxed);
-            eprintln!(
-                "cs newton start check: foot apart {apart:.3e} (local {:.3e} at ({:.9},{:.9}), nearest {:.3e} at ({:.9},{:.9}))",
-                projection.distance, projection.u, projection.v, nearest.distance, nearest.u, nearest.v
-            );
-        }
-    }
     Ok([projection.u, projection.v])
+}
+
+/// The legacy step taken when the 3x3 system is singular: a 1-D Newton step along the curve,
+/// then the surface foot continued from the current one. `None` where the legacy loop returns
+/// the current iterate (a still curve, or a step that does not move).
+fn one_dimensional_step(
+    curve: &NurbsCurve,
+    surface: &NurbsSurface,
+    [t, u, v]: [f64; 3],
+    residual: Vec3,
+    tangent: Vec3,
+    [t0, t1]: [f64; 2],
+) -> Result<Option<[f64; 3]>, String> {
+    if tangent.length_squared() <= EPSILON {
+        return Ok(None);
+    }
+    let next_t = (t - residual.dot(tangent) / tangent.length_squared()).clamp(t0, t1);
+    if (next_t - t).abs() <= 1e-15 * (t1 - t0) {
+        return Ok(None);
+    }
+    // The next iterate's foot, continued from this one's: the Newton
+    // is on ONE sheet, and the nearest point of the whole surface to
+    // the stepped curve point can be on another.
+    let projection = crate::projection::project_point_to_surface_from_seed(surface, curve.evaluate(next_t)?, [u, v])?;
+    Ok(Some([next_t, projection.u, projection.v]))
 }
 
 fn newton_curve_surface(
@@ -165,14 +154,14 @@ fn newton_curve_surface(
     surface: &NurbsSurface,
     seed: f64,
     local_start: bool,
-    check: bool,
 ) -> Result<[f64; 3], String> {
     let [t0, t1] = curve.domain()?;
     let [u0, u1] = surface.domain_u()?;
     let [v0, v1] = surface.domain_v()?;
     let (closed_u, closed_v) = surface.closed_directions()?;
     let mut t = seed;
-    let [mut u, mut v] = opening_foot(surface, curve.evaluate(t)?, local_start, check)?;
+    let [mut u, mut v] = opening_foot(surface, curve.evaluate(t)?, local_start)?;
+    let mode = crate::relative_floor::cs_solve_mode();
     for _ in 0..60 {
         let (curve_point, tangent) = curve.deriv1(t)?;
         let (surface_point, du, dv) = surface.deriv1(u, v)?;
@@ -180,29 +169,20 @@ fn newton_curve_surface(
         if residual.length() <= EPSILON {
             return Ok([t, u, v]);
         }
-        let Some([mut step_t, mut step_u, mut step_v]) = solve_three(
+        let (solved, legacy_singular) = solve_three(
             [
                 [tangent.x, -du.x, -dv.x],
                 [tangent.y, -du.y, -dv.y],
                 [tangent.z, -du.z, -dv.z],
             ],
             residual.scale(-1.0),
-        ) else {
-            if tangent.length_squared() <= EPSILON {
-                return Ok([t, u, v]);
+            mode,
+        );
+        let Some([mut step_t, mut step_u, mut step_v]) = solved else {
+            match one_dimensional_step(curve, surface, [t, u, v], residual, tangent, [t0, t1])? {
+                None => return Ok([t, u, v]),
+                Some(next) => [t, u, v] = next,
             }
-            let next_t = (t - residual.dot(tangent) / tangent.length_squared()).clamp(t0, t1);
-            if (next_t - t).abs() <= 1e-15 * (t1 - t0) {
-                return Ok([t, u, v]);
-            }
-            t = next_t;
-            // The next iterate's foot, continued from this one's: the Newton
-            // is on ONE sheet, and the nearest point of the whole surface to
-            // the stepped curve point can be on another.
-            let projection =
-                crate::projection::project_point_to_surface_from_seed(surface, curve.evaluate(t)?, [u, v])?;
-            u = projection.u;
-            v = projection.v;
             continue;
         };
         step_t = step_t.clamp(-(t1 - t0) / 4.0, (t1 - t0) / 4.0);
@@ -211,6 +191,23 @@ fn newton_curve_surface(
         let next_t = (t + step_t).clamp(t0, t1);
         let next_u = fit_parameter(u + step_u, u0, u1, closed_u);
         let next_v = fit_parameter(v + step_v, v0, v1, closed_v);
+        if legacy_singular {
+            // Fallback: the legacy bar would have taken the 1-D step here. The Newton
+            // step stands only when it leaves a strictly smaller residual.
+            let legacy = one_dimensional_step(curve, surface, [t, u, v], residual, tangent, [t0, t1])?;
+            let legacy_residual = match legacy {
+                None => residual.length(),
+                Some([lt, lu, lv]) => curve.evaluate(lt)?.sub(surface.evaluate(lu, lv)?).length(),
+            };
+            let newton_residual = curve.evaluate(next_t)?.sub(surface.evaluate(next_u, next_v)?).length();
+            if !(newton_residual < legacy_residual) {
+                match legacy {
+                    None => return Ok([t, u, v]),
+                    Some(next) => [t, u, v] = next,
+                }
+                continue;
+            }
+        }
         let stalled = (next_t - t).abs() <= 1e-15 * (t1 - t0)
             && (next_u - u).abs() <= 1e-15 * (u1 - u0)
             && (next_v - v).abs() <= 1e-15 * (v1 - v0);
@@ -256,23 +253,12 @@ fn sampled_seeds(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64) -> 
         let t = t0 + (t1 - t0) * index as f64 / sample_count as f64;
         samples.push((t, curve.evaluate(t)?));
     }
-    let (cached, check) = (sampled_seeds_span_cache_enabled(), sampled_seeds_span_cache_check());
-    if !(cached || check) {
-        return seeds_from_span_bounds(&samples, surface, surface_box, tolerance);
-    }
+    // The surface's held span boxes, pruned by their runs; built afresh only
+    // where the surface holds none. Same seeds either way.
     let Some(spans) = surface.span_boxes() else {
         return seeds_from_span_bounds(&samples, surface, surface_box, tolerance);
     };
-    let read = seeds_from_span_cache(&samples, spans, surface_box, tolerance);
-    if !check {
-        return Ok(read);
-    }
-    let built = seeds_from_span_bounds(&samples, surface, surface_box, tolerance)?;
-    let bits = |seeds: &[f64]| seeds.iter().map(|seed| seed.to_bits()).collect::<Vec<_>>();
-    // One write per line: worker processes share the stream.
-    let line = format!("SAMPLED_SEEDS_SPAN_CACHE seeds={} disagree={} applied={cached}\n", built.len(), bits(&built) != bits(&read));
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    Ok(if cached { read } else { built })
+    Ok(seeds_from_span_cache(&samples, spans, surface_box, tolerance))
 }
 
 /// [`sampled_seeds`]' filter over the span boxes [`span_bounds`] builds on
@@ -331,21 +317,6 @@ fn seeds_from_span_cache(
     seeds
 }
 
-/// `BREP_SAMPLED_SEEDS_SPAN_CACHE` (default on since 0.37.0, `=0` restores the old path): the general search's seed
-/// filter reads the surface's held span boxes, pruned by their runs, instead
-/// of building the span boxes on every call. Same seeds
-/// ([`seeds_from_span_cache`]).
-fn sampled_seeds_span_cache_enabled() -> bool {
-    switch!("BREP_SAMPLED_SEEDS_SPAN_CACHE", true)
-}
-
-/// `BREP_SAMPLED_SEEDS_SPAN_CACHE_CHECK=1`: both filters run and one
-/// `SAMPLED_SEEDS_SPAN_CACHE` line per call compares the seeds bit for bit;
-/// the answer is the one `BREP_SAMPLED_SEEDS_SPAN_CACHE` selects.
-fn sampled_seeds_span_cache_check() -> bool {
-    switch!("BREP_SAMPLED_SEEDS_SPAN_CACHE_CHECK", false)
-}
-
 /// [`intersect_curve_surface`] from the caller's own Newton seeds (curve
 /// parameters): the same Newton, gap filter, duplicate guard and tangency
 /// reading as the general search, only the seeds differ. The classifier's
@@ -361,8 +332,7 @@ pub fn intersect_curve_surface_from_seeds(
 }
 
 /// [`intersect_curve_surface`] for a point classifier's ray: the same search,
-/// with each Newton opened from the local foot when
-/// `BREP_CS_NEWTON_LOCAL_START` is on. Only a ray caller may take it: it reads
+/// with each Newton opened from the local foot. Only a ray caller may take it: it reads
 /// the parity of transversal crossings and casts another direction on a
 /// grazing hit, so a cluster of roots where a curve runs along the surface (an
 /// edge on a face, where the two starts can keep different members of the
@@ -377,23 +347,7 @@ pub fn intersect_ray_surface(
     let Some(kept) = hull_seeds(curve, surface, tolerance, &seeds) else {
         return solve_counted(curve, surface, tolerance, &seeds, true);
     };
-    let hits = solve_counted(curve, surface, tolerance, &kept, true)?;
-    if ray_hull_seeds_check() {
-        let every = solve_counted(curve, surface, tolerance, &seeds, true)?;
-        assert!(
-            same_hits(&hits, &every, tolerance),
-            "BREP_RAY_HULL_SEEDS_CHECK: {} of {} seeds read t {:?}, every seed read t {:?}",
-            kept.len(),
-            seeds.len(),
-            hits.iter().map(|hit| hit.t).collect::<Vec<_>>(),
-            every.iter().map(|hit| hit.t).collect::<Vec<_>>()
-        );
-    }
-    Ok(hits)
-}
-
-fn ray_hull_seeds_check() -> bool {
-    switch!("BREP_RAY_HULL_SEEDS_CHECK", false)
+    solve_counted(curve, surface, tolerance, &kept, true)
 }
 
 /// The seeds of [`intersect_ray_surface`] whose segment meets the stretch of a
@@ -401,34 +355,8 @@ fn ray_hull_seeds_check() -> bool {
 /// `None` when the curve is not a straight segment or the patches cannot be
 /// read, and every seed stays.
 fn hull_seeds(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, seeds: &[f64]) -> Option<Vec<f64>> {
-    let (flat, check) = (ray_hull_flat_enabled(), ray_hull_flat_check());
-    if !check {
-        return hull_seeds_with(curve, surface, tolerance, seeds, flat);
-    }
-    let (nested, read) = (hull_seeds_with(curve, surface, tolerance, seeds, false), hull_seeds_with(curve, surface, tolerance, seeds, true));
-    let bits = |kept: &Option<Vec<f64>>| kept.as_ref().map(|kept| kept.iter().map(|seed| seed.to_bits()).collect::<Vec<_>>());
-    // One write per line: worker processes share the stream.
-    let line = format!("RAY_HULL_FLAT kept={} disagree={} applied={flat}\n", nested.as_ref().map_or(-1, |kept| kept.len() as i64), bits(&nested) != bits(&read));
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    if flat { read } else { nested }
-}
-
-/// `BREP_RAY_HULL_FLAT` (default on since 0.37.0, `=0` restores the old path): [`hull_seeds`] reads its piece boxes
-/// through one [`crate::curve_clear::PatchPieceReader`] (no allocation per
-/// piece) instead of [`crate::curve_clear::patch_piece_box`]; every box is
-/// the same, so the kept seeds are.
-fn ray_hull_flat_enabled() -> bool {
-    switch!("BREP_RAY_HULL_FLAT", true)
-}
-
-/// `BREP_RAY_HULL_FLAT_CHECK=1`: both readings run and one `RAY_HULL_FLAT`
-/// line per ray compares the kept seeds bit for bit; the answer is the one
-/// `BREP_RAY_HULL_FLAT` selects.
-fn ray_hull_flat_check() -> bool {
-    switch!("BREP_RAY_HULL_FLAT_CHECK", false)
-}
-
-fn hull_seeds_with(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, seeds: &[f64], flat: bool) -> Option<Vec<f64>> {
+    // The piece boxes are read through one [`crate::curve_clear::PatchPieceReader`]
+    // (no allocation per piece).
     if seeds.is_empty() || curve.degree != 1 || curve.control_points.len() != 2 {
         return None;
     }
@@ -436,7 +364,7 @@ fn hull_seeds_with(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, s
     let (start, end) = (curve.control_points[0].point().ok()?, curve.control_points[1].point().ok()?);
     let (spans_u, spans_v) = crate::curve_clear::patch_span_counts(surface)?;
     // The span counts read the patches, so the reader finds them too.
-    let mut reader = if flat { Some(crate::curve_clear::PatchPieceReader::new(surface)?) } else { None };
+    let mut reader = crate::curve_clear::PatchPieceReader::new(surface)?;
     // The seed segments of `sampled_seeds`, in the ray's own parameter s in [0, 1].
     let sample_count = 32usize.max((interior_knot_count(&curve.knots, curve.degree) + 1) * (curve.degree + 1) * 4);
     let step = 1.0 / sample_count as f64;
@@ -473,10 +401,7 @@ fn hull_seeds_with(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, s
         if visits > 4096 {
             return None;
         }
-        let (lo, hi) = match reader.as_mut() {
-            Some(reader) => reader.piece_box(i, j, range_u, range_v)?,
-            None => crate::curve_clear::patch_piece_box(surface, i, j, range_u, range_v)?,
-        };
+        let (lo, hi) = reader.piece_box(i, j, range_u, range_v)?;
         let Some(along) = stretch(lo, hi) else {
             continue;
         };
@@ -509,36 +434,12 @@ fn solve_counted(
     seeds: &[f64],
     ray: bool,
 ) -> Result<Vec<CurveSurfaceIntersection>, String> {
-    #[allow(deprecated)]
-    if !ray || !newton_local_start_enabled() {
-        return solve_from_seeds(curve, surface, tolerance, seeds, false, false);
+    if !ray {
+        return solve_from_seeds(curve, surface, tolerance, seeds, false);
     }
-    if !newton_local_start_check() {
-        return solve_from_seeds(curve, surface, tolerance, seeds, true, false);
-    }
-    let local = solve_from_seeds(curve, surface, tolerance, seeds, true, true)?;
-    let global = solve_from_seeds(curve, surface, tolerance, seeds, false, false)?;
-    START_CHECK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !same_hits(&local, &global, tolerance) {
-        START_CHECK_HIT_DISAGREEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let read = |hits: &[CurveSurfaceIntersection]| hits.iter().map(|hit| hit.t).collect::<Vec<_>>();
-        eprintln!(
-            "cs newton start check: hits differ: local t {:?} global t {:?}",
-            read(&local),
-            read(&global)
-        );
-    }
-    Ok(local)
+    solve_from_seeds(curve, surface, tolerance, seeds, true)
 }
 
-/// The two starts read the same hits: as many, each at the same place within
-/// the duplicate guard's chord (`tolerance * 10`), with the same tangency.
-fn same_hits(first: &[CurveSurfaceIntersection], second: &[CurveSurfaceIntersection], tolerance: f64) -> bool {
-    first.len() == second.len()
-        && first.iter().zip(second).all(|(a, b)| {
-            a.point.sub(b.point).length() <= tolerance * 10.0 && a.tangential == b.tangential
-        })
-}
 
 fn solve_from_seeds(
     curve: &NurbsCurve,
@@ -546,12 +447,11 @@ fn solve_from_seeds(
     tolerance: f64,
     seeds: &[f64],
     local_start: bool,
-    check: bool,
 ) -> Result<Vec<CurveSurfaceIntersection>, String> {
     let [t0, t1] = curve.domain()?;
     let mut results: Vec<CurveSurfaceIntersection> = Vec::new();
     for &seed in seeds {
-        let [t, u, v] = newton_curve_surface(curve, surface, seed, local_start, check)?;
+        let [t, u, v] = newton_curve_surface(curve, surface, seed, local_start)?;
         let on_curve = curve.evaluate(t)?;
         let on_surface = surface.evaluate(u, v)?;
         let gap = on_curve.sub(on_surface).length();

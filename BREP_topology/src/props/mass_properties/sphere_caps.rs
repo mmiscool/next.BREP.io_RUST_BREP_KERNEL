@@ -1,5 +1,5 @@
 //! A sphere face whose every trim is a circle of the sphere, read in closed
-//! form (`BREP_MASS_SPHERE_CAPS`).
+//! form.
 //!
 //! Such a face is one spherical cap, or the whole sphere less disjoint caps.
 //! A cap about the unit axis `a` above the level `h` is an untrimmed
@@ -24,14 +24,11 @@
 //! - a coarse or sliver-bound measure in progress.
 
 use super::*;
-use crate::env_read::Mode;
 
-/// `BREP_MASS_SPHERE_CAPS`: `1|on` (default since the 2026-11-20
-/// promotion) returns the closed form; `check` reads both, prints the
-/// comparison and returns the trimmed reading; `0|off` keeps the trimmed
-/// route.
-pub(super) fn sphere_caps_mode() -> Mode {
-    crate::mode_switch!(live "BREP_MASS_SPHERE_CAPS", true)
+/// Whether a sphere face trimmed only by circles is read in closed form:
+/// always, except where a test holds it to the trimmed route to compare the two.
+pub(super) fn sphere_caps_on() -> bool {
+    true
 }
 
 

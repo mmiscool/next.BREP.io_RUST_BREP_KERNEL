@@ -1,6 +1,4 @@
-//! The upright sweep built directly, face by face, with no boolean
-//! (`BREP_SWEEP_UPRIGHT_DIRECT`, default on; `=0` refuses a turn tighter than
-//! the tool as before).
+//! The upright sweep built directly, face by face, with no boolean.
 //!
 //! The solid is `S = { p : d(p) <= R(h) }` (the planar distance `d` to the
 //! cubic, the tool's radius `R` at the height `h`; see the parent module).
@@ -26,16 +24,6 @@
 use super::{dot, sub, world_piece, UprightSlot};
 use crate::topology::{CoedgeRecord, EdgeRecord, FaceRecord, LoopRecord, ShellRecord, VertexRecord};
 use crate::{interpolate_curve, make_plane, BodyKind, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, OutlinePiece, Vec3, Vec4};
-
-/// The switch for the direct build in [`UprightSlot::solid`] (default on).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn upright_direct_on() -> bool {
-    upright_direct_on_switch()
-}
-
-pub(crate) fn upright_direct_on_switch() -> bool {
-    crate::switch!("BREP_SWEEP_UPRIGHT_DIRECT", true)
-}
 
 fn refuse(what: &'static str, message: String) -> KernelRefusal {
     KernelRefusal::unsupported(KernelStage::Collect, what, format!("uprightDirect: {message}"))

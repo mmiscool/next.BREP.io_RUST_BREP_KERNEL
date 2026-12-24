@@ -1,7 +1,4 @@
-//! Disjoint balls certificate
-//! (`BREP_SOUNDNESS_DISJOINT_BALLS_CHECK=1` runs the full scan as well, returns
-//! ITS report, and says so on stderr when the scan flags a body the
-//! certificate passed).
+//! Disjoint balls certificate.
 //!
 //! A body, of any number of shells, whose every face is a native ball (the
 //! net `make_sphere_surface` builds, carried rigidly, as the concentric balls
@@ -36,10 +33,6 @@ macro_rules! decline {
 
 /// Recognition slack relative to the body's size.
 const DELTA: f64 = 1e-12;
-
-pub(super) fn check_mode() -> bool {
-    crate::switch!("BREP_SOUNDNESS_DISJOINT_BALLS_CHECK", false)
-}
 
 pub fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
     // Any positive bands: the proof reads the scan's own straddle band (a

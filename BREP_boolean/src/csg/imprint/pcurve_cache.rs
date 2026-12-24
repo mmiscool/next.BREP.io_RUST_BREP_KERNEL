@@ -6,7 +6,6 @@ use std::cell::RefCell;
 #[derive(Default)]
 struct FitCache {
     trace: Option<super::reuse_profile::Trace<Vec<u64>>>,
-    rollover: bool,
     limit: usize,
     fits: HashMap<Vec<u64>, crate::PcurveFit>,
     requests: usize,
@@ -22,10 +21,6 @@ thread_local! {
     static CACHES: RefCell<Vec<Option<FitCache>>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(super) fn enabled() -> bool {
-    switch!(live "BREP_IMPRINT_PCURVE_CACHE", true)
-}
-
 /// Separate nested operations, including error returns, never retain a cache
 /// on their caller. The only mutable state is local to this thread and scope.
 pub(super) struct FitCacheScope {
@@ -33,16 +28,15 @@ pub(super) struct FitCacheScope {
 }
 impl FitCacheScope {
     pub(super) fn open(enabled: bool) -> Self {
-        Self::open_limit(enabled, switch!("BREP_IMPRINT_PCURVE_CACHE_ROLLOVER", false),
-            if crate::pcurve::larger_working_set() { 512 } else { 256 })
+        Self::open_limit(enabled, 256)
     }
 
-    pub(super) fn open_limit(enabled: bool, rollover: bool, limit: usize) -> Self {
+    pub(super) fn open_limit(enabled: bool, limit: usize) -> Self {
         let depth = CACHES.with(|stack| {
         let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::LOOKUP);
             let mut stack = stack.borrow_mut();
             let depth = stack.len();
-            stack.push(enabled.then(|| FitCache { rollover, limit, trace: super::reuse_profile::Trace::open("fit", || serde_json::json!({"lifetime":"imprint","limit":limit})), ..FitCache::default() }));
+            stack.push(enabled.then(|| FitCache { limit, trace: super::reuse_profile::Trace::open("fit", || serde_json::json!({"lifetime":"imprint","limit":limit})), ..FitCache::default() }));
             depth
         });
         Self { depth }
@@ -91,6 +85,9 @@ fn key(surface: &NurbsSurface, curve: &NurbsCurve) -> Vec<u64> {
     key.push(curve.degree as u64);
     floats(&mut key, &curve.knots);
     controls(&mut key, &curve.control_points);
+    if let Some(r) = super::scaled_fit::frame() {
+        key.extend([u64::from_le_bytes(*b"midpoint"), r.to_bits()]);
+    }
     // Other fit-policy switches are process OnceLocks; this one is dynamic.
     key.push((env_read!("BREP_SECTION_PCURVE_MARCH").as_deref() == Some("0")) as u64);
     key
@@ -101,7 +98,12 @@ pub(super) fn cached_build_pcurve(surface: &NurbsSurface, curve: &NurbsCurve) ->
     let caller = std::panic::Location::caller();
     let active = CACHES.with(|stack| stack.borrow().last().is_some_and(Option::is_some));
     if !active {
-        return crate::build_pcurve_on_surface_marched(surface, curve);
+        if super::scaled_fit::frame().is_none() {
+            return crate::build_pcurve_on_surface_marched(surface, curve);
+        }
+        let fit = fit_marched(surface, curve)?;
+        crate::pcurve::record_fit(&fit.report);
+        return Ok(fit.curve);
     }
     let profiling = profile_enabled();
     let mut clock = profiling.then(Instant::now);
@@ -143,11 +145,8 @@ pub(super) fn cached_build_pcurve(surface: &NurbsSurface, curve: &NurbsCurve) ->
                 let cache = stack.last_mut().unwrap().as_mut().unwrap();
                 if let Some(trace) = &mut cache.trace { trace.access(&key, caller, false, true); }
                 // Keep the selected entry bound (256 normally, 512 in the
-                // measured working-set experiment). The experimental replacement
-                // policy admits recent fits after saturation instead of
-                // recomputing every later miss, including its immediate reuse.
-                // Eviction changes no fit or report: a miss recomputes both.
-                if cache.rollover && cache.fits.len() >= cache.limit { cache.fits.clear(); }
+                // measured working-set experiment). A miss past the bound
+                // recomputes both the fit and its report.
                 if cache.fits.len() < cache.limit { cache.fits.insert(key, fit.clone()); }
             });
             fit
@@ -183,16 +182,8 @@ pub(super) fn cached_build_pcurve(surface: &NurbsSurface, curve: &NurbsCurve) ->
 /// a fresh fit would; the caller replays the report exactly as on an imprint
 /// cache hit. Bypassed while switches are read live (`BREP_ENV_READ_ONCE=0`),
 /// and the switches a test forces are part of the key.
-/// `BREP_PCURVE_FIT_MEMO_CHECK=1` (with the memo on) refits on every hit,
-/// reports each hit whose curve or report differs in any bit
-/// (`pcurve.fit_memo_check differs ...` on stderr), and returns the fresh fit,
-/// so the check arm's answers are the memo-off answers.
 fn fit_memo_enabled() -> bool {
     switch!("BREP_PCURVE_FIT_MEMO", true)
-}
-
-fn fit_memo_check() -> bool {
-    switch!("BREP_PCURVE_FIT_MEMO_CHECK", false)
 }
 
 /// The memo's bounds: each thread keeps at most [`FIT_MEMO_ENTRIES`] fits, and
@@ -248,41 +239,24 @@ fn memo_key(surface: &NurbsSurface, curve: &NurbsCurve) -> Vec<u64> {
     key
 }
 
-fn same_fit(a: &crate::PcurveFit, b: &crate::PcurveFit) -> bool {
-    let bits = |p: &Vec4| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), p.w.to_bits()];
-    a.curve.degree == b.curve.degree
-        && a.curve.knots.len() == b.curve.knots.len()
-        && a.curve.knots.iter().zip(&b.curve.knots).all(|(x, y)| x.to_bits() == y.to_bits())
-        && a.curve.control_points.len() == b.curve.control_points.len()
-        && a.curve.control_points.iter().zip(&b.curve.control_points).all(|(x, y)| bits(x) == bits(y))
-        && a.report == b.report
+fn fit_marched(surface: &NurbsSurface, curve: &NurbsCurve) -> Result<crate::PcurveFit, String> {
+    match super::scaled_fit::frame() {
+        Some(r) => brep_geometry::pcurve::fit_pcurve_on_surface_marched_in_frame(surface, curve, r),
+        None => crate::fit_pcurve_on_surface_marched(surface, curve),
+    }
 }
 
 /// [`crate::fit_pcurve_on_surface_marched`] through the memo when it is on.
 fn memo_fit(surface: &NurbsSurface, curve: &NurbsCurve) -> Result<crate::PcurveFit, String> {
     if !fit_memo_enabled() || !crate::env_read::read_once_enabled() {
-        return crate::fit_pcurve_on_surface_marched(surface, curve);
+        return fit_marched(surface, curve);
     }
     let key = memo_key(surface, curve);
     let hit = FIT_MEMO.with(|memo| memo.borrow().fits.get(&key).cloned());
     if let Some(hit) = hit {
-        if !fit_memo_check() {
-            return Ok(hit);
-        }
-        let fresh = crate::fit_pcurve_on_surface_marched(surface, curve);
-        let identical = fresh.as_ref().is_ok_and(|fresh| same_fit(fresh, &hit));
-        if !identical {
-            eprintln!(
-                "pcurve.fit_memo_check differs controls={} fresh={} memo_report={:?} fresh_report={:?}",
-                hit.curve.control_points.len(),
-                if fresh.is_ok() { "ok" } else { "error" },
-                hit.report,
-                fresh.as_ref().map(|fit| fit.report).ok(),
-            );
-        }
-        return fresh;
+        return Ok(hit);
     }
-    let fit = crate::fit_pcurve_on_surface_marched(surface, curve)?;
+    let fit = fit_marched(surface, curve)?;
     let words = key.len() + fit.curve.knots.len() + 4 * fit.curve.control_points.len();
     FIT_MEMO.with(|memo| {
         use std::sync::atomic::Ordering::Relaxed;

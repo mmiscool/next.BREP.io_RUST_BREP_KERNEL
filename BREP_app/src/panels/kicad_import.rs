@@ -511,7 +511,7 @@ fn read_footprint(file: &str, bytes: &[u8]) -> Result<(Footprint, Vec<String>), 
 
 /// The last two links: the footprint's `(model …)` entry, then the `.step`
 /// beside the `.wrl` it names.
-fn attach_model(part: &mut KicadPart, library: &KicadLibrary, files: &dyn KicadFiles) {
+pub(crate) fn attach_model(part: &mut KicadPart, library: &KicadLibrary, files: &dyn KicadFiles) {
     let footprint = part.footprint.as_ref().expect("a footprint to follow");
     let Some(model) = footprint.model.clone() else {
         part.notes.push(format!(

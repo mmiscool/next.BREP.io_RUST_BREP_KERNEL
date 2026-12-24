@@ -137,10 +137,6 @@ pub(crate) fn sketch_geometries(scene: &SceneMap, sketch: &str) -> Option<Vec<Ge
     if paths.is_empty() {
         return None;
     }
-    crate::feature_pipeline::early_cutoff::note_read(base);
-    for (key, _) in &paths {
-        crate::feature_pipeline::early_cutoff::note_read(key);
-    }
     let mut geometries: Vec<Geometry> = paths
         .into_iter()
         .filter_map(|(key, curves)| {

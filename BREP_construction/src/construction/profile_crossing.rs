@@ -18,6 +18,15 @@
 
 use crate::{NurbsCurve, Vec3};
 
+#[path = "profile_crossing_fast.rs"]
+mod fast;
+#[path = "profile_crossing_conic.rs"]
+mod conic;
+
+pub(crate) fn fast_enabled() -> bool {
+    fast::mode() != crate::env_read::Mode::Off
+}
+
 /// Samples per curve: 64, fewer on a loop of many curves (the search is quadratic in them).
 fn samples_per_curve(curves: usize) -> usize {
     (2048 / curves.max(1)).clamp(8, 64)
@@ -66,6 +75,24 @@ struct Sample {
 /// Where the loop is shown to cross or retrace itself, and which; `None` when it is not shown so
 /// (a simple loop, one that only touches itself, or one this cannot read).
 pub fn loop_crosses_itself(curves: &[NurbsCurve]) -> Option<(Vec3, &'static str)> {
+    use crate::env_read::Mode;
+    let mode = fast::mode();
+    if mode == Mode::Off {
+        return scan::<false>(curves);
+    }
+    let candidate = scan::<true>(curves);
+    if mode == Mode::On && candidate.is_none() {
+        return None;
+    }
+    let original = scan::<false>(curves);
+    if mode == Mode::Check {
+        let status = if fast::signature(candidate) == fast::signature(original) { "agree" } else { "DISAGREE" };
+        eprintln!("profile_crossing.fast {status} curves={} clear={}", curves.len(), candidate.is_none());
+    }
+    original
+}
+
+fn scan<const FAST: bool>(curves: &[NurbsCurve]) -> Option<(Vec3, &'static str)> {
     if curves.is_empty() {
         return None;
     }
@@ -130,6 +157,13 @@ pub fn loop_crosses_itself(curves: &[NurbsCurve]) -> Option<(Vec3, &'static str)
     let joints: Vec<[f64; 2]> = (0..curves.len()).filter_map(|c| point(c, domain(c)?[0])).collect();
     let count = samples.len();
 
+    if FAST && fast::polygon_clear(curves, &joints, total) {
+        return None;
+    }
+    if FAST && conic::enabled() && conic::loop_clear(curves, &flat, total) {
+        return None;
+    }
+
     // CROSSINGS: proper crossings of segments that share no vertex, confirmed by Newton.
     for i in 0..count {
         let (a0, a1) = (&samples[i], &samples[(i + 1) % count]);
@@ -167,15 +201,16 @@ pub fn loop_crosses_itself(curves: &[NurbsCurve]) -> Option<(Vec3, &'static str)
     // A stretch shows as two NEIGHBOURING samples both lying elsewhere on the loop; isolated ones
     // are touches.
     let mut lying: Vec<usize> = Vec::new();
+    let blocks = FAST.then(|| fast::Block::index(&samples));
     for (index, sample) in samples.iter().enumerate() {
         // The nearest sample far from this one along the loop, then Newton for the foot.
-        let Some(near) = samples
-            .iter()
-            .filter(|o| along(o.s, sample.s) > window)
-            .min_by(|x, y| dist(x.p, sample.p).total_cmp(&dist(y.p, sample.p)))
-        else {
-            continue;
+        let far = |o: &Sample| along(o.s, sample.s) > window;
+        let near = match &blocks {
+            Some(blocks) => fast::Block::nearest(blocks, sample, far),
+            None => samples.iter().filter(|o| far(o))
+                .min_by(|x, y| dist(x.p, sample.p).total_cmp(&dist(y.p, sample.p))),
         };
+        let Some(near) = near else { continue };
         if dist(near.p, sample.p) > 0.1 * total {
             continue;
         }

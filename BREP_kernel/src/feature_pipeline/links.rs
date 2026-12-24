@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod geometry;
 mod layout;
 pub mod members;
+pub mod preparations;
 pub use layout::{assembly_options, create_part, Input};
 
 fn kind(p: &Value) -> &str { p["kind"].as_str().unwrap_or("BODY") }
@@ -122,6 +123,7 @@ pub(super) fn execute(ctx: &FeatureContext) -> FeatureResult {
 
 struct Occurrence {
     frame_layout: Option<String>,
+    frame_index: Option<u64>,
     part: String,
     context: Value,
     pose: Pose,
@@ -145,7 +147,9 @@ fn occurrences(request: &HistoryRequest, env: &Env, scene: Option<&SceneMap>, ma
         if let Some(mount) = super::part_mount::part_mount(&entry.document)? {
             pose = pose.compose(&mount)?;
         }
-        out.insert(id, Occurrence { frame_layout: f.input_params["frameLayout"].as_str().map(str::to_owned), part: part.into(), pose, context: f.persistent_data["linkContext"].clone() });
+        out.insert(id, Occurrence { frame_layout: f.input_params["frameLayout"].as_str().map(str::to_owned),
+            frame_index: f.input_params["frameIndex"].as_u64(), part: part.into(), pose,
+            context: f.persistent_data["linkContext"].clone() });
     }
     Ok(out)
 }
@@ -176,6 +180,21 @@ fn endpoints<'a>(p: &Value, name: &str, occ: &'a Occurrences, map: &PartsLibrary
     if target.part != name || target.context != context["document"] { return Err("CACHED"); }
     let source = &p["source"];
     let from = occ.get(text(source, "occurrence")).ok_or("CACHED")?;
+    if let Some(cope) = source.get("frameCope") {
+        // FRAME regrouping may split a repeated source into another library
+        // part. The owned layout and occurrence index still identify it.
+        let layout = cope["layout"].as_str().ok_or("BROKEN")?;
+        if from.frame_layout.as_deref() == Some(layout) && target.frame_layout == from.frame_layout
+            && from.frame_index.is_some() && from.frame_index == cope["index"].as_u64()
+            && features(&map[&from.part].document).iter().any(|feature| {
+                feature["type"] == "LINK" && text(&feature["inputParams"]["source"], "entity")
+                    .split_once(':').is_some_and(|(owner,entity)| owner == layout && entity.starts_with('M'))
+            })
+        {
+            return Ok((from, target));
+        }
+        return Err("BROKEN");
+    }
     let keys = lineage(&map[&from.part], &from.part);
     if !source["lineage"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|key| keys.contains(key)) {
         return Err("BROKEN");
@@ -191,6 +210,7 @@ fn order(occ: &Occurrences, map: &PartsLibraryMap) -> Result<Vec<String>, String
         }
         stack.push(name.into());
         for f in features(&map[name].document).iter().filter(|f| f["type"] == "LINK") {
+            if preparations::is_managed(f) { continue; }
             let p = &f["inputParams"];
             if fixed_status(p).is_some() { continue; }
             if let Ok((source, _)) = endpoints(p, name, occ, map) {
@@ -217,7 +237,7 @@ fn rebuild(entry: &mut PartsLibraryEntry) -> Result<(), String> {
     entry.nested_constraints = Some(built.nested_constraints);
     entry.nested_poses = built.nested_poses;
     entry.dirty = false;
-    entry.save_rows();
+    entry.save_rebuilt_rows(built.snapshot_warnings);
     Ok(())
 }
 
@@ -234,6 +254,11 @@ fn resolve(f: &mut Value, name: &str, occ: &Occurrences, map: &PartsLibraryMap,
     if existing && fixed.is_some() { return Ok((fixed.unwrap(), false, vec![])); }
     let (from, to) = match endpoints(p, name, occ, map) {
         Ok(pair) => pair,
+        Err(_) if p["source"]["frameCope"].is_object() => {
+            let source = &p["source"];
+            return Err(format!("{name}: cope neighbour '{}' ({}) is unavailable in this layout",
+                text(&source["frameCope"], "line"), text(source, "occurrence")));
+        }
         Err(status) if existing => return Ok((status, false, vec![])),
         Err(_) => return Err(format!("{name}: LINK source unavailable and no cached body")),
     };
@@ -274,6 +299,10 @@ fn resolve(f: &mut Value, name: &str, occ: &Occurrences, map: &PartsLibraryMap,
     let payload = if direct {
         let snapshot = crate::restore_solids(&entry.snapshot)?;
         let Some(body) = snapshot.solids.into_iter().find(|s| s.name == entity) else {
+            if source["frameCope"].is_object() {
+                return Err(format!("{name}: cope neighbour '{}' ({}) has no solved body",
+                    text(&source["frameCope"], "line"), text(source, "occurrence")));
+            }
             if existing { return Ok(("BROKEN", false, warnings)); }
             return Err(format!("{} has no body '{entity}'", from.part));
         };
@@ -324,6 +353,11 @@ fn evaluate(occ: &Occurrences, map: &mut PartsLibraryMap, policy: Policy<'_>) ->
         let mut doc = map[&name].document.clone();
         let mut changed = false;
         for f in doc["features"].as_array_mut().into_iter().flatten().filter(|f| f["type"] == "LINK") {
+            if preparations::is_managed(f) {
+                let owned = !occ.values().any(|occurrence| occurrence.part == name);
+                report.rows.push(preparations::row(f, Some(&name), owned));
+                continue;
+            }
             let id = extract_id(&f["inputParams"]);
             // New links always need their initial cache, even in a delayed assembly.
             let update = policy == Policy::All || policy == Policy::One(&name, &id)
@@ -371,10 +405,18 @@ fn parse_for(doc: &Value, root: bool) -> Result<(Occurrences, PartsLibraryMap), 
 }
 
 pub fn list(doc: &Value) -> Result<Vec<Value>, String> {
+    list_in_context(doc, false)
+}
+
+pub fn list_in_context(doc: &Value, preparation_owner_available: bool) -> Result<Vec<Value>, String> {
     let (occ, mut map) = parse(doc)?;
     for entry in map.values_mut() { entry.doc_hash = library::stable_json_hash(&entry.document); }
     let mut rows = evaluate(&occ, &mut map, Policy::Inspect)?.rows;
     for f in features(doc).iter().filter(|f| f["type"] == "LINK") {
+        if preparations::is_managed(f) {
+            rows.push(preparations::row(f, None, preparation_owner_available));
+            continue;
+        }
         let p = &f["inputParams"];
         rows.push(json!({"id":extract_id(p), "kind":kind(p), "source":p["source"],
             "placement":p["placement"], "status":fixed_status(p).unwrap_or("CACHED")}));
@@ -494,6 +536,9 @@ pub enum Action<'a> {
 }
 
 fn change(params: &mut Value, action: Action) -> Result<(), String> {
+    if params["source"]["frameCope"].is_object() && action != Action::Update {
+        return Err("A compound cope cutter must follow its named neighbour in the frame layout".into());
+    }
     if params["associative"] == false { return Err("A copy has no live link".into()); }
     match action {
         Action::Freeze => params["freeze"] = json!(true),
@@ -521,35 +566,56 @@ pub fn manage(doc: &mut Value, part: &str, id: &str, action: Action) -> Result<V
         if !matches!(action, Action::Break | Action::Freeze | Action::Resume) {
             return Err("Open the context assembly to resolve the source".into());
         }
-        change(&mut feature(doc, id)?["inputParams"], action)?;
+        let f = feature(doc, id)?;
+        if preparations::is_managed(f) { return Err("Manage preparation sources in their owning assembly".into()); }
+        change(&mut f["inputParams"], action)?;
         return Ok(Vec::new());
     }
     let (occ, mut map) = parse_for(doc,matches!(action,Action::Replace(s) if s.starts_with("@assembly:")))?;
     for entry in map.values_mut() { entry.doc_hash = library::stable_json_hash(&entry.document); }
     let mut edited = BTreeSet::new();
+    if action == Action::UpdateAll {
+        for (name, entry) in &mut map {
+            if !occ.values().any(|occurrence| occurrence.part == *name) && preparations::request_update(&mut entry.document, None) {
+                entry.dirty = true;
+                edited.insert(name.clone());
+            }
+        }
+    }
     if action != Action::UpdateAll {
         let mut receiver = map.get(part).ok_or("Unknown receiving part")?.document.clone();
         let f = feature(&mut receiver, id)?;
-        let p = &mut f["inputParams"];
-        change(p, action)?;
-        if let Action::Replace(selection) = action {
-            let (source, entity) = layout::split(selection)?;
-            let from = occ.get(source).ok_or("Select a top-level source")?;
-            let entry = &map[&from.part];
-            if entity.split_once(':').is_some_and(|(prefix,_)| crate::component_namespace(&entry.document).is_component(prefix)) {
-                return Err("Nested occurrences are unsupported".into());
+        if preparations::is_managed(f) {
+            if action != Action::Update || occ.values().any(|occurrence| occurrence.part == part) {
+                return Err("Update preparation sources together from their owning assembly".into());
             }
-            p["source"] = json!({"document":entry.source_key, "entity":entity, "occurrence":source,
-                "revision":entry.source_key.split_once("/rev/").map(|(_,r)| r), "lineage":lineage(entry,&from.part)});
-            p["freeze"] = json!(false);
-            // Never silently replace a broken source with another broken one.
-            f["persistentData"]["linkCache"] = Value::Null;
-        }
-        if action != Action::Update {
+            preparations::request_update(&mut receiver, Some(id));
             let entry = map.get_mut(part).unwrap();
             entry.document = receiver;
             entry.dirty = true;
             edited.insert(part.to_owned());
+        } else {
+            let p = &mut f["inputParams"];
+            change(p, action)?;
+            if let Action::Replace(selection) = action {
+                let (source, entity) = layout::split(selection)?;
+                let from = occ.get(source).ok_or("Select a top-level source")?;
+                let entry = &map[&from.part];
+                if entity.split_once(':').is_some_and(|(prefix,_)| crate::component_namespace(&entry.document).is_component(prefix)) {
+                    return Err("Nested occurrences are unsupported".into());
+                }
+                p["source"] = json!({"document":entry.source_key, "entity":entity, "occurrence":source,
+                    "revision":entry.source_key.split_once("/rev/").map(|(_,r)| r), "lineage":lineage(entry,&from.part)});
+                p["freeze"] = json!(false);
+                // Never silently replace a broken source with another broken one.
+                f["persistentData"]["linkCache"] = Value::Null;
+            }
+            if action != Action::Update {
+                let entry = map.get_mut(part).unwrap();
+                entry.document = receiver;
+                entry.dirty = true;
+                edited.insert(part.to_owned());
+            }
         }
     }
     let policy = if action == Action::UpdateAll || doc["delayLinkUpdate"] != true {

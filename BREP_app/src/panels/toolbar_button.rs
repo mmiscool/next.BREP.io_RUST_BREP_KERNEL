@@ -215,7 +215,7 @@ pub fn select(
 /// "which one is active" tick to reserve room for — several can be pressed at
 /// once (the three display toggles), and the pressed FILL says so. Every
 /// icon's artwork takes the same square slot, so the labels of a menu start at
-/// one x (lane U audit item 6); a glyph with no artwork is drawn as text
+/// one x; a glyph with no artwork is drawn as text
 /// before the label, as it always was.
 pub(crate) fn menu_row_widget<'a>(glyph: &'a str, label: &'a str, width: f32, selected: bool) -> MenuRow<'a> {
     MenuRow { glyph, label, width, selected }

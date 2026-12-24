@@ -174,7 +174,7 @@ fn axis_placed(ctx: &FeatureContext, params: &HelixParams) -> Result<(NurbsCurve
         .param("axis")
         .and_then(common::reference_name)
         .ok_or("axis placement needs an axis edge (`axis`)")?;
-    let mut axis = resolve_axis(ctx, &axis_name)?;
+    let (mut axis, edge) = resolve_axis(ctx, &axis_name)?;
     let mut reference = None;
     if let Some(name) = ctx.param("startPoint").and_then(common::reference_name) {
         let start = resolve_start_point(ctx, &name)?;
@@ -184,7 +184,8 @@ fn axis_placed(ctx: &FeatureContext, params: &HelixParams) -> Result<(NurbsCurve
         let along = offset.dot(axis.direction);
         axis.point = axis.point.add(axis.direction.scale(along));
         let radial = offset.sub(axis.direction.scale(along));
-        if radial.length() > 1e-9 {
+        let distance = radial.length();
+        if distance > 1e-9 && !super::helix_start::axis_end(ctx.scene, edge, &name, start, distance) {
             reference = Some(radial);
         }
     }
@@ -204,12 +205,15 @@ fn axis_placed(ctx: &FeatureContext, params: &HelixParams) -> Result<(NurbsCurve
 
 /// The axis from a published sketch line or a resident solid edge (the
 /// Revolve rule).
-fn resolve_axis(ctx: &FeatureContext, name: &str) -> Result<Axis, String> {
+fn resolve_axis(
+    ctx: &FeatureContext,
+    name: &str,
+) -> Result<(Axis, Option<crate::feature_pipeline::EdgeRef>), String> {
     if let Some(axis) = ctx.scene.resolve_axis(name) {
-        return Ok(axis);
+        return Ok((axis, None));
     }
     if let Some(edge) = ctx.scene.resolve_edge(name) {
-        return common::edge_axis(edge);
+        return Ok((common::edge_axis(edge)?, Some(edge)));
     }
     Err(format!("axis '{name}' not found (no sketch line or resident edge)"))
 }

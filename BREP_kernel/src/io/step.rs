@@ -4,11 +4,22 @@ use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, VertexRec
 use crate::{make_arc, KernelTolerances, NurbsCurve, NurbsSurface, Vec3};
 use rustc_hash::FxHashMap as HashMap;
 
+#[path = "step/distinct_vertex_edges.rs"]
+mod distinct_vertex_edges;
+#[path = "step/export_lookup.rs"]
+mod export_lookup;
+use export_lookup::ExportLookup;
+#[path = "step/file_timestamp.rs"]
+mod file_timestamp;
+#[path = "step/lossless_real.rs"]
+mod lossless_real;
 #[path = "step/pcurve.rs"]
 pub(crate) mod pcurve;
 use pcurve::{build_pcurve, EmittedCurve, EmittedFrame, EmittedSurface, Pcurve2d, StoredSector};
 #[path = "step/partial_spline_revolution.rs"]
 mod partial_spline_revolution;
+#[path = "step/ring_torus.rs"]
+mod ring_torus;
 use brep_geometry::{
     PartialConeTorus, PartialConeTorusKind, RevolutionFrame, partial_cone_torus_output_mode,
     partial_cylinder_output_mode, recognize_partial_cone_torus, recognize_partial_cylinder,
@@ -58,6 +69,10 @@ pub(crate) fn real(value: f64) -> Result<String, String> {
 pub(crate) fn real_into(out: &mut String, value: f64) -> Result<(), String> {
     if !value.is_finite() {
         return Err(format!("export_step: non-finite number {value}"));
+    }
+    if lossless_real::enabled() {
+        lossless_real::append(out, value);
+        return Ok(());
     }
     if value == 0.0 {
         out.push_str("0.");
@@ -411,12 +426,14 @@ fn cone_clears_reader_apex(radius0: f64, radius1: f64, height: f64, slope: f64) 
     radius0.min(radius1) > apex_margin
 }
 
-fn partial_cone_torus_chart(carrier: &PartialConeTorus) -> Option<EmittedSurface> {
+/// The chart of a part cone or torus; `to_apex` also for a cone that reaches
+/// its apex, which a STEP file does not get (see [`cone_clears_reader_apex`]).
+fn partial_cone_torus_chart(carrier: &PartialConeTorus, to_apex: bool) -> Option<EmittedSurface> {
     let angular_is_u = carrier.angular_is_u;
     match carrier.kind {
         PartialConeTorusKind::Cone { radius0, radius1, height } => {
             let slope = (radius1 - radius0) / height;
-            if !cone_clears_reader_apex(radius0, radius1, height, slope) {
+            if !to_apex && !cone_clears_reader_apex(radius0, radius1, height, slope) {
                 return None;
             }
             let angular_end = carrier.sweep.copysign(slope);
@@ -552,7 +569,15 @@ fn write_analytic_surface(
         // spline-revolution writer, which is tried before the B-spline fallback.
         AnalyticSurface::Revolution { frame, generatrix, .. } => {
             let Some((center, radius, reversed)) = polar_meridian_sphere(frame, generatrix) else {
-                return Ok(None);
+                if !crate::switch!("BREP_STEP_RING_TORUS", true) {
+                    return Ok(None);
+                }
+                let Some(carrier) = ring_torus::recognize(surface) else { return Ok(None); };
+                let Some(chart) = partial_cone_torus_chart(&carrier, false) else { return Ok(None); };
+                if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                    eprintln!("STEP ring torus: {:?}", carrier.kind);
+                }
+                return write_cone_or_torus(writer, chart, carrier.reversed()).map(Some);
             };
             let placement = write_placement(writer, center, frame.axis, frame.x_axis)?;
             Ok(Some((
@@ -575,6 +600,35 @@ fn write_analytic_surface(
             )))
         }
     }
+}
+
+/// The analytic carrier the writer puts a surface on (a B-spline for one it
+/// does not recognise) and whether its normal is the reverse of the stored
+/// one: what a writer of another format needs to use [`pcurve::build_pcurve`].
+/// A cone is one here up to its apex.
+pub(crate) fn emitted_carrier(surface: &NurbsSurface) -> Result<(bool, EmittedSurface), String> {
+    if let Some(cylinder) = recognize_partial_cylinder(surface) {
+        return Ok((cylinder.reversed(), cylinder_chart(&cylinder.frame, cylinder.radius)));
+    }
+    if let Some(carrier) = recognize_partial_cone_torus(surface) {
+        if let Some(chart) = partial_cone_torus_chart(&carrier, true) {
+            return Ok((carrier.reversed(), chart));
+        }
+    }
+    let written = write_analytic_surface(&mut StepWriter { text: String::new(), count: 0 }, surface)?;
+    if let (None, Some(AnalyticSurface::RuledRevolution { frame, rho0, rho1, height })) = (&written, surface.analytic()) {
+        // A cone that reaches its apex.
+        if rho0.min(*rho1) >= 0.0 && (rho1 - rho0).abs() > 1e-9 * (1.0 + rho0.max(*rho1)) {
+            return Ok((*height < 0.0, cone_chart(frame, *rho0, (rho1 - rho0) / height, None)));
+        }
+    }
+    Ok(written.map_or((false, EmittedSurface::Spline), |(_, flipped, chart)| (flipped, chart)))
+}
+
+/// The curve the writer puts an edge's subcurve on, as [`emitted_carrier`].
+pub(crate) fn emitted_curve(curve: &NurbsCurve) -> Result<EmittedCurve, String> {
+    let written = write_analytic_curve(&mut StepWriter { text: String::new(), count: 0 }, curve)?;
+    Ok(written.map_or_else(|| EmittedCurve::Spline { curve: curve.clone() }, |(_, emitted)| emitted))
 }
 
 /// The centre and radius of the sphere a general revolution lies on when its
@@ -976,10 +1030,10 @@ fn write_direction_2d(writer: &mut StepWriter, direction: [f64; 2]) -> Result<us
 /// The `VECTOR` of a 2D LINE carries its TRUE magnitude rather than being
 /// normalized to 1: ISO 10303-42 parameterizes a line as pnt + u·(magnitude ×
 /// orientation), so the magnitude is what makes the 2D parameter equal the 3D
-/// entity's parameter exactly.  (OpenCASCADE normalizes every VECTOR it writes
-/// and then loses that agreement wherever the two speeds differ — its own cone
-/// ruling pcurves are off by cos(semi-angle) — so this is strictly the more
-/// faithful of the two conventions, and identical wherever the speeds agree.)
+/// entity's parameter exactly.  (Normalizing every VECTOR loses that agreement
+/// wherever the two speeds differ — a cone's ruling pcurves would be off by
+/// cos(semi-angle) — so this is strictly the more faithful of the two
+/// conventions, and identical wherever the speeds agree.)
 fn write_pcurve_geometry(writer: &mut StepWriter, curve: &Pcurve2d) -> Result<usize, String> {
     match curve {
         Pcurve2d::Line { point, vector } => {
@@ -1145,6 +1199,7 @@ fn write_length_unit(writer: &mut StepWriter, unit: &str) -> Result<usize, Strin
 /// of its first proper edge) is inside or outside each of them throughout.
 fn void_owner(
     solid: &BrepSolid,
+    lookup: &ExportLookup<'_>,
     void: usize,
     outer: &[usize],
     shells: &[(usize, bool, f64)],
@@ -1155,7 +1210,7 @@ fn void_owner(
         .flat_map(|face| &face.loops)
         .flat_map(|lp| &lp.coedges)
         .find_map(|coedge| {
-            let edge = solid.edges.iter().find(|edge| edge.id == coedge.edge_id)?;
+            let edge = lookup.edge(coedge.edge_id).ok()?;
             (!edge.degenerate).then(|| edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).ok()).flatten()
         })
         .ok_or("export_step: a void shell with no edge to place it by")?;
@@ -1190,16 +1245,13 @@ fn void_owner(
 /// their own or inside another shell (a CLOSED_SHELL of several pieces is read
 /// as one). A solid of one shell in one piece is not read: the reader holds it
 /// to its own closure checks.
-/// `BREP_EXPORT_ZERO_AREA_FACE_GUARD` (default on, `=0` off): a face whose
+/// A face whose
 /// only loop is two edges on one curve (`zero_area_faces`, within the weld)
 /// bounds no region of its surface; a reader that measures faces (the bench's
 /// harness/mass) refuses the file. nist-ctc-02's stopped-end fillet caps
 /// (2026-12-03) reached the STEP this way through validation and the volume
 /// guard. Refused here, naming the face.
 fn faces_have_area(solid: &BrepSolid) -> Result<(), String> {
-    if !crate::switch!("BREP_EXPORT_ZERO_AREA_FACE_GUARD", true) {
-        return Ok(());
-    }
     match brep_topology::zero_area_faces(solid, crate::tolerance::COINCIDENCE_DISTANCE_FLOOR).first() {
         Some(face) => Err(format!(
             "export_step: face {} has no area: its only loop is edges {} and {}, one running along the other",
@@ -1256,42 +1308,23 @@ fn shells_enclose_volume(solid: &BrepSolid) -> Result<Vec<Option<bool>>, String>
         return Ok(inward);
     }
     // A shell that is one piece has its sign settled here, as
-    // `shell_is_inward` would read it (`step_shell_sign_once_mode`).
+    // `shell_is_inward` would read it, and the writer takes it from here.
     let mut piece_count = vec![0usize; solid.shells.len()];
     for (index, _) in &pieces {
         piece_count[*index] += 1;
     }
     let tolerance = crate::step_import::brep_with_voids_volume_tolerance(solid);
-    let exact_declined = step_coarse_exact_declined_mode();
     for (index, piece) in &pieces {
         let alone = BrepSolid { shells: vec![piece.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
         // The coarse sign certificate settles most pieces: their volume lies
-        // in reading ± bound, clear of the tolerance.
-        let certificate = if exact_declined == crate::env_read::Mode::On {
+        // in reading ± bound, clear of the tolerance. A face its exact route
+        // would decline is read whole by the coarse route instead, so that a
+        // few such faces do not send the whole piece to the full integral
+        // (the crossed tumbling tori's 386-face union shell: 12.6 s integrated
+        // in full, host, before).
+        let certificate =
             crate::mass_properties::solid_sign_coarse_certificate_exact_declined(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
-        } else {
-            crate::mass_properties::solid_sign_coarse_certificate(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
-        };
-        let certificate = certificate.filter(|sign| sign.reading.abs() - sign.bound > tolerance);
-        if exact_declined == crate::env_read::Mode::Check {
-            // What the wider certificate would settle, against the reading that decides.
-            let wide = crate::mass_properties::solid_sign_coarse_certificate_exact_declined(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
                 .filter(|sign| sign.reading.abs() - sign.bound > tolerance);
-            let decided = match certificate {
-                Some(sign) => Some(sign.reading),
-                None => Some(crate::mass_properties::shell_signed_volume(piece)?).filter(|volume| volume.abs() > tolerance),
-            };
-            let agree = match wide {
-                None => true,
-                Some(sign) => decided.is_some_and(|value| (value < 0.0) == (sign.reading < 0.0)),
-            };
-            eprintln!(
-                "step.coarse_exact_declined{} shell={index} faces={} wide={} decided={decided:?}",
-                if agree { "" } else { " DISAGREE" },
-                piece.faces.len(),
-                wide.map_or("none".to_string(), |sign| format!("{:e}±{:e}", sign.reading, sign.bound)),
-            );
-        }
         if let Some(sign) = certificate {
             // The interval `reading ± bound` holds the volume and clears zero.
             if piece_count[*index] == 1 {
@@ -1318,35 +1351,6 @@ fn shells_enclose_volume(solid: &BrepSolid) -> Result<Vec<Option<bool>>, String>
     Ok(inward)
 }
 
-/// `BREP_STEP_COARSE_EXACT_DECLINED` (default on since 0.37.0, `=0` off; `1` on, `check` reads
-/// both and prints one `step.coarse_exact_declined` line per piece, the old
-/// reading deciding): [`shells_enclose_volume`] takes the coarse certificate
-/// that reads a face it would decline whole by its exact route
-/// ([`crate::mass_properties::solid_sign_coarse_certificate_exact_declined`])
-/// instead of the plain one, so that a few declining faces no longer send the
-/// whole piece to the full integral. The certificate's interval still holds
-/// the volume and must clear the reader's tolerance as before. On the
-/// bench's crossed tumbling tori the union's 386-face outer shell was
-/// integrated in full (12.6 s, host) because a few hopped faces declined; it
-/// now certifies at about 27.1 ± 2.7.
-fn step_coarse_exact_declined_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_STEP_COARSE_EXACT_DECLINED", true)
-}
-
-/// `BREP_STEP_SHELL_SIGN_ONCE` (default on since 0.37.0, `=0` off; `1` on, `check` reads both and
-/// prints one `step.shell_sign_once` line per shell, the old reading
-/// deciding): a shell that [`shells_enclose_volume`] read whole (one piece of
-/// a solid of several) already has its sign, from the coarse certificate
-/// clear of the reader's tolerance or from the integral itself, and
-/// [`shell_is_inward`] takes it instead of reading the shell again: the same
-/// coarse certificate first, then the sign readings, whose verdicts are the
-/// integral's. On the bench's crossed tumbling tori the union's outer shell
-/// of 386 freeform faces was integrated in full by the volume check and then
-/// certified again by the sign reading, about 14 of the writer's 33 s (host).
-fn step_shell_sign_once_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_STEP_SHELL_SIGN_ONCE", true)
-}
-
 fn shell_is_inward(solid: &BrepSolid, shell: &crate::topology::ShellRecord) -> Result<bool, String> {
     let alone = BrepSolid {
         shells: vec![shell.clone()],
@@ -1369,22 +1373,6 @@ fn shell_is_inward(solid: &BrepSolid, shell: &crate::topology::ShellRecord) -> R
         return Ok(true);
     }
     Ok(crate::mass_properties::shell_signed_volume(shell)? < 0.0)
-}
-
-fn vertex_for(solid: &BrepSolid, id: u64) -> Result<&VertexRecord, String> {
-    solid
-        .vertices
-        .iter()
-        .find(|vertex| vertex.id == id)
-        .ok_or_else(|| format!("export_step: missing vertex {id}"))
-}
-
-fn edge_for(solid: &BrepSolid, id: u64) -> Result<&EdgeRecord, String> {
-    solid
-        .edges
-        .iter()
-        .find(|edge| edge.id == id)
-        .ok_or_else(|| format!("export_step: missing edge {id}"))
 }
 
 fn surface_key(face: &FaceRecord) -> usize {
@@ -1432,14 +1420,13 @@ pub struct StepExportReport {
     /// Largest MEASURED ‖S(c₂d(s)) − c₃d(s)‖ among the pcurves actually
     /// written, in model units. A pcurve written after the sample walk
     /// contributes the maximum over its samples. A pcurve written on a proof
-    /// (`pcurves_certified`; none when `BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE`
-    /// is `0`) contributes only the readings taken for it: its two ends, and
+    /// (`pcurves_certified`) contributes only the readings taken for it: its two ends, and
     /// mid-span for a circular rim. What lies between those readings is
     /// covered by `max_certified_bound`, so a reader that wants one number
     /// for the whole file takes the larger of the two fields.
     pub max_pcurve_deviation: f64,
     /// Pcurves written on a proved bound on their deviation instead of the
-    /// sample walk. Zero when `BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE` is `0`.
+    /// sample walk.
     pub pcurves_certified: usize,
     /// Largest PROVED bound on ‖S(c₂d(s)) − c₃d(s)‖ among the certified
     /// pcurves, in model units: every point of each lies within its bound,
@@ -1708,6 +1695,17 @@ pub(crate) fn write_product_geometry(
     bodies: &[(String, &BrepSolid)],
     report: &mut StepExportReport,
 ) -> Result<ProductGeometry, String> {
+    distinct_vertex_edges::with_export_bodies(bodies, |bodies| {
+        write_prepared_product_geometry(writer, contexts, bodies, report)
+    })
+}
+
+fn write_prepared_product_geometry(
+    writer: &mut StepWriter,
+    contexts: &StepFileContexts,
+    bodies: &[(String, &BrepSolid)],
+    report: &mut StepExportReport,
+) -> Result<ProductGeometry, String> {
     let mut settled_signs: Vec<Vec<Option<bool>>> = Vec::with_capacity(bodies.len());
     for (_, solid) in bodies {
         let policy = KernelTolerances::for_solid(solid, 1e-7);
@@ -1721,12 +1719,12 @@ pub(crate) fn write_product_geometry(
         settled_signs.push(shells_enclose_volume(solid)?);
         faces_have_area(solid)?;
     }
-    let sign_once = step_shell_sign_once_mode();
     let parametric_context = contexts.parametric_context;
     let mut written = ProductGeometry::default();
     for (body_index, (solid_name, solid)) in bodies.iter().enumerate() {
         let solid = *solid;
         let solid_name = solid_name.as_str();
+        let lookup = ExportLookup::new(solid);
         let tolerances = KernelTolerances::for_solid(solid, 1e-7);
         let band = tolerances.export_knit;
         // Reader trim repair couples adjacent faces through shared edges. If
@@ -1735,7 +1733,7 @@ pub(crate) fn write_product_geometry(
         let retain_extrusion_charts = solid.shells.iter().flat_map(|s|&s.faces)
                 .filter(|face|face.surface.analytic().is_none() && face.surface.linear_extrusion().is_some())
                 .any(|face|face.loops.iter().flat_map(|l|&l.coedges).any(|coedge| {
-                    let Ok(edge) = edge_for(solid,coedge.edge_id) else { return true; };
+                    let Ok(edge) = lookup.edge(coedge.edge_id) else { return true; };
                     crate::measure_edge_against_pcurve_image(&face.surface,&coedge.pcurve,
                         edge,coedge.forward,band).map_or(true,|m|m.deviation()>band)
                 }));
@@ -1764,7 +1762,7 @@ pub(crate) fn write_product_geometry(
                     .then(|| recognize_partial_cylinder(&face.surface)).flatten();
                 let sector = if cone_torus_mode != Mode::Off && !retained && partial.is_none() {
                     recognize_partial_cone_torus(&face.surface)
-                        .and_then(|carrier| Some((partial_cone_torus_chart(&carrier)?, carrier)))
+                        .and_then(|carrier| Some((partial_cone_torus_chart(&carrier, false)?, carrier)))
                 } else {
                     None
                 };
@@ -1793,7 +1791,7 @@ pub(crate) fn write_product_geometry(
                 };
                 if analytic.is_none() && spline_revolution_mode != Mode::Off {
                     if let Some((chart, flipped)) = partial_spline_revolution::chart(&face.surface) {
-                        match partial_spline_revolution::preflight(solid, face, &chart, tolerances.model) {
+                        match partial_spline_revolution::preflight(&lookup, face, &chart, tolerances.model) {
                             Ok(trims) if spline_revolution_mode == Mode::On => {
                                 let id = write_spline_revolution(writer, &chart)?;
                                 spline_revolution_trims.extend(
@@ -1832,7 +1830,7 @@ pub(crate) fn write_product_geometry(
             for face in &shell.faces {
                 for loop_record in &face.loops {
                     for coedge in &loop_record.coedges {
-                        let edge = edge_for(solid, coedge.edge_id)?;
+                        let edge = lookup.edge(coedge.edge_id)?;
                         if edge.degenerate {
                             continue;
                         }
@@ -1854,7 +1852,7 @@ pub(crate) fn write_product_geometry(
                 if edge_ids.contains_key(edge_id) {
                     continue;
                 }
-                let edge = edge_for(solid, *edge_id)?;
+                let edge = lookup.edge(*edge_id)?;
                 let (curve, emitted_curve) = write_edge_geometry(writer, edge)?;
                 let uses = &edge_uses[edge_id];
                 // Two uses on ONE surface is a periodic seam: the two halves of
@@ -1865,8 +1863,8 @@ pub(crate) fn write_product_geometry(
                 let mut omitted = 0usize;
                 if uses.len() == 2 {
                     // Slot order for a seam: the FORWARD-oriented coedge first,
-                    // the reversed one second — the pairing OpenCASCADE writes
-                    // and reads (BRep_CurveOnClosedSurface's PCurve1/PCurve2).
+                    // the reversed one second — the pairing other
+                    // writers and readers use.
                     let mut ordered: Vec<&CoedgeUse> = uses.iter().collect();
                     if seam && !ordered[0].coedge.forward {
                         ordered.swap(0, 1);
@@ -1965,8 +1963,8 @@ pub(crate) fn write_product_geometry(
                         id_list(&ids)
                     ))
                 };
-                let start = vertex_step_id(writer, &mut vertex_ids, solid, edge.start_vertex_id)?;
-                let end = vertex_step_id(writer, &mut vertex_ids, solid, edge.end_vertex_id)?;
+                let start = vertex_step_id(writer, &mut vertex_ids, &lookup, edge.start_vertex_id)?;
+                let end = vertex_step_id(writer, &mut vertex_ids, &lookup, edge.end_vertex_id)?;
                 let step_id =
                     writer.add_fmt(format_args!("EDGE_CURVE('',#{start},#{end},#{geometry},.T.)"));
                 edge_ids.insert(edge.id, step_id);
@@ -1982,7 +1980,7 @@ pub(crate) fn write_product_geometry(
                 for (loop_index, loop_record) in face.loops.iter().enumerate() {
                     let mut oriented_edges = Vec::new();
                     for coedge in &loop_record.coedges {
-                        let edge = edge_for(solid, coedge.edge_id)?;
+                        let edge = lookup.edge(coedge.edge_id)?;
                         if edge.degenerate {
                             continue;
                         }
@@ -2008,18 +2006,18 @@ pub(crate) fn write_product_geometry(
                         // pointed cone lost its apex bound on re-export and
                         // every reader had to re-synthesise it from the
                         // surface's own degeneracy. A MIXED loop keeps the
-                        // skip: that is OCCT's own write convention, both our
-                        // importer and OCC's ShapeFix rebuild those, and the
+                        // skip: that is a common write convention, importers
+                        // (ours included) rebuild those, and the
                         // advanced-face conformance class permits vertex loops
                         // but not zero-length edge curves.
                         let Some(coedge) = loop_record.coedges.first() else {
                             continue;
                         };
-                        let collapsed = edge_for(solid, coedge.edge_id)?;
+                        let collapsed = lookup.edge(coedge.edge_id)?;
                         let vertex = vertex_step_id(
                             writer,
                             &mut vertex_ids,
-                            solid,
+                            &lookup,
                             collapsed.start_vertex_id,
                         )?;
                         let vertex_loop = writer.add_fmt(format_args!("VERTEX_LOOP('',#{vertex})"));
@@ -2052,20 +2050,14 @@ pub(crate) fn write_product_geometry(
             let closed_shell = writer.add_fmt(format_args!("CLOSED_SHELL('',{})", id_list(&face_ids)));
             // A void is a shell of negative volume; its size is read only
             // where a void must choose among outward shells (below).
+            // A shell `shells_enclose_volume` read whole already has its sign
+            // (the coarse certificate or the integral); only the others are
+            // read again.
             let settled = settled_signs[body_index].get(shell_index).copied().flatten();
             let inward = solid.shells.len() > 1
-                && match (sign_once, settled) {
-                    (crate::env_read::Mode::On, Some(inward)) => inward,
-                    (crate::env_read::Mode::Check, Some(inward)) => {
-                        let read = shell_is_inward(solid, shell)?;
-                        eprintln!(
-                            "step.shell_sign_once{} shell={shell_index} faces={} settled_inward={inward} read_inward={read}",
-                            if read == inward { "" } else { " DISAGREE" },
-                            shell.faces.len()
-                        );
-                        read
-                    }
-                    _ => shell_is_inward(solid, shell)?,
+                && match settled {
+                    Some(inward) => inward,
+                    None => shell_is_inward(solid, shell)?,
                 };
             emitted_shells.push((closed_shell, inward, f64::NAN));
         }
@@ -2087,7 +2079,7 @@ pub(crate) fn write_product_geometry(
                 let owner = if outer.len() == 1 {
                     outer[0]
                 } else {
-                    void_owner(solid, void, &outer, &emitted_shells)?
+                    void_owner(solid, &lookup, void, &outer, &emitted_shells)?
                 };
                 owned[owner].push(void);
             }
@@ -2116,7 +2108,7 @@ pub(crate) fn write_product_geometry(
         // The vertices this solid wrote, for `{solid}@x,y,z` PMI references.
         let mut points: Vec<(Vec3, usize)> = Vec::with_capacity(vertex_ids.len());
         for (vertex_id, step_id) in &vertex_ids {
-            points.push((vertex_for(solid, *vertex_id)?.point, *step_id));
+            points.push((lookup.vertex(*vertex_id)?.point, *step_id));
         }
         written.vertices.push((solid_name.to_string(), points));
     }
@@ -2132,7 +2124,7 @@ pub(crate) fn finish_step_file(
     report: &mut StepExportReport,
 ) -> Result<(), String> {
     let safe_name = step_string(name);
-    let safe_timestamp = step_string(timestamp);
+    let safe_timestamp = step_string(file_timestamp::for_header(timestamp));
     // the lines below joined by a newline, the last one empty
     let data = writer.data();
     let mut output = String::with_capacity(data.len() + safe_name.len() + safe_timestamp.len() + 320);
@@ -2242,13 +2234,13 @@ pub fn export_step_report_named(
 fn vertex_step_id(
     writer: &mut StepWriter,
     vertex_ids: &mut HashMap<u64, usize>,
-    solid: &BrepSolid,
+    lookup: &ExportLookup<'_>,
     id: u64,
 ) -> Result<usize, String> {
     if let Some(step_id) = vertex_ids.get(&id) {
         return Ok(*step_id);
     }
-    let point = write_point(writer, vertex_for(solid, id)?.point)?;
+    let point = write_point(writer, lookup.vertex(id)?.point)?;
     let step_id = writer.add_fmt(format_args!("VERTEX_POINT('',#{point})"));
     vertex_ids.insert(id, step_id);
     Ok(step_id)

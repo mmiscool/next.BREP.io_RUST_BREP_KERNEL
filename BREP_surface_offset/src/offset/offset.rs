@@ -342,8 +342,10 @@ fn refine_trim_extreme(
 /// The trim's uv bounding box as FRACTIONS of the surface domain:
 /// `([ta_u, tb_u], [ta_v, tb_v])`, each in `[0, 1]`. Sampled over every
 /// coedge pcurve of every loop, and closed on the pcurves' true extremes
-/// (lane R2 row 9, 2026-10-19: the slide is solved for that box, so a box
-/// short of the trim slides the net unevenly).
+/// (the slide is solved for that box, so a box
+/// short of the trim slides the net unevenly; a suite cap
+/// (`problemShell4`) shelled outward by 5.08 slid 5.4e-5 too far on three sides with the
+/// 25-sample box).
 fn trim_domain_fractions(
     face: &FaceRecord,
     [u0, u1]: [f64; 2],
@@ -856,13 +858,12 @@ fn revolved_arc_offset_surface(
     }
 }
 
-/// Lane O row 35's switch, default on since 2026-11-02 (batch 19; `0`/`off`
-/// restores the fit): a circular cylinder's offset carrier is built exactly
-/// ([`cylinder_offset_surface`]). The carve's certificate of the same factor
-/// is row 35a's own switch (`carriers.rs`).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn exact_cylinder_offsets_on() -> bool {
-    switch!("BREP_OFFSET_EXACT_CYLINDER", true)
+/// Always, except where a test holds a circular cylinder's offset to the fit
+/// (the test-only key `test:exact_cylinder` forced false, which no environment
+/// variable reads): a circular cylinder's offset carrier is built exactly
+/// ([`cylinder_offset_surface`]).
+fn exact_cylinder_offsets() -> bool {
+    true
 }
 
 
@@ -916,7 +917,7 @@ pub fn cylinder_offset_factor(
     Ok(Some((origin, axis, radius, offset_radius / radius)))
 }
 
-/// Lane O row 35: the EXACT offset of a circular cylinder, or `None`.
+/// The EXACT offset of a circular cylinder, or `None`.
 ///
 /// A cylinder's normal is radial and constant along each ruling, so its
 /// pointwise offset is the coaxial cylinder of radius `R ± d`. Every column
@@ -1006,35 +1007,21 @@ pub fn transpose_offset_surface(surface: &NurbsSurface) -> Result<NurbsSurface, 
         surface.knots_u.clone(), controls).or_refuse(KernelStage::Refine, "offset_transpose")
 }
 
-/// `BREP_OFFSET_APEX_END_REACH` (default on; `=0` restores): see the RULED EXTENSION
-/// block of `offset_surface_constructed`.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn apex_end_reach_enabled() -> bool {
-    switch!("BREP_OFFSET_APEX_END_REACH", true)
-}
-
-
-/// `BREP_OFFSET_POLE_COLLAPSE` (default on; =0 restores the fit as it was): a
-/// fitted offset carrier closes on a point wherever its source does. A source
-/// boundary row that is one point (a pole: a revolved meridian meeting its
-/// axis) has a pointwise offset that is one point too (the pole moved along
-/// the axis), but the fit leaves that row a small ring (a spheroid's inner
-/// parallel surface: 3.2e-5 across at distance 1). The face's loop, a seam
-/// alone, then bounds nothing on the carrier: the kernel's own integrals do
-/// not notice, a STEP reader integrates the face to nothing. With the switch,
-/// such a row (one within the bar under which an image collapses) whose source
-/// row is one point to rounding AND whose exact offset image is one point to
-/// rounding (one tangent plane; a cone's apex has a cone of directions, and
-/// its image ring stays however small) closes on that exact image, weights
-/// kept.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn pole_collapse_enabled() -> bool {
-    switch!("BREP_OFFSET_POLE_COLLAPSE", true)
-}
-
 /// The fitted carrier with each boundary row the source closes on a point
-/// closed on one point too (see [`pole_collapse_enabled`]); unchanged where
+/// closed on one point too; unchanged where
 /// the domains differ (an extended carrier's rows are not the source's).
+///
+/// A source boundary row that is one point (a pole: a revolved meridian
+/// meeting its axis) has a pointwise offset that is one point too (the pole
+/// moved along the axis), but the fit leaves that row a small ring (a
+/// spheroid's inner parallel surface: 3.2e-5 across at distance 1). The
+/// face's loop, a seam alone, then bounds nothing on the carrier: the kernel's
+/// own integrals do not notice, a STEP reader integrates the face to nothing.
+/// So such a row (one within the bar under which an image collapses) whose
+/// source row is one point to rounding AND whose exact offset image is one
+/// point to rounding (one tangent plane; a cone's apex has a cone of
+/// directions, and its image ring stays however small) closes on that exact
+/// image, weights kept.
 pub fn collapse_source_poles(face: &FaceRecord, fitted: NurbsSurface, distance: f64) -> NurbsSurface {
     let source = &face.surface;
     let same = |a: Result<[f64; 2], _>, b: Result<[f64; 2], _>| matches!((a, b), (Ok(a), Ok(b)) if (a[0] - b[0]).abs() <= 1e-12 && (a[1] - b[1]).abs() <= 1e-12);
@@ -1043,61 +1030,13 @@ pub fn collapse_source_poles(face: &FaceRecord, fitted: NurbsSurface, distance: 
     }
     let point = |w: &Vec4| Vec3::new(w.x / w.w, w.y / w.w, w.z / w.w);
     let spread = |points: &[Vec3]| points.iter().map(|q| q.sub(points[0]).length()).fold(0.0f64, f64::max);
-    let ([u0, u1], [v0, v1]) = match (source.domain_u(), source.domain_v()) {
-        (Ok(u), Ok(v)) => (u, v),
-        _ => return fitted,
-    };
-    // A source pole is ONE point to rounding, not a short edge: within a few
-    // ulps of its own coordinates (so a short edge on a long face is not
-    // one) AND within 1e-9 of the surface's own size (so neither is a short
-    // edge far from the origin, where an ulp is long). A true pole's copies of
-    // one axis point pass both; one too far out to pass is left as fitted.
-    let (mut low, mut high) = (Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY));
-    for q in source.control_points.iter().flatten().map(point) {
-        low = Vec3::new(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z));
-        high = Vec3::new(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z));
-    }
-    let extent = high.sub(low).length();
-    let one_point = |points: &[Vec3]| {
-        let magnitude = points.iter().map(|q| q.x.abs().max(q.y.abs()).max(q.z.abs())).fold(0.0f64, f64::max);
-        let gap = spread(points);
-        gap <= 64.0 * f64::EPSILON * (1.0 + magnitude) && gap <= 1e-9 * extent
-    };
-    // And the pole has ONE tangent plane, so its exact offset image (the pole
-    // moved d along that plane's normal) is one point too. Read on the
-    // source's own net, which is exact: the tangent directions at the pole are
-    // the directions from it to the next row's control points (a rational
-    // end's derivative points along them), and one tangent plane means they
-    // are coplanar. A revolved meridian meeting its axis square has them all
-    // in one plane, to rounding; a cone's apex has them on a cone, out of any
-    // plane by the sine of its tilt (1.7e-5 for a cone of height tan(0.001
-    // deg)), and its image is a ring however small, which stays.
-    let one_tangent_plane = |pole: Vec3, next: &[Vec3]| -> Option<Vec3> {
-        let directions: Vec<Vec3> = next.iter().filter_map(|q| q.sub(pole).normalized().ok()).collect();
-        if directions.len() < 3 {
-            return None;
-        }
-        let mut normal: Option<Vec3> = None;
-        let mut widest = 0.0f64;
-        for a in &directions {
-            for b in &directions {
-                let c = a.cross(*b);
-                if c.length() > widest {
-                    widest = c.length();
-                    normal = c.normalized().ok();
-                }
-            }
-        }
-        // Directions too near parallel to read a plane from (a patch a
-        // fraction of a degree wide) decline: the fit is left as it is.
-        // The image of a cone's apex is a ring of radius |d| times its
-        // directions' tilt out of the plane: the plane is the pole's own only
-        // when that ring is below rounding of the offset itself, whatever the
-        // surface's size (a cone 1e9 across and 0.1 high, offset 1e6, tilts
-        // 2e-10 and its ring is 1e-4; a true pole tilts by rounding alone).
-        let normal = normal.filter(|_| widest > 1e-3)?;
-        let tilt = directions.iter().map(|d| d.dot(normal).abs()).fold(0.0f64, f64::max);
-        (tilt <= 1e-9 && distance.abs() * tilt <= 1e-12 * (1.0 + distance.abs())).then_some(normal)
+    // The image of a cone's apex is a ring of radius |d| times its directions'
+    // tilt out of the plane: the plane is the pole's own only when that ring is
+    // below rounding of the offset itself, whatever the surface's size (a cone
+    // 1e9 across and 0.1 high, offset 1e6, tilts 2e-10 and its ring is 1e-4; a
+    // true pole tilts by rounding alone).
+    let pole_of = |rows: bool, last: bool| {
+        brep_geometry::offset_point::pole_normal::smooth_pole(source, rows, last).filter(|pole| distance.abs() * pole.tilt <= 1e-12 * (1.0 + distance.abs()))
     };
     let collapse_bar = 1e-6f64.max(distance.abs() * 1e-2);
     let mut net = fitted.control_points.clone();
@@ -1105,27 +1044,11 @@ pub fn collapse_source_poles(face: &FaceRecord, fitted: NurbsSurface, distance: 
     if rows < 2 || columns < 2 {
         return fitted;
     }
-    // (source boundary, fitted boundary's cells) for the four boundaries.
     let row_of = |grid: &Vec<Vec<Vec4>>, r: usize| -> Vec<Vec4> { grid[r].clone() };
     let column_of = |grid: &Vec<Vec<Vec4>>, c: usize| -> Vec<Vec4> { grid.iter().map(|row| row[c]).collect() };
-    let (source_rows, source_columns) = (source.control_points.len(), source.control_points[0].len());
-    let boundaries: [(Vec<Vec4>, bool, usize, f64); 4] = [
-        (row_of(&source.control_points, 0), true, 0, u0),
-        (row_of(&source.control_points, source_rows - 1), true, rows - 1, u1),
-        (column_of(&source.control_points, 0), false, 0, v0),
-        (column_of(&source.control_points, source_columns - 1), false, columns - 1, v1),
-    ];
     let mut collapsed = false;
-    for (source_cells, is_row, index, _) in boundaries {
-        let source_points: Vec<Vec3> = source_cells.iter().map(point).collect();
-        let next: Vec<Vec3> = if is_row {
-            let r = if index == 0 { 1 } else { source_rows - 2 };
-            source.control_points[r].iter().map(point).collect()
-        } else {
-            let c = if index == 0 { 1 } else { source_columns - 2 };
-            source.control_points.iter().map(|row| point(&row[c])).collect()
-        };
-        let Some(normal) = (if one_point(&source_points) { one_tangent_plane(source_points[0], &next) } else { None }) else {
+    for (is_row, last, index) in [(true, false, 0), (true, true, rows - 1), (false, false, 0), (false, true, columns - 1)] {
+        let Some(brep_geometry::offset_point::pole_normal::SmoothPole { point: pole, normal, .. }) = pole_of(is_row, last) else {
             continue;
         };
         let cells = if is_row { row_of(&net, index) } else { column_of(&net, index) };
@@ -1141,7 +1064,6 @@ pub fn collapse_source_poles(face: &FaceRecord, fitted: NurbsSurface, distance: 
         // control pulls it off the axis).
         let total: f64 = cells.iter().map(|w| w.w).sum();
         let fitted_centre = cells.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, w| sum.add(Vec3::new(w.x, w.y, w.z))).scale(1.0 / total);
-        let pole = source_points[0];
         let images = [pole.add(normal.scale(distance.abs())), pole.sub(normal.scale(distance.abs()))];
         let centre = if images[0].sub(fitted_centre).length() <= images[1].sub(fitted_centre).length() { images[0] } else { images[1] };
         if !(centre.sub(fitted_centre).length() <= collapse_bar) {
@@ -1170,10 +1092,6 @@ fn offset_surface_constructed(
     sphere_reading: &mut Option<f64>,
 ) -> Result<(NurbsSurface, OffsetSurfaceLane, Option<NurbsSurface>), KernelRefusal> {
     let (surface, lane, extended) = offset_surface_constructed_fitted(face, distance, extension, sphere_reading)?;
-    #[allow(deprecated)]
-    if !pole_collapse_enabled() {
-        return Ok((surface, lane, extended));
-    }
     Ok((collapse_source_poles(face, surface, distance), lane, extended))
 }
 
@@ -1192,8 +1110,7 @@ fn offset_surface_constructed_fitted(
     // their existing evaluator and fit semantics.
     let normalize_ruling = brep_geometry::env_read::var("BREP_OFFSET_FIT_RESIDUAL").as_deref() != Ok("0")
         && source.degree_u == 1 && source.control_points.len() == 2;
-    let normalize_sphere = brep_geometry::env_read::var("BREP_OFFSET_FOLD_CHART").as_deref() != Ok("0")
-        && source.degree_u == 2 && source.degree_v == 2 && source.analytic().is_none();
+    let normalize_sphere = source.degree_u == 2 && source.degree_v == 2 && source.analytic().is_none();
     if normalize_ruling || normalize_sphere {
         let transposed = transpose_offset_surface(source)?;
         let ruled = normalize_ruling && matches!(transposed.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. }));
@@ -1459,7 +1376,7 @@ fn offset_surface_constructed_fitted(
         // within the fit contract; otherwise the extended source is sampled
         // pointwise, and either way the refinement reads the carrier against it.
         if extension.extends_v() && !inverted {
-            // `BREP_OFFSET_APEX_END_REACH` (default on; `=0` restores): a sheaf whose apex
+            // A sheaf whose apex
             // lies exactly ON an end row (a cone made to its point: the source
             // rows read apex_at = 1) is not a sheet folded inside its span; it
             // is grown away from the apex and not toward it. Without it the
@@ -1467,8 +1384,6 @@ fn offset_surface_constructed_fitted(
             // base ring at z = 0.6 above the grown base plane z = -1, the pair
             // was skipped on bounds and the ring stayed one-use
             // (brep-bench offset/cone-grown, non-integral genus).
-            #[allow(deprecated)]
-            let apex_end_reach = apex_end_reach_enabled();
             let mut min_ruling = f64::MAX;
             let mut back_allowance = f64::MAX;
             let mut forward_allowance = f64::MAX;
@@ -1484,11 +1399,11 @@ fn offset_surface_constructed_fitted(
                 let far_radial = row[1].sub(far_centroid).length();
                 if (far_radial - near_radial).abs() > 1e-9 {
                     let apex_at = near_radial / (near_radial - far_radial);
-                    if apex_end_reach && apex_at.abs() <= 1e-9 {
+                    if apex_at.abs() <= 1e-9 {
                         back_allowance = 0.0;
                         continue;
                     }
-                    if apex_end_reach && (apex_at - 1.0).abs() <= 1e-9 {
+                    if (apex_at - 1.0).abs() <= 1e-9 {
                         forward_allowance = 0.0;
                         continue;
                     }
@@ -1530,11 +1445,11 @@ fn offset_surface_constructed_fitted(
                     let far_radial = far.sub(far_source).length();
                     if (far_radial - near_radial).abs() > 1e-9 {
                         let apex_at = near_radial / (near_radial - far_radial);
-                        if apex_end_reach && apex_at.abs() <= 1e-9 {
+                        if apex_at.abs() <= 1e-9 {
                             source_back = 0.0;
                             continue;
                         }
-                        if apex_end_reach && (apex_at - 1.0).abs() <= 1e-9 {
+                        if (apex_at - 1.0).abs() <= 1e-9 {
                             source_forward = 0.0;
                             continue;
                         }
@@ -1659,13 +1574,12 @@ fn offset_surface_constructed_fitted(
         }
     }
     let reference = extended_source.as_ref().unwrap_or(source);
-    // Lane O row 35 (`BREP_OFFSET_EXACT_CYLINDER`, default on): a CIRCULAR
+    // A CIRCULAR
     // CYLINDER's offset is the coaxial cylinder, built exactly from the
     // reference the extension above settled on (so every growth decision is
     // the fit's own) and measured before it is kept; any decline falls through
     // to the fit below, unchanged.
-    #[allow(deprecated)]
-    if !reparameterised && exact_cylinder_offsets_on() {
+    if !reparameterised && exact_cylinder_offsets() {
         if let Some(surface) = cylinder_offset_surface(reference, face.same_sense, distance)? {
             return Ok((surface, OffsetSurfaceLane::Analytic, extended_source));
         }
@@ -1699,23 +1613,34 @@ fn offset_surface_constructed_fitted(
             same_sense: face.same_sense,
         },
     );
-    let refined = refine_offset_fit(reference, &reference_offsets, distance, fitted)?;
-    #[allow(deprecated)]
-    if extended_source.is_none() && fit_over_trim_on() {
+    let mut refined = refine_offset_fit(reference, &reference_offsets, distance, fitted)?;
+    if extended_source.is_none() {
         // The cropped support is returned as the surface the carrier is the
         // offset of, so a measurement reads it over the crop, not past it.
-        if let Some((cropped, support)) = offset_fit_over_trim(face, distance, &refined, &reference_offsets, sphere_reading)? {
+        if let Some((cropped, support)) = offset_fit_over_trim(face, distance, &mut refined, &reference_offsets, sphere_reading)? {
             return Ok((cropped, OffsetSurfaceLane::Fit, Some(support)));
         }
     }
     Ok((refined, OffsetSurfaceLane::Fit, extended_source))
 }
 
-/// `BREP_OFFSET_FIT_OVER_TRIM` (default on since the 2026-11-18 promotion;
-/// `=0` keeps the whole-support fit): a free-form
-/// carrier whose refined fit still misses the fit contract is fitted again
-/// over the face's trim (with a margin), where that reads at least four times
-/// closer ([`offset_fit_over_trim`]).
+thread_local! {
+    /// Set while [`offset_fit_over_trim`] fits its cropped face: its own fit
+    /// must not crop again.
+    static FITTING_OVER_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[path = "extrusion_fit.rs"]
+mod extrusion_fit;
+
+/// When the whole support meets its contract, an extrusion may improve
+/// the fit in place. Only a crop returns a replacement support.
+///
+/// The offset of `face`'s support restricted to its trim's parameter box
+/// cropped halfway from the trim to the nearest stalled site on each side, when `refined`
+/// misses the fit contract and the cropped fit reads at least four times
+/// closer; `None` otherwise. The restriction is exact knot insertion, so the
+/// same (u, v) names the same point and every pcurve on the face still holds.
 ///
 /// [`refine_offset_fit`] reads its deviation over the whole support, and one
 /// spot it cannot improve ends its rounds for the whole surface ("stopped
@@ -1725,26 +1650,10 @@ fn offset_surface_constructed_fitted(
 /// 7e-5 to 1.1e-4 at u = 0.917, OFF the face, against a contract of 2e-6, at
 /// every seam position of that kind. The shell then refused, or built off its
 /// oracle. Over the trim the same offset fits to 5e-8.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn fit_over_trim_on() -> bool {
-    switch!("BREP_OFFSET_FIT_OVER_TRIM", true)
-}
-
-thread_local! {
-    /// Set while [`offset_fit_over_trim`] fits its cropped face: its own fit
-    /// must not crop again.
-    static FITTING_OVER_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The offset of `face`'s support restricted to its trim's parameter box
-/// cropped halfway from the trim to the nearest stalled site on each side, when `refined`
-/// misses the fit contract and the cropped fit reads at least four times
-/// closer; `None` otherwise. The restriction is exact knot insertion, so the
-/// same (u, v) names the same point and every pcurve on the face still holds.
 fn offset_fit_over_trim(
     face: &FaceRecord,
     distance: f64,
-    refined: &NurbsSurface,
+    refined: &mut NurbsSurface,
     evaluator: &OffsetEvaluator,
     sphere_reading: &mut Option<f64>,
 ) -> Result<Option<(NurbsSurface, NurbsSurface)>, KernelRefusal> {
@@ -1757,6 +1666,11 @@ fn offset_fit_over_trim(
         return Ok(None);
     };
     if whole.worst() <= contract {
+        if crate::switch!("BREP_OFFSET_EXTRUSION_FIT", true) {
+            if let Some(fit) = extrusion_fit::refine(face, refined, evaluator, distance, contract, whole.worst()) {
+                *refined = fit;
+            }
+        }
         return Ok(None);
     }
     let [u0, u1] = source.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
@@ -2193,6 +2107,56 @@ fn insert_offset_fit_knots(surface: &NurbsSurface, u: &[f64], v: &[f64]) -> Resu
     NurbsSurface::new(surface.degree_u, surface.degree_v, knots_u, knots_v, net).or_refuse(KernelStage::Refine, "new")
 }
 
+/// Fit on a proposed knot grid. A skipped solve leaves the last fit in place,
+/// whereas a failed interpolation on the ordinary refinement path still refuses.
+fn fit_round(
+    candidate_source: &NurbsSurface,
+    evaluator: &OffsetEvaluator,
+    distance: f64,
+    stop: &mut &'static str,
+) -> Result<Option<NurbsSurface>, KernelRefusal> {
+    let weights = candidate_source
+        .control_points
+        .iter()
+        .map(|row| row.iter().map(|point| point.w).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let controls = weights.len() * weights[0].len();
+    let ceiling = if separable_weights(&weights).is_some() {
+        OFFSET_FIT_MAX_CONTROLS_SEPARABLE
+    } else {
+        OFFSET_FIT_MAX_CONTROLS_TENSOR
+    };
+    if controls > ceiling {
+        *stop = "net ceiling";
+        return Ok(None);
+    }
+    let knot_u = KnotVector::new(candidate_source.knots_u.clone(), candidate_source.degree_u).or_refuse(KernelStage::Refine, "new")?;
+    let knot_v = KnotVector::new(candidate_source.knots_v.clone(), candidate_source.degree_v).or_refuse(KernelStage::Refine, "new")?;
+    let parameters_u = greville_parameters(&knot_u);
+    let parameters_v = greville_parameters(&knot_v);
+    let samples = parameters_u
+        .iter()
+        .map(|&u| {
+            parameters_v
+                .iter()
+                .map(|&v| Ok(evaluator.at(u, v, -distance).or_refuse(KernelStage::Refine, "at")?.point))
+                .collect::<Result<Vec<_>, KernelRefusal>>()
+        })
+        .collect::<Result<Vec<_>, KernelRefusal>>();
+    let Ok(samples) = samples else {
+        *stop = "unevaluable sample";
+        return Ok(None);
+    };
+    let candidate = NurbsSurface::new(
+        candidate_source.degree_u,
+        candidate_source.degree_v,
+        candidate_source.knots_u.clone(),
+        candidate_source.knots_v.clone(),
+        interpolate_tensor(&knot_u, &knot_v, &parameters_u, &parameters_v, &samples, &weights)?,
+    ).or_refuse(KernelStage::Refine, "new")?;
+    Ok(Some(candidate))
+}
+
 /// A collocation fit of the pointwise offset, refined until its OUT-OF-SAMPLE
 /// deviation meets the kernel's intersection-fit contract.
 ///
@@ -2289,45 +2253,9 @@ pub fn refine_offset_fit(
             } else {
                 raised
             };
-            let weights = candidate_source
-                .control_points
-                .iter()
-                .map(|row| row.iter().map(|point| point.w).collect::<Vec<_>>())
-                .collect::<Vec<_>>();
-            let controls = weights.len() * weights[0].len();
-            let ceiling = if separable_weights(&weights).is_some() {
-                OFFSET_FIT_MAX_CONTROLS_SEPARABLE
-            } else {
-                OFFSET_FIT_MAX_CONTROLS_TENSOR
-            };
-            if controls > ceiling {
-                stop = "net ceiling";
-                break;
-            }
-            let knot_u = KnotVector::new(candidate_source.knots_u.clone(), candidate_source.degree_u).or_refuse(KernelStage::Refine, "new")?;
-            let knot_v = KnotVector::new(candidate_source.knots_v.clone(), candidate_source.degree_v).or_refuse(KernelStage::Refine, "new")?;
-            let parameters_u = greville_parameters(&knot_u);
-            let parameters_v = greville_parameters(&knot_v);
-            let samples = parameters_u
-                .iter()
-                .map(|&u| {
-                    parameters_v
-                        .iter()
-                        .map(|&v| Ok(evaluator.at(u, v, -distance).or_refuse(KernelStage::Refine, "at")?.point))
-                        .collect::<Result<Vec<_>, KernelRefusal>>()
-                })
-                .collect::<Result<Vec<_>, KernelRefusal>>();
-            let Ok(samples) = samples else {
-                stop = "unevaluable sample";
+            let Some(candidate) = fit_round(&candidate_source, evaluator, distance, &mut stop)? else {
                 break;
             };
-            let candidate = NurbsSurface::new(
-                candidate_source.degree_u,
-                candidate_source.degree_v,
-                candidate_source.knots_u.clone(),
-                candidate_source.knots_v.clone(),
-                interpolate_tensor(&knot_u, &knot_v, &parameters_u, &parameters_v, &samples, &weights)?,
-            ).or_refuse(KernelStage::Refine, "new")?;
             let Ok(deviation) = offset_fit_deviation(&candidate, evaluator, distance) else {
                 stop = "unmeasurable round";
                 break;
@@ -2546,7 +2474,7 @@ pub fn carrier_edge_curve(
     fit_tolerance: f64,
 ) -> Result<(NurbsCurve, f64, f64), KernelRefusal> {
     // `BREP_CARRIER_POLYLINE=1` restores the polyline for an A/B comparison.
-    // TRUSTED AFFINE IMAGE (lane O row 23, 2026-10-29). On an affine carrier the image
+    // TRUSTED AFFINE IMAGE. On an affine carrier the image
     // is the pcurve's control net through the patch's own affine map, exact up to
     // round-off for any degree and weights, so `image_curve`'s 25-sample sweep
     // can only confirm it; this caller discards the deviation it measures. The
@@ -2755,13 +2683,12 @@ pub struct CarrierDeviation {
     /// The carrier surface's own fit error, when the lane has one.
     pub surface: Option<MeasuredTolerance>,
     /// `max_t ‖C_3d(t) − S_off(p(t))‖` per carrier edge id, folded over every
-    /// coedge that references the edge — OCCT's `FillEdgeData` rule
-    /// (`BRepOffset_SimpleOffset.cxx:296-310`), which takes the maximum over
-    /// **every** adjacent face rather than the first one.
+    /// coedge that references the edge: the maximum over **every** adjacent
+    /// face, not the first one.
     pub edges: Vec<(u64, MeasuredTolerance)>,
     /// Per carrier vertex id, propagated from the incident edge ends by
     /// [`crate::vertex_tolerance_from_edges`] — which is also where the verdict
-    /// on OCCT's 1.001 inflation factor is recorded.
+    /// on a 1.001 inflation factor is recorded.
     pub vertices: Vec<(u64, f64)>,
 }
 
@@ -2978,8 +2905,7 @@ fn measure_carrier(
 ) -> Result<CarrierDeviation, KernelRefusal> {
     let edge_by_id: HashMap<u64, &EdgeRecord> = edges.iter().map(|edge| (edge.id, edge)).collect();
     // Fold over coedges, not edges: a seam edge is referenced twice with two
-    // different pcurves, and OCCT's `FillEdgeData` takes the maximum over every
-    // adjacent face for exactly that reason.
+    // different pcurves, so the maximum is taken over every adjacent face.
     let mut per_edge: HashMap<u64, MeasuredTolerance> = HashMap::default();
     for loop_record in loops {
         for coedge in &loop_record.coedges {
@@ -3045,6 +2971,9 @@ fn measure_carrier(
     })
 }
 
+#[path = "fitted_pole.rs"]
+mod fitted_pole;
+
 fn offset_face_carrier_impl(
     solid: &BrepSolid,
     face_id: u64,
@@ -3091,6 +3020,23 @@ fn offset_face_carrier_impl(
         .iter()
         .map(|vertex| (vertex.id, vertex))
         .collect::<HashMap<_, _>>();
+    let (surface, surface_fit) = if lane == OffsetSurfaceLane::Fit
+        && switch!("BREP_OFFSET_FITTED_POLE", true)
+    {
+        let pinned = source.loops.iter().flat_map(|l| &l.coedges).find_map(|c| {
+            let e = source_edges.get(&c.edge_id)?;
+            if !e.degenerate || e.start_vertex_id != e.end_vertex_id {
+                return None;
+            }
+            fitted_pole::pin(solid, source, &surface, c, e.start_vertex_id, distance, band)
+        });
+        match pinned {
+            Some((pinned, reading)) => (pinned, measure.then_some(reading)),
+            None => (surface, surface_fit),
+        }
+    } else {
+        (surface, surface_fit)
+    };
     let mut vertices = Vec::new();
     let mut vertex_images = HashMap::default();
     // Two images of one source vertex this far apart are two vertices (an
@@ -3312,6 +3258,7 @@ fn offset_face_carrier_impl(
         lane,
     })
 }
+
 
 
 

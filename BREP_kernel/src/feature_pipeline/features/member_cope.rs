@@ -1,10 +1,63 @@
-//! Transient clearance cutters for a Structural member's explicit profile cope.
+//! Profile cutters and linked compound end copes for straight stock.
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::FeatureContext;
 use crate::{BrepSolid, NurbsCurve, Vec3};
 
 const POSITION_TOLERANCE: f64 = 1e-7;
 const DIRECTION_TOLERANCE: f64 = 1e-9;
+
+pub(super) fn compound(
+    ctx: &FeatureContext,
+    mut blank: BrepSolid,
+    tools: &[String],
+    names: &[String; 2],
+    end: usize,
+    end_hits: impl Fn(&BrepSolid) -> Result<[bool; 2], String>,
+) -> Result<BrepSolid, String> {
+    let mut removed = Vec::with_capacity(2);
+    let mut reaches_end = [false; 2];
+    let mut before = brep_topology::solid_mass_properties(&blank)?.volume.abs();
+    for (index, (tool, name)) in tools.iter().zip(names).enumerate() {
+        let handle = ctx.scene.resolve_solid(tool)
+            .ok_or_else(|| format!("cope neighbour '{name}' has no linked body"))?;
+        let cutter = crate::registered_solid_clone(handle)?;
+        let cut = common::intersect_solid(blank.clone(), cutter.clone())
+            .map_err(|reason| format!("cope neighbour '{name}' does not meet the remaining blank: {reason}"))?;
+        let volume = brep_topology::solid_mass_properties(&cut)?.volume.abs();
+        if !volume.is_finite() || volume <= 1e-9 || volume >= before {
+            return Err(format!("cope neighbour '{name}' must remove a positive part of the remaining blank"));
+        }
+        let hits = end_hits(&cut)?;
+        if hits[1 - end] {
+            return Err(format!("cope neighbour '{name}' reaches the opposite end"));
+        }
+        reaches_end[index] = hits[end];
+        blank = common::subtract_solid(blank, cutter)
+            .map_err(|reason| format!("cope neighbour '{name}' could not cut the blank: {reason}"))?;
+        let after = brep_topology::solid_mass_properties(&blank)?.volume.abs();
+        if blank.shells.len() != 1 || !blank.validate().is_empty() || !after.is_finite()
+            || after <= 0.0 || (before - after - volume).abs() > before * 1e-7
+        {
+            return Err(format!("cope neighbour '{name}' did not leave one sound member of the expected volume"));
+        }
+        before = after;
+        removed.push(cut);
+    }
+    if reaches_end != [true, true] {
+        let [a, b] = names;
+        if reaches_end == [false, false] {
+            return Err(format!("cope neighbours '{a}' and '{b}' do not reach the selected end"));
+        }
+        // A cut behind the original end is valid when it opens into the
+        // other removal. An isolated pocket is not an end cope.
+        let disconnected = || format!("cope neighbours '{a}' and '{b}' do not form a connected cut at the selected end");
+        let opening = common::union_region_solids(removed).map_err(|_| disconnected())?;
+        if opening.shells.len() != 1 || !opening.validate().is_empty() {
+            return Err(disconnected());
+        }
+    }
+    Ok(blank)
+}
 
 pub(super) fn from_face(
     ctx: &FeatureContext,

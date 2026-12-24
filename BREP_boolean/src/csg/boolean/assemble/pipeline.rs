@@ -5,7 +5,7 @@ use super::builder::{face_name_in_solids, snap_edge_curve_endpoints, source_edge
 use super::edge_conform::{conform_overlapping_one_use_edges, edge_lies_on};
 use super::refusal_welds::{
     refresh_derived_genus, split_vertices_shared_across_shells, weld_identical_coincident_one_use_edges,
-    weld_open_loop_corners, weld_tangency_duplicate_vertices,
+    weld_open_loop_corners,
 };
 
 /// Which result faces the operation TOUCHED, read off the touch census of
@@ -152,7 +152,7 @@ fn assemble_fragments_impl(
             "boolean assembly: operation produced no boundary faces",
         ));
     }
-    let selected = if canonical_fragment_order_enabled() { crate::fragment::canonical_fragment_order(selected) } else { selected };
+    let selected = crate::fragment::canonical_fragment_order(selected);
     let mut assembler = Assembler {
         weld_candidates: super::builder::WeldCandidates::for_assembly(),
         tolerance,
@@ -171,7 +171,7 @@ fn assemble_fragments_impl(
         next_face_id: 1,
         edge_by_boundary_key: HashMap::default(),
         edge_tangent_side: HashMap::default(),
-        feature: super::builder::FeatureWeld::from_switch(),
+        feature: super::builder::FeatureWeld::on(),
         cellular: declared_kind == crate::BodyKind::Cellular,
     };
     let mut faces = Vec::new();
@@ -195,12 +195,11 @@ fn assemble_fragments_impl(
         .iter()
         .flat_map(|section| section.piece_ids.iter().copied())
         .collect();
-    // `BREP_BOOLEAN_SIGN_CHORDS`: (result face id, an interior point of its
+    // SIGN CHORDS: (result face id, an interior point of its
     // fragment, the carrier's normal there) per face built, for the chords
     // that read the result's orientation in place of its volume.
-    let sign_chords = sign_chords_mode();
     let mut aims: Vec<(u64, Vec3, Option<Vec3>)> = Vec::new();
-    // `BREP_ASSEMBLY_FEATURE_WELD`: a source shorter than the band is a
+    // FEATURE WELD: a source shorter than the band is a
     // feature only when another fragment carries a short source on the same
     // two ends, so both faces sharing it read it alike whatever kind each sees
     // (imprint piece on one, an operand edge's sub-span on the other); a short
@@ -213,10 +212,8 @@ fn assemble_fragments_impl(
     for (fragment_index, fragment) in selected.into_iter().enumerate() {
         let dbg_operand = fragment.operand;
         let dbg_face = fragment.source_face_id;
-        if sign_chords != crate::env_read::Mode::Off {
-            let normal = fragment.surface.normal(fragment.test_uv.x, fragment.test_uv.y).ok();
-            aims.push((assembler.next_face_id, fragment.test_point, normal));
-        }
+        let normal = fragment.surface.normal(fragment.test_uv.x, fragment.test_uv.y).ok();
+        aims.push((assembler.next_face_id, fragment.test_point, normal));
         sources.push((assembler.next_face_id, crate::imprint::FaceKey { operand: fragment.operand, face_id: fragment.source_face_id }));
         let mut untouched = false;
         if let Some(census) = touch.or(inherited_touch) {
@@ -229,11 +226,10 @@ fn assemble_fragments_impl(
             origins.push((assembler.next_face_id, fragment.operand, true));
         }
         let mut loops = Vec::new();
-        assembler.feature.fragment = Some((fragment.operand, fragment.source_face_id));
         let feature_band = assembler.tolerance.max(1e-7);
         for (loop_index, fragment_loop) in fragment.loops.into_iter().enumerate() {
             let mut coedges = Vec::new();
-            // `BREP_ASSEMBLY_FEATURE_WELD`: every source of the loop is read
+            // FEATURE WELD: every source of the loop is read
             // first, so each end's radius knows both edges that meet there.
             let mut sources = fragment_loop
                 .coedges
@@ -252,6 +248,7 @@ fn assemble_fragments_impl(
                     source.feature_radius = Some(radius);
                 }
             }
+            let single = fragment_loop.coedges.len() == 1;
             for (usage, (mut source, _)) in fragment_loop.coedges.into_iter().zip(sources) {
                 if let crate::fragment::FragmentEdgeSource::Imprint { piece_id } = &usage.source {
                     if tangent_pieces.contains(piece_id) {
@@ -286,6 +283,8 @@ fn assemble_fragments_impl(
                 };
                 let (edge_id, reversed) = if untouched {
                     assembler.edge_untouched(source, usage.forward)?
+                } else if crate::imprint::loopback::enabled() && single {
+                    assembler.edge_in_loop(source, usage.forward, Some(&index))?
                 } else {
                     assembler.edge(source, usage.forward)?
                 };
@@ -336,14 +335,6 @@ fn assemble_fragments_impl(
             name,
         });
         assembler.next_face_id += 1;
-    }
-    if assembler.feature.differences > 0 {
-        eprintln!(
-            "FEATURE_WELD check: {} decision(s) differ in this assembly ({} edges, {} vertices)",
-            assembler.feature.differences,
-            assembler.edges.len(),
-            assembler.vertices.len()
-        );
     }
     if profile {
         profile_line!(
@@ -590,6 +581,14 @@ fn assemble_fragments_impl(
             }
         }
     }
+    if numerator <= -2 && !allow_open && crate::switch!("BREP_RESTORE_SHORT_SECTION", true) {
+        if let Some(repaired) = short_section::attempt(
+            &mut assembler, &mut shells, tolerance, numerator, &mut edge_faces,
+        ) {
+            edge_count += 1;
+            numerator = repaired;
+        }
+    }
     if numerator < 0 || numerator % 2 != 0 {
         // TANGENCY DUPLICATE-VERTEX WELD (repair-not-refuse): where two blend
         // surfaces meet TANGENTIALLY (e.g. adjacent fillet cylinders sharing a
@@ -600,31 +599,14 @@ fn assemble_fragments_impl(
         // connected vertex pairs (greedy, deficit-gated: stop the moment the
         // genus is integral) and snap the drifted curve endpoints onto the
         // surviving vertex.  Only ever runs on an assembly that would refuse.
-        let mut welded = 0usize;
-        // Deficit gate: weld ONE nearest pair at a time and recheck the genus,
-        // stopping the moment it is integral and non-negative. Welding the whole
-        // greedy pair list in one shot overshoots (each vertex weld shifts the
-        // numerator by +1), so a -1 deficit with two duplicate vertices lands at
-        // +1 (non-integral again) instead of stopping at 0.
-        while numerator < 0 || numerator % 2 != 0 {
-            let step = weld_tangency_duplicate_vertices(
-                &mut assembler.vertices,
-                &mut assembler.edges,
-                tolerance,
-                1,
-            );
-            if step == 0 {
-                break;
-            }
-            welded += step;
-            let edge_count = assembler
-                .edges
-                .iter()
-                .filter(|edge| !edge.degenerate)
-                .count() as i64;
-            let euler = assembler.vertices.len() as i64 - edge_count + face_count - hole_count;
-            numerator = shells.len() as i64 * 2 - euler;
-        }
+        let (result, welded) = refusal_bands::repair_deficit(
+            &mut assembler.vertices,
+            &mut assembler.edges,
+            &shells,
+            tolerance,
+            numerator,
+        );
+        numerator = result;
         if welded > 0 && brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
             eprintln!(
                 "boolean assembly welded {welded} tangency duplicate vertices (numerator now {numerator})"
@@ -928,8 +910,8 @@ fn assemble_fragments_impl(
             stage_started.elapsed().as_secs_f64() * 1_000.0
         );
     }
-    // FACES WITH NO AREA (repair-not-refuse): read only under
-    // `BREP_VALIDATE_ZERO_AREA_FACE`. The fold at the boolean's end
+    // FACES WITH NO AREA (repair-not-refuse, `IssueKind::ZeroAreaFace`).
+    // The fold at the boolean's end
     // (`fold_zero_area_faces`) is the repair; under the report it runs here,
     // at the gate that reads them, or this gate would refuse what the end
     // would fold. The re-validate still gates the result.
@@ -965,12 +947,17 @@ fn assemble_fragments_impl(
             }
         }
     }
-    if !issues.is_empty()
+    let gaps_only = !issues.is_empty()
         && issues.iter().all(|issue| {
             issue.severity == "error"
                 && matches!(issue.kind, crate::IssueKind::CurveVertexGap { .. })
-        })
-    {
+        });
+    if gaps_only && crate::switch!("BREP_GAP_REPAIR_VALIDATOR_BAND", true) {
+        if let Some(repaired) = super::refusal_bands::close_gaps(&solid, tolerance, issues.len()) {
+            solid = repaired;
+            issues.clear();
+        }
+    } else if gaps_only {
         // GEOMETRIC ENDPOINT-GAP REPAIR (repair-not-refuse): a TOPOLOGICALLY
         // CLOSED assembly (no open/over-used edges, integral genus) can still
         // carry an edge whose CURVE endpoint lands a couple 1e-4 off its
@@ -1026,6 +1013,7 @@ fn assemble_fragments_impl(
             }
         }
     }
+    let mut off_carriers = Vec::new();
     if issues.is_empty() {
         // EDGE RECONSTRUCTION (repair-not-refuse; `edges.rs`): a two-use edge
         // that stands off one of its carriers is replaced by the exact image
@@ -1041,7 +1029,7 @@ fn assemble_fragments_impl(
                 *pass_started = Instant::now();
             }
         };
-        let settled = if super::exact_sections() { Vec::new() } else { settle_vertices_onto_carriers_in(&mut solid, tolerance, &assembler.imprint_edges, touched_vertices.as_ref())? };
+        let settled = if super::exact_sections() { Vec::new() } else { settle_vertices_onto_carriers_in(&mut solid, tolerance, &assembler.imprint_edges, touched_vertices.as_ref(), &mut off_carriers)? };
         pass_ms("settle", &mut pass_started);
         let rebuilt = reconstruct_edges_from_carriers_in(&mut solid, tolerance, touched_faces)?;
         pass_ms("reconstruct", &mut pass_started);
@@ -1072,6 +1060,10 @@ fn assemble_fragments_impl(
             };
             let count = rebuilt.len();
             if after.is_empty() {
+                // A move is kept only where the new point is within the pass's own bar of every
+                // carrier of the vertex, the bar under which nothing is recorded; a neighbour left
+                // off its carriers was measured by itself and stays in the list.
+                off_carriers.retain(|(id, _)| !settled.iter().any(|moved| moved.vertex_id == *id));
                 if let (Some(scope), Some(faces)) = (&mut scope, widened) {
                     scope.examined = faces;
                 }
@@ -1096,6 +1088,24 @@ fn assemble_fragments_impl(
                 "assemble.edges_ms={:.2}",
                 stage_started.elapsed().as_secs_f64() * 1_000.0
             );
+        }
+    }
+    if issues.is_empty() {
+        // An open rim is a defect of this assembly, not a degeneracy of the inputs: refused as
+        // internal, it takes no perturbed retry (that would build a body the inputs do not
+        // describe). The cylinder seam re-seat and the isotropic re-chart still run: each is the
+        // same operands with only their seams or charts moved.
+        let operands: Vec<&BrepSolid> = solids.values().copied().collect();
+        let open = crate::topology::degenerate_reach::open_rims(&solid, &operands);
+        if !open.is_empty() {
+            return Err(KernelRefusal::internal(
+                KernelStage::Validate,
+                "open_rim",
+                format!("boolean assembly: closed edges flagged degenerate bound one face alone: {open:?}"),
+            ));
+        }
+        if let Some(refusal) = super::off_carriers::refusal(&solid, &off_carriers, &operands) {
+            return Err(refusal);
         }
     }
     if !issues.is_empty() {
@@ -1210,21 +1220,18 @@ fn assemble_fragments_impl(
     let stage_started = Instant::now();
     let _caller = crate::mass_caller("assemble.mass_check");
     let bar = tolerance.powi(3);
-    // `BREP_BOOLEAN_SIGN_CHORDS`: where no imprint coincidence or tangent
+    // SIGN CHORDS: where no imprint coincidence or tangent
     // contact could leave a shell of no thickness, chords through every face
     // built from a touched fragment read the orientation in place of the
-    // volume. A positive reading stands for the volume check under `on`;
-    // under `check` both run and a positive reading the volume refuses is
-    // reported.
-    let chords_admitted = sign_chords != crate::env_read::Mode::Off
-        && !allow_open
+    // volume. A positive reading stands for the volume check.
+    let chords_admitted = !allow_open
         && declared_kind == crate::BodyKind::Solid
         && imprint.cosurface_pairs.is_empty()
         && imprint.tangent_sections.is_empty()
         && every_face_analytic(&solid);
     let chords_positive = chords_admitted
-        && orientation_by_chords(&solid, &aims, scope.as_ref(), tolerance, profile || sign_chords == crate::env_read::Mode::Check);
-    if (chords_positive && sign_chords == crate::env_read::Mode::On) || super::exact_sections() {
+        && orientation_by_chords(&solid, &aims, scope.as_ref(), tolerance, profile);
+    if chords_positive || super::exact_sections() {
         if profile {
             profile_line!("assemble.mass_check_ms={:.2} by=chords", stage_started.elapsed().as_secs_f64() * 1_000.0);
         }
@@ -1275,14 +1282,6 @@ fn assemble_fragments_impl(
             stage_started.elapsed().as_secs_f64() * 1_000.0
         );
     }
-    if chords_positive {
-        if let Some(volume) = volume.filter(|volume| *volume <= bar) {
-            eprintln!(
-                "boolean.sign_chords DISAGREE: the chords read a positive orientation, the volume reads {volume:.6e} (bar {bar:.3e}); faces {}",
-                solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>()
-            );
-        }
-    }
     if volume.is_some_and(|volume| volume <= bar) {
         return Err(KernelRefusal::new(
             RefusalClass::NonPositiveVolume,
@@ -1294,15 +1293,8 @@ fn assemble_fragments_impl(
 }
 
 
-/// `BREP_BOOLEAN_SIGN_CHORDS` (default on; `0`/`off` reads the volume on every
-/// result as before; `check` runs the chords and the volume both and reports
-/// a positive reading the volume refuses): the boolean
-/// assembly's non-positive-volume check reads the result's orientation along
-/// chords where it can ([`orientation_by_chords`]).
-fn sign_chords_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_BOOLEAN_SIGN_CHORDS", true)
-}
-
+// SIGN CHORDS: the boolean assembly's non-positive-volume check reads the
+// result's orientation along chords where it can ([`orientation_by_chords`]).
 /// The chords read a result only when every one of its faces has a
 /// recognised analytic carrier (`NurbsSurface::analytic`: planes, revolution
 /// quadrics and tori, and revolutions of a spline generatrix). A chord
@@ -1390,17 +1382,6 @@ fn orientation_by_chords(
         );
     }
     positive
-}
-
-/// `BREP_FRAGMENT_CANONICAL_ORDER` (lane X, fillet-bore-notch): the assembler
-/// builds the fragments in [`crate::fragment::canonical_fragment_order`], so the
-/// `_1`, `_2` names of a split face's pieces and every id do not follow a tie
-/// between near-equal areas. On by default (promoted on the 239-document
-/// census: 21 documents changed, every body geometrically identical, every
-/// moved fragment swapped with one whose area lies within 4.2e-10 of its own);
-/// `0`/`off` disables it.
-fn canonical_fragment_order_enabled() -> bool {
-    switch!(live "BREP_FRAGMENT_CANONICAL_ORDER", true)
 }
 
 

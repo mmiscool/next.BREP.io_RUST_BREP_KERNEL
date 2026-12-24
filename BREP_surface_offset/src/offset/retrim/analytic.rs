@@ -4,6 +4,10 @@ pub use crate::{AnalyticSurface, BrepSolid, KernelRefusal, KernelStage, NurbsCur
 pub use std::collections::{BTreeMap, BTreeSet};
 #[path = "displacement.rs"]
 mod displacement;
+#[path = "analytic_position.rs"]
+mod analytic_position;
+#[path = "trim_net_bound.rs"]
+mod trim_net_bound;
 
 #[derive(Clone)]
 pub enum Carrier {
@@ -50,7 +54,7 @@ fn junction(
     carriers: &[&Carrier],
     accuracy: f64,
     movement: f64,
-) -> Result<Vec3, String> {
+) -> Result<Option<Vec3>, String> {
     let anchor = p;
     for _ in 0..24 {
         let constraints = carriers
@@ -58,7 +62,7 @@ fn junction(
             .map(|c| c.constraint(p))
             .collect::<Result<Vec<_>, _>>()?;
         if constraints.iter().all(|(d, _)| d.abs() <= accuracy) {
-            return Ok(p);
+            return Ok(Some(p));
         }
         let mut rows = Vec::<Vec3>::new();
         let mut rhs = Vec::new();
@@ -87,7 +91,7 @@ fn junction(
             return Err("analytic junction exceeds assembly displacement".into());
         }
     }
-    Err("analytic junction does not lie on all incident carriers".into())
+    Ok(None)
 }
 
 fn angle(p: Vec3, origin: Vec3, x: Vec3, y: Vec3) -> f64 {
@@ -384,12 +388,33 @@ pub fn reconstruct_analytic_shell(solid: &mut BrepSolid) -> Result<(), KernelRef
     let boundary_contract = scale * 1e-12;
     let accuracy = boundary_contract / 5.0;
     let movement = 2e-3_f64.max(scale * 5e-5);
+    let adjusted = if crate::switch!("BREP_ANALYTIC_RETRIM_POSITION_SCALE", true) {
+        analytic_position::accuracy(solid, accuracy, movement)
+    } else {
+        None
+    };
+    let accuracy = adjusted.unwrap_or(accuracy);
+    if adjusted.is_some() && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+        eprintln!("analytic position: accuracy={accuracy:e}");
+    }
     let fail = |s: String| KernelRefusal::internal(KernelStage::Refine, "analytic_shell_retrim", s);
     let mut points = BTreeMap::new();
     for v in &solid.vertices {
         if let Some(fs) = vertices.get(&v.id) {
             let cs = fs.iter().map(|i| &carriers[*i]).collect::<Vec<_>>();
-            let point = junction(v.point, &cs, accuracy, movement).map_err(&fail)?;
+            let point = match junction(v.point, &cs, accuracy, movement).map_err(&fail)? {
+                Some(point) => point,
+                // No replacement has been installed. Preserve the general
+                // retrim on nonconvergence only, never on excess displacement
+                // or a malformed carrier constraint.
+                None if adjusted.is_some() => {
+                    if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                        eprintln!("analytic position: kept general retrim");
+                    }
+                    return Ok(());
+                }
+                None => return Err(fail("analytic junction does not lie on all incident carriers".into())),
+            };
             if point.sub(v.point).length() > movement {
                 return Err(fail(
                     "analytic junction exceeds assembly displacement".into(),
@@ -502,6 +527,19 @@ pub fn reconstruct_analytic_shell(solid: &mut BrepSolid) -> Result<(), KernelRef
                 .map_err(&fail)?
             } else {
                 crate::pcurve::analytic_station_pcurve(&face.surface, &station, accuracy * 4.0)
+                    .or_else(|error| {
+                        if crate::switch!("BREP_ANALYTIC_TRIM_NET_BOUND", true) {
+                            if let Some(trim) = trim_net_bound::retry(
+                                &face.surface,
+                                &station,
+                                accuracy * 4.0,
+                                scale,
+                            ) {
+                                return Ok(trim);
+                            }
+                        }
+                        Err(error)
+                    })
                     .map_err(|error| fail(format!("face {} edge {}: {error}", face.id, e.id)))?
             };
         }

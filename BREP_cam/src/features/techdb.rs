@@ -1,4 +1,4 @@
-//! The technology table (lane C13 row 2): data, not code. A feature type
+//! The technology table: data, not code. A feature type
 //! maps to an ordered list of operation rules; each rule names the strategy,
 //! how to choose the tool, and the cutting parameters as fractions of the
 //! chosen tool's diameter; per-material factors scale stepover and step

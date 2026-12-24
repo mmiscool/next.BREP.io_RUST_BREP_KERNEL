@@ -22,13 +22,6 @@
 use crate::topology::{BrepSolid, FaceRecord};
 use crate::{AnalyticSurface, Vec3};
 
-/// `BREP_FILLET_CONSUMED_FACE_LIMIT` (default on): a refusal of a selection
-/// whose blends use up a planar face says so, with the largest radius that
-/// leaves part of it. Refusal text only; no body changes.
-pub fn consumed_face_limit_on() -> bool {
-    switch!(live "BREP_FILLET_CONSUMED_FACE_LIMIT", true)
-}
-
 /// A face the selection's blends use up at the requested radius.
 #[derive(Clone, Debug)]
 pub struct ConsumedFace {
@@ -187,7 +180,7 @@ fn best_slack(polygons: &[Vec<[f64; 2]>], bands: &[Band]) -> f64 {
 /// share: that face, and the largest radius that leaves part of it. `None`
 /// when no face is used up, or when it cannot be measured.
 pub fn consumed_face_limit(solid: &BrepSolid, edge_ids: &[u64], radius: f64) -> Option<ConsumedFace> {
-    if !consumed_face_limit_on() || !(radius > 0.0) {
+    if !(radius > 0.0) {
         return None;
     }
     let mates = super::network::stripe_mates(solid, edge_ids, radius).ok()?;

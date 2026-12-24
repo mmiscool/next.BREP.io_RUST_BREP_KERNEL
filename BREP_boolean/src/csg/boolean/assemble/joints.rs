@@ -416,8 +416,8 @@ pub fn close_trim_loop_joints(
 }
 
 /// [`close_trim_loop_joints`] over the faces in `scope` only (`None` reads
-/// every face): a boolean passes the faces it touched and their
-/// neighbours; a joint on any other face is the operand's.
+/// every face): a boolean passes the faces it touched and their neighbours
+/// only; a joint on any other face is the operand's.
 pub fn close_trim_loop_joints_in(
     solid: &mut BrepSolid,
     tolerance: f64,
@@ -703,32 +703,6 @@ fn isoparametric_image_bound(
     } else {
         None
     }
-}
-
-/// `BREP_JOINT_REGION_SCOPE_CHECK=1`: every clearance sweep of the rebuild
-/// phase also runs outside the region scope; one `JOINT_REGION_SCOPE` line per
-/// sweep compares the two. The answer is the scoped one.
-fn joint_region_scope_check() -> bool {
-    crate::switch!("BREP_JOINT_REGION_SCOPE_CHECK", false)
-}
-
-/// [`super::clearance::motion_clear`] for the rebuild phase, with
-/// `BREP_JOINT_REGION_SCOPE_CHECK`'s comparison.
-fn joint_motion_clear(
-    old: &crate::topology::EdgeRecord,
-    curve: &NurbsCurve,
-    faces: &[&crate::FaceRecord],
-    edges: &[crate::topology::EdgeRecord],
-) -> bool {
-    let read = super::clearance::motion_clear(old, curve, faces, edges);
-    if !joint_region_scope_check() {
-        return read;
-    }
-    let fresh = super::clearance::without_face_region_scope(|| super::clearance::motion_clear(old, curve, faces, edges));
-    // One write per line: worker processes share the stream.
-    let line = format!("JOINT_REGION_SCOPE clear={fresh} disagree={} applied=true\n", read != fresh);
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    read
 }
 
 fn close_trim_loop_joints_once(
@@ -1105,7 +1079,7 @@ fn close_trim_loop_joints_once(
                 .domain()
                 .or_refuse(KernelStage::Sew, "domain")?;
             let faces: Vec<_> = solid.shells.iter().flat_map(|s| &s.faces).collect();
-            if !joint_motion_clear(
+            if !super::clearance::motion_clear(
                 &previous_edge,
                 &candidate_image,
                 &faces,
@@ -1125,7 +1099,7 @@ fn close_trim_loop_joints_once(
             enclosing_edge.t0 = a;
             enclosing_edge.t1 = b;
             let all_faces: Vec<_> = solid.shells.iter().flat_map(|s| &s.faces).collect();
-            if !joint_motion_clear(&enclosing_edge, &bound, &all_faces, &solid.edges) {
+            if !super::clearance::motion_clear(&enclosing_edge, &bound, &all_faces, &solid.edges) {
                 declined.push(format!("edge {edge_id}: complete isoparametric trim hull cannot exclude a nonincident face"));
                 continue;
             }

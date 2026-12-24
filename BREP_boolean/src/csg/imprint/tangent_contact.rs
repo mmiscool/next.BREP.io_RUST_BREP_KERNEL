@@ -220,33 +220,32 @@ fn tangent_basis(normal: Vec3) -> Result<(Vec3, Vec3), KernelRefusal> {
     Ok((first, second))
 }
 
-/// The five-component contact residual at `parameters`: the 3D gap between the
-/// two carriers, then the two independent components of `n̂_a × n̂_b` (which is
-/// perpendicular to `n̂_a`, so its components in `n̂_a`'s tangent basis are the
-/// whole of it).  Zero exactly at a tangential contact.
+/// Gap followed by the normal cross product. Its magnitude is the same
+/// in either representation. In Cartesian coordinates the two ends of
+/// every finite difference use identical axes, including across a change
+/// in the helper axis selected by Vec3::perpendicular.
 fn contact_residual(
     first: &NurbsSurface,
     second: &NurbsSurface,
     parameters: ContactParameters,
-) -> Option<[f64; 5]> {
+    cartesian: bool,
+) -> Option<[f64; 6]> {
     let point_a = first.evaluate(parameters.ua, parameters.va).ok()?;
     let point_b = second.evaluate(parameters.ub, parameters.vb).ok()?;
     let normal_a = first.normal(parameters.ua, parameters.va).ok()?;
     let normal_b = second.normal(parameters.ub, parameters.vb).ok()?;
-    let (basis_u, basis_v) = tangent_basis(normal_a).ok()?;
     let cross = normal_a.cross(normal_b);
     let gap = point_a.sub(point_b);
-    Some([
-        gap.x,
-        gap.y,
-        gap.z,
-        cross.dot(basis_u),
-        cross.dot(basis_v),
-    ])
+    if cartesian {
+        return Some([gap.x, gap.y, gap.z, cross.x, cross.y, cross.z]);
+    }
+    let (basis_u, basis_v) = tangent_basis(normal_a).ok()?;
+    Some([gap.x, gap.y, gap.z, cross.dot(basis_u), cross.dot(basis_v), 0.0])
 }
 
-/// Refine `seed` onto `{S_a = S_b, n̂_a × n̂_b = 0}` by Gauss-Newton on the
-/// overdetermined 5×4 system.
+/// Refine `seed` onto `{S_a = S_b, n̂_a × n̂_b = 0}` by Gauss-Newton on
+/// the gap and normal disagreement. The Cartesian form has six rows
+/// and the same four unknowns. The damping and contact rank test are unchanged.
 ///
 /// A genuine contact makes the system CONSISTENT, so the least-squares
 /// solution drives both residuals to zero: at an isolated node onto the node
@@ -297,6 +296,8 @@ fn refine_contact_reading(
     second: &NurbsSurface,
     seed: Vec3,
 ) -> Result<Option<RefinedReading>, KernelRefusal> {
+    let cartesian = crate::switch!("BREP_IMPRINT_CONTACT_CARTESIAN", true);
+    let rows = if cartesian { 6 } else { 5 };
     let seed_a = project_point_to_surface(first, seed)
         .or_refuse(KernelStage::Intersect, "project_point_to_surface")?;
     let seed_b = project_point_to_surface(second, seed)
@@ -346,14 +347,17 @@ fn refine_contact_reading(
     let mut best_tangency = f64::INFINITY;
     let mut without_progress = 0usize;
     for _ in 0..REFINE_ITERATIONS {
-        let Some(residual) = contact_residual(first, second, current) else {
+        let Some(residual) = contact_residual(first, second, current, cartesian) else {
             return Ok(None);
         };
         // Both residual blocks are already in their natural units: the gap in
         // model length, the cross product in radians of normal disagreement.
         let gap = (residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2])
             .sqrt();
-        let tangency = (residual[3] * residual[3] + residual[4] * residual[4]).sqrt();
+        let tangency = (residual[3] * residual[3]
+            + residual[4] * residual[4]
+            + residual[5] * residual[5])
+            .sqrt();
         let worst = gap.max(tangency);
         if worst < best_residual * (1.0 - RESIDUAL_PROGRESS) {
             without_progress = 0;
@@ -378,19 +382,19 @@ fn refine_contact_reading(
         if worst == 0.0 || without_progress >= REFINE_PATIENCE {
             break;
         }
-        let mut jacobian = [[0.0f64; 4]; 5];
+        let mut jacobian = [[0.0f64; 4]; 6];
         for index in 0..4 {
             let step = spans[index] * JACOBIAN_STEP;
             if step <= 0.0 {
                 return Ok(None);
             }
             let (Some(plus), Some(minus)) = (
-                contact_residual(first, second, shifted(current, index, step)),
-                contact_residual(first, second, shifted(current, index, -step)),
+                contact_residual(first, second, shifted(current, index, step), cartesian),
+                contact_residual(first, second, shifted(current, index, -step), cartesian),
             ) else {
                 return Ok(None);
             };
-            for row in 0..5 {
+            for row in 0..rows {
                 jacobian[row][index] = (plus[row] - minus[row]) / (2.0 * step);
             }
         }
@@ -409,9 +413,10 @@ fn refine_contact_reading(
         let mut rhs = [0.0f64; 4];
         for row in 0..4 {
             for column in 0..4 {
-                matrix[row][column] = (0..5).map(|k| jacobian[k][row] * jacobian[k][column]).sum();
+                matrix[row][column] =
+                    (0..rows).map(|k| jacobian[k][row] * jacobian[k][column]).sum();
             }
-            rhs[row] = -(0..5).map(|k| jacobian[k][row] * residual[k]).sum::<f64>();
+            rhs[row] = -(0..rows).map(|k| jacobian[k][row] * residual[k]).sum::<f64>();
         }
         if current_is_best {
             best_descent = Some(rhs);
@@ -527,19 +532,13 @@ fn pinned_on_open_edge(surface: &NurbsSurface, u: f64, v: f64, domain: SurfaceDo
     Ok(false)
 }
 
-/// `BREP_IMPRINT_TANGENCY_OFF_CARRIER` (default on since the 2026-11-18
-/// promotion; `=0` refuses as an unproven contact): a tangency witness whose
-/// refinement is driven onto an open edge of a carrier's domain and held there
-/// short of a contact names a contact OFF that carrier — within it the pair
-/// only nears tangency at its edge — so the pair is marched as an ordinary
-/// section instead of refused as an unproven contact.
-pub(super) fn tangency_off_carrier_on() -> bool {
-    switch!(live "BREP_IMPRINT_TANGENCY_OFF_CARRIER", true)
-}
-
 /// The witness's refinement ends held on an open edge of either carrier's
-/// domain, short of a contact (see [`tangency_off_carrier_on`]). Read in both
-/// orders: the normal disagreement is measured in the FIRST surface's tangent
+/// domain, short of a contact. A tangency witness whose refinement is driven
+/// onto an open edge of a carrier's domain and held there short of a contact
+/// names a contact OFF that carrier — within it the pair only nears tangency
+/// at its edge — so the pair is marched as an ordinary section instead of
+/// refused as an unproven contact. Keep the same two orders for both
+/// solvers. The original residual uses the first surface's tangent
 /// basis, which turns with that surface's own parameters, so the descent's
 /// sign at an edge of the first carrier can point inward while the
 /// disagreement grows that way (a quarter cylinder first against a plane

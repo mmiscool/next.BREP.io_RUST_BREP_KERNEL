@@ -21,7 +21,7 @@ pub fn write_3mf_meshes(model: &ThreeMfReadResult) -> Result<Vec<u8>, String> {
         Ok(value)
     };
     let mut textures = std::collections::BTreeMap::new();
-    let mut zip = ZipWriter::new();
+    let mut zip = ZipWriter::new("write_3mf");
     let mut paths = std::collections::BTreeSet::new();
     let mut relationships = String::from("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
     for texture in &model.textures {

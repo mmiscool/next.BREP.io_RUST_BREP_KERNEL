@@ -29,6 +29,10 @@ use super::*;
 use crate::{make_arc, make_line, parameter_point_in_face, project_point_to_surface, revolve_profile_brep_seamed};
 use crate::{AnalyticSurface, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, PolygonClass, Vec2};
 
+#[path = "tip_cavity.rs"]
+mod tip_cavity;
+pub(super) use tip_cavity::tip_cavity;
+
 /// A point of the meridian half-plane: distance from the axis, height along it.
 #[derive(Clone, Copy, Debug)]
 struct P2 {
@@ -195,7 +199,7 @@ pub(super) fn revolved_parallel(source: &BrepSolid, distance: f64) -> Option<Off
 /// the same outward normal there. A face moved off one source face reads that
 /// face; a rim's torus or a corner's ball reads 0 (moved back, its point lands
 /// on the rim or the corner, where no source face has its normal).
-fn grown_provenance(source: &BrepSolid, solid: &BrepSolid, distance: f64) -> Vec<OffsetShellFaceImageRecord> {
+pub(super) fn grown_provenance(source: &BrepSolid, solid: &BrepSolid, distance: f64) -> Vec<OffsetShellFaceImageRecord> {
     let scale = crate::solid_scale(source).max(1.0);
     let sources: Vec<&FaceRecord> = source.shells.iter().flat_map(|shell| &shell.faces).collect();
     let source_of = |face: &FaceRecord| -> Option<u64> {
@@ -399,8 +403,7 @@ pub(super) fn half_section_polygon(source: &BrepSolid) -> Option<HalfPolygon> {
 }
 
 /// [`half_section_polygon`], also reading a cone to its apex on the axis as a
-/// segment when `cone_apex` (the revolved shell's reading; the eroders and the
-/// grower keep theirs).
+/// segment when `cone_apex` (the revolved shell's reading).
 pub(super) fn half_section_polygon_reading(source: &BrepSolid, cone_apex: bool) -> Option<HalfPolygon> {
     let (axis, chain) = read_half_section(source, true, cone_apex).ok()??;
     let snap = 1e-7 * crate::solid_scale(source).max(1.0);
@@ -744,9 +747,26 @@ fn revolved_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<Br
     let read = match read_half_section(source, false, false)? {
         Some(read) => Some(read),
         None => read_half_section(source, true, false)?,
-        None => None,
     };
-    let Some((axis, mut chain)) = read else { return Ok(None) };
+    let ((axis, mut chain), apex) = match read {
+        Some(section) => (section, false),
+        None if crate::switch!("BREP_REVOLVED_APEX_GROWTH", true) => {
+            // Only retry a body with a pointed conical carrier. Keep the
+            // new walk to straight meridians, with no arcs that can fold.
+            if !source.shells.iter().flat_map(|shell| &shell.faces).any(|face| {
+                matches!(face.surface.analytic(), Some(AnalyticSurface::RuledRevolution { rho0, rho1, .. })
+                    if rho0.abs().min(rho1.abs()) <= tolerance)
+            }) {
+                return Ok(None);
+            }
+            let Some(section) = read_half_section(source, true, true)? else { return Ok(None) };
+            if !section.1.iter().all(|p| matches!(p, Piece::Line { .. })) {
+                return Ok(None);
+            }
+            (section, true)
+        }
+        None => return Ok(None),
+    };
     let touches_axis = chain.first().is_some_and(|p| p.start().rho.abs() <= tolerance);
     // A closed loop has no first piece: start it on a piece that does not
     // collapse (a concave arc grown by its radius is dropped between its two
@@ -767,9 +787,9 @@ fn revolved_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<Br
         chain = chain.iter().rev().map(Piece::reversed).collect();
     }
 
-    let grown = match walked_growth(&chain, touches_axis, distance, scale, tolerance) {
+    let grown = match walked_growth(&chain, touches_axis, distance, scale, tolerance, apex) {
         Some(grown) => grown,
-        None => match trimmed_growth(&chain, touches_axis, distance, scale, tolerance) {
+        None if !apex => match trimmed_growth(&chain, touches_axis, distance, scale, tolerance) {
             Some(grown) => grown,
             None => return Ok(None),
         },
@@ -806,9 +826,24 @@ fn revolved_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<Br
         };
         curves.push(curve);
     }
-    let solid = revolve_profile_brep_seamed(&curves, axis.origin, axis.axis, std::f64::consts::TAU).or_refuse(KernelStage::Sew, "revolve")?;
+    // The pipeline builds a cone's base as a plane, with no radial seam.
+    // Preserve that carrier for subsequent face selections and STEP export.
+    let solid = if apex {
+        let body = crate::revolve_profile_brep(&curves, axis.origin, axis.axis, std::f64::consts::TAU).or_refuse(KernelStage::Sew, "revolve")?;
+        let planes = |s: &BrepSolid| s.shells.iter().flat_map(|shell| &shell.faces)
+            .filter(|face| matches!(face.surface.analytic(), Some(AnalyticSurface::Plane { .. }))).count();
+        if planes(&body) != planes(source) {
+            return Ok(None);
+        }
+        body
+    } else {
+        revolve_profile_brep_seamed(&curves, axis.origin, axis.axis, std::f64::consts::TAU).or_refuse(KernelStage::Sew, "revolve")?
+    };
     if !solid.validate().is_empty() {
         return Ok(None);
+    }
+    if apex && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+        eprintln!("revolved apex growth: capped the pointed meridian");
     }
     os_debug!("revolved parallel lane built {} faces from {} section pieces", solid.shells.iter().map(|s| s.faces.len()).sum::<usize>(), grown.len());
     Ok(Some(solid))
@@ -816,7 +851,7 @@ fn revolved_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<Br
 
 /// The growth read corner by corner: every piece moved out, every convex corner
 /// rounded; `None` at a concave corner or anything else the walk declines.
-fn walked_growth(chain: &[Piece], touches_axis: bool, distance: f64, scale: f64, tolerance: f64) -> Option<Vec<Piece>> {
+fn walked_growth(chain: &[Piece], touches_axis: bool, distance: f64, scale: f64, tolerance: f64, apex: bool) -> Option<Vec<Piece>> {
     // Offset every piece outward; round every corner; decline a concave one.
     let outward = |piece: &Piece, at_end: bool| -> Option<P2> {
         piece.tangent(at_end).map(|t| P2 { rho: t.z, z: -t.rho })
@@ -913,9 +948,36 @@ fn walked_growth(chain: &[Piece], touches_axis: bool, distance: f64, scale: f64,
         grown.push(moved);
     }
     if touches_axis {
+        // A pointed pole has a fan of outward normals. In this CCW walk
+        // the fan runs from -z to the first flank normal, or from the
+        // last flank normal to +z. Its offset is a spherical cap. A
+        // re-entrant pole would instead cross the axis and needs trimming.
+        if apex {
+            let start = grown.first()?.start();
+            let end = grown.last()?.end();
+            if start.rho.max(end.rho) <= tolerance {
+                return None;
+            }
+            if start.rho > tolerance {
+                let Piece::Line { start: center, .. } = *chain.first()? else { return None };
+                if center.rho != 0.0 || start.z >= center.z {
+                    return None;
+                }
+                let pole = P2 { rho: 0.0, z: center.z - distance };
+                grown.insert(0, Piece::Arc { center, radius: distance, start: pole, end: start, ccw: true });
+            }
+            if end.rho > tolerance {
+                let Piece::Line { end: center, .. } = *chain.last()? else { return None };
+                if center.rho != 0.0 || end.z <= center.z {
+                    return None;
+                }
+                let pole = P2 { rho: 0.0, z: center.z + distance };
+                grown.push(Piece::Arc { center, radius: distance, start: end, end: pole, ccw: true });
+            }
+        }
         let (first, last) = (grown[0].start(), grown[grown.len() - 1].end());
         if first.rho.abs() > tolerance || last.rho.abs() > tolerance {
-            return None; // an end leaves the axis: an apex, not built here
+            return None;
         }
         grown.push(Piece::Line { start: last, end: first });
     } else {

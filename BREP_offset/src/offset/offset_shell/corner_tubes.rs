@@ -121,16 +121,46 @@ fn corner_tubes_impl(source: &BrepSolid, distance: f64) -> Result<Option<BrepSol
         os_debug!("corner tubes: the sharp body holds {got}, not {expected}");
         return Ok(None);
     }
+    // The same parallel body can have different seam layouts. Only keep
+    // the direct one if its wedges join too. Otherwise restore the original
+    // layout before falling through to any other offset construction.
+    // With several corners the extra arrangement can be more expensive
+    // than the growth it saves, especially for through windows.
+    if corners.len() == 1 {
+        if let Some(grown) = super::solid::direct_growth(&sharp, distance) {
+            if let Ok(Some(union)) = join_wedges(&grown, &corners, distance, &options) {
+                return Ok(Some(union));
+            }
+        }
+    }
     let grown = super::solid::offset_solid_unread_for_pieces(&sharp, distance)?;
+    join_wedges(&grown, &corners, distance, &options)
+}
+
+#[path = "through_wedges.rs"]
+mod through_wedges;
+
+fn join_wedges(
+    grown: &BrepSolid,
+    corners: &[Corner],
+    distance: f64,
+    options: &BooleanOptions,
+) -> Result<Option<BrepSolid>, KernelRefusal> {
     // Each wedge laid with its open ends low, then high (see `laid_wedges`).
     for open_low in [true, false] {
         let mut parts = vec![grown.clone()];
-        for corner in &corners {
+        for corner in corners {
             for wedge in laid_wedges(corner, open_low) {
                 parts.push(tube_wedge(&wedge, distance)?);
             }
         }
-        if let Some(union) = union_of(&parts, &options) {
+        if crate::switch!("BREP_OFFSET_THROUGH_WEDGES", true) && open_low {
+            if let Some(union) = through_wedges::join(&parts, corners, distance, options) {
+                os_debug!("corner tubes: paired through wedges joined");
+                return Ok(Some(union));
+            }
+        }
+        if let Some(union) = union_of(&parts, options) {
             return Ok(Some(union));
         }
     }

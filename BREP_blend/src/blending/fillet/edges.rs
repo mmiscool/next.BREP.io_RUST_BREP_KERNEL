@@ -1,10 +1,22 @@
 use super::*;
 
+#[path = "small_wall.rs"]
+pub(crate) mod small_wall;
+
+#[path = "corner_identity.rs"]
+mod corner_identity;
+
+#[path = "component_wall.rs"]
+mod component_wall;
+
 #[path = "post_transition.rs"]
 mod post_transition;
 
 #[path = "chamfer_retry.rs"]
 mod chamfer_retry;
+
+#[path = "sector_angle.rs"]
+mod sector_angle;
 
 #[path = "arc_law.rs"]
 mod arc_law;
@@ -90,6 +102,20 @@ fn size_refusal(
 }
 
 
+pub(super) fn chamfer_loop_crossings_enabled() -> bool {
+    crate::switch!("BREP_CHAMFER_LOOP_CROSSINGS", true)
+}
+
+/// Topology validation alone admits a chamfer whose setback folds a
+/// rail through itself. Check the finished selection, including retries,
+/// so a builder cannot return a crossed cap as a valid solid.
+pub(super) fn accept_chamfer(result: BrepSolid, entry: &str) -> Result<BrepSolid, KernelRefusal> {
+    if chamfer_loop_crossings_enabled() {
+        check_loop_self_crossings(&result, entry)?;
+    }
+    Ok(result)
+}
+
 /// Equal-leg chamfer of one edge (Golovanov §6.11: the same construction
 /// with the arc's chord).
 pub fn chamfer_edge(
@@ -105,6 +131,7 @@ pub fn chamfer_edge(
     check_support_extent(solid, edge_id, distance, "chamfer_edge")?;
     fillet_or_chamfer(solid, edge_id, distance, true, name, ToolEnds::default(), Lane::GeneralFirst)
         .map_err(|refusal| size_refusal(solid, edge_id, distance, true, name, "chamfer_edge", refusal))
+        .and_then(|result| accept_chamfer(result, "chamfer_edge"))
 }
 
 /// Build and apply the chamfer tool for one straight edge from an already-built
@@ -118,8 +145,7 @@ fn apply_chamfer_offsets_profile(
     edge_id: u64,
 ) -> Result<BrepSolid, KernelRefusal> {
     // Run through to the faces the edge's ends meet where the rails go on past
-    // them (`BREP_CHAMFER_THROUGH_END_FACES`, default on; `=0` restores); the flush cutter
-    // below answers everything else.
+    // them; the flush cutter below answers everything else.
     if let Some(result) = super::tool::chamfer_through_end_faces(solid, edge_id, cross, profile, name) {
         return Ok(settle_cutter_scaffold(result));
     }
@@ -131,17 +157,9 @@ fn apply_chamfer_offsets_profile(
         // axis with straight meridians (`analyze_edge` admits nothing else):
         // the legs lie on the meridians, so the chordal setbacks are also the
         // distances along the faces, and the same section revolved about the
-        // axis is the exact tool (`BREP_CHAMFER_ASYM_CURVED`, default on).
-        EdgePath::Circular { .. } if chamfer_asym_curved_switch() => {
-            super::tool::build_exact_tool(cross, profile, 0.0, ToolEnds::default(), name)?
-        }
+        // axis is the exact tool.
         EdgePath::Circular { .. } => {
-            return Err(KernelRefusal::unsupported(
-                KernelStage::Classify,
-                "asymmetric_curved_edge",
-                "chamfer_edge_asymmetric: only straight edges on planar faces are supported \
-                 in this slice (asymmetric chamfer on general/curved edges is out of scope)",
-            ));
+            super::tool::build_exact_tool(cross, profile, 0.0, ToolEnds::default(), name)?
         }
     };
     // Side faces are emitted in input-curve order; the chamfer wall is the
@@ -163,23 +181,22 @@ fn apply_chamfer_offsets_profile(
     apply_tool(solid, &tool, cross.convex).map(settle_cutter_scaffold)
 }
 
-/// Asymmetric chamfers on curved edges (two-distance and distance-angle):
-/// on by default; `BREP_CHAMFER_ASYM_CURVED=0` restores the refusal
-/// `asymmetric_curved_edge`.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn chamfer_asym_curved_on() -> bool {
-    chamfer_asym_curved_switch()
-}
-
-pub(crate) fn chamfer_asym_curved_switch() -> bool {
-    switch!("BREP_CHAMFER_ASYM_CURVED", true)
-}
-
 /// Asymmetric (two-distance) chamfer of one STRAIGHT edge between two planar
 /// faces (Golovanov §6.11): setback `d1` along face 1 and `d2` along face 2 —
 /// the standard CAD "d1 × d2" bevel.  General/curved edges are out of scope for
 /// this slice and return a clear error.
 pub fn chamfer_edge_asymmetric(
+    solid: &BrepSolid,
+    edge_id: u64,
+    d1: f64,
+    d2: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let built = build_chamfer_edge_asymmetric(solid, edge_id, d1, d2, name)?;
+    accept_chamfer(built, "chamfer_edge_asymmetric")
+}
+
+pub(super) fn build_chamfer_edge_asymmetric(
     solid: &BrepSolid,
     edge_id: u64,
     d1: f64,
@@ -200,16 +217,15 @@ pub fn chamfer_edge_asymmetric(
     // the smaller setback keeps that probe inside both faces.
     let cross = match analyze_edge(solid, edge_id, d1.min(d2)) {
         Ok(cross) => cross,
-        Err(refusal) if chamfer_asym_curved_switch() => {
+        Err(refusal) => {
             let faces = setback_faces(solid, edge_id).map_err(|_| refusal)?;
             let law = crate::blend::setback::SetbackLaw::Distances { faces, distances: [d1, d2] };
             return chamfer_by_setback_law(solid, edge_id, law, name, "chamfer_edge_asymmetric", false);
         }
-        Err(refusal) => return Err(refusal),
     };
     let profile = chamfer_cross_section_offsets(&cross, d1, d2)?;
     let law = |faces| crate::blend::setback::SetbackLaw::Distances { faces, distances: [d1, d2] };
-    if let Some(built) = chamfer_onto_oblique_end_face(solid, edge_id, &cross, &profile, law, name, "chamfer_edge_asymmetric") {
+    if let Some(built) = chamfer_onto_oblique_end_face(solid, edge_id, &cross, &profile, law, name, "chamfer_edge_asymmetric")? {
         return Ok(built);
     }
     apply_chamfer_offsets_profile(solid, &cross, &profile, name, edge_id)
@@ -226,9 +242,16 @@ pub(super) fn chamfer_end_on_end_face_on() -> bool {
 /// square to the edge at its vertices, so there its end is the right one only where every face
 /// meeting the end is such a plane.
 fn ends_on_an_oblique_face(solid: &BrepSolid, edge_id: u64, direction: Vec3) -> bool {
-    let Some(edge) = solid.edges.iter().find(|edge| edge.id == edge_id) else { return false };
+    square_ends(solid, edge_id, direction).is_some_and(|square| square.contains(&Some(false)))
+}
+
+/// Per end (start, end) of the straight edge `edge_id`: whether every face
+/// meeting it there, but the edge's own two, is a plane square to the edge.
+/// `None` for an end no other face meets; no reading of a closed edge.
+pub(super) fn square_ends(solid: &BrepSolid, edge_id: u64, direction: Vec3) -> Option<[Option<bool>; 2]> {
+    let edge = solid.edges.iter().find(|edge| edge.id == edge_id)?;
     if edge.start_vertex_id == edge.end_vertex_id {
-        return false;
+        return None;
     }
     let faces: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
     let borders = |face: &FaceRecord, id: u64| face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| coedge.edge_id == id);
@@ -247,9 +270,11 @@ fn ends_on_an_oblique_face(solid: &BrepSolid, edge_id: u64, direction: Vec3) -> 
         }
         _ => false,
     };
-    [edge.start_vertex_id, edge.end_vertex_id].into_iter().any(|vertex| {
-        faces.iter().any(|face| !borders(face, edge_id) && at_vertex(face, vertex) && !square(face))
-    })
+    Some([edge.start_vertex_id, edge.end_vertex_id].map(|vertex| {
+        let mut others = faces.iter().filter(|face| !borders(face, edge_id) && at_vertex(face, vertex)).peekable();
+        others.peek()?;
+        Some(others.all(|face| square(face)))
+    }))
 }
 
 /// A lone straight chamfer between two planes whose edge ends on a face not square to it (a post
@@ -259,7 +284,8 @@ fn ends_on_an_oblique_face(solid: &BrepSolid, edge_id: u64, direction: Vec3) -> 
 /// post (or a fill standing proud of it in a pit), and the through cut declines where the material
 /// runs on past the end (the slab under the post). The setback law's march trims the stripe on
 /// the end face itself. `None` (the flush cutter answers, as before) when the switch is off, the
-/// edge is not straight, both its ends are square, or the march does not build.
+/// edge is not straight, both its ends are square, or the march does not build. A march refused
+/// at a reflex corner is the answer: the flush cutter's flat end would stand inside the part.
 fn chamfer_onto_oblique_end_face(
     solid: &BrepSolid,
     edge_id: u64,
@@ -268,20 +294,36 @@ fn chamfer_onto_oblique_end_face(
     law: impl FnOnce([u64; 2]) -> crate::blend::setback::SetbackLaw,
     name: Option<&str>,
     entry: &str,
-) -> Option<BrepSolid> {
+) -> Result<Option<BrepSolid>, KernelRefusal> {
     if !chamfer_end_on_end_face_on() {
-        return None;
+        return Ok(None);
     }
-    let EdgePath::Straight { direction, .. } = &cross.path else { return None };
+    let EdgePath::Straight { direction, .. } = &cross.path else { return Ok(None) };
     if !ends_on_an_oblique_face(solid, edge_id, *direction) {
-        return None;
+        return Ok(None);
     }
     // The through cut keeps the ends it already answers (a chamfer meeting an earlier one).
     if let Some(result) = super::tool::chamfer_through_end_faces(solid, edge_id, cross, profile, name) {
-        return Some(settle_cutter_scaffold(result));
+        return Ok(Some(settle_cutter_scaffold(result)));
     }
-    let faces = setback_faces(solid, edge_id).ok()?;
-    chamfer_by_setback_law(solid, edge_id, law(faces), name, entry, false).ok()
+    let Ok(faces) = setback_faces(solid, edge_id) else { return Ok(None) };
+    let stopped = crate::blend::reflex_end_crossing_on() && super::tool::reflex_end_stops(solid, edge_id, cross);
+    let mut roomy = None;
+    if stopped {
+        if let Ok(setback) = super::tool::profile_reach(profile, cross.start) {
+            super::tool::reflex_end_room_at(roomy.insert(solid.clone()), edge_id, cross, setback);
+        }
+    }
+    let refusal = match chamfer_by_setback_law(roomy.as_ref().unwrap_or(solid), edge_id, law(faces), name, entry, false) {
+        Ok(built) => return Ok(Some(built)),
+        Err(refusal) => refusal,
+    };
+    let built = super::tool::chamfer_to_end_planes(solid, edge_id, cross, profile, name)
+        .or_else(|| super::open_end::cut(solid, edge_id, cross, profile, name).map(settle_cutter_scaffold));
+    if built.is_none() && stopped {
+        return Err(refusal);
+    }
+    Ok(built)
 }
 
 /// Conic-section blend of one edge: the rolling ball's two contacts joined by
@@ -336,13 +378,6 @@ pub fn fillet_edge_conic(
             ),
         )
     })?;
-    if matches!(cross.path, EdgePath::Circular { .. }) && !chamfer_asym_curved_switch() {
-        return Err(KernelRefusal::unsupported(
-            KernelStage::Classify,
-            "conic_edge",
-            "fillet_edge_conic: circular edges are switched off (BREP_CHAMFER_ASYM_CURVED=0)",
-        ));
-    }
     let profile = super::tool::conic_cross_section(&cross, radius, rho)?;
     let result = apply_chamfer_offsets_profile(solid, &cross, &profile, name, edge_id)?;
     refuse_invalid_result(&result, "fillet_edge_conic")?;
@@ -444,9 +479,6 @@ pub fn fillet_edges_conic_distances(
                 ),
             )
         })?;
-        if matches!(cross.path, EdgePath::Circular { .. }) && !chamfer_asym_curved_switch() {
-            return Err(KernelRefusal::unsupported(KernelStage::Classify, "conic_edge", format!("{ENTRY}: circular edges are switched off (BREP_CHAMFER_ASYM_CURVED=0)")));
-        }
         // Curved faces too: each contact on its own face, inside its trims
         // (a straight-sided carrier holds the contact exactly; a face that
         // ends short of it does not).
@@ -543,26 +575,18 @@ fn g2_blend(
         return Err(KernelRefusal::unsupported(KernelStage::Classify, "g2_edge", format!("{entry}: a curvature-continuous blend is built only on a straight edge between planes")));
     }
     let profile = section(&cross)?;
-    // A prism's side edge, built on the solid directly (`BREP_FILLET_G2_DIRECT`,
-    // default on; `=0` cuts it as before): the cutter's boolean does not take a
-    // section in contact of order 2 with its faces.
-    if g2_direct_on() {
-        if let Some(result) = super::g2_prism::blend_prism_edge(solid, edge_id, &cross, &profile[1], name) {
-            // Nothing else of the solid in the blend's way (the cutter's guard).
-            if check_blend_interference(solid, &result, &[edge_id], entry).is_ok() {
-                refuse_invalid_result(&result, entry)?;
-                return Ok(result);
-            }
+    // A prism's side edge, built on the solid directly: the cutter's boolean
+    // does not take a section in contact of order 2 with its faces.
+    if let Some(result) = super::g2_prism::blend_prism_edge(solid, edge_id, &cross, &profile[1], name) {
+        // Nothing else of the solid in the blend's way (the cutter's guard).
+        if check_blend_interference(solid, &result, &[edge_id], entry).is_ok() {
+            refuse_invalid_result(&result, entry)?;
+            return Ok(result);
         }
     }
     let result = apply_chamfer_offsets_profile(solid, &cross, &profile, name, edge_id)?;
     refuse_invalid_result(&result, entry)?;
     Ok(result)
-}
-
-/// The direct build of a prism side edge's order-2 blend (default on).
-fn g2_direct_on() -> bool {
-    switch!("BREP_FILLET_G2_DIRECT", true)
 }
 
 /// [`fillet_edges`] with the MITER corner style at re-entrant corners: where
@@ -929,6 +953,17 @@ pub fn chamfer_edge_angle(
     angle_rad: f64,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    let built = build_chamfer_edge_angle(solid, edge_id, d1, angle_rad, name)?;
+    accept_chamfer(built, "chamfer_edge_angle")
+}
+
+fn build_chamfer_edge_angle(
+    solid: &BrepSolid,
+    edge_id: u64,
+    d1: f64,
+    angle_rad: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     // One blend operation: the reports of an earlier one, never consumed, are
     // dropped as it starts (nested calls keep this operation's).
     let _operation = crate::blend::BlendOperation::enter();
@@ -941,7 +976,7 @@ pub fn chamfer_edge_angle(
     }
     let cross = match analyze_edge(solid, edge_id, d1) {
         Ok(cross) => cross,
-        Err(refusal) if chamfer_asym_curved_switch() => {
+        Err(refusal) => {
             let [first, _] = setback_faces(solid, edge_id).map_err(|_| refusal)?;
             if !(angle_rad > 1e-9) || !(angle_rad < std::f64::consts::PI) {
                 return Err(KernelRefusal::input(
@@ -950,15 +985,21 @@ pub fn chamfer_edge_angle(
                     format!("chamfer_edge_angle: angle {angle_rad} must be positive"),
                 ));
             }
+            // A fitted setback can meet both rails yet miss the section
+            // between them. Prefer the exact turn on a proved spherical sector.
+            if brep_construction::revolve_topology::profile_scale_enabled() {
+                if let Some(built) = sector_angle::build(solid, edge_id, d1, angle_rad, name) {
+                    return Ok(built);
+                }
+            }
             let law = crate::blend::setback::SetbackLaw::Angle { first, distance: d1, angle: angle_rad };
             return chamfer_by_setback_law(solid, edge_id, law, name, "chamfer_edge_angle", false);
         }
-        Err(refusal) => return Err(refusal),
     };
     let d2 = chamfer_angle_second_distance(&cross, d1, angle_rad)?;
     let profile = chamfer_cross_section_offsets(&cross, d1, d2)?;
     let law = |[first, _]: [u64; 2]| crate::blend::setback::SetbackLaw::Angle { first, distance: d1, angle: angle_rad };
-    if let Some(built) = chamfer_onto_oblique_end_face(solid, edge_id, &cross, &profile, law, name, "chamfer_edge_angle") {
+    if let Some(built) = chamfer_onto_oblique_end_face(solid, edge_id, &cross, &profile, law, name, "chamfer_edge_angle")? {
         return Ok(built);
     }
     apply_chamfer_offsets_profile(solid, &cross, &profile, name, edge_id)
@@ -978,7 +1019,11 @@ pub(super) fn heal_edge_vertex_gaps(
 /// The fillet pipeline's exit acceptance: a solid with a validation ERROR is
 /// refused by name, never returned.
 ///
-/// Warnings do not refuse; only the issues `validate()` itself calls errors.
+/// The kernel suite census (2026-10-14) recorded one case as a
+/// WRONG SUCCESS: two r = 1 rails ran onto their mates' surface extensions
+/// and the mates' pcurves were clamped to the carrier's domain edge, 1.0 off
+/// the rails, and that body was returned. Warnings do not refuse; only the
+/// issues `validate()` itself calls errors.
 pub(super) fn refuse_invalid_result(result: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
     let errors: Vec<_> = result.validate_memoised().into_iter().filter(|issue| issue.severity == "error").collect();
     let Some(first) = errors.first() else {
@@ -996,19 +1041,6 @@ pub(super) fn refuse_invalid_result(result: &BrepSolid, entry: &str) -> Result<(
     ))
 }
 
-/// `BREP_FILLET_PICK_SKIPS_SEAM` (default on; `=0` restores): a pick point that lies as near a
-/// SEAM (an edge one face uses on both sides) as a blendable edge picks the
-/// blendable one.
-///
-/// Cause (brep-bench probe, a ball r 5 bored through by a cylinder r 2, its rim
-/// filleted or chamfered from the point (0, 2, √21), refused "edge 4 borders 1
-/// faces"): the point is the vertex where the rim meets the bore's seam, both
-/// edges read distance 0, and the first found, the seam, was taken. A seam has
-/// one face on both sides and can never be blended, so it loses every tie.
-fn pick_skips_seam_on() -> bool {
-    switch!("BREP_FILLET_PICK_SKIPS_SEAM", true)
-}
-
 /// Whether `edge_id` is a seam: every coedge of it lies on one face.
 fn is_seam(solid: &BrepSolid, edge_id: u64) -> bool {
     let users = solid
@@ -1018,14 +1050,6 @@ fn is_seam(solid: &BrepSolid, edge_id: u64) -> bool {
         .filter(|face| face.loops.iter().flat_map(|loop_record| &loop_record.coedges).any(|coedge| coedge.edge_id == edge_id))
         .count();
     users == 1
-}
-
-/// `BREP_PICK_AMBIGUOUS_VERTEX` (default on, `=0` picks the nearest edge as
-/// before): a point on the vertex where two edges meet tangent to each other
-/// (a pick at a split arc's or chain's joint) picks both of them, instead of
-/// resolving silently to one.
-fn pick_ambiguous_vertex_on() -> bool {
-    switch!("BREP_PICK_AMBIGUOUS_VERTEX", true)
 }
 
 /// Two edges ending at `point` (within a round-off of each edge's own size)
@@ -1139,19 +1163,26 @@ pub(super) fn as_outer_fillet<T>(action: impl FnOnce() -> T) -> T {
 /// Resolve a point within 1e-3 of a trimmed edge.
 pub fn resolve_edge_by_point(solid: &BrepSolid, point: Vec3) -> Result<u64, KernelRefusal> {
     let nearest = crate::topology::nearest_edge(solid, point);
-    if pick_skips_seam_on() {
-        if let Some((edge_id, distance)) = nearest {
-            if distance <= 1e-3 && is_seam(solid, edge_id) {
-                let tie = distance + 1e-9 * (1.0 + point.length());
-                let blendable = solid.edges.iter().filter(|edge| edge.id != edge_id && !edge.degenerate).find(|edge| {
-                    crate::project_point_to_curve(&edge.curve, point).ok().is_some_and(|projection| {
-                        let at = projection.u.clamp(edge.t0.min(edge.t1), edge.t0.max(edge.t1));
-                        edge.curve.evaluate(at).is_ok_and(|sample| sample.sub(point).length() <= tie)
-                    }) && !is_seam(solid, edge.id)
-                });
-                if let Some(edge) = blendable {
-                    return Ok(edge.id);
-                }
+    // A pick point that lies as near a SEAM (an edge one face uses on both
+    // sides) as a blendable edge picks the blendable one.
+    //
+    // Cause (brep-bench probe, a ball r 5 bored through by a cylinder r 2, its
+    // rim filleted or chamfered from the point (0, 2, √21), refused "edge 4
+    // borders 1 faces"): the point is the vertex where the rim meets the bore's
+    // seam, both edges read distance 0, and the first found, the seam, was
+    // taken. A seam has one face on both sides and can never be blended, so it
+    // loses every tie.
+    if let Some((edge_id, distance)) = nearest {
+        if distance <= 1e-3 && is_seam(solid, edge_id) {
+            let tie = distance + 1e-9 * (1.0 + point.length());
+            let blendable = solid.edges.iter().filter(|edge| edge.id != edge_id && !edge.degenerate).find(|edge| {
+                crate::project_point_to_curve(&edge.curve, point).ok().is_some_and(|projection| {
+                    let at = projection.u.clamp(edge.t0.min(edge.t1), edge.t0.max(edge.t1));
+                    edge.curve.evaluate(at).is_ok_and(|sample| sample.sub(point).length() <= tie)
+                }) && !is_seam(solid, edge.id)
+            });
+            if let Some(edge) = blendable {
+                return Ok(edge.id);
             }
         }
     }
@@ -1211,16 +1242,19 @@ pub fn fillet_edges(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    let _source = crate::blend::source_resolution::enter(solid);
     // A selected closed rim with a corner at its one vertex, on a mate creased
-    // along its own seam, is blended on the body canonicalised for it — the
-    // mate split along a smooth meridian so the network's miter closes the
-    // crease — and the walls are merged back afterwards
-    // (`blend/creased_rim.rs`). Every other selection takes the body as it
-    // came. A pick on the vertex where two tangent edges meet names both of
-    // them (on the caller's own body, `BREP_PICK_AMBIGUOUS_VERTEX`): it is read
-    // as a pick inside each, the pair's name given to both.
+    // along its own seam (one suite case), is blended on the body
+    // canonicalised for it — the mate split along a smooth meridian so the
+    // network's miter closes the crease — and the walls are merged back
+    // afterwards (`blend/creased_rim.rs`).  Every other selection takes the
+    // body as it came.
+    // A pick on the vertex where two tangent edges meet names both of them
+    // (on the caller's own body): it is read as a pick inside each, the pair's
+    // name given to both, instead of resolving silently to one (a pick at a
+    // split arc's or chain's joint).
     let (_depth, outer) = FilletDepth::enter();
-    if outer && pick_ambiguous_vertex_on() {
+    if outer {
         if let Some((points, names)) = widen_vertex_picks(solid, edge_points, edge_names) {
             return fillet_edges(solid, &points, names.as_deref(), radius, chamfer, name);
         }
@@ -1270,6 +1304,16 @@ pub fn fillet_edges(
             }
         }
     }
+    // A round that runs under a boss standing on the picked face leaves what
+    // the boss stands on (`foot_kept.rs`); anything it declines goes on as before.
+    if outer && !chamfer && edge_points.len() == 1 && super::foot_kept::switch_on() {
+        if let Ok(edge_id) = resolve_edge_by_point(solid, edge_points[0]) {
+            let plain = || fillet_edges_plain(solid, edge_points, edge_names, radius, false, name, outer);
+            if let Some(built) = super::foot_kept::build(solid, edge_id, radius, plain) {
+                return Ok(built);
+            }
+        }
+    }
     let retry_spherical_chart = |error: &KernelRefusal| {
         let cone = super::cone_sphere_chart::enabled();
         let conic = super::conic_sphere_chart::enabled();
@@ -1287,18 +1331,10 @@ pub fn fillet_edges(
             None
         }
     };
-    // The periodic re-seam asked first (`periodic_reseam.rs`,
-    // `BREP_FILLET_PERIODIC_RESEAM_FIRST`, default off): a seam vertex inside a
-    // corner's reach is moved before the plain round, which runs only if the
-    // re-seamed round refused.
     if outer && !chamfer {
-        if let Some(built) = super::periodic_reseam::round_first(solid, edge_points, edge_names, radius, name) {
-            return Ok(built);
-        }
         // A seam vertex inside a corner's reach, and the plain round's flush
         // join cannot seat its seam ball: the plain round stops there and the
-        // re-seamed round is asked (`periodic_reseam.rs`,
-        // `BREP_FILLET_RESEAM_STOP`); when that refuses, the plain round runs
+        // re-seamed round is asked (`periodic_reseam.rs`); when that refuses, the plain round runs
         // in full as before.
         if let Some(stop) = super::periodic_reseam::stop_mode(solid, edge_points, radius) {
             let stopped = super::periodic_reseam::round_with_stop(stop, solid, edge_points, edge_names, radius, name, || {
@@ -1445,17 +1481,14 @@ fn fillet_edges_plain(
         }
     }
     // Two G1 extrusion supports at a flush join of the selection are one
-    // support (`g1_support.rs`, `BREP_FILLET_G1_SUPPORT_MERGE`), but only for
+    // support (`g1_support.rs`), but only for
     // a selection that REFUSES on the body as it came: the merge fuses the two
     // faces, so a round that builds without it (a fillet beside an earlier
     // blend, tangent to its plane) keeps its faces and their names. When the
     // merged round refuses too, the plain refusal is the answer.
     let merged_supports = if outer { super::g1_support::merge_g1_supports(solid, edge_points, radius) } else { None };
     let Some(merged) = merged_supports else {
-        let consumed_mode = consumed_skips_reseam_mode();
-        if consumed_mode != crate::env_read::Mode::Off {
-            CONSUMED_REFUSAL.with(|last| *last.borrow_mut() = None);
-        }
+        CONSUMED_REFUSAL.with(|last| *last.borrow_mut() = None);
         let refusal = match fillet_edges_on_supports(solid, edge_points, edge_names, radius, chamfer, name, outer) {
             Ok(built) => return Ok(built),
             Err(refusal) => refusal,
@@ -1465,12 +1498,11 @@ fn fillet_edges_plain(
         }
         // Exactly the consumed-face refusal of this round, not one a nested
         // round made for another body or selection.
-        let consumed = consumed_mode != crate::env_read::Mode::Off
-            && CONSUMED_REFUSAL.with(|last| last.borrow_mut().take()).is_some_and(|message| message == refusal.message);
+        let consumed = CONSUMED_REFUSAL.with(|last| last.borrow_mut().take()).is_some_and(|message| message == refusal.message);
         // The rescues run with the seam-ball stop off: it reads the plain
         // round alone (`periodic_reseam.rs`).
         let (rescued, _) = crate::blend::network::with_seam_ball_stop(crate::blend::network::SeamBallStop::Off, || {
-            rescues_after_refusal(solid, edge_points, edge_names, radius, chamfer, name, outer, consumed.then_some(consumed_mode))
+            rescues_after_refusal(solid, edge_points, edge_names, radius, chamfer, name, outer, consumed)
         });
         if let Some(built) = rescued {
             return Ok(built);
@@ -1498,26 +1530,17 @@ fn fillet_edges_plain(
     })
 }
 
-/// `BREP_FILLET_CONSUMED_SKIPS_RESEAM` (default on since 0.37.0;
-/// `=0` off, `=check` compares). When the plain round's
-/// refusal is the one that names a planar face the selection's own blends use
-/// up ([`crate::blend::consumed_face_limit`]: no part of that face is left
-/// between them at this radius), the periodic re-seam rescue is not asked.
-/// Moving a periodic support's seam changes no geometry: the planar face, the
-/// selected edges and their balls are the same on the scratch body, so the
-/// round there has no valid fillet to build either, and the rescue's own
-/// refusal is discarded for the plain one in every case. The one output it
-/// can change: a re-seamed round that BUILDS (and validates) a body the limit
-/// says cannot exist; `=check` still asks the rescue and prints a
-/// `fillet.consumed_skips_reseam_check` line saying whether it built.
-pub(super) fn consumed_skips_reseam_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_FILLET_CONSUMED_SKIPS_RESEAM", true)
-}
-
+// When the plain round's refusal
+// is the one that names a planar face the selection's own blends use
+// up ([`crate::blend::consumed_face_limit`]: no part of that face is left
+// between them at this radius), the periodic re-seam rescue is not asked.
+// Moving a periodic support's seam changes no geometry: the planar face, the
+// selected edges and their balls are the same on the scratch body, so the
+// round there has no valid fillet to build either, and the rescue's own
+// refusal is discarded for the plain one in every case.
 thread_local! {
     /// The text of the last refusal [`check_mixed_corner_convexity`] made
-    /// with the consumed-face limit named (recorded only with
-    /// [`consumed_skips_reseam_mode`] on or in check), so the round that
+    /// with the consumed-face limit named, so the round that
     /// returns exactly that refusal knows it is the limit's.
     static CONSUMED_REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
@@ -1532,10 +1555,10 @@ fn rescues_after_refusal(
     chamfer: bool,
     name: Option<&str>,
     outer: bool,
-    consumed: Option<crate::env_read::Mode>,
+    consumed: bool,
 ) -> Option<BrepSolid> {
     // Two revolved supports tangent along a parallel are one support too
-    // (`revolved_support.rs`, `BREP_FILLET_REVOLVED_SUPPORT_MERGE`), under
+    // (`revolved_support.rs`), under
     // the same rule: only after the body as it came refused, and the plain
     // refusal stands when the merged round refuses as well.
     let revolved = if outer && !chamfer {
@@ -1556,7 +1579,7 @@ fn rescues_after_refusal(
         }
     }
     // A planar sliver the ball spans between the selection's wall and
-    // the face beyond it (`spanned_sliver.rs`, `BREP_FILLET_SPANNED_SLIVER`)
+    // the face beyond it (`spanned_sliver.rs`)
     // is taken out of a scratch body the round is built on: on the merged
     // body first, then on the body as it came. Anything but an accepted
     // body leaves the plain refusal.
@@ -1567,29 +1590,16 @@ fn rescues_after_refusal(
             }
         }
         // A periodic support's seam vertex inside a corner's reach
-        // (`periodic_reseam.rs`, `BREP_FILLET_PERIODIC_RESEAM`): the
+        // (`periodic_reseam.rs`): the
         // round is built on a scratch body with the seam moved by whole
         // spans to the chart's knot line farthest from the selection's
         // ends; a refusal there leaves the plain refusal.
         // With the plain refusal the consumed-face limit's
-        // ([`consumed_skips_reseam_mode`]), not asked.
-        match consumed {
-            Some(crate::env_read::Mode::On) => {
-                crate::blend::record_count("count.consumed_skips_reseam.skipped", 1);
-            }
-            consumed => {
-                let built = super::periodic_reseam::round_over(solid, edge_points, edge_names, radius, name);
-                if consumed == Some(crate::env_read::Mode::Check) {
-                    crate::blend::record_count("count.consumed_skips_reseam.checked", 1);
-                    eprintln!(
-                        "fillet.consumed_skips_reseam_check r {radius} rescue {}",
-                        if built.is_some() { "BUILT: DISAGREE" } else { "did not build: agree" }
-                    );
-                }
-                if let Some(built) = built {
-                    return Some(built);
-                }
-            }
+        // (`CONSUMED_REFUSAL`), not asked.
+        if consumed {
+            crate::blend::record_count("count.consumed_skips_reseam.skipped", 1);
+        } else if let Some(built) = super::periodic_reseam::round_over(solid, edge_points, edge_names, radius, name) {
+            return Some(built);
         }
     }
     None
@@ -1613,82 +1623,29 @@ pub(super) fn fillet_edges_on_supports(
         }
     }
     // Closed tangent chains whose round is as tight as a corner they turn:
-    // per-edge exact cutters (`pivot_chain.rs`, `BREP_FILLET_PIVOT_CHAIN`).
+    // per-edge exact cutters (`pivot_chain.rs`).
     if let Some(built) = super::pivot_chain::pivot_chain(solid, edge_points, edge_names, radius, chamfer, name) {
         return built;
     }
     // A concave selection whose pad runs off a planar support's outline into
     // air: rounded on the support extended past the outline and cut back
-    // (`outline_extend.rs`, `BREP_FILLET_OUTLINE_EXTEND`).
+    // (`outline_extend.rs`).
     if !chamfer && outer {
-        let mode = super::outline_extend::mode();
-        if mode == crate::env_read::Mode::On {
-            if let Some(built) = super::outline_extend::build(solid, edge_points, edge_names, radius, name) {
-                return Ok(built);
-            }
-        }
-        if mode == crate::env_read::Mode::Check {
-            // Check mode builds both and reports, with how many faces of the
-            // ordinary answer face the wrong way in a support's plane. The
-            // ordinary answer is this entry nested, which takes every lane
-            // below exactly as it would here (depth gates only the vertex-pick
-            // widening above, already declined, and this lane).
-            let candidate = super::outline_extend::build(solid, edge_points, edge_names, radius, name);
-            let ordinary = fillet_edges(solid, edge_points, edge_names, radius, chamfer, name);
-            let reversed = ordinary.as_ref().map_or(0, |body| super::outline_extend::new_reversed_support_faces(solid, body, edge_points, radius));
-            crate::blend::record_count("count.outline_extend.reversed_support_faces", reversed as u64);
-            if let Some(disagreement) = super::outline_extend::disagreement(candidate.as_ref(), ordinary.as_ref()) {
-                eprintln!("fillet.outline_extend DISAGREES ({reversed} reversed support faces in the ordinary answer): {disagreement}");
-            } else if reversed > 0 {
-                eprintln!("fillet.outline_extend: the ordinary answer has {reversed} reversed support faces and no candidate");
-            }
-            return ordinary;
+        if let Some(built) = super::outline_extend::build(solid, edge_points, edge_names, radius, name) {
+            return Ok(built);
         }
     }
-    let plate_mode = super::plate_limit::mode();
-    if !chamfer && edge_names.is_none() && name.is_none() && plate_mode != crate::env_read::Mode::Off {
+    if !chamfer && edge_names.is_none() && name.is_none() {
         if let Some(candidate) = super::plate_limit::build(solid, edge_points, radius)
             .or_else(|| super::plate_arc_limit::build(solid, edge_points, radius)) {
-            if plate_mode == crate::env_read::Mode::On {
-                return candidate;
-            }
-            let ordinary = fillet_edges_composed(solid, edge_points, edge_names, radius, chamfer, name);
-            eprintln!("fillet.plate_limit ordinary={} candidate={}", ordinary.is_ok(), candidate.is_ok());
-            return ordinary;
+            return candidate;
         }
     }
     // One straight edge of a convex polyhedron chamfered: one plane clip
-    // (`planar_clip.rs`, `BREP_CHAMFER_PLANAR_CLIP`).
+    // (`planar_clip.rs`).
     if chamfer && edge_points.len() == 1 && edge_names.is_none() {
-        let mode = super::planar_clip::planar_clip_mode();
-        if mode != crate::env_read::Mode::Off {
-            let clipped = super::planar_clip::chamfer_by_plane_clip(solid, edge_points[0], radius, name);
-            if mode == crate::env_read::Mode::On {
-                if let Some(clipped) = clipped {
-                    return Ok(clipped);
-                }
-            } else {
-                let composed = fillet_edges_composed(solid, edge_points, edge_names, radius, chamfer, name);
-                if let (Some(clipped), Ok(composed)) = (&clipped, &composed) {
-                    let measure = |body: &BrepSolid| crate::solid_mass_properties(body).ok().map(|m| (m.volume, m.surface_area));
-                    // Names, not ids: the composition's ids are its booleans' numbering.
-                    let faces = |body: &BrepSolid| {
-                        let mut faces: Vec<Option<String>> = body.shells.iter().flat_map(|s| &s.faces).map(|f| f.name.clone()).collect();
-                        faces.sort();
-                        faces
-                    };
-                    let agrees = match (measure(clipped), measure(composed)) {
-                        (Some((v1, a1)), Some((v2, a2))) => (v1 - v2).abs() <= 1e-9 * v2.abs() && (a1 - a2).abs() <= 1e-9 * a2.abs(),
-                        _ => false,
-                    };
-                    if !agrees || faces(clipped) != faces(composed) {
-                        eprintln!("chamfer.planar_clip DISAGREES: {:?} {:?} vs {:?} {:?}", measure(clipped), faces(clipped), measure(composed), faces(composed));
-                    }
-                } else if clipped.is_some() {
-                    eprintln!("chamfer.planar_clip DISAGREES: the clip built a body the composition refused");
-                }
-                return composed;
-            }
+        if let Some(clipped) = super::planar_clip::chamfer_by_plane_clip(solid, edge_points[0], radius, name) {
+            return Ok(clipped);
         }
     }
     fillet_edges_composed(solid, edge_points, edge_names, radius, chamfer, name)
@@ -1726,8 +1683,7 @@ fn fillet_edges_composed(
             // A selected seam between two earlier rounds of this radius has
             // its ball pinned where their axes cross: the seam's blend is the
             // ball itself, closed on the body the rest of the selection
-            // builds (`pinned_ball.rs`; default on, `BREP_FILLET_PINNED_BALL=0`
-            // off). It is asked FIRST: where it certifies the corner it builds
+            // builds (`pinned_ball.rs`). It is asked FIRST: where it certifies the corner it builds
             // the exact sphere, and the network's still ball of two rounds
             // (`stations/stationary_ball.rs`), which takes the seams this lane
             // does not admit (drafted walls), would fit a patch there.
@@ -1745,22 +1701,19 @@ fn fillet_edges_composed(
                 },
             };
             // A closed rim written as a chain of edges along the halves of a
-            // split carrier, refused because only the closed-rim rollover
-            // follows its ball and that lane takes one closed edge, is blended
-            // on the body with those halves merged and the chain joined into one
-            // closed edge (`blend/split_rim.rs`; default on,
-            // `BREP_SPLIT_RIM_MERGE=0` off). Only that refusal asks: a selection
-            // the ordinary path builds keeps its body and names.
+            // split carrier (one suite case), refused because only
+            // the closed-rim rollover follows its ball and that lane takes one
+            // closed edge, is blended on the body with those halves merged and
+            // the chain joined into one closed edge (`blend/split_rim.rs`).
+            // Only that refusal asks: a selection the ordinary path builds
+            // keeps its body and names.
             let answered = match ordinary {
-                Err(refusal)
-                    if crate::blend::split_rim::split_rim_merge_switch()
-                        && matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what } if what == super::analyze::TANGENT_ROLLOVER_ONLY_WHAT) =>
-                {
+                Err(refusal) if matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what } if what == super::analyze::TANGENT_ROLLOVER_ONLY_WHAT) => {
                     match crate::blend::split_rim::merge_split_rims(solid, edge_points, edge_names, &resolve_edge_by_point) {
                         // The merged attempt's own reason is appended: the
                         // first refusal names the lane that is missing, the
                         // second why the canonical body did not answer either
-                        // (lane F's open item).
+                        // (the open item).
                         Some(merged) => fillet_edges_prepared(&merged.solid, &merged.points, merged.names.as_deref(), radius, chamfer, name)
                             .map_err(|merged_refusal| {
                                 refusal.with_message(|message| {
@@ -1775,10 +1728,9 @@ fn fillet_edges_composed(
             // A closed ridge split into two arcs because its walls' seams sit
             // a hair apart is blended on the body with one wall turned about
             // the axis onto the other's seam and the arcs joined into one
-            // closed edge (`blend/turned_rim.rs`; default on,
-            // `BREP_FILLET_TURNED_RIM=0` off). Only a refusal asks.
+            // closed edge (`blend/turned_rim.rs`). Only a refusal asks.
             let answered = match answered {
-                Err(refusal) if crate::blend::turned_rim::turned_rim_switch() => {
+                Err(refusal) => {
                     match crate::blend::turned_rim::turn_rim_seams_together(solid, edge_points, edge_names, &resolve_edge_by_point) {
                         Some(turned) => fillet_edges_prepared(&turned.solid, &turned.points, turned.names.as_deref(), radius, chamfer, name)
                             .map_err(|turned_refusal| {
@@ -1794,11 +1746,10 @@ fn fillet_edges_composed(
             // A sheet's edge that runs out at the free boundary has no face
             // across its end: each such end is closed by a temporary planar
             // face, the body blended, and the faces removed again
-            // (`blend/sheet_ends.rs`; default on, `BREP_SHEET_FREE_END=0` off).
-            // Only a refused sheet selection asks; the refusal stands unless
+            // (`blend/sheet_ends.rs`). Only a refused sheet selection asks; the refusal stands unless
             // the reopened sheet validates.
             match answered {
-                Err(refusal) if solid.kind == crate::BodyKind::Sheet && crate::blend::sheet_ends::sheet_free_end_switch() => {
+                Err(refusal) if solid.kind == crate::BodyKind::Sheet => {
                     let edge_ids = edge_points.iter().map(|point| resolve_edge_by_point(solid, *point)).collect::<Result<Vec<_>, _>>();
                     let Ok(edge_ids) = edge_ids else { return Err(refusal) };
                     let Some(closed) = crate::blend::sheet_ends::close_free_ends(solid, &edge_ids) else { return Err(refusal) };
@@ -1828,14 +1779,14 @@ fn fillet_edges_prepared(
     // dropped as it starts (nested calls keep this operation's).
     let _operation = crate::blend::BlendOperation::enter();
     // Each operation pays for the first read of every body it validates
-    // (`BrepSolid::validate_memoised`, lane R1 row 3).
+    // (`BrepSolid::validate_memoised`).
     BrepSolid::clear_validate_memo();
-    // One coedge-check memo per operation, as a boolean opens one (lane R1
-    // row 3b): the surgery's, the group lane's
+    // One coedge-check memo per operation, as a boolean opens one:
+    // the surgery's, the group lane's
     // and the exit's validations re-read the coedges the rims left unchanged.
     let _coedge_memo = crate::topology::CoedgeMemoScope::open(true);
     let entry = if chamfer { "chamfer_edges" } else { "fillet_edges" };
-    // The search is capped at one dropped edge here (lane F row 3);
+    // The search is capped at one dropped edge here;
     // `BREP_SUBSET_SEARCH_FULL=1` restores the full search.
     let cap = brep_geometry::env_read::var_os("BREP_SUBSET_SEARCH_FULL").is_none().then_some(1);
     let _cap = SubsetDropCap::set(cap);
@@ -1983,7 +1934,12 @@ fn relieve_fold(
                     })
                     .collect()
             }
-            _ => measured,
+            // Neither reading found the ball short, and the wall folded: the
+            // thin-wedge reading (`relief::measure_thin_ceilings`).
+            _ => match crate::blend::relief::measure_thin_ceilings(solid, &ids, radius) {
+                Ok(thin) if thin.iter().flatten().any(|(_, ceiling)| *ceiling < radius) => thin,
+                _ => measured,
+            },
         }
     } else {
         measured
@@ -2176,13 +2132,14 @@ impl BlendSelection {
 ///
 /// The result is the same solid `fillet_edges` would build; the difference is
 /// that an incomplete selection comes back as `Ok` with the misses named,
-/// which is the explicit partial-result contract. Every named refusal that
+/// which is the explicit partial-result contract.  Every named refusal that
 /// applies to the WHOLE selection — mixed concavity, a radius the local wall
 /// cannot hold, a mixed-convexity corner — is still an `Err`: dropping edges
 /// cannot rescue those, so a partial answer would be a different defect.
-/// [`fillet_edges_reported`] with the solid and the edge points translated by
-/// `offset` for the operation and the result translated back. Refusal
-/// messages name the translated coordinates.
+/// [`fillet_edges_reported`] with the solid and the edge points translated
+/// by `offset` for the operation and the result translated back: the
+/// translation control, reached through `BREP_TRANSLATION_CONTROL` at the outermost entry and directly by
+/// its test. Refusal messages name the translated coordinates.
 pub fn fillet_edges_reported_at_offset(
     solid: &BrepSolid,
     edge_points: &[Vec3],
@@ -2192,6 +2149,7 @@ pub fn fillet_edges_reported_at_offset(
     name: Option<&str>,
     offset: Vec3,
 ) -> Result<(BrepSolid, BlendSelection), KernelRefusal> {
+    let _source = crate::blend::source_resolution::enter(solid);
     fillet_translated(solid, edge_points, edge_names, radius, chamfer, name, offset, crate::recentre::EntryKind::Control)
 }
 
@@ -2231,10 +2189,11 @@ pub fn fillet_edges_reported(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<(BrepSolid, BlendSelection), KernelRefusal> {
-    // `BREP_BLEND_SAME_PARAMETER`: the operation's iso-line trims take their
-    // edges' parameter, read against the solid the operation started from so
-    // every face it made counts as touched (corner sectors and patches close
-    // after the per-edge lanes, past their own post-passes). No-op off.
+    let _source = crate::blend::source_resolution::enter(solid);
+    // The operation's iso-line trims take their edges' parameter, read
+    // against the solid the operation started from so every face it made
+    // counts as touched (corner sectors and patches close after the per-edge
+    // lanes, past their own post-passes).
     crate::blend::same_parameter::audit_trims("given", None, solid, 1e-3);
     let (mut result, selection) = fillet_edges_reported_inner(solid, edge_points, edge_names, radius, chamfer, name)?;
     crate::blend::same_parameter_trims(solid, &mut result);
@@ -2264,8 +2223,8 @@ fn fillet_edges_reported_inner(
     // One blend operation: the reports of an earlier one, never consumed, are
     // dropped as it starts (nested calls keep this operation's).
     let _operation = crate::blend::BlendOperation::enter();
-    // Dropped before `_operation`, so the total is on the ledger when the
-    // outermost operation prints it.
+    // The operation's phase split (`crate::blend::timing`). Dropped before `_operation`, so the total is
+    // on the ledger when the outermost operation prints it.
     let _total = crate::blend::BlendTimer::start("timing.total_ms");
     if !(radius > 0.0) || !radius.is_finite() {
         return Err(KernelRefusal::input(
@@ -2300,7 +2259,7 @@ fn fillet_edges_reported_inner(
         check_mixed_concavity(solid, edge_id, entry)?;
         concavity.stop();
         let _extent = crate::blend::BlendTimer::start("timing.selection_checks.extent_ms");
-        // A lone fillet edge may take the clipped concave fill (lane F row 5).
+        // A lone fillet edge may take the clipped concave fill.
         if edge_points.len() == 1 && !chamfer {
             check_support_extent_clipping(solid, edge_id, radius, entry)?;
         } else {
@@ -2387,10 +2346,8 @@ fn fillet_edges_reported_inner(
             }
         }
         if !corners.is_empty() {
-            // BREP lane L: begin walls_missing_tie_all_stations_20261015
             // Cleared on entry: only THIS composition's runout may set it.
             RUNOUT_RING_IS_NETWORK.with(|flag| flag.set(false));
-            // BREP lane L: end walls_missing_tie_all_stations_20261015
             let composed = rounded_boss_composition(
                 solid, &selected_ids, edge_points, edge_names, radius, name, &corners,
             ).or_else(|error| {
@@ -2436,7 +2393,6 @@ fn fillet_edges_reported_inner(
             });
             match composed {
                 Ok(result) => {
-                    // BREP lane L: begin walls_missing_tie_all_stations_20261015
                     // The runout composition's walls are built and checked by
                     // construction; a station its OWN neighbouring wall consumes
                     // (a runout trimmed at an edge's end) is not a missing wall.
@@ -2445,14 +2401,13 @@ fn fillet_edges_reported_inner(
                     // ends; a ring the cutter fallback built keeps the strict
                     // first-station rule (the rounded boss path too).
                     let network_ring = RUNOUT_RING_IS_NETWORK.with(|flag| flag.replace(false));
-                    // Integrator merge 2026-10-16 (lanes F + L): the flag above is consumed
-                    // BEFORE lane F's exit acceptance can return early, so a refused result
+                    // Integrator merge 2026-10-16: the flag above is consumed
+                    // BEFORE the exit acceptance can return early, so a refused result
                     // never leaves it set for the next call on this thread.
                     refuse_invalid_result(&result, entry)?;
                     let missing = walls_missing_ties(
                         solid, &result, edge_points, &(0..edge_points.len()).collect::<Vec<_>>(), radius, chamfer, entry, network_ring,
                     )?;
-                    // BREP lane L: end walls_missing_tie_all_stations_20261015
                     if !missing.is_empty() {
                         return Err(KernelRefusal::internal(
                             KernelStage::Validate,
@@ -2595,9 +2550,8 @@ fn fillet_edges_reported_inner(
     // A miter past the sharp edge's far vertex needs support-face switching,
     // not a smaller selection. Do not let the subset search mask the limit.
     // Nor can dropping another edge close a tangential end whose taper failed.
-    if crate::blend::is_wall_fold(&group_err) || crate::blend::is_miter_support_overrun(&group_err)
+    if corner_identity::missing_patch(&group_err) || crate::blend::is_wall_fold(&group_err) || crate::blend::is_miter_support_overrun(&group_err)
         || crate::blend::is_tangential_transverse_end(&group_err)
-        || matches!(&group_err.class, RefusalClass::UnsupportedGeometry { what } if what == "canal_footprint_bound")
         || crate::blend::is_ball_does_not_fit(&group_err)
     {
         return Err(group_err);
@@ -2605,8 +2559,7 @@ fn fillet_edges_reported_inner(
     // A partly selected apex of straight edges between planes, which the
     // network does not close and the cutter cannot reach past a free-form
     // edge of the selection: the body is split at a plane across that apex
-    // and the pieces rounded apart (`apex_split.rs`,
-    // `BREP_FILLET_APEX_SPLIT`). Asked before the subset search, which could
+    // and the pieces rounded apart (`apex_split.rs`). Asked before the subset search, which could
     // only drop edges the user asked for.
     // Not while the seam-ball stop is armed: a stopped plain round is not
     // today's refusal, and the re-seamed round after it answers first.
@@ -2726,7 +2679,6 @@ pub fn walls_missing(
     walls_missing_ties(original, result, edge_points, selected, size, chamfer, entry, false)
 }
 
-// BREP lane L: begin walls_missing_tie_all_stations_20261015
 /// [`walls_missing`], with `tie_majority`: on a clearance TIE (a uniform
 /// dihedral, every station moving the same) the first station stands for
 /// all of them unless this is set, when a wall is missing only if MORE THAN
@@ -2751,11 +2703,11 @@ pub fn walls_missing_ties(
     entry: &str,
     tie_majority: bool,
 ) -> Result<Vec<usize>, KernelRefusal> {
-// BREP lane L: end walls_missing_tie_all_stations_20261015
     use crate::{PointClass, SolidClassifier};
     if selected.is_empty() {
         return Ok(Vec::new());
     }
+    let _source = small_wall::enabled().then(|| crate::blend::source_resolution::enter(original));
     let _timing = crate::blend::BlendTimer::start("timing.walls_missing_ms");
     crate::classification::classify_profile_begin();
     crate::classification::containment_profile_begin();
@@ -2766,7 +2718,7 @@ pub fn walls_missing_ties(
     let build_timing = crate::blend::BlendTimer::start("timing.walls_missing.classifier_ms");
     let classifier = SolidClassifier::new(result, band)
         .or_refuse(KernelStage::Validate, "wall_classifier")?;
-    // Lane R1: a station's On-or-not is read
+    // A station's On-or-not is read
     // off its nearest face first (`NearestFaceSide`, the classifier's own On
     // band of ten `band`s, answering only where the read is rigorous); the
     // ray answers whatever it declines.
@@ -2787,9 +2739,7 @@ pub fn walls_missing_ties(
         let (edge, faces) = super::analyze::edge_and_faces(original, edge_id)?;
         // The station the blend moves most, and how far.
         let mut best: Option<(Vec3, f64)> = None;
-        // BREP lane L: begin walls_missing_tie_all_stations_20261015
         let mut read: Vec<(Vec3, f64)> = Vec::with_capacity(STATIONS);
-        // BREP lane L: end walls_missing_tie_all_stations_20261015
         for step in 1..=STATIONS {
             let t = edge.t0 + (edge.t1 - edge.t0) * step as f64 / (STATIONS + 1) as f64;
             let Ok(station) = edge.curve.evaluate(t) else {
@@ -2816,9 +2766,7 @@ pub fn walls_missing_ties(
             if best.map_or(true, |(_, known)| clearance > known) {
                 best = Some((station, clearance));
             }
-            // BREP lane L: begin walls_missing_tie_all_stations_20261015
             read.push((station, clearance));
-            // BREP lane L: end walls_missing_tie_all_stations_20261015
         }
         let Some((station, clearance)) = best else {
             return Err(KernelRefusal::internal(
@@ -2832,6 +2780,22 @@ pub fn walls_missing_ties(
             ));
         };
         if !(clearance > visible) {
+            if small_wall::enabled() {
+                if !chamfer && read.len() == STATIONS
+                    && small_wall::proved(result, &classifier, &read, 10.0 * band)
+                {
+                    continue;
+                }
+                return Err(KernelRefusal::ill_posed(
+                    KernelStage::Validate,
+                    "wall_attribution_band",
+                    format!(
+                        "{entry}: cannot verify a wall on edge #{index} at ({:.6}, {:.6}, {:.6}). The maximum \
+                         expected movement of {clearance:.3e} is within the {visible:.3e} attribution margin.",
+                        point.x, point.y, point.z
+                    ),
+                ));
+            }
             // The faces themselves put the move under the band: the input
             // leaves the attribution undecidable, and it is refused rather
             // than guessed.
@@ -2855,7 +2819,7 @@ pub fn walls_missing_ties(
         // bands), so it is not asked. Anything the certificate declines is
         // classified as before.
         let certified = station_clear_of_skin(result, station, band * 10.0, visible)
-            || station_clear_of_trimmed_skin(result, station, band * 10.0, visible);
+            || station_clear_of_trimmed_skin(result, station, band * 10.0, visible, false);
         let on = if certified {
             crate::blend::record_count("count.walls_missing.certified", 1);
             false
@@ -2864,7 +2828,6 @@ pub fn walls_missing_ties(
             reads_on(station)?
         };
         classify_timing.stop();
-        // BREP lane L: begin walls_missing_tie_all_stations_20261015
         let on = on && (!tie_majority || {
             // The most-moved station read On; on a tie, so must more than
             // half of the tied stations (itself included).
@@ -2881,7 +2844,6 @@ pub fn walls_missing_ties(
             }
             2 * on_skin > tied
         });
-        // BREP lane L: end walls_missing_tie_all_stations_20261015
         if on {
             missing.push(index);
         }
@@ -3026,7 +2988,7 @@ fn station_clear_of_skin(result: &BrepSolid, station: Vec3, on_band: f64, margin
 /// band used by the nearest-face reader; an exterior foot also needs every
 /// exact boundary edge farther than the existing attribution margin.
 /// Any inconclusive read leaves the original nearest/ray query in charge.
-fn station_clear_of_trimmed_skin(result: &BrepSolid, point: Vec3, on_band: f64, margin: f64) -> bool {
+fn station_clear_of_trimmed_skin(result: &BrepSolid, point: Vec3, on_band: f64, margin: f64, small: bool) -> bool {
     let _timer = crate::blend::BlendTimer::start("timing.walls_missing.trimmed_bound_ms");
     if !point.x.is_finite() || !point.y.is_finite() || !point.z.is_finite()
         || !margin.is_finite() || !(margin > on_band && on_band > 0.0)
@@ -3038,6 +3000,7 @@ fn station_clear_of_trimmed_skin(result: &BrepSolid, point: Vec3, on_band: f64, 
             if general_carrier_clear(&face.surface, point, margin) { continue; }
             return false;
         }
+        if small && small_wall::clear(face, point, margin) { continue; }
         // Within `margin`, these regular carriers have a unique nearest
         // foot; every other stationary foot is farther than the margin.
         // The sphere/torus medial sets and spindle/horn tori decline. Thus
@@ -3996,9 +3959,7 @@ fn runout_composition(
         })?;
     // Whether the ring is the NETWORK's ring (no network refusal recorded).
     let network_declined = LAST_NETWORK_REFUSAL.with(|last| last.borrow_mut().take());
-    // BREP lane L: begin walls_missing_tie_all_stations_20261015
     let ring_is_network = network_declined.is_none();
-    // BREP lane L: end walls_missing_tie_all_stations_20261015
     // Stage 2: the runout walls on it.
     let spine_walls: Vec<(u64, Option<String>)> = spines
         .iter()
@@ -4022,13 +3983,10 @@ fn runout_composition(
     check_blend_wall_loops(&result, entry)?;
     crate::soundness::census::profile_operation(&result, &[solid], None, entry);
     let accepted = crate::accept_sound(result, entry)?;
-    // BREP lane L: begin walls_missing_tie_all_stations_20261015
     RUNOUT_RING_IS_NETWORK.with(|flag| flag.set(ring_is_network));
-    // BREP lane L: end walls_missing_tie_all_stations_20261015
     Ok(accepted)
 }
 
-// BREP lane L: begin walls_missing_tie_all_stations_20261015
 thread_local! {
     /// Set by a runout composition that SUCCEEDED on the network's ring (no
     /// network refusal recorded while its ring was built), and by a cusp
@@ -4036,7 +3994,6 @@ thread_local! {
     /// acceptance: only there does a tie take the majority.
     static RUNOUT_RING_IS_NETWORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-// BREP lane L: end walls_missing_tie_all_stations_20261015
 
 fn check_mixed_corner_convexity(
     solid: &BrepSolid,
@@ -4076,8 +4033,7 @@ fn check_mixed_corner_convexity(
                 message.push_str(&format!(" The runout composition was tried on this selection and refused: {error}"));
             }
             // A face the selection's own blends use up: the radius is the
-            // cause, and the refusal says so first, with the limit
-            // (`BREP_FILLET_CONSUMED_FACE_LIMIT`).
+            // cause, and the refusal says so first, with the limit.
             let mut consumed_named = false;
             if let Some(consumed) = crate::blend::consumed_face_limit(solid, edge_ids, radius) {
                 consumed_named = true;
@@ -4098,7 +4054,7 @@ fn check_mixed_corner_convexity(
                 "mixed_corner_convexity",
                 message,
             );
-            if consumed_named && consumed_skips_reseam_mode() != crate::env_read::Mode::Off {
+            if consumed_named {
                 CONSUMED_REFUSAL.with(|last| *last.borrow_mut() = Some(refusal.message.clone()));
             }
             Err(refusal)
@@ -4307,9 +4263,9 @@ thread_local! {
 thread_local! {
     /// The most edges the maximal-valid-subset search may drop on this
     /// thread; `None` searches every subset. Set by [`fillet_edges`] for its
-    /// own call (lane F row 3, 2026-10-15): that entry refuses any partial
+    /// own call: that entry refuses any partial
     /// selection, so the search there only words the refusal, and a search
-    /// past one dropped edge cost lCount_125 117 s of booleans (112 subsets)
+    /// past one dropped edge cost one case 117 s of booleans (112 subsets)
     /// to refuse what the drop-one level refuses in 11 s.
     static SUBSET_DROP_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -4382,7 +4338,7 @@ type SequentialKey = ([u64; 3], Option<String>, [u64; 2], u8);
 /// leaves a clean input byte-identical (its contract, stated at the heal
 /// above; the cross-partition hits on the reported ring are its evidence).
 #[derive(Default)]
-struct ComponentMemo {
+pub(super) struct ComponentMemo {
     built: std::collections::HashMap<Vec<ComponentKey>, Result<BrepSolid, KernelRefusal>>,
     /// The components composed before the build in progress, from the
     /// outermost selection down (set around each component build).
@@ -4409,7 +4365,7 @@ fn fillet_edges_group_in(
     fillet_edges_group_with_corner_policy(solid, edge_points, edge_names, radius, chamfer, name, memo, true, true)
 }
 
-fn fillet_edges_group_with_corner_policy(
+pub(super) fn fillet_edges_group_with_corner_policy(
     solid: &BrepSolid,
     edge_points: &[Vec3],
     edge_names: Option<&[String]>,
@@ -4432,8 +4388,8 @@ fn fillet_edges_group_with_corner_policy(
     }
     // A body the network or the closed-rim lane already scanned clean and
     // handed up untouched is not scanned again (the scan is a pure function
-    // of the body, 2026-10-12). The composite road and the cutter road hand
-    // up bodies no lane scanned, and are scanned here.
+    // of the body; 2026-10-12). The composite road and the
+    // cutter road hand up bodies no lane scanned, and are scanned here.
     if bowtie_clean {
         crate::blend::record_count("count.bowtie.lane_scan_reused", 1);
     } else {
@@ -4531,27 +4487,9 @@ fn fillet_edges_group_unchecked(
     }
 }
 
-/// `BREP_FILLET_CONCAVE_FIRST_STAGES` (default on; `=0` restores the cutter
-/// composition): a selection the network refuses for MIXED CONVEXITY whose
-/// concave edges also meet each other at a corner no selected convex edge
-/// reaches is built in two network stages, concave edges first.
-///
-/// Cause: a boss standing across a block's top edge, filleted along its base
-/// (two vertical concave edges on the block's side, the concave arc on its
-/// top) together with the boss's bottom face. The bottom corners are
-/// re-entrant stars (one concave, two convex edges), which the network
-/// refuses by convexity, so the WHOLE selection went to the sequential
-/// cutter build; that build runs each concave cutter past the block's sharp
-/// top edge and closes it with folded flat caps (a crease of 180 degrees)
-/// instead of the miter the network builds where the two concave pads meet
-/// over that edge.
 /// The stage name a concave pad carries between the two stages of
 /// [`concave_first_stages`], followed by its selection index.
 const CONCAVE_FIRST_PAD: &str = "FILLET:CONCAVE_FIRST:";
-
-fn concave_first_stages_on() -> bool {
-    switch!("BREP_FILLET_CONCAVE_FIRST_STAGES", true)
-}
 
 /// One network stage of [`concave_first_stages`], under the acceptance the
 /// group's own network result gets (heal, planar charts, validation,
@@ -4597,7 +4535,21 @@ fn concave_first_network_stage(
     None
 }
 
-/// The two-stage build [`concave_first_stages_on`] describes: the concave
+/// A selection the network refuses for MIXED CONVEXITY whose concave edges
+/// also meet each other at a corner no selected convex edge reaches is built
+/// in two network stages, concave edges first.
+///
+/// Cause: a boss standing across a block's top edge, filleted along its base
+/// (two vertical concave edges on the block's side, the concave arc on its
+/// top) together with the boss's bottom face. The bottom corners are
+/// re-entrant stars (one concave, two convex edges), which the network
+/// refuses by convexity, so the WHOLE selection went to the sequential
+/// cutter build; that build runs each concave cutter past the block's sharp
+/// top edge and closes it with folded flat caps (a crease of 180 degrees)
+/// instead of the miter the network builds where the two concave pads meet
+/// over that edge.
+///
+/// The two-stage build: the concave
 /// edges through the network on the input, then the convex edges through the
 /// network on that body. Where a concave pad now separates two selected
 /// convex edges that met it at a re-entrant star, the pad's own edge on their
@@ -4782,6 +4734,7 @@ fn fillet_edges_group_lanes(
     let mut healed_input = solid.clone();
     let heal_policy = crate::KernelTolerances::for_solid(&healed_input, 1e-7);
     crate::heal::heal_operands(&mut healed_input, &heal_policy)?;
+    super::tool::reflex_end_room(&mut healed_input, edge_points, radius);
     let solid = &healed_input;
     heal.stop();
     let group_analysis = crate::blend::BlendTimer::start("timing.group_analysis_ms");
@@ -4869,6 +4822,7 @@ fn fillet_edges_group_lanes(
     // order.  Each recursive call sees one connected component, so it follows
     // the existing miter/sequential path without recursion cycling.  Distinct
     // components are then composed sequentially on the evolving solid.
+    let required_stars = corner_identity::required(solid, &selected_edge_ids, &original_extents, chamfer);
     let mut component_of = vec![usize::MAX; edge_points.len()];
     let mut components: Vec<Vec<usize>> = Vec::new();
     for seed in 0..edge_points.len() {
@@ -4893,7 +4847,7 @@ fn fillet_edges_group_lanes(
                             .into_iter()
                             .any(|b| a.sub(b).length() < 1e-6)
                     });
-                if connected {
+                if connected || required_stars.iter().any(|star| star.connects(current, candidate)) {
                     component_of[candidate] = component_index;
                     component.push(candidate);
                 }
@@ -4920,18 +4874,25 @@ fn fillet_edges_group_lanes(
                     .map(|index| all[*index].clone())
                     .collect::<Vec<_>>()
             });
-            let Some(memo) = memo.as_deref_mut() else {
-                separated = fillet_edges_group_with_corner_policy(
+            let build = |memo| {
+                let next = fillet_edges_group_with_corner_policy(
                     &separated,
                     &points,
                     names.as_deref(),
                     radius,
                     chamfer,
                     name,
-                    None,
+                    memo,
                     wrap_concave,
                     false,
                 )?;
+                if !chamfer && crate::switch!("BREP_FILLET_COMPONENT_WALL", true) {
+                    component_wall::check(&separated, &next, &points, radius)?;
+                }
+                Ok(next)
+            };
+            let Some(memo) = memo.as_deref_mut() else {
+                separated = build(None)?;
                 continue;
             };
             let bits = points.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -4942,17 +4903,7 @@ fn fillet_edges_group_lanes(
                     // The component builds on the body the chain before it
                     // composed: its own cutter steps key under that chain.
                     let outer_prefix = std::mem::replace(&mut memo.prefix, chain[..chain.len() - 1].to_vec());
-                    let built = fillet_edges_group_with_corner_policy(
-                        &separated,
-                        &points,
-                        names.as_deref(),
-                        radius,
-                        chamfer,
-                        name,
-                        Some(&mut *memo),
-                        wrap_concave,
-                        false,
-                    );
+                    let built = build(Some(&mut *memo));
                     memo.prefix = outer_prefix;
                     memo.built.insert(chain.clone(), built.clone());
                     built
@@ -5053,11 +5004,10 @@ fn fillet_edges_group_lanes(
             .collect();
         let network_corner_name =
             |adjacent: &[usize]| corner_face_name(edge_names, name, adjacent);
-        // BREP lane L: begin lcount229_knot_aware_group_network_20261016 A
-        // support pcurve off the floor ends the group's network here, and
+        // A support pcurve off the floor ends the group's network here, and
         // the ladder would go on to the cutter composition: re-run the
-        // network ONCE with the knot-aware support fit; a re-run that also
-        // fails keeps the first refusal.
+        // network ONCE with the knot-aware support fit (one suite case);
+        // a re-run that also fails keeps the first refusal.
         let group_network = || {
             crate::blend::blend_star_network_with_corner_policy(
                 solid,
@@ -5118,7 +5068,13 @@ fn fillet_edges_group_lanes(
                 }
                 Ok(None)
         };
-        // BREP lane L: end lcount229_knot_aware_group_network_20261016
+        if let Some(star) = required_stars.first() {
+            let network = corner_identity::close(
+                &required_stars, solid, &selected_edge_ids, radius, &network_names,
+                &network_corner_name, wrap_concave,
+            )?;
+            return accept_network(network, radius)?.ok_or_else(|| star.refusal());
+        }
         // `BREP_FILLET_ROLLOVER_BUILD`: a ring of lip edges recorded
         // rollover-only may stand over a planar strip the ball consumes whole,
         // riding the tangent rounds beyond it (`blend/consumed_ring.rs`). The
@@ -5146,7 +5102,6 @@ fn fillet_edges_group_lanes(
                 return Ok(body);
             }
         }
-        // BREP lane L: begin lcount229_knot_aware_group_network_20261016
         let network_result = group_network().or_else(|first| {
             if crate::blend::is_pcurve_floor_refusal(&first) {
                 crate::blend::with_pcurve_knot_retry(group_network).map_err(|_| first)
@@ -5154,7 +5109,6 @@ fn fillet_edges_group_lanes(
                 Err(first)
             }
         });
-        // BREP lane L: end lcount229_knot_aware_group_network_20261016
         match network_result {
             Ok(network) => {
                 if let Some(body) = accept_network(network, radius)? {
@@ -5174,7 +5128,7 @@ fn fillet_edges_group_lanes(
                 // group again, on the body whose arc faces are carried by
                 // their whole cylinders (`arc_carrier.rs`). A refusal there
                 // is the answer.
-                if super::arc_carrier::is_carrier_extension(&refusal) && super::arc_carrier::on() {
+                if super::arc_carrier::is_carrier_extension(&refusal) {
                     let rebuilt = super::arc_carrier::rebuilt_on_whole_cylinders(solid, &selected_edge_ids, |wide| {
                         fillet_edges_group_lanes(wide, edge_points, edge_names, radius, chamfer, name, None, wrap_concave)
                     });
@@ -5220,9 +5174,9 @@ fn fillet_edges_group_lanes(
                 }
                 // A mixed-convexity refusal over a selection whose concave
                 // edges also miter each other: build them first, then the
-                // convex edges (`concave_first_stages_on`).
+                // convex edges (`concave_first_stages`).
                 let mixed = matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what } if what == "mixed_convexity");
-                if !chamfer && mixed && concave_first_stages_on() {
+                if !chamfer && mixed {
                     if let Some(body) = concave_first_stages(
                         solid, edge_points, edge_names, &selected_edge_ids, radius, name, wrap_concave,
                     ) {
@@ -5276,10 +5230,9 @@ fn fillet_edges_group_lanes(
                     }
                 }
                 // Independent stripe cutters cannot close a corner whose ball
-                // exceeds the canal footprint. Preserve the requested radius
-                // and its named refusal instead of searching partial selections.
-                if matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what }
-                    if what == "canal_footprint_bound") || crate::blend::is_ball_does_not_fit(&refusal) {
+                // does not fit. Preserve the requested radius and its named
+                // refusal instead of searching partial selections.
+                if crate::blend::is_ball_does_not_fit(&refusal) {
                     return Err(refusal);
                 }
                 // The runout composition reads the ring's own classification
@@ -5359,13 +5312,21 @@ fn fillet_edges_group_lanes(
         }
     }
 
+    // The cutter composition can report success with all the walls
+    // but no joint. This includes a diagnostic run with the network off.
+    if let Some(star) = required_stars.first() {
+        return Err(star.refusal());
+    }
     // An edge whose ball reaches its support only by rolling over a tangent
     // neighbour (`analyze::rollover_only_refusal`): the composition's tool
     // rides the mates' own carriers past the tangent edge and fills over air
-    // (lCount_409 at r 2: +1.096 against the quadrature's 1103.315046), so
+    // (at r 2: +1.096 against the quadrature's 1103.315046), so
     // the reach refusal the unsigned check gave stands.
     if let Some(refusal) = super::analyze::rollover_only_refusal(&selected_edge_ids) {
         return Err(refusal);
+    }
+    if let Some(body) = super::opposite_corner::build(solid, &selected_edge_ids, edge_points, edge_names, radius, chamfer, name, wrap_concave)? {
+        return Ok(GroupBody { body, bowtie_clean: false });
     }
     CUTTER_COMPOSITIONS.with(|count| count.set(count.get() + 1));
     crate::blend::record_count("count.cutter_fallback", 1);
@@ -5537,6 +5498,7 @@ fn fillet_edges_group_lanes(
                 original_extents[index],
                 if chamfer { &[] } else { &corners },
             );
+            let ends = super::end_pads::settled(&sequential, ends);
             // This edge's blend wall carries the name of THIS input edge
             // (`edge_names[index]`); a smooth chain that engulfs several edges
             // is named after the FIRST such input edge processed here (input
@@ -5639,7 +5601,7 @@ fn fillet_edges_group_lanes(
                 check_support_extent(solid, edge_id, radius, entry)?;
                 if chamfer {
                     // Cut through its ends where the flush cutter leaves its
-                    // own end cap standing (`BREP_CHAMFER_MITER_THROUGH`).
+                    // own end cap standing (`chamfer_miter_unit`).
                     super::tool::chamfer_miter_unit(solid, edge_id, radius, edge_name)?
                 } else {
                     fillet_or_chamfer(
@@ -5709,9 +5671,7 @@ fn fillet_edges_group_lanes(
     // triangular planar end-cap instead of carrying the rolling ball around
     // the corner.  Close that exact orthogonal class with its horn-torus
     // sector (major radius = minor radius = fillet radius).
-    // BREP lane L: begin keyway_floor_open_mixed_corner_20261014
     let mut open_mixed_corners: Vec<(Vec3, [u64; 2], Option<String>)> = Vec::new();
-    // BREP lane L: end keyway_floor_open_mixed_corner_20261014
     if !chamfer {
         for (corner, adjacent) in &chain_corners {
             let has_concave_unselected_edge = solid.edges.iter().any(|edge| {
@@ -5729,7 +5689,6 @@ fn fillet_edges_group_lanes(
                         .map(|cross| !cross.convex)
                         .unwrap_or(false)
             });
-            // BREP lane L: begin keyway_floor_open_mixed_corner_20261014
             // The OPEN mixed corner (the 2026-10-13 sprocket's keyway floor):
             // one selected convex rim, one selected concave vertical and an
             // UNSELECTED convex third edge. The rim's cutter ran through the
@@ -5762,7 +5721,6 @@ fn fillet_edges_group_lanes(
                 }
                 continue;
             }
-            // BREP lane L: end keyway_floor_open_mixed_corner_20261014
             let corner_name = corner_face_name(edge_names, name, adjacent);
             if let Ok(rounded) = crate::blend::round_concave_chain_corner(
                 &result,
@@ -5803,7 +5761,6 @@ fn fillet_edges_group_lanes(
     // surgery (the per-edge results are already healed inside fillet_or_chamfer).
     heal_edge_vertex_gaps(&mut result, radius)?;
     crate::blend::fit_planar_charts_to_trims(solid, &mut result)?;
-    // BREP lane L: begin keyway_floor_open_mixed_corner_20261014
     let mut body = settle_cutter_scaffold(result);
     for (corner, pair, corner_name) in &open_mixed_corners {
         match crate::blend::round_mixed_concave_open_corner(&body, solid, *corner, *pair, radius, corner_name.as_deref()) {
@@ -5816,19 +5773,6 @@ fn fillet_edges_group_lanes(
         }
     }
     Ok(GroupBody { body, bowtie_clean: false })
-    // BREP lane L: end keyway_floor_open_mixed_corner_20261014
-}
-
-/// The selected edges (indices into the selection) that are CONCAVE and end
-/// at a star corner (`corner_edges`: three or more selected edges at one
-/// vertex), in input order. Empty for a chamfer, a selection with no star
-/// corner, one whose star corners carry no concave edge, and one whose
-/// convexity cannot be read — the cases the composition builds in input
-/// order, exactly as before.
-/// Whether the miter composition drops a stray SLIT shell: on unless
-/// `BREP_FILLET_MITER_DROP_SLIT_SHELLS=0`/`off`.
-fn drop_slit_shells_on() -> bool {
-    switch!(live "BREP_FILLET_MITER_DROP_SLIT_SHELLS", true)
 }
 
 /// Remove from a composed miter body every shell beyond the first whose faces
@@ -5842,7 +5786,7 @@ fn drop_slit_shells_on() -> bool {
 /// one face of the hole's floor plane, `Box_NZ_Offset_1_1`, whose single loop
 /// ran 1.25 out along one edge and straight back; `validate()` accepts it.
 fn drop_slit_shells(body: &mut BrepSolid) -> usize {
-    if !drop_slit_shells_on() || body.shells.len() < 2 {
+    if body.shells.len() < 2 {
         return 0;
     }
     let mut users: std::collections::HashMap<u64, std::collections::HashSet<usize>> = std::collections::HashMap::new();
@@ -5900,13 +5844,6 @@ fn drop_slit_shells(body: &mut BrepSolid) -> usize {
     dropped
 }
 
-/// Whether the miter composition's union or intersection of two per-edge
-/// blends runs on the exact lane only: on unless
-/// `BREP_FILLET_MITER_EXACT_UNION=0`/`off`.
-fn miter_exact_union_on() -> bool {
-    switch!(live "BREP_FILLET_MITER_EXACT_UNION", true)
-}
-
 /// Compose two per-edge blends of the miter (`operation` is the union of two
 /// concave pads or the intersection of two convex cuts).
 ///
@@ -5918,7 +5855,7 @@ fn miter_exact_union_on() -> bool {
 /// refused by the exact lane (`DegenerateArrangement`), and `boolean_operation`
 /// then walked its whole perturbation ladder twice (once more inside its
 /// window retry): 40 nudged booleans of about 0.7 s each, every one refused,
-/// about 29 s a composition and 58 of the fillet's 75 s. With the switch on, the
+/// about 29 s a composition and 58 of the fillet's 75 s. So the
 /// composition runs under [`crate::without_perturbation`]: the exact lane and
 /// the window retry's exact attempts are asked as before, and a refusal goes
 /// straight to the sequential build.
@@ -5926,15 +5863,12 @@ fn miter_exact_union_on() -> bool {
 /// `BREP_MITER_LADDER_CENSUS=<file>` (diagnostic, decides nothing): for each
 /// composition the exact lane refuses, also run the ladder version and append
 /// whether it built to `<file>`. That counts the miters the old order rescued.
-fn miter_union(
+pub(super) fn miter_union(
     previous: &BrepSolid,
     blended: &BrepSolid,
     operation: crate::BooleanOperation,
     options: &crate::BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
-    if !miter_exact_union_on() {
-        return crate::boolean_operation(previous, blended, operation, options);
-    }
     let exact = crate::without_perturbation(|| crate::boolean_operation(previous, blended, operation, options));
     match &exact {
         Ok(_) => crate::blend::record_count("count.miter.exact_union_built", 1),
@@ -5959,12 +5893,6 @@ fn miter_union(
         }
     }
     exact
-}
-
-/// Whether the miter composition blends a TANGENT run of the selection as
-/// one unit: on unless `BREP_FILLET_MITER_TANGENT_UNITS=0`/`off`.
-fn miter_tangent_units_on() -> bool {
-    switch!(live "BREP_FILLET_MITER_TANGENT_UNITS", true)
 }
 
 /// The units the §6.9.6 miter composition blends and then intersects (or
@@ -5995,7 +5923,7 @@ fn miter_tangent_units(
     count: usize,
 ) -> Vec<Vec<usize>> {
     let singles = || (0..count).map(|index| vec![index]).collect::<Vec<_>>();
-    if !miter_tangent_units_on() || selected_edge_ids.len() != count {
+    if selected_edge_ids.len() != count {
         return singles();
     }
     // The tangent along `edge` pointing AWAY from its end at `corner`.
@@ -6047,6 +5975,12 @@ fn miter_tangent_units(
     units
 }
 
+/// The selected edges (indices into the selection) that are CONCAVE and end
+/// at a star corner (`corner_edges`: three or more selected edges at one
+/// vertex), in input order. Empty for a chamfer, a selection with no star
+/// corner, one whose star corners carry no concave edge, and one whose
+/// convexity cannot be read — the cases the composition builds in input
+/// order, exactly as before.
 fn concave_star_edges(
     solid: &BrepSolid,
     selected_edge_ids: &[u64],
@@ -6249,6 +6183,7 @@ fn fillet_edges_variable_impl(
     entry: &str,
     allow_tapered_sequential: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
+    let _source = crate::blend::source_resolution::enter(solid);
     // The translation control (`BREP_TRANSLATION_CONTROL`, `brep/recentre.rs`)
     // and the recentre guard, as `fillet_edges_reported` applies them.
     let bounds = crate::recentre::solid_bounds(solid);
@@ -6308,10 +6243,11 @@ fn fillet_edges_variable_impl(
         .map(|(_, r)| r.abs())
         .fold(0.0_f64, f64::max);
 
-    // Tried first; whatever the network does not build (an unequal-radius
-    // corner, a flush join or re-entrant vertex at a varying radius, a
-    // result its acceptance rejects) falls through to the composition below
-    // exactly as before.
+    // The stripe network with a radius law per edge, every corner solved at the laws' END radii. Tried
+    // first; whatever the network does not build (an
+    // unequal-radius corner, a flush join or re-entrant vertex at a varying
+    // radius, a result its acceptance rejects) falls through to the
+    // composition below exactly as before.
     if edge_points.len() >= 2 {
         match fillet_variable_network(
             solid, edge_points, edge_names, per_edge_stops, chamfer, name, entry, max_radius,
@@ -6569,12 +6505,12 @@ fn fillet_variable_network(
     let network_corner_name = |adjacent: &[usize]| corner_face_name(edge_names, name, adjacent);
     let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     // A support pcurve off the floor is re-run ONCE with the knot-aware
-    // support fit, as the constant group's network is; a re-run that also
-    // fails keeps the first refusal. A radius relief's law crowds the
-    // march's stations into its ramp, and the rail's knot spans there are
-    // finer than the uniform track can follow (a reported model: r 1.4 on
-    // the outline of a cut through a sub-D body, its relieved rail spans
-    // 7.7e-5 against a track spacing of 2.4e-4, 1.5e-6 off at 4097
+    // support fit, as the constant group's network is (one suite case); a
+    // re-run that also fails keeps the first refusal. A radius relief's law
+    // crowds the march's stations into its ramp, and the rail's knot spans
+    // there are finer than the uniform track can follow (a reported model:
+    // r 1.4 on the outline of a cut through a sub-D body, its relieved rail
+    // spans 7.7e-5 against a track spacing of 2.4e-4, 1.5e-6 off at 4097
     // samples).
     let law_network = || {
         crate::blend::blend_star_network_laws(solid, &edge_ids, &laws, chamfer, &network_names, &network_corner_name, true)
@@ -6944,12 +6880,6 @@ fn resolve_selected_chain(
     Ok((links, ring))
 }
 
-/// `BREP_LAW_STOPS_THIRDS`: on by default; `=0` checks a law's stops at
-/// each interval's middle only.
-fn law_thirds_checked() -> bool {
-    crate::switch!("BREP_LAW_STOPS_THIRDS", true)
-}
-
 /// Sample the law into one edge's `(parameter fraction, radius)` stop list —
 /// the caller-side bridge from chain abscissa into the `radius_at` closure
 /// seam that `blend_edge_variable` builds over its stops.
@@ -7016,7 +6946,7 @@ fn law_stops_for_link(
                 let fraction = pair[0].0 + w * (pair[1].0 - pair[0].0);
                 (radius_at_fraction(fraction) - (pair[0].1 + w * (pair[1].1 - pair[0].1))).abs() > tol
             };
-            if off(0.5) || (law_thirds_checked() && (off(1.0 / 3.0) || off(2.0 / 3.0))) {
+            if off(0.5) || off(1.0 / 3.0) || off(2.0 / 3.0) {
                 refined.push((mid_fraction, law_mid));
                 inserted = true;
             }
@@ -7032,8 +6962,7 @@ fn law_stops_for_link(
 }
 
 /// Fillet (or chamfer) a chain of edges under a composable radius law
-/// evaluated on the chain's cumulative arc-length abscissa (the OCCT
-/// `Law_Composite` model; see [`crate::law::RadiusLaw`]).  The selected edges
+/// evaluated on the chain's cumulative arc-length abscissa (see [`crate::law::RadiusLaw`]).  The selected edges
 /// must form ONE OPEN CHAIN (or be a single edge) or ONE CLOSED RING.  An
 /// open chain starts at the free end of the earliest-selected end edge.  A
 /// closed ring starts with the first selected edge, at its end away from the
@@ -7137,7 +7066,7 @@ pub fn fillet_edges_radii(
     // A chamfer's setbacks within their faces (`fillet/chamfer_extent.rs`):
     // a symmetric chamfer of `size` sets back `size · cot(φ/2)` on each face,
     // as the builder lays it.
-    if chamfer && super::chamfer_extent::chamfer_extent_on() {
+    if chamfer {
         for (point, &d) in edge_points.iter().zip(sizes) {
             let edge_id = resolve_edge_by_point(solid, *point)?;
             super::chamfer_extent::check_ball_extent(solid, edge_id, &|_| d, ENTRY)?;
@@ -7309,13 +7238,25 @@ pub fn chamfer_edges_asymmetric_as_selected(
     d2: f64,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    chamfer_edges_asymmetric_once(solid, edge_points, edge_names, d1, d2, name).or_else(|first| {
+    let result = chamfer_edges_asymmetric_once(solid, edge_points, edge_names, d1, d2, name).or_else(|first| {
         if let Some(retries) = chamfer_retry::Retries::enabled() {
             if let Some(body) = retries.build(solid, edge_points, edge_names, [d1, d2], name, &first) {
                 return Ok(body);
             }
         }
         Err(first)
+    })?;
+    let result = chamfer_retry::whole_rim_instead(solid, edge_points, edge_names, [d1, d2], name, &result).unwrap_or(result);
+    // Only the completed loop check can request this retry. Preserve
+    // the original crossing report if the exact construction falls short.
+    accept_chamfer(result, "chamfer_edges_asymmetric").or_else(|crossing| {
+        use super::plate_arc_limit::prism_apex;
+        if !prism_apex::enabled() || d1 != d2 {
+            return Err(crossing);
+        }
+        prism_apex::build(solid, edge_points, edge_names, d1, name)
+            .and_then(|body| accept_chamfer(body, "chamfer_edges_asymmetric").ok())
+            .ok_or(crossing)
     })
 }
 
@@ -7399,29 +7340,39 @@ fn chamfer_edges_asymmetric_once(
     }
     let mut result = solid.clone();
     let mut done = vec![false; edge_points.len()];
+    let mut held = edge_points.to_vec();
+    let own = (edge_points.len() > 1 && chamfer_corners::enabled()).then(|| chamfer_corners::OwnEdges::read(solid, edge_points)).transpose()?;
+    if let Some(own) = &own {
+        own.refuse_mixed_corners(&|id| build_chamfer_edge_asymmetric(solid, id, d1, d2, None).ok(), solid, "chamfer_edges_asymmetric")?;
+        result = chamfer_corners::build_stars(solid, own, edge_points, edge_names, name, &|_| Ok([d1, d2]), &mut done, "chamfer_edges_asymmetric")?;
+    }
     // `edge_names[index]` is keyed by INPUT position; the loop resolves each
     // point on the EVOLVING `result`, but enumerates the input points in order,
     // so the index alignment holds.
-    for (index, point) in edge_points.iter().enumerate() {
+    let order = own.as_ref().map_or_else(|| (0..edge_points.len()).collect(), |own| own.concave_first(solid));
+    for index in order {
         if done[index] {
             continue;
         }
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        if let Some(own) = &own {
+            for later in (0..edge_points.len()).filter(|&later| !done[later]) {
+                held[later] = own.hold(&result, later, held[later], "chamfer_edges_asymmetric")?;
+            }
+        }
+        let edge_id = resolve_edge_by_point(&result, held[index])?;
         let edge_name = per_edge_name(edge_names, name, index);
         // A smooth chain the selection covers whole is chamfered as one unit
         // (its setbacks run on through the tangent joins).
-        if chamfer_asym_curved_switch() {
-            if let Some(members) = selected_chain(&result, edge_id, edge_points, &done)? {
-                let faces = setback_faces(&result, edge_id)?;
-                let law = crate::blend::setback::SetbackLaw::Distances { faces, distances: [d1, d2] };
-                result = chamfer_by_setback_law(&result, edge_id, law, edge_name, "chamfer_edges_asymmetric", true)?;
-                for member in members {
-                    done[member] = true;
-                }
-                continue;
+        if let Some(members) = selected_chain(&result, edge_id, &held, &done)? {
+            let faces = setback_faces(&result, edge_id)?;
+            let law = crate::blend::setback::SetbackLaw::Distances { faces, distances: [d1, d2] };
+            result = chamfer_by_setback_law(&result, edge_id, law, edge_name, "chamfer_edges_asymmetric", true)?;
+            for member in members {
+                done[member] = true;
             }
+            continue;
         }
-        result = match chamfer_edge_asymmetric(&result, edge_id, d1, d2, edge_name) {
+        result = match build_chamfer_edge_asymmetric(&result, edge_id, d1, d2, edge_name) {
             Ok(built) => built,
             // The chamfer of a circle where a ball meets a face of revolution
             // about an axis through its centre (`sphere_rim.rs`, default on).
@@ -7438,6 +7389,9 @@ fn chamfer_edges_asymmetric_once(
         done[index] = true;
     }
     refuse_invalid_result(&result, "chamfer_edges_asymmetric")?;
+    if let Some(own) = &own {
+        own.refuse_sharp_rest(solid, &result, "chamfer_edges_asymmetric")?;
+    }
     Ok(result)
 }
 
@@ -7464,16 +7418,29 @@ pub fn chamfer_edges_angle(
     }
     let mut result = solid.clone();
     let mut done = vec![false; edge_points.len()];
-    for (index, point) in edge_points.iter().enumerate() {
+    let mut held = edge_points.to_vec();
+    let own = (edge_points.len() > 1 && chamfer_corners::enabled()).then(|| chamfer_corners::OwnEdges::read(solid, edge_points)).transpose()?;
+    if let Some(own) = &own {
+        own.refuse_mixed_corners(&|id| build_chamfer_edge_angle(solid, id, d1, angle_rad, None).ok(), solid, "chamfer_edges_angle")?;
+        let setbacks = |cross: &EdgeCross| Ok([d1, chamfer_angle_second_distance(cross, d1, angle_rad)?]);
+        result = chamfer_corners::build_stars(solid, own, edge_points, edge_names, name, &setbacks, &mut done, "chamfer_edges_angle")?;
+    }
+    let order = own.as_ref().map_or_else(|| (0..edge_points.len()).collect(), |own| own.concave_first(solid));
+    for index in order {
         if done[index] {
             continue;
         }
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        if let Some(own) = &own {
+            for later in (0..edge_points.len()).filter(|&later| !done[later]) {
+                held[later] = own.hold(&result, later, held[later], "chamfer_edges_angle")?;
+            }
+        }
+        let edge_id = resolve_edge_by_point(&result, held[index])?;
         let edge_name = per_edge_name(edge_names, name, index);
         // A smooth chain the selection covers whole is chamfered as one unit,
         // as `chamfer_edges_asymmetric` does.
-        if chamfer_asym_curved_switch() && d1 > 0.0 && d1.is_finite() && angle_rad > 1e-9 && angle_rad < std::f64::consts::PI {
-            if let Some(members) = selected_chain(&result, edge_id, edge_points, &done)? {
+        if d1 > 0.0 && d1.is_finite() && angle_rad > 1e-9 && angle_rad < std::f64::consts::PI {
+            if let Some(members) = selected_chain(&result, edge_id, &held, &done)? {
                 let [first, _] = setback_faces(&result, edge_id)?;
                 let law = crate::blend::setback::SetbackLaw::Angle { first, distance: d1, angle: angle_rad };
                 result = chamfer_by_setback_law(&result, edge_id, law, edge_name, "chamfer_edges_angle", true)?;
@@ -7483,11 +7450,14 @@ pub fn chamfer_edges_angle(
                 continue;
             }
         }
-        result = chamfer_edge_angle(&result, edge_id, d1, angle_rad, edge_name)?;
+        result = build_chamfer_edge_angle(&result, edge_id, d1, angle_rad, edge_name)?;
         done[index] = true;
     }
     refuse_invalid_result(&result, "chamfer_edges_angle")?;
-    Ok(result)
+    if let Some(own) = &own {
+        own.refuse_sharp_rest(solid, &result, "chamfer_edges_angle")?;
+    }
+    accept_chamfer(result, "chamfer_edges_angle")
 }
 
 /// Debug aid (`BREP_DEBUG_NETWORK`): every face loop as its coedge walk, with

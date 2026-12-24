@@ -18,14 +18,22 @@ const PLACEMENT_SPACING: i32 = 2000;
 const SEAT_GAP: i32 = 1000;
 
 pub mod net_classes;
+mod constraints;
+mod courtyard;
 mod drc_job;
 mod drill_clearance;
 mod piece_index;
 pub mod profile;
+pub mod reference;
 pub mod stackup;
 pub mod zones;
-pub use drc_job::{DrcJob, DrcOutcome, DrcProgress};
+pub use drc_job::{DrcJob, DrcOutcome, DrcProgress, Refill, checks_at_once};
 pub use net_classes::{ClassReason, DEFAULT_CLASS, NetClass};
+use constraints::PairClearance;
+pub use constraints::{
+    CLEARANCE_RULES_DOCUMENT_VERSION, CustomConstraint, CustomRule, KEPT_RULES_DOCUMENT_VERSION, KeptRule, RULE_CONDITIONS_DOCUMENT_VERSION, RuleArea,
+    RuleAreaRestrictions, RuleCondition, RuleExpression, RuleLayers, RuleObject, RuleTest, ViaProtection,
+};
 use profile::{ProfileBoundary, ProfileRing};
 pub use zones::{FillPiece, Zone};
 
@@ -174,6 +182,32 @@ pub struct Pad {
     /// pad's copper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vias: Option<PadVias>,
+    /// The pad's own connection to the zones of its net, in place of each
+    /// zone's ([`zones::Zone::pad_connection`]); `None` takes the zone's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_connection: Option<zones::PadZoneConnection>,
+}
+/// The format version of a document with a pad that sets its own zone
+/// connection ([`Pad::zone_connection`]): an earlier build would fill over it
+/// as the zone says.
+pub const PAD_ZONE_CONNECTION_DOCUMENT_VERSION: u32 = 24;
+/// The format version of a document with a [`PasteAperture`] in a footprint:
+/// an earlier build would drop the opening from the paste stencil.
+pub const PASTE_APERTURES_DOCUMENT_VERSION: u32 = 23;
+/// A solder paste opening with no copper under it: a pad on a paste layer
+/// alone, as KiCad draws a large thermal pad's stencil split into windows
+/// beside a copper pad that has no paste of its own. It joins no net and
+/// meets no check; only the paste stencil carries it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasteAperture {
+    /// The opening's outline, drawn as a pad: no drill, its side in `back`,
+    /// its paste margin applied, its number usually empty.
+    pub pad: Pad,
+    /// The net KiCad keeps on it. With no copper it connects nothing; it is
+    /// kept to be written back.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub net: String,
 }
 /// A pad's grid of through vias: `columns` by `rows` about the pad's position,
 /// `pitch` apart, each of `diameter` copper round a `drill` hole.
@@ -219,6 +253,7 @@ impl Pad {
             trapezoid_delta: Point::default(),
             polygon: vec![],
             vias: None,
+            zone_connection: None,
         }
     }
     /// The centres of the pad's vias in footprint coordinates, row by row from
@@ -365,13 +400,27 @@ impl Pad {
         Some(Point::new(width, self.drill_height.unwrap_or(width)))
     }
     /// Whether the pad has a copper land on a layer it reaches. An unplated
-    /// pad can have washers on the outer layers, or be entirely mechanical.
+    /// pad can have washers on the outer layers, or be entirely mechanical
+    /// ([`Self::is_bare_hole`]).
     pub(crate) fn has_copper_on(&self, layer: u8, layer_count: u8) -> bool {
+        if self.plated || self.drill.is_none() {
+            return true;
+        }
+        (layer == 0 || layer == layer_count.saturating_sub(1)) && !self.is_bare_hole()
+    }
+    /// An unplated slot (a drill longer one way than the other), which KiCad 9
+    /// and 10 take as board edge.
+    pub(crate) fn is_unplated_slot(&self) -> bool {
+        !self.plated && self.drill.is_some() && self.drill_height.is_some_and(|height| Some(height) != self.drill)
+    }
+    /// An unplated hole with no copper round it: the pad lies within its drill
+    /// both ways. It is a drill alone, as KiCad 9 and 10 take one: no copper
+    /// joins it, no copper clearance holds at it, only the hole clearance. A
+    /// pad larger than its drill either way has copper there.
+    pub fn is_bare_hole(&self) -> bool {
         match self.hole_size() {
-            Some(hole) if !self.plated => {
-                (layer == 0 || layer == layer_count.saturating_sub(1)) && self.size.x > hole.x && self.size.y > hole.y
-            }
-            _ => true,
+            Some(hole) if !self.plated => self.size.x <= hole.x && self.size.y <= hole.y,
+            _ => false,
         }
     }
     /// The hole in footprint coordinates: a circle, or a slot's stadium.
@@ -481,6 +530,14 @@ impl Model {
             None => self.path.clone(),
         }
     }
+    /// The file a model inside the board file (`kicad-embed://name`) reads
+    /// from the footprint's `files`: the `.step` beside a `.wrl` when the
+    /// footprint holds one, as BREP reads STEP, else the file it names.
+    pub fn embedded_file<'a>(&self, files: &'a [EmbeddedRef]) -> Option<&'a EmbeddedRef> {
+        let name = self.path.strip_prefix(crate::kicad::project::models::EMBEDDED_PREFIX)?;
+        let step = Model { path: name.to_owned(), ..self.clone() }.step_path();
+        files.iter().find(|file| file.name == step).or_else(|| files.iter().find(|file| file.name == name))
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Footprint {
@@ -500,6 +557,65 @@ pub struct Footprint {
     /// side, beside the front silkscreen polylines in `silk`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<LayerGraphic>,
+    /// Files KiCad keeps inside the footprint (its embedded 3D model, a
+    /// datasheet), named here and held once on the board
+    /// ([`Board::embedded_files`]) by their checksum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded: Vec<EmbeddedRef>,
+    /// Paste openings with no copper, beside the pads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apertures: Vec<PasteAperture>,
+}
+/// A file a footprint keeps inside the board file, as KiCad names it there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedRef {
+    /// The name the footprint's model or datasheet uses after `kicad-embed://`.
+    pub name: String,
+    /// KiCad's file type: `model`, `datasheet`, `other` and so on, kept as written.
+    pub kind: String,
+    /// KiCad's 128-bit checksum as 32 hexadecimal digits: the key of the file's
+    /// data in [`Board::embedded_files`].
+    pub checksum: String,
+}
+/// The data of one embedded file, held once for every footprint that names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddedFile {
+    pub checksum: String,
+    /// The file as KiCad stores it: base64 of the zstd-compressed bytes,
+    /// written back unchanged.
+    pub data: String,
+}
+/// The most embedded files one board holds.
+pub const MAX_EMBEDDED_FILES: usize = 10_000;
+impl EmbeddedRef {
+    pub(crate) fn problem(&self) -> Option<String> {
+        if self.name.trim().is_empty() || self.name.contains(['"', '\\', '\n']) {
+            return Some(format!("embedded file name '{}' is empty or holds a quote, backslash or line break", self.name));
+        }
+        if self.kind.is_empty() || !self.kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(format!("embedded file '{}' has an unreadable type '{}'", self.name, self.kind));
+        }
+        if !checksum_ok(&self.checksum) {
+            return Some(format!("embedded file '{}' has a checksum that is not 32 hexadecimal digits", self.name));
+        }
+        None
+    }
+}
+fn checksum_ok(checksum: &str) -> bool {
+    checksum.len() == 32 && checksum.chars().all(|c| c.is_ascii_hexdigit())
+}
+impl EmbeddedFile {
+    pub(crate) fn problem(&self) -> Option<String> {
+        if !checksum_ok(&self.checksum) {
+            return Some(format!("embedded file data under '{}' is not keyed by 32 hexadecimal digits", self.checksum));
+        }
+        if self.data.is_empty() || !self.data.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+            return Some(format!("embedded file data under {} is not base64", self.checksum));
+        }
+        None
+    }
 }
 impl Footprint {
     /// Check a footprint on its own, with messages that name the offending pad: the
@@ -516,12 +632,28 @@ impl Footprint {
     /// so one unnamed part in an assembly stopped every edit to the sheet and the board
     /// from being stored (the eCAD workflow audit, issue 3).
     pub fn validate_placeable(&self) -> Result<(), String> {
-        for pad in &self.pads {
+        if let Some(problem) = self.embedded.iter().find_map(EmbeddedRef::problem) {
+            return Err(format!("Footprint {problem}"));
+        }
+        let mut names = BTreeSet::new();
+        if let Some(twice) = self.embedded.iter().find(|file| !names.insert(&file.name)) {
+            return Err(format!("Footprint names embedded file '{}' twice", twice.name));
+        }
+        for (index, aperture) in self.apertures.iter().enumerate() {
+            if aperture.pad.drill.is_some() || aperture.pad.vias.is_some() || aperture.pad.layers.no_paste {
+                return Err(format!("Paste opening {} needs paste and no hole.", index + 1));
+            }
+        }
+        let apertures = self.apertures.iter().enumerate().map(|(index, a)| (format!("Paste opening {}", index + 1), &a.pad));
+        let pads = self.pads.iter().map(|pad| {
             let name = if pad.number.is_empty() {
                 "An unnumbered pad".to_owned()
             } else {
                 format!("Pad {}", pad.number)
             };
+            (name, pad)
+        });
+        for (name, pad) in pads.chain(apertures) {
             if pad.size.x <= 0 || pad.size.y <= 0 {
                 return Err(format!("{name} needs a positive width and height."));
             }
@@ -577,6 +709,7 @@ impl Footprint {
                 at: Point::new(0, 0),
                 rotation: 0,
                 bottom: false,
+                reference_text: None,
             }],
             ..Board::default()
         };
@@ -658,6 +791,11 @@ pub struct Placement {
     /// Mounted on the bottom side: mirrored in X, and SMD pads use the last layer.
     #[serde(default)]
     pub bottom: bool,
+    /// Where the part's reference designator is printed; none takes the spot
+    /// [`Placement::reference_text`] gives. Needs
+    /// [`reference::REFERENCE_TEXT_DOCUMENT_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_text: Option<reference::ReferenceText>,
 }
 impl Placement {
     pub fn transform(&self, p: Point) -> Point {
@@ -698,6 +836,8 @@ impl Placement {
                 diameter: grid.diameter,
                 drill: grid.drill,
                 span: None,
+                protection: Default::default(),
+                net: None,
             })
             .collect()
     }
@@ -798,6 +938,22 @@ impl Placement {
     pub fn courtyard_on(&self, top: bool) -> Option<(Point, Point)> {
         if self.bottom != top { Some(self.courtyard()) } else { self.back_courtyard() }
     }
+    /// The outlines of the courtyard this part occupies on the board's top
+    /// (`true`) or bottom side, in world space: the drawn courtyard's own shape
+    /// when its strokes close, else the rectangle [`Self::courtyard_on`] gives.
+    fn courtyard_outlines_on(&self, top: bool) -> Option<Vec<Vec<Point>>> {
+        let (min, max) = self.courtyard_on(top)?;
+        let layer = if self.bottom != top { GraphicLayer::FrontCourtyard } else { GraphicLayer::BackCourtyard };
+        let strokes = self
+            .footprint
+            .graphics
+            .iter()
+            .filter(|g| g.layer == layer)
+            .flat_map(|g| g.strokes(false))
+            .map(|line| line.into_iter().map(|p| self.transform(p)).collect())
+            .collect();
+        courtyard::outlines(strokes).or_else(|| Some(vec![vec![min, Point::new(max.x, min.y), max, Point::new(min.x, max.y)]]))
+    }
     /// World-space courtyard rectangle: round the drawn courtyard when the
     /// footprint has one, otherwise round the pads and legend plus the clearance.
     pub fn courtyard(&self) -> (Point, Point) {
@@ -817,6 +973,11 @@ impl Placement {
     }
 }
 
+/// The format version of a document holding a track or via with a net of its
+/// own ([`Track::net`]): newer than every other, so an earlier build, which
+/// would take that copper for no net's, refuses the file.
+pub const DECLARED_NETS_DOCUMENT_VERSION: u32 = 20;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: Uuid,
@@ -826,6 +987,12 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fixed_width: bool,
     pub points: Vec<Point>,
+    /// The net KiCad gave this copper, kept only where the copper reaches no
+    /// pad (a floating piece, which KiCad keeps on its net and its check calls
+    /// dangling). It joins the net of whatever it touches, so on copper that
+    /// reaches a pad of another net it is a short, never overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
 }
 impl Track {
     /// Build a track, dropping repeated and collinear interior points.
@@ -836,6 +1003,7 @@ impl Track {
             width,
             fixed_width: false,
             points: simplify_path(points),
+            net: None,
         }
     }
     pub fn segments(&self) -> impl Iterator<Item = Shape> + '_ {
@@ -856,6 +1024,15 @@ pub struct Via {
     /// every via was stored before spans existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<(u8, u8)>,
+    /// Explicit manufacturing treatment. Unspecified treatments use the board defaults.
+    #[serde(default, skip_serializing_if = "ViaProtection::is_unspecified")]
+    pub protection: ViaProtection,
+    /// The net KiCad gave this copper, kept only where the copper reaches no
+    /// pad (a floating piece, which KiCad keeps on its net and its check calls
+    /// dangling). It joins the net of whatever it touches, so on copper that
+    /// reaches a pad of another net it is a short, never overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<String>,
 }
 /// What a via joins: every layer, an outer layer to an inner one, or inner
 /// layers only.
@@ -870,7 +1047,7 @@ pub enum ViaKind {
 impl Via {
     /// A through via.
     pub fn through(at: Point, diameter: i32, drill: i32) -> Self {
-        Self { id: Uuid::new_v4(), at, diameter, drill, span: None }
+        Self { id: Uuid::new_v4(), at, diameter, drill, span: None, protection: ViaProtection::default(), net: None }
     }
     /// The inclusive copper layer range the via joins on a board of
     /// `layer_count` layers.
@@ -944,6 +1121,23 @@ pub struct DesignRules {
         skip_serializing_if = "is_default_hole_to_copper_clearance"
     )]
     pub hole_to_copper_clearance: i32,
+    /// Board manufacturing floors, independent of net-class routing sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_track_width: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_via_diameter: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_through_hole_diameter: Option<i32>,
+    #[serde(default, skip_serializing_if = "ViaProtection::is_unspecified")]
+    pub via_protection: ViaProtection,
+    /// Custom DRC rules, in source order. The last matching rule for a
+    /// constraint takes precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomRule>,
+    /// Custom KiCad rules this board does not enforce, kept as written and
+    /// named when imported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unenforced: Vec<KeptRule>,
 }
 fn tented_by_default() -> bool {
     true
@@ -1010,6 +1204,12 @@ impl Default for DesignRules {
             tent_vias: true,
             min_hole_spacing: DEFAULT_MIN_HOLE_SPACING,
             hole_to_copper_clearance: DEFAULT_HOLE_TO_COPPER_CLEARANCE,
+            min_track_width: None,
+            min_via_diameter: None,
+            min_through_hole_diameter: None,
+            via_protection: ViaProtection::default(),
+            custom: vec![],
+            unenforced: vec![],
         }
     }
 }
@@ -1023,6 +1223,8 @@ pub struct Board {
     /// Authored layer heights when the board carries a physical stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stackup: Option<stackup::Stackup>,
+    #[serde(default, skip_serializing_if = "stackup::Settings::is_default")]
+    pub stackup_settings: stackup::Settings,
     #[serde(default)]
     pub placements: Vec<Placement>,
     #[serde(default)]
@@ -1031,11 +1233,14 @@ pub struct Board {
     pub vias: Vec<Via>,
     #[serde(default)]
     pub rules: DesignRules,
-    /// Copper zones, in drawing order, which is also their fill priority. Written
+    /// Copper zones, in drawing order. Explicit priorities can override that order. Written
     /// only when there are some, so a board with none serializes exactly as it did
     /// before zones existed (the host compares the block byte for byte).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<Zone>,
+    /// Named board regions used by DRC rules, with optional copper and placement restrictions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<RuleArea>,
     /// Lines, shapes and text drawn on the board itself, on a silkscreen or
     /// fabrication layer, belonging to no part: a board's name and revision, a
     /// connector's legend, an outline on its assembly drawing. Written only when
@@ -1048,6 +1253,10 @@ pub struct Board {
     /// does from the outline. Written only when there are some, as zones are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cutouts: Vec<BoardCutout>,
+    /// The data of the files footprints keep inside the board file
+    /// ([`Footprint::embedded`]), once each, sorted by checksum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_files: Vec<EmbeddedFile>,
 }
 /// The most corners one cutout may have.
 pub const MAX_CUTOUT_CORNERS: usize = 1000;
@@ -1185,13 +1394,16 @@ impl Default for Board {
             outline: rectangle(Point::new(0, 0), Point::new(60_000, 40_000)).into(),
             layer_count: 2,
             stackup: None,
+            stackup_settings: stackup::Settings::default(),
             placements: vec![],
             tracks: vec![],
             vias: vec![],
             rules: DesignRules::default(),
             zones: vec![],
+            rule_areas: vec![],
             graphics: vec![],
             cutouts: vec![],
+            embedded_files: vec![],
         }
     }
 }
@@ -2040,6 +2252,10 @@ pub struct CopperItem {
     pub layers: (u8, u8),
 }
 impl CopperItem {
+    /// The copper layers it shares with `other`, from the first to the last.
+    fn shared_layers(&self, other: &Self) -> (u8, u8) {
+        (self.layers.0.max(other.layers.0), self.layers.1.min(other.layers.1))
+    }
     fn shares_layer(&self, other: &Self) -> bool {
         self.layers.0 <= other.layers.1 && other.layers.0 <= self.layers.1
     }
@@ -2081,6 +2297,9 @@ pub enum ViolationKind {
     Clearance,
     /// A track narrower than its net's width: its own width rule, else its class's.
     TrackWidth,
+    ViaDiameter,
+    HoleDiameter,
+    Keepout,
     BoardEdge,
     MissingPad,
     Courtyard,
@@ -2179,7 +2398,9 @@ enum DrcStage {
 
 /// Each component's reference designator, by component, for the findings' words.
 fn drc_references(netlist: &Netlist) -> BTreeMap<Uuid, String> {
-    netlist.nets.iter().flat_map(|n| &n.pins).map(|p| (p.component_id, p.reference.clone())).collect()
+    let mut references = netlist.references.clone();
+    references.extend(netlist.nets.iter().flat_map(|n| &n.pins).map(|p| (p.component_id, p.reference.clone())));
+    references
 }
 
 /// The design rule check's findings in the order it reports them.
@@ -2380,6 +2601,21 @@ impl Board {
                 },
             });
         }
+        let remap_constraint = |layer| remap(layer).filter(|_| count > 1 || layer == 0);
+        let copper_types = self.stackup_settings.copper_types.iter().map(|(&layer, &kind)| {
+            remap_constraint(layer).map(|new| (new, kind)).ok_or_else(|| {
+                format!("Clear the copper layer type on {} before removing it", layer_name(layer, self.layer_count))
+            })
+        }).collect::<Result<_, _>>()?;
+        let area_layers = self.rule_areas.iter().map(|area| {
+            area.layers.iter().copied().map(remap_constraint).collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("Move or delete rule area '{}' on the removed layer first", area.name))
+        }).collect::<Result<Vec<_>, _>>()?;
+        let rule_layers = self.rules.custom.iter().map(|rule| {
+            rule.layer.map(|layer| remap_constraint(layer).ok_or_else(|| {
+                format!("Move or delete custom rule '{}' on the removed layer first", rule.name)
+            })).transpose()
+        }).collect::<Result<Vec<_>, _>>()?;
         // Both ends kept means it still stops short of one outer layer (or both):
         // a blind or buried via stays one.
         for (via, span) in self.vias.iter_mut().zip(spans) {
@@ -2395,6 +2631,13 @@ impl Board {
                 zone.layer = new_last;
             }
         }
+        for (area, layers) in self.rule_areas.iter_mut().zip(area_layers) {
+            area.layers = layers;
+        }
+        for (rule, layer) in self.rules.custom.iter_mut().zip(rule_layers) {
+            rule.layer = layer;
+        }
+        self.stackup_settings.copper_types = copper_types;
         self.layer_count = count;
         Ok(())
     }
@@ -2424,6 +2667,25 @@ impl Board {
         let mut out = self.vias.clone();
         out.extend(self.pad_vias().into_iter().map(|(via, _, _)| via));
         out
+    }
+    /// Whether a copper item is a pad that is a drill alone
+    /// ([`Pad::is_bare_hole`]): it stays an item, so the router keeps clear of
+    /// it and it has a place in the lists, but it joins nothing, and only the
+    /// drilling checks measure it.
+    pub(crate) fn is_bare_hole(&self, owner: CopperRef) -> bool {
+        match owner {
+            CopperRef::Pad { placement, pad } => self.placements[placement].footprint.pads[pad].is_bare_hole(),
+            _ => false,
+        }
+    }
+    /// Whether a drilled item is an unplated slot. KiCad 9 and 10 take one as
+    /// board edge: copper other than its own pad keeps the edge clearance
+    /// from it, which the hole check holds and the pour fill keeps.
+    pub(crate) fn is_unplated_slot(&self, owner: CopperRef) -> bool {
+        match owner {
+            CopperRef::Pad { placement, pad } => self.placements[placement].footprint.pads[pad].is_unplated_slot(),
+            _ => false,
+        }
     }
     pub fn copper(&self) -> Vec<CopperItem> {
         let mut items = vec![];
@@ -2458,6 +2720,19 @@ impl Board {
         items
     }
     /// Copper islands and their nets, a zone's fill joining whatever it touches.
+    /// The net KiCad gave a floating track or via ([`Track::net`]).
+    pub fn declared_net(&self, owner: CopperRef) -> Option<&str> {
+        match owner {
+            CopperRef::Track { track, .. } => self.tracks[track].net.as_deref(),
+            // A pad's grid of vias follows the board's own ([`Self::all_vias`]).
+            CopperRef::Via(via) => self.vias.get(via).and_then(|v| v.net.as_deref()),
+            CopperRef::Pad { .. } => None,
+        }
+    }
+    /// Whether a track or via keeps a net of its own ([`Track::net`]).
+    pub fn has_declared_nets(&self) -> bool {
+        self.tracks.iter().any(|t| t.net.is_some()) || self.vias.iter().any(|v| v.net.is_some())
+    }
     pub fn connectivity(&self, netlist: &Netlist) -> Connectivity {
         self.connectivity_of(netlist, true)
     }
@@ -2478,8 +2753,9 @@ impl Board {
         };
         let indexes: Vec<piece_index::PieceIndex> = pieces.iter().map(|(_, piece)| piece_index::PieceIndex::new(piece)).collect();
         let mut dsu = Dsu::new(items.len() + pieces.len());
+        let bare: Vec<bool> = items.iter().map(|item| self.is_bare_hole(item.owner)).collect();
         near_pairs(&items, 0, |i, j| {
-            if items[i].shape.distance(&items[j].shape) <= 0.5 {
+            if !bare[i] && !bare[j] && items[i].shape.distance(&items[j].shape) <= 0.5 {
                 dsu.join(i, j);
             }
         });
@@ -2488,7 +2764,8 @@ impl Board {
             let (min, max) = piece.bounds();
             for (i, item) in items.iter().enumerate() {
                 let (lo, hi) = item.shape.bounds();
-                if item.layers.0 <= layer
+                if !bare[i]
+                    && item.layers.0 <= layer
                     && layer <= item.layers.1
                     && lo.x <= max.x
                     && hi.x >= min.x
@@ -2519,7 +2796,10 @@ impl Board {
         }
         let item_nets: Vec<Option<String>> = items
             .iter()
-            .map(|item| match item.owner {
+            .zip(&bare)
+            .map(|(item, &bare)| match item.owner {
+                // A bare hole carries no net, as in KiCad, whatever pin it is on.
+                CopperRef::Pad { .. } if bare => None,
                 CopperRef::Pad { placement, pad } => {
                     let placement = &self.placements[placement];
                     let number = &placement.footprint.pads[pad].number;
@@ -2532,6 +2812,11 @@ impl Board {
         for (island, net) in islands.iter().zip(&item_nets) {
             if let Some(net) = net {
                 island_nets[*island].insert(net.clone());
+            }
+        }
+        for (island, item) in islands.iter().zip(&items) {
+            if let Some(net) = self.declared_net(item.owner) {
+                island_nets[*island].insert(net.to_owned());
             }
         }
         Connectivity {
@@ -2564,9 +2849,21 @@ impl Board {
                 CopperRef::Pad { .. } => {}
             }
         }
+        // Floating copper that keeps its own net is a piece of that net to
+        // reach, as in KiCad's ratsnest.
+        let mut net_floating: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        for (i, item) in conn.items.iter().enumerate() {
+            if let Some(net) = self.declared_net(item.owner) {
+                net_floating.entry(net).or_default().insert(conn.islands[i]);
+            }
+        }
+        let nets: BTreeSet<&str> = net_pads.keys().chain(net_floating.keys()).copied().collect();
         let mut airwires = vec![];
-        for (net, pads) in net_pads {
-            let islands: BTreeSet<usize> = pads.iter().map(|&i| conn.islands[i]).collect();
+        for net in nets {
+            let pads = net_pads.get(net).map_or(&[][..], Vec::as_slice);
+            let pad_islands: BTreeSet<usize> = pads.iter().map(|&i| conn.islands[i]).collect();
+            let mut islands = pad_islands.clone();
+            islands.extend(net_floating.get(net).into_iter().flatten());
             if islands.len() < 2 {
                 continue;
             }
@@ -2586,6 +2883,9 @@ impl Board {
                 .collect();
             if anchors.len() + extra.len() <= 400 {
                 anchors.extend(extra);
+            } else {
+                // A floating piece has no pad to anchor it.
+                anchors.extend(extra.into_iter().filter(|(island, _)| !pad_islands.contains(island)));
             }
             anchors.sort();
             anchors.dedup();
@@ -2624,13 +2924,11 @@ impl Board {
         match owner {
             CopperRef::Pad { placement, pad } => {
                 let placement = &self.placements[placement];
-                format!(
-                    "{} pad {}",
-                    references
-                        .get(&placement.component)
-                        .map_or("?", String::as_str),
-                    placement.footprint.pads[pad].number
-                )
+                let reference = references.get(&placement.component).map_or("?", String::as_str);
+                match placement.footprint.pads[pad].number.as_str() {
+                    "" => format!("{reference} unnumbered pad"),
+                    number => format!("{reference} pad {number}"),
+                }
             }
             CopperRef::Track { track, .. } => format!(
                 "track on {}",
@@ -2676,8 +2974,10 @@ impl Board {
     }
     /// The drilling checks: two holes whose drilling meets nearer than
     /// [`DesignRules::min_hole_spacing`] edge to edge, or touching whatever the
-    /// rule, and an UNPLATED hole that copper comes within the clearance of, or
-    /// touches whatever the clearance, a zone's fill included. Copper the copper
+    /// rule, and an UNPLATED hole with copper round it that copper comes within
+    /// the clearance of, or touches whatever the clearance, a zone's fill
+    /// included. A bare hole ([`Pad::is_bare_hole`]) is held only to the edge
+    /// here; the hole-to-copper check measures copper against it. Copper the copper
     /// check already reports against the unplated pad's own copper is left to
     /// that finding; a hole larger than its pad is measured itself, and held to
     /// the edge clearance from the outline and the cutouts as its pad is. The vias of
@@ -2781,14 +3081,23 @@ impl Board {
             };
             // Copper the drill touches is always cut, whatever the clearance.
             let too_near = |gap: f64, required: i32| gap + 0.5 < f64::from(required) || gap == 0.;
+            // A bare hole has no copper to keep a copper clearance from: the
+            // hole-to-copper check alone measures copper against it, as KiCad
+            // 9 and 10 do (measured on original probe boards).
+            let bare = self.is_bare_hole(hole.owner);
             let mut reported = BTreeSet::new();
             for (i, item) in conn.items.iter().enumerate() {
                 let island = conn.islands[i];
-                if i == own || !item.shares_layer(hole) {
+                if bare || i == own || !item.shares_layer(hole) {
                     continue;
                 }
                 let related = island == own_island || own_net.is_some() && conn.island_net(island) == own_net;
-                let (required, class) = self.rules.clearance_between_nets(nets_of(own_island), nets_of(island));
+                // A custom clearance rule does not hold at an unplated hole:
+                // KiCad 9 and 10 keep a pour and a track clear of one by the
+                // hole clearance alone, whatever a clearance rule naming its
+                // pad asks (measured on original probe boards).
+                let PairClearance { required, label } =
+                    PairClearance::of_class(self.rules.clearance_between_nets(nets_of(own_island), nets_of(island)));
                 if reported_by_copper(related, pad_copper.distance(&item.shape), required) {
                     continue;
                 }
@@ -2807,7 +3116,7 @@ impl Board {
                             "{unplated} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
                             self.describe_on(item.owner, &conn.island_nets[island], references),
                             mm(gap),
-                            class.name,
+                            label,
                             mm(f64::from(required))
                         ),
                         at: hole.shape.center(),
@@ -2822,7 +3131,7 @@ impl Board {
                 let gap = boundary.copper_gap(shape);
                 !boundary.contains_point(shape.center()) || gap + 0.5 < edge_clearance || gap == 0.
             };
-            if off_edge(&hole.shape) && !off_edge(pad_copper) {
+            if off_edge(&hole.shape) && (bare || !off_edge(pad_copper)) {
                 violations.push(Violation {
                     kind: ViolationKind::Hole,
                     message: format!(
@@ -2832,11 +3141,13 @@ impl Board {
                     at: hole.shape.center(),
                 });
             }
-            for (z, zone) in self.zones.iter().enumerate() {
+            for (z, zone) in self.zones.iter().enumerate().filter(|_| !bare) {
                 for (k, piece) in zone.fill.iter().enumerate() {
                     let island = conn.zone_islands[z][k];
                     let related = island == own_island || own_net == Some(zone.net.as_str());
-                    let (required, class) = self.rules.clearance_between_nets(nets_of(own_island), [zone.net.as_str()]);
+                    // As above: no custom clearance rule holds at an unplated hole.
+                    let PairClearance { required, label } =
+                        PairClearance::of_class(self.rules.clearance_between_nets(nets_of(own_island), [zone.net.as_str()]));
                     if reported_by_copper(related, piece.distance(pad_copper), required) {
                         continue;
                     }
@@ -2852,13 +3163,47 @@ impl Board {
                                 "{unplated} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
                                 zones::describe(zone, self.layer_count),
                                 mm(gap),
-                                class.name,
+                                label,
                                 mm(f64::from(required))
                             ),
                             at: hole.shape.center(),
                         });
                         break;
                     }
+                }
+            }
+        }
+        // An unplated slot is board edge, as KiCad 9 and 10 take one: copper
+        // other than its own pad within the edge clearance of it is a finding.
+        // A pour is measured too, which a fresh fill never reaches.
+        let edge = f64::from(self.rules.edge_clearance);
+        let near_edge = |gap: f64| gap == 0. || gap + 0.5 < edge;
+        for (hole, _) in holes.iter().filter(|(hole, _)| self.is_unplated_slot(hole.owner)) {
+            let slot = format!("{}'s unplated slot", self.describe(hole.owner, references));
+            let mut reported = BTreeSet::new();
+            for (i, item) in conn.items.iter().enumerate() {
+                if item.owner == hole.owner || self.is_bare_hole(item.owner) || !item.shares_layer(hole) {
+                    continue;
+                }
+                if near_edge(hole.shape.distance(&item.shape)) && reported.insert(object_key(item.owner)) {
+                    violations.push(Violation {
+                        kind: ViolationKind::BoardEdge,
+                        message: format!(
+                            "{} is within {:.3} mm of {slot}",
+                            self.describe_on(item.owner, &conn.island_nets[conn.islands[i]], references),
+                            mm(edge)
+                        ),
+                        at: hole.shape.center(),
+                    });
+                }
+            }
+            for zone in self.zones.iter().filter(|zone| hole.layers.0 <= zone.layer && zone.layer <= hole.layers.1) {
+                if zone.fill.iter().any(|piece| near_edge(piece.distance(&hole.shape))) {
+                    violations.push(Violation {
+                        kind: ViolationKind::BoardEdge,
+                        message: format!("{} is within {:.3} mm of {slot}", zones::describe(zone, self.layer_count), mm(edge)),
+                        at: hole.shape.center(),
+                    });
                 }
             }
         }
@@ -2914,6 +3259,27 @@ impl Board {
         let edge_clearance = f64::from(self.rules.edge_clearance);
         match stage {
             DrcStage::Pairs => {
+                // A pad with copper and no net, joined to copper of a net, shorts
+                // that net to no net, as KiCad 9 and 10 report it: one finding
+                // for each such pad and net. A bare hole has no copper to join.
+                let mut reported_no_net = BTreeSet::new();
+                for (i, item) in conn.items.iter().enumerate() {
+                    if !matches!(item.owner, CopperRef::Pad { .. }) || conn.item_nets[i].is_some() || self.is_bare_hole(item.owner) {
+                        continue;
+                    }
+                    for net in &conn.island_nets[conn.islands[i]] {
+                        if reported_no_net.insert((object(item.owner), net.clone())) {
+                            violations.push(Violation {
+                                kind: ViolationKind::Short,
+                                message: format!(
+                                    "Short circuit between {net} and {}, which has no net",
+                                    self.describe(item.owner, &references)
+                                ),
+                                at: item.shape.center(),
+                            });
+                        }
+                    }
+                }
                 for (island, nets) in conn.island_nets.iter().enumerate() {
                     if nets.len() > 1 {
                         let at = conn
@@ -2936,7 +3302,10 @@ impl Board {
                 let mut reported = BTreeSet::new();
                 near_pairs(&conn.items, self.rules.max_clearance(), |i, j| {
                     let (island_i, island_j) = (conn.islands[i], conn.islands[j]);
-                    if island_i == island_j {
+                    if island_i == island_j
+                        || self.is_bare_hole(conn.items[i].owner)
+                        || self.is_bare_hole(conn.items[j].owner)
+                    {
                         return;
                     }
                     if let (Some(a), Some(b)) = (conn.island_net(island_i), conn.island_net(island_j))
@@ -2945,7 +3314,12 @@ impl Board {
                         return;
                     }
                     let (a, b) = (&conn.items[i], &conn.items[j]);
-                    let (required, class) = self.rules.clearance_between_nets(nets_of(island_i), nets_of(island_j));
+                    let PairClearance { required, label } = self.pair_clearance(
+                        &self.rule_subject(a.owner, conn.island_net(island_i)),
+                        &self.rule_subject(b.owner, conn.island_net(island_j)),
+                        a.shared_layers(b),
+                        || self.rules.clearance_between_nets(nets_of(island_i), nets_of(island_j)),
+                    );
                     let clearance = f64::from(required);
                     let gap = a.shape.distance(&b.shape);
                     let key = (object(a.owner), object(b.owner));
@@ -2958,7 +3332,7 @@ impl Board {
                                 self.describe_on(a.owner, &conn.island_nets[island_i], &references),
                                 self.describe_on(b.owner, &conn.island_nets[island_j], &references),
                                 gap / 1000.,
-                                class.name,
+                                label,
                                 clearance / 1000.
                             ),
                             at: Point::new(
@@ -2976,6 +3350,16 @@ impl Board {
                 let zone = &self.zones[z];
                 let label = zones::describe(zone, self.layer_count);
                 let mut reported = BTreeSet::new();
+                // The fills of later zones of other nets on this layer, each
+                // filed once for every piece of this one to measure against.
+                let others: Vec<(usize, &zones::Zone, Vec<piece_index::EdgeGrid>)> = self
+                    .zones
+                    .iter()
+                    .enumerate()
+                    .skip(z + 1)
+                    .filter(|(_, other)| other.layer == zone.layer && other.net != zone.net)
+                    .map(|(other_z, other)| (other_z, other, other.fill.iter().map(piece_index::EdgeGrid::new).collect()))
+                    .collect();
                 for (k, piece) in zone.fill.iter().enumerate() {
                     let island = conn.zone_islands[z][k];
                     let (min, max) = piece.bounds();
@@ -2983,6 +3367,7 @@ impl Board {
                     for (i, item) in conn.items.iter().enumerate() {
                         if !(item.layers.0 <= zone.layer && zone.layer <= item.layers.1)
                             || conn.islands[i] == island
+                            || self.is_bare_hole(item.owner)
                         {
                             continue;
                         }
@@ -3000,8 +3385,12 @@ impl Board {
                         {
                             continue;
                         }
-                        let (required, class) =
-                            self.rules.clearance_between_nets([zone.net.as_str()], nets_of(conn.islands[i]));
+                        let PairClearance { required, label: by } = self.pair_clearance(
+                            &constraints::RuleSubject::Zone(zone.net.as_str()),
+                            &self.rule_subject(item.owner, conn.island_net(conn.islands[i])),
+                            (zone.layer, zone.layer),
+                            || self.rules.clearance_between_nets([zone.net.as_str()], nets_of(conn.islands[i])),
+                        );
                         let clearance = f64::from(required);
                         let gap = piece_index::distance(&index, piece, &item.shape, slack);
                         if gap + 0.5 < clearance && reported.insert(object(item.owner)) {
@@ -3011,25 +3400,28 @@ impl Board {
                                     "{label} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
                                     self.describe_on(item.owner, &conn.island_nets[conn.islands[i]], &references),
                                     gap / 1000.,
-                                    class.name,
+                                    by,
                                     clearance / 1000.
                                 ),
                                 at: item.shape.center(),
                             });
                         }
                     }
-                    for (other_z, other) in self.zones.iter().enumerate().skip(z + 1) {
-                        if other.layer != zone.layer || other.net == zone.net {
-                            continue;
-                        }
-                        for (m, other_piece) in other.fill.iter().enumerate() {
+                    for &(other_z, other, ref grids) in &others {
+                        for (m, (other_piece, grid)) in other.fill.iter().zip(grids).enumerate() {
                             if conn.zone_islands[other_z][m] == island {
                                 continue;
                             }
-                            let (required, class) =
-                                self.rules.clearance_between(Some(zone.net.as_str()), Some(other.net.as_str()));
+                            let PairClearance { required, label: by } = self.pair_clearance(
+                                &constraints::RuleSubject::Zone(zone.net.as_str()),
+                                &constraints::RuleSubject::Zone(other.net.as_str()),
+                                (zone.layer, zone.layer),
+                                || self.rules.clearance_between(Some(zone.net.as_str()), Some(other.net.as_str())),
+                            );
                             let clearance = f64::from(required);
-                            let gap = piece.distance_to_piece(other_piece);
+                            // Only a gap below the clearance is reported, and no
+                            // clearance passes the largest any rule asks for.
+                            let gap = piece_index::gap(grid, piece, self.rules.max_clearance());
                             if gap + 0.5 < clearance {
                                 violations.push(Violation {
                                     kind: ViolationKind::Clearance,
@@ -3037,7 +3429,7 @@ impl Board {
                                         "{label} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
                                         zones::describe(other, self.layer_count),
                                         gap / 1000.,
-                                        class.name,
+                                        by,
                                         clearance / 1000.
                                     ),
                                     at: other_piece.marker(),
@@ -3069,7 +3461,8 @@ impl Board {
             }
             DrcStage::Edges => {
                 let mut reported = BTreeSet::new();
-                for item in &conn.items {
+                // A bare hole is held to the edge by the hole check.
+                for item in conn.items.iter().filter(|item| !self.is_bare_hole(item.owner)) {
                     let center = item.shape.center();
                     let gap = boundary.copper_gap(&item.shape);
                     if (!boundary.contains_point(center) || gap + 0.5 < edge_clearance || gap == 0.)
@@ -3089,6 +3482,7 @@ impl Board {
                 // Every track at least as wide as its net asks for; an island shorting two
                 // nets is already a finding, and asks for its widest.
                 let mut reported = BTreeSet::new();
+                let courtyards = self.rule_courtyards(references);
                 for (i, item) in conn.items.iter().enumerate() {
                     let CopperRef::Track { track, .. } = item.owner else { continue };
                     let t = &self.tracks[track];
@@ -3107,6 +3501,7 @@ impl Board {
                             (widest, format!("{} width", class.name))
                         }
                     };
+                    let (required, rule) = self.track_minimum(t, conn.island_net(conn.islands[i]), &courtyards, (required, rule));
                     if t.width < required && reported.insert(track) {
                         violations.push(Violation {
                             kind: ViolationKind::TrackWidth,
@@ -3126,14 +3521,23 @@ impl Board {
                     }
                 }
                 // Courtyards side by side: a part's own on the side it is mounted on,
-                // and a drawn back courtyard on the other.
-                let overlap = |a: Option<(Point, Point)>, b: Option<(Point, Point)>| match (a, b) {
+                // and a drawn back courtyard on the other. Two whose rectangles meet
+                // overlap when their drawn shapes do, as KiCad 9 and 10 judge it: an
+                // L-shaped courtyard whose rectangle reaches a neighbour does not.
+                let boxes = |a: Option<(Point, Point)>, b: Option<(Point, Point)>| match (a, b) {
                     (Some((a0, a1)), Some((b0, b1))) => a0.x < b1.x && b0.x < a1.x && a0.y < b1.y && b0.y < a1.y,
                     _ => false,
                 };
+                let overlap = |a: &Placement, b: &Placement, top: bool| {
+                    boxes(a.courtyard_on(top), b.courtyard_on(top))
+                        && match (a.courtyard_outlines_on(top), b.courtyard_outlines_on(top)) {
+                            (Some(a), Some(b)) => courtyard::overlap(&a, &b),
+                            _ => true,
+                        }
+                };
                 for (i, a) in self.placements.iter().enumerate() {
                     for b in &self.placements[i + 1..] {
-                        if [true, false].into_iter().any(|top| overlap(a.courtyard_on(top), b.courtyard_on(top))) {
+                        if [true, false].into_iter().any(|top| overlap(a, b, top)) {
                             violations.push(Violation {
                                 kind: ViolationKind::Courtyard,
                                 message: format!(
@@ -3176,9 +3580,19 @@ impl Board {
                 let ring = self.rules.min_annular_ring;
                 for placement in &self.placements {
                     for pad in &placement.footprint.pads {
+                        let reference = references.get(&placement.component).map_or("?", String::as_str);
+                        let name = if pad.number.is_empty() { "unnumbered pad".to_owned() } else { format!("pad {}", pad.number) };
+                        if let (Some(minimum), Some(hole)) = (self.rules.min_through_hole_diameter, pad.hole_size()) {
+                            let have = hole.x.min(hole.y);
+                            if have < minimum {
+                                violations.push(Violation {
+                                    kind: ViolationKind::HoleDiameter,
+                                    message: format!("{reference} {name}: hole {:.3} mm, board minimum through-hole diameter {:.3} mm required", f64::from(have) / 1000., f64::from(minimum) / 1000.),
+                                    at: placement.transform(pad.at),
+                                });
+                            }
+                        }
                         if let Some(have) = pad.annular_ring().filter(|r| *r < ring) {
-                            let reference = references.get(&placement.component).map_or("?", String::as_str);
-                            let name = if pad.number.is_empty() { "unnumbered pad".to_owned() } else { format!("pad {}", pad.number) };
                             violations.push(Violation {
                                 kind: ViolationKind::AnnularRing,
                                 message: format!(
@@ -3191,7 +3605,36 @@ impl Board {
                         }
                     }
                 }
-                for via in &self.all_vias() {
+                let courtyards = self.rule_courtyards(references);
+                // Each via's net, by its index in `all_vias`.
+                let via_nets: BTreeMap<usize, &str> = conn
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| match item.owner {
+                        CopperRef::Via(via) => conn.island_net(conn.islands[i]).map(|net| (via, net)),
+                        _ => None,
+                    })
+                    .collect();
+                for (index, via) in self.all_vias().iter().enumerate() {
+                    if let Some((minimum, rule)) = self.via_minimum(via, via_nets.get(&index).copied(), &courtyards)
+                        && via.diameter < minimum
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::ViaDiameter,
+                            message: format!("Via: diameter {:.3} mm, {rule} {:.3} mm required", f64::from(via.diameter) / 1000., f64::from(minimum) / 1000.),
+                            at: via.at,
+                        });
+                    }
+                    if let Some(minimum) = self.rules.min_through_hole_diameter
+                        && via.drill < minimum
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::HoleDiameter,
+                            message: format!("Via: hole {:.3} mm, board minimum through-hole diameter {:.3} mm required", f64::from(via.drill) / 1000., f64::from(minimum) / 1000.),
+                            at: via.at,
+                        });
+                    }
                     let have = (via.diameter - via.drill) / 2;
                     if have < ring {
                         violations.push(Violation {
@@ -3210,6 +3653,7 @@ impl Board {
                 violations.extend(self.hole_to_copper_findings(netlist, &conn, &references, &reported_holes));
             }
             DrcStage::Nets => {
+                self.check_rule_areas(conn, references, violations);
                 for net in netlist.nets.iter().filter(|n| n.pins.len() > 1) {
                     for pin in &net.pins {
                         if let Some(placement) = self.placement(pin.component_id)
@@ -3250,6 +3694,14 @@ impl Board {
         if self.stackup.as_ref().is_some_and(|stackup| stackup.layer_count() != self.layer_count) {
             return Err("The board's physical stack and copper layer count disagree".into());
         }
+        if self.stackup_settings.copper_types.keys().any(|&layer| layer >= self.layer_count) {
+            return Err("A copper layer type refers to a layer outside the stack".into());
+        }
+        if self.stackup_settings.copper_finish.as_ref().is_some_and(|finish| {
+            finish.trim().is_empty() || finish.chars().any(char::is_control)
+        }) {
+            return Err("The PCB stackup has an invalid copper finish".into());
+        }
         if self.outline.polygon().is_some_and(|points| points.len() < 3 || points.iter().any(|&p| !valid(p))) {
             return Err("Board outline needs at least three valid points".into());
         }
@@ -3270,6 +3722,7 @@ impl Board {
             return Err("Invalid design rules".into());
         }
         r.check_net_classes()?;
+        self.validate_constraints()?;
         let mut placed = BTreeSet::new();
         for p in &self.placements {
             if !components.contains(&p.component) {
@@ -3310,6 +3763,11 @@ impl Board {
             {
                 return Err(format!("Invalid drawing in footprint {}", p.footprint.name));
             }
+            if let Some(reference) = p.reference_text
+                && let Some(problem) = reference.problem()
+            {
+                return Err(format!("The reference text of footprint {} {problem}", p.footprint.name));
+            }
         }
         if self.graphics.len() > 100_000 {
             return Err("A board holds at most 100000 drawn items".into());
@@ -3330,6 +3788,15 @@ impl Board {
         }
         if self.cutouts.len() > MAX_CUTOUTS {
             return Err(format!("A board holds at most {MAX_CUTOUTS} cutouts"));
+        }
+        if self.embedded_files.len() > MAX_EMBEDDED_FILES {
+            return Err(format!("A board holds at most {MAX_EMBEDDED_FILES} embedded files"));
+        }
+        if let Some(problem) = self.embedded_files.iter().find_map(EmbeddedFile::problem) {
+            return Err(format!("Board {problem}"));
+        }
+        if !self.embedded_files.windows(2).all(|w| w[0].checksum < w[1].checksum) {
+            return Err("Board embedded files are not each held once, sorted by checksum".into());
         }
         // A cutout is selected, moved and deleted by its id, as a drawing is.
         let mut ids = BTreeSet::new();
@@ -3431,6 +3898,7 @@ impl Document {
                 at: Point::default(),
                 rotation: 0,
                 bottom: false,
+                reference_text: None,
             });
             added.push(c.id);
         }

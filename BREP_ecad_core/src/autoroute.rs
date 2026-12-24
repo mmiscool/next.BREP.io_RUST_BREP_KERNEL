@@ -262,6 +262,7 @@ pub struct RouteJob {
     owners: Vec<u32>,
     boundary: RouteBoundary,
     edge_clearance: i32,
+    track_keepouts: Vec<(Vec<u8>, Shape)>,
     static_claims: Vec<Claims>,
     route_claims: Vec<Claims>,
     /// Per layer, the approaches to routed nets' pads. Other nets pay to pass
@@ -412,10 +413,17 @@ impl RouteJob {
                     .iter()
                     .fold((i32::MAX, i32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
                 let class = rules.class_of(Some(name));
+                let drill = class.via_drill.max(rules.min_through_hole_diameter.unwrap_or(0));
+                let diameter = class.via_diameter.max(rules.min_via_diameter.unwrap_or(0))
+                    .max(drill + 2 * rules.min_annular_ring.max(1));
                 RouteNet {
                     name: name.to_owned(),
-                    width: rules.width_for(name),
-                    via: (class.via_diameter, class.via_drill),
+                    width: rules.width_for(name).max(rules.min_track_width.unwrap_or(0)),
+                    via: if rules.min_via_diameter.is_some() || rules.min_through_hole_diameter.is_some() {
+                        (diameter, drill)
+                    } else {
+                        (class.via_diameter, class.via_drill)
+                    },
                     class: class_index(class),
                     profile: 0,
                     via_profile: 0,
@@ -474,6 +482,7 @@ impl RouteJob {
             .min()
             .copied()
             .unwrap_or(rules.track_width);
+        let track_profiles = tracks.len();
         let profiles: Vec<Profile> = tracks.into_iter().chain(vias).collect();
         let (min, max) = boundary.bounds(board);
         let dims = |pitch: i32| {
@@ -510,6 +519,10 @@ impl RouteJob {
             owners: vec![],
             boundary,
             edge_clearance: rules.edge_clearance,
+            track_keepouts: board.rule_areas.iter()
+                .filter(|area| area.restrictions.tracks)
+                .map(|area| (area.layers.clone(), area.shape()))
+                .collect(),
             static_claims: vec![Claims::new(cells); maps],
             route_claims: vec![Claims::new(cells); maps],
             approaches: vec![Claims::new(cells); grid.layers],
@@ -533,7 +546,7 @@ impl RouteJob {
             profiles,
             nets,
         };
-        job.paint_static(board, &conn);
+        job.paint_static(board, &conn, track_profiles);
         job.items = conn.items;
         job
     }
@@ -555,7 +568,7 @@ impl RouteJob {
         self.generation
     }
 
-    fn paint_static(&mut self, board: &Board, conn: &Connectivity) {
+    fn paint_static(&mut self, board: &Board, conn: &Connectivity, track_profiles: usize) {
         let index: BTreeMap<&str, u32> = self
             .nets
             .iter()
@@ -662,8 +675,15 @@ impl RouteJob {
                 }
             }
             let edge_radius = self.keep_out(board.rules.edge_clearance, class);
+            let keepout_radius = self.keep_out(0, class);
             for layer in 0..grid.layers {
                 let claims = &mut self.static_claims[class * grid.layers + layer];
+                for area in &board.rule_areas {
+                    let blocked = if class < track_profiles { area.restrictions.tracks } else { area.restrictions.vias };
+                    if blocked && area.layers.contains(&(layer as u8)) {
+                        for_cells_near(&grid, &area.shape(), keepout_radius, |cell| claims.add(cell, BLOCKED));
+                    }
+                }
                 if let Some(distance) = &arc_edge_distance {
                     for (cell, gap) in distance.iter().enumerate() {
                         if *gap < edge_radius {
@@ -826,8 +846,8 @@ impl RouteJob {
         escapes
     }
 
-    /// Exact clearance of new copper against the board edge, other owners' static
-    /// copper, and other nets' routes.
+    /// Exact clearance of pad escapes against the board edge, keepouts and
+    /// other nets' copper.
     fn clear(&self, net: usize, shape: &Shape, layer: u8) -> bool {
         let gaps = &self.gaps[self.nets[net].class];
         let (min, max) = shape.bounds();
@@ -865,7 +885,9 @@ impl RouteJob {
                         !near(&other) || shape.distance(&other) >= clearance
                     }))
         });
-        statics && inside && routes
+        statics && inside && routes && self.track_keepouts.iter().all(|(layers, area)| {
+            !layers.contains(&layer) || !near(area) || shape.distance(area) > 0.
+        })
     }
     fn cell_box(&self, nodes: impl Iterator<Item = u32>) -> Option<(i64, i64, i64, i64)> {
         let cells = self.grid.cells();
@@ -1138,6 +1160,8 @@ impl RouteJob {
                 diameter,
                 drill,
                 span: None,
+                protection: Default::default(),
+                net: None,
             });
         }
     }

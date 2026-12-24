@@ -1,6 +1,6 @@
 [package]
 name = "BREP_kernel"
-version = "0.40.0"
+version = "0.41.0"
 edition = "2021"
 license-file = "LICENSE.md"
 description = "Rust B-rep CAD kernel (next.BREP.io): a boundary representation (B-rep) geometry kernel for building CAD applications, native and WebAssembly."
@@ -40,15 +40,16 @@ panic = "abort"         # drop unwinding code (wasm can't unwind anyway) — sma
 overflow-checks = false # no arithmetic overflow checks in hot paths
 
 [dependencies]
-BREP_solvers = { version = "0.40.0", path = "../BREP_solvers" }
-BREP_surface_offset = { version = "0.40.0", path = "../BREP_surface_offset" }
-BREP_boolean = { version = "0.40.0", path = "../BREP_boolean" }
-BREP_construction = { version = "0.40.0", path = "../BREP_construction" }
-BREP_blend = { version = "0.40.0", path = "../BREP_blend" }
-BREP_offset = { version = "0.40.0", path = "../BREP_offset" }
-BREP_direct_edit = { version = "0.40.0", path = "../BREP_direct_edit" }
-BREP_geometry = { version = "0.40.0", path = "../BREP_geometry" }
-BREP_topology = { version = "0.40.0", path = "../BREP_topology" }
+BREP_engineering = { version = "0.1.0", path = "../BREP_engineering" }
+BREP_solvers = { version = "0.41.0", path = "../BREP_solvers" }
+BREP_surface_offset = { version = "0.41.0", path = "../BREP_surface_offset" }
+BREP_boolean = { version = "0.41.0", path = "../BREP_boolean" }
+BREP_construction = { version = "0.41.0", path = "../BREP_construction" }
+BREP_blend = { version = "0.41.0", path = "../BREP_blend" }
+BREP_offset = { version = "0.41.0", path = "../BREP_offset" }
+BREP_direct_edit = { version = "0.41.0", path = "../BREP_direct_edit" }
+BREP_geometry = { version = "0.41.0", path = "../BREP_geometry" }
+BREP_topology = { version = "0.41.0", path = "../BREP_topology" }
 # Robust single-region surface fitting for the Refit Faces edit (the same
 # RANSAC + least-squares pass the mesh import runs). A geometry leaf: no cycle.
 BREP_RANSAC = { version = "0.2.3", path = "../BREP_RANSAC" }
@@ -67,9 +68,7 @@ wasm-bindgen-rayon = { version = "1", optional = true }
 talc = { version = "5.1.1", optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-# Optional native global allocator (feature `native-rusty-alloc`): rusty_alloc,
-# a pure-Rust mimalloc remake (MIT); the same API crate version the desktop app
-# already links through rusty_h264-common's default `global-alloc` feature.
+# Optional allocator for the native test and benchmark executables.
 rusty_alloc-api = { version = "=2.2.6", optional = true }
 
 [features]
@@ -89,9 +88,7 @@ wasm-threads = ["parallel", "dep:wasm-bindgen-rayon"]
 # `wasm-talc` replaces Rust's default wasm allocator (dlmalloc) with talc on
 # single-threaded wasm builds. Native builds are unaffected.
 wasm-talc = ["dep:talc"]
-# `native-rusty-alloc` replaces the system allocator with rusty_alloc on native
-# builds (headless drivers, benches, servers). Never in a graph that already has
-# a global allocator, such as BREP_app's (rusty_h264-common installs this same
-# allocator there): Rust allows one per program.
+# Let native kernel test and benchmark executables select rusty_alloc.
+# A program linking the kernel library declares its allocator at its own entry point.
 native-rusty-alloc = ["dep:rusty_alloc-api", "BREP_geometry/native-rusty-alloc", "BREP_topology/native-rusty-alloc", "BREP_surface_offset/native-rusty-alloc", "BREP_boolean/native-rusty-alloc", "BREP_construction/native-rusty-alloc", "BREP_blend/native-rusty-alloc", "BREP_offset/native-rusty-alloc", "BREP_direct_edit/native-rusty-alloc", "BREP_solvers/native-rusty-alloc"]
 

@@ -535,7 +535,7 @@ fn visit_segment_pairs(segments: &[Segment2], tolerance: f64, mut visit: impl Fn
     let swept = swept_pairs(&boxes, small_padding);
     let tree = swept.is_none().then(|| Bvh::build(&boxes));
     let mut candidates = Vec::new();
-    // DIRECTION TIERS (lane O, 2026-10-28). The padding above is what a
+    // DIRECTION TIERS. The padding above is what a
     // pair as near-parallel as the narrow phase admits (`sin θ` down to
     // PARALLEL_THRESHOLD) can need, and on a face whose uv sit far from
     // the origin it reaches across most of the arrangement: the filleted

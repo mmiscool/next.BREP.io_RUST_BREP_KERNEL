@@ -475,13 +475,8 @@ pub struct WorkspaceBrowser {
     pub promote: Option<PromoteTo>,
     /// Delete was pressed once on the selected entry; the second press deletes.
     pub delete_armed: bool,
-    /// When (egui input time) a finger's tap last walked into a folder, and
-    /// when the pointer was last pressed: a row tap pressed within egui's
-    /// double-click delay after the walk is ignored, so the second tap of a
-    /// double tap never acts on the row the new folder draws under it
-    /// (`file_explorer::double_tap_twin`).
-    touch_nav_at: Option<f64>,
-    last_press_at: Option<f64>,
+    /// The second tap of a double tap on a folder, which no row may take.
+    folder_taps: crate::viewport::touch::FolderTaps,
     /// The user's pinned folders (`@pinned`), once the host has read them.
     pub pins: Option<Vec<Pin>>,
     list_pending: Option<Pending<Vec<Entry>>>,
@@ -508,8 +503,7 @@ impl WorkspaceBrowser {
     /// The signed-in user's own workspace, at the top.
     pub fn new() -> Self {
         WorkspaceBrowser {
-            touch_nav_at: None,
-            last_press_at: None,
+            folder_taps: Default::default(),
             session: None,
             thumbnails: Default::default(),
             can_pick_files: false,
@@ -1010,9 +1004,7 @@ impl WorkspaceBrowser {
         }
         self.poll(&waker, plm, &mut outcome);
         self.hits.clear();
-        if let Some(now) = ui.input(|i| i.pointer.any_pressed().then_some(i.time)) {
-            self.last_press_at = Some(now);
-        }
+        self.folder_taps.note(ui.ctx());
 
         self.owner_row(ui, plm, prefix);
         self.open_row(ui, plm, prefix, &mut outcome);
@@ -1221,12 +1213,10 @@ impl WorkspaceBrowser {
                 // so one tap walks into a folder; anything else is selected
                 // and opened by the selection's Open verb.
                 if crate::viewport::touch::enabled(ui.ctx()) {
-                    let now = ui.input(|i| i.time);
-                    let settling = crate::panels::file_explorer::double_tap_twin(ui.ctx(), self.touch_nav_at, self.last_press_at);
-                    if row.clicked() && !settling {
+                    if row.clicked() && !self.folder_taps.is_second_of_double_tap(ui.ctx()) {
                         if entry.is_folder() {
                             activated = Some(entry.clone());
-                            self.touch_nav_at = Some(now);
+                            self.folder_taps.entered(ui.ctx());
                         } else {
                             clicked = Some(entry.name.clone());
                         }

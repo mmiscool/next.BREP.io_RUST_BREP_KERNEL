@@ -1,0 +1,15 @@
+[package]
+name = "BREP_engineering"
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE.md"
+description = "Engineering reference dimensions and formulas for next.BREP.io."
+readme = "README.md"
+repository = "https://github.com/mmiscool/next.BREP.io_RUST_BREP_KERNEL"
+homepage = "https://next.brep.io"
+keywords = ["cad", "engineering", "threads", "gears"]
+categories = ["mathematics", "science"]
+include = ["src/**/*.rs", "/build.rs", "/Cargo.toml", "/LICENSE.md", "/README.md", "!**/*_tests.rs"]
+
+[lib]
+name = "brep_engineering"

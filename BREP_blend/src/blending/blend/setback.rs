@@ -9,9 +9,8 @@
 //!   (P_i − C)·T = 0,   |P_i − C| = d_i
 //! ```
 //!
-//! (OpenCASCADE's two-distance chamfer is the same chord: on a half cylinder
-//! of radius 10 its rail sits at chord 3, not arc 3, from the edge.)  The two
-//! faces solve independently, two unknowns each.  A distance-angle chamfer
+//! (On a half cylinder of radius 10 a setback of 3 puts the rail at chord 3,
+//! not arc 3, from the edge.)  The two faces solve independently, two unknowns each.  A distance-angle chamfer
 //! keeps face 1's equation and puts face 2's point on the ray leaving `P_1`
 //! at the given angle from face 1's TANGENT at `C` (the section's direction
 //! into face 1), tilted toward face 2.
@@ -165,13 +164,6 @@ fn nearest_image(surface: &NurbsSurface, mut uv: [f64; 2], reference: [f64; 2]) 
     uv
 }
 
-/// Setbacks that consume a whole face refuse by name (a rail on a pole of
-/// its face's carrier, or on that face's far edge): on by default;
-/// `BREP_SETBACK_CONSUMED_FACE_REFUSAL=0` restores the march through them.
-pub fn setback_consumed_face_refusal_on() -> bool {
-    switch!("BREP_SETBACK_CONSUMED_FACE_REFUSAL", true)
-}
-
 /// The chart's pinch below which a rail point is read as sitting on a pole:
 /// a partial this much shorter than the same partial at the edge.
 const POLE_PINCH: f64 = 1e-6;
@@ -209,7 +201,6 @@ fn solve_side(
     tolerance: f64,
     reference: [f64; 2],
 ) -> Result<([f64; 2], Vec3), KernelRefusal> {
-    let guard = setback_consumed_face_refusal_on();
     let mut uv = seed;
     for _ in 0..NEWTON_ITERATIONS {
         let (point, su, sv) = frame(surface, uv)?;
@@ -227,7 +218,8 @@ fn solve_side(
             Pin::Ray { origin, normal } => (point.sub(origin).dot(normal), su.dot(normal), sv.dot(normal)),
         };
         if plane.abs().max(second.abs()) <= tolerance {
-            if guard && at_pole(surface, uv, reference) {
+            // A setback that consumes a whole face refuses by name.
+            if at_pole(surface, uv, reference) {
                 return Err(rail_to_pole());
             }
             return Ok((uv, point));
@@ -243,7 +235,7 @@ fn solve_side(
             break;
         }
     }
-    if guard && uv[0].is_finite() && uv[1].is_finite() && at_pole(surface, uv, reference) {
+    if uv[0].is_finite() && uv[1].is_finite() && at_pole(surface, uv, reference) {
         return Err(rail_to_pole());
     }
     // A rail pinned to the chamfer's own line (a distance and an angle) has no
@@ -606,13 +598,8 @@ fn anchored_t_of_the_station(marcher: &Marcher, seed_t: f64, lock: f64) -> Resul
 /// parameter from the rail's crossing of face 1's seam meridian (`anchor_u`,
 /// when the rim's loop is seam-structured), doubled until cubic rails
 /// through them hold the solved mid-stations to `rail_bar`; the last
-/// station carries the carriers' period.
-/// `BREP_BLEND_SETBACK_EXACT_REVOLUTION` (on by default; `=0` restores the
-/// doubling march): see `march_closed`.
-pub(crate) fn setback_exact_revolution_on() -> bool {
-    switch!(live "BREP_BLEND_SETBACK_EXACT_REVOLUTION", true)
-}
-
+/// station carries the carriers' period. A rim that is one section turned
+/// stops at its first round: see `march_closed`.
 pub(super) fn march_closed(
     solid: &BrepSolid,
     edge: &EdgeRecord,
@@ -654,16 +641,16 @@ pub(super) fn march_closed(
     // The march's own rail bar, and no looser than 1e-9 of the model scale:
     // the rails bound the removed volume, which is read to 1e-9 of the part.
     let bar = rail_bar.min(1e-9 * scale);
-    // `BREP_BLEND_SETBACK_EXACT_REVOLUTION`: two mates rotationally symmetric
+    // Two mates rotationally symmetric
     // about one axis with the rim a circle about it (a hemisphere's rim) make
     // every section the first one turned, and the closed rim's rows are then
     // built as the exact revolution of one section
     // (`exact_closed_revolution_rows`), whatever the station count: the
     // first round of stations is the answer, as for a fillet on that lane
-    // (its seed stations only). Without it the count doubles until cubic
+    // (its seed stations only). Otherwise the count doubles until cubic
     // rails through the stations hold the circles to 1e-9 of the part (1024
     // stations on a radius-5 rim, each solved and classified in its face).
-    let exact_revolution = setback_exact_revolution_on() && crate::blend::stations::closed_revolution_axis(first, second).is_some();
+    let exact_revolution = crate::blend::stations::closed_revolution_axis(first, second).is_some();
     let mut count = 32usize;
     let mut misses = Vec::new();
     loop {

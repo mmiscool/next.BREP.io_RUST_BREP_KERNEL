@@ -197,6 +197,18 @@ pub struct AddSectionArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct PreparationSectionArgs {
+    /// Weld id from the prepared part's cached LINK dimensions.
+    weld: String,
+    sheet_id: Option<String>,
+    /// Centre of the section in paper millimetres.
+    position: Option<[f64; 2]>,
+    /// Paper millimetres per model millimetre.
+    scale: Option<f64>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddRevisionArgs {
     /// The sheet whose revision table gains the row.
     pub id: String,
@@ -386,6 +398,12 @@ fn sheet_add_section(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> 
     serde_json::to_value(SheetAdded { id }).map(Outcome::Done).map_err(|e| e.to_string())
 }
 
+fn sheet_add_preparation_section(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: PreparationSectionArgs = parse_args(args)?;
+    let id = ctx.app.docs.engine_mut().sheet_add_preparation_section(a.sheet_id.as_deref(), &a.weld, a.position, a.scale)?;
+    Ok(Outcome::Done(json!({"id":id})))
+}
+
 fn sheet_add_revision(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: AddRevisionArgs = parse_args(args)?;
     let index = ctx.app.docs.engine_mut().sheet_add_revision(
@@ -434,17 +452,17 @@ fn sheet_anchor_pick(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> 
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
-    app_command!("sheets", "sheet_state", "The document's drawing sheets, which one the viewport is showing, which object's form is open (`openObject`), which is selected (`selectedObject`), and any focused weld callout (`selectedWeldCallout`). The open sheet's projection gives paper millimetres, each placed view's visible edge runs and annotations, the anchor candidates for sheet marks, and the sheet's own dimensions and ordinate sets.", NoArgs, sheet_state, Read, READ, super::sheet_output_schema::sheet_state_schema),
+    app_command!("sheets", "sheet_state", "The document's drawing sheets, which one the viewport is showing, which object's form is open (`openObject`), which is selected (`selectedObject`), and any focused weld callout (`selectedWeldCallout`). The open sheet's projection gives paper millimetres, each placed view's visible edge runs and annotations, the anchor candidates for sheet marks, and the sheet's own dimensions and ordinate sets. A Weld traveler table includes its printed title, saved rows in their fabrication order, review findings and any links to existing callouts on this sheet.", NoArgs, sheet_state, Read, READ, super::sheet_output_schema::sheet_state_schema),
     app_command!("sheets", "sheet_catalogue", "The parameter schemas of a sheet, of a placed view, of a sheet dimension, of an ordinate set, of a section view and of a detail view \u{2014} what `sheet_update`, `sheet_update_view` (all three kinds of placement), `sheet_update_dimension` and `sheet_update_ordinate` take. The placed view's `view` field offers this document's saved PMI views.", NoArgs, sheet_catalogue, Read, READ, super::catalogue_output_schema::sheet_catalogue_schema),
     app_command!("sheets", "sheet_add", "Add an A3 drawing sheet and open it in the sheet viewport. Returns the sheet id.", AddSheetArgs, sheet_add, Mutate, MUTATE, schema_of::<SheetAdded>),
-    app_command!("sheets", "sheet_update", "Patch a sheet's name, paper size (a preset, or Custom with `widthMm` / `heightMm`), border, title block, notes, or its whole `revisions` list (rows of `rev`, `date`, `description`, in table order); absent keys are unchanged.", UpdateSheetArgs, sheet_update, Mutate, MUTATE),
+    app_command!("sheets", "sheet_update", "Patch a sheet's name, paper size (a preset, or Custom with `widthMm` / `heightMm`), border, title block, notes, or its whole `revisions` list (rows of `rev`, `date`, `description`, in table order). A `bomTable` with `source: bends` may use `bendView` to scope its rows to an unsectioned placed view or a circular detail on the sheet. Use `source: weldTraveler` and `weldJob` equal to a saved multi-setup weld job ID or a single-setup weld job's setup ID. Choose `weldEstimate: true` to add planned times, material usage and findings or `weldInspection: true` to add inspection checkpoints, release status and waiver reasons. The title row reports the job's status on screen and in SVG and PDF. Set stockPlan: true on a Member cuts (cuts) table to append the saved stock plan with its pinned issue and staleness. Absent keys are unchanged.", UpdateSheetArgs, sheet_update, Mutate, MUTATE),
     app_command!("sheets", "sheet_add_revision", "Append a row to a sheet's REVISION TABLE \u{2014} what the sheet dialog's `+ Add revision` does. Absent fields are seeded: the letter after the last row's (`A` on an empty table), today's date, no description. The sheet draws its rows as a table beside the title block, in the order they were added. Returns the row's index.", AddRevisionArgs, sheet_add_revision, Mutate, MUTATE, schema_of::<RevisionAdded>),
     app_command!("sheets", "sheet_update_revision", "Patch one revision row's `rev`, `date` or `description` \u{2014} what typing into the sheet dialog's Revisions section does; absent keys are unchanged.", UpdateRevisionArgs, sheet_update_revision, Mutate, MUTATE),
     app_command!("sheets", "sheet_remove_revision", "Remove one revision row; the rows after it move up and keep their order. A sheet whose last row goes draws no revision table.", RevisionRowArgs, sheet_remove_revision, Mutate, DESTRUCTIVE),
     app_command!("sheets", "sheet_delete", "Delete a sheet and every view placed on it.", SheetIdArgs, sheet_delete, Mutate, DESTRUCTIVE),
     app_command!("sheets", "sheet_open", "Draw a sheet in the viewport instead of the 3D model; with no `id`, close the sheet and return to the 3D view.", OpenSheetArgs, sheet_open, Mutate, MUTATE),
     app_command!("sheets", "sheet_place_view", "Place a saved PMI view on a sheet (the open one when `sheet_id` is absent) at a position in paper millimetres and a scale in paper millimetres per model unit. The view's camera must be orthographic. Returns the placement id.", PlaceViewArgs, sheet_place_view, Mutate, MUTATE, schema_of::<SheetAdded>),
-    app_command!("sheets", "sheet_update_view", "Replace a placed view's params: which saved view it draws, where it sits on the paper, its scale.", UpdatePlacedViewArgs, sheet_update_view, Mutate, MUTATE),
+    app_command!("sheets", "sheet_update_view", "Edit a placed view's saved view, paper position and scale. Use `bendLabels` on an unsectioned placement or its circular detail to label bends by their solved fabrication-stage numbers. On a detail the centreline midpoint must lie inside the circle.", UpdatePlacedViewArgs, sheet_update_view, Mutate, MUTATE),
     app_command!("sheets", "sheet_move_view", "Move a placed view to a position in paper millimetres \u{2014} what dragging it in the sheet viewport does.", MovePlacedViewArgs, sheet_move_view, Mutate, MUTATE),
     app_command!("sheets", "sheet_remove_view", "Take one placed view off its sheet. Any sheet dimension anchored to it STAYS, unresolved with the reason \u{2014} deleting the sheet is what takes them.", SheetIdArgs, sheet_remove_view, Mutate, DESTRUCTIVE),
     app_command!("sheets", "sheet_add_dimension", "Add a dimension drawn ON the sheet, anchored to a placement's projected geometry. LINEAR takes two anchors and measures the MODEL distance between them in the view's projection plane, in model units at any sheet scale; RADIAL and DIAMETRAL take one CIRCLE anchor and read the model radius. An anchor is `{placement}:{kind}:{solid}#{entity}` \u{2014} `sheet_state` lists every one a placement offers under `drawing.views[].anchors`. Returns the dimension id.", AddDimensionArgs, sheet_add_dimension, Mutate, MUTATE, schema_of::<SheetAdded>),
@@ -456,6 +474,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("sheets", "sheet_move_ordinate", "Move an ordinate set's BASELINE: its signed distance from the datum in paper millimetres \u{2014} what dragging the datum's value box in the sheet viewport does. One number moves the whole run.", MoveOrdinateArgs, sheet_move_ordinate, Mutate, MUTATE),
     app_command!("sheets", "sheet_remove_ordinate", "Take one ordinate set off its sheet.", SheetIdArgs, sheet_remove_ordinate, Mutate, DESTRUCTIVE),
     app_command!("sheets", "sheet_add_section", "Add a SECTION VIEW of a placement: a second placement of the same saved PMI view whose camera looks along the normal of the plane through the two anchors, drawing the model CLIPPED at that plane with the cut faces hatched. Both anchors must be points of `source`, whose own viewing direction lies in the plane. The section line, its arrows and its letter are drawn on `source`. Returns the placement id.", AddSectionArgs, sheet_add_section, Mutate, MUTATE, schema_of::<SheetAdded>),
+    app_command!("sheets", "sheet_add_preparation_section", "On a prepared part drawing, cut an associative section normal to a named groove at its midpoint. The drawing and exports show its bevel, land, available radius or taper dimensions, and source status. Returns the placement id.", PreparationSectionArgs, sheet_add_preparation_section, Mutate, MUTATE, schema_of::<SheetAdded>),
     app_command!("sheets", "sheet_add_detail", "Add a DETAIL VIEW of a placement: the region inside a circle picked on it \u{2014} centred on one anchor, its rim through another \u{2014} redrawn at a scale of its own (twice the source's by default) through the SOURCE's camera, the model's visible lines clipped to the circle. The circle and its letter are drawn on `source`; the detail is captioned `DETAIL B` over its scale. A detail of a detail and a detail of a section are refused by name. Returns the placement id.", AddDetailArgs, sheet_add_detail, Mutate, MUTATE, schema_of::<SheetAdded>),
     app_command!("sheets", "sheet_new_section", "Add a SECTION VIEW with no cutting line yet and open its form \u{2014} what the Drawing workbench's Section view button does. It draws its id and `no cutting line yet` until its `cut` field (two anchors of one placement) is set, through `sheet_update_view` or the form's reference picker; the first line names its source, whose saved view and scale it takes, beside it. Returns the placement id.", NewDerivedArgs, sheet_new_section, Mutate, MUTATE, schema_of::<SheetAdded>),
     app_command!("sheets", "sheet_new_detail", "Add a DETAIL VIEW with no circle yet and open its form \u{2014} what the Drawing workbench's Detail view button does. It is unresolved until its `centre` and `rim` fields (anchors of one placement) are set, through `sheet_update_view` or the form's reference picker; the first names its source, whose view it takes at twice its scale, beside it. Returns the placement id.", NewDerivedArgs, sheet_new_detail, Mutate, MUTATE, schema_of::<SheetAdded>),

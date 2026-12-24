@@ -9,6 +9,11 @@ use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
 use std::collections::BTreeSet;
 pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+#[path = "face_merge_plane.rs"]
+pub(crate) mod face_merge_plane;
+#[path = "face_merge_source.rs"]
+pub(crate) mod face_merge_source;
+
 fn controls_match(first: Vec4, second: Vec4, tolerance: f64) -> bool {
     (first.x - second.x).abs() <= tolerance
         && (first.y - second.y).abs() <= tolerance
@@ -84,17 +89,7 @@ fn planar_support(
         .surface
         .evaluate(midpoint_u, midpoint_v)
         .or_refuse(KernelStage::Sew, "evaluate")?;
-    // No normal at the domain centre (a cusp, pinch or fold line through the
-    // carrier): no plane (`BREP_SINGULAR_CENTRE_NOT_PLANAR`, default off).
-    let normal = match face.surface.normal(midpoint_u, midpoint_v) {
-        Ok(normal) => normal,
-        Err(error) => {
-            if crate::imprint::support::singular_centre_not_planar(|| format!("face_merge: face {}", face.id), &error) {
-                return Ok(None);
-            }
-            return Err(error).or_refuse(KernelStage::Sew, "normal");
-        }
-    };
+    let normal = face.surface.normal(midpoint_u, midpoint_v).or_refuse(KernelStage::Sew, "normal")?;
     let controls = face
         .surface
         .control_points
@@ -170,7 +165,7 @@ fn coplanar_with_same_outward_normal(
             }
         }
     }
-    Ok(true)
+    Ok(!face_merge_plane::keeps_apart(first, second))
 }
 
 /// Circular-arc support of a curve, detected by sampling: circumcenter of
@@ -782,7 +777,6 @@ fn coextrusion_pair(
         }
         return Ok(None);
     }
-    let certified_check = crate::switch!("BREP_COEXTRUSION_CERTIFIED_APART_CHECK", false);
     if profile_a.degree > 1 && profile_b.degree > 1 {
         // A finite complete profile-crossing cover excludes a shared arc.
         // The sampling band can call two shallowly crossing profiles equal;
@@ -791,11 +785,7 @@ fn coextrusion_pair(
             (Some(a), Some(b)) => crate::analytic_surface::certified_parallel_extrusion_sections(a, b, tolerance),
             _ => None,
         };
-        if let Some(crossings) = crossings {
-            if certified_check {
-                eprintln!("COEXTRUSION_CERTIFIED_APART faces={}x{} crossings={} applied=true",
-                    older.id, newer.id, crossings.len());
-            }
+        if crossings.is_some() {
             return Ok(None);
         }
     }
@@ -1042,36 +1032,6 @@ impl SharedParameterSpace<'_> {
         let band = crate::classification::surface_uv_band(self.surface, first.x, first.y, self.weld);
         (first.x - second.x).abs() <= band && (first.y - second.y).abs() <= band
     }
-}
-
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn shared_trim_certificate_enabled() -> bool {
-    shared_trim_certificate_enabled_switch()
-}
-
-pub(crate) fn shared_trim_certificate_enabled_switch() -> bool {
-    switch!(live "BREP_FACE_MERGE_TRIM_CERT", true)
-}
-
-/// `BREP_FACE_MERGE_RESEAM` (default on, `0` off): after a feature's boolean,
-/// two pieces of ONE cylinder or frustum carrier whose only shared edge is
-/// the carrier's own seam (their union is a partial turn that straddles the
-/// seam, so in the carrier's chart it is two regions a period apart) are
-/// joined on a revolution carrier seamed in the union's angular gap
-/// ([`rejoin_seam_split_pairs`]). The boolean keeps its body as it was when a
-/// later feature names something the join would change (see the boolean's
-/// `seam_rejoin_later_references`). A cone with an apex, a sphere and a
-/// torus are not read here. Off by default: a later offset shell of a joined
-/// wall under a rim fillet closes on fewer turns of the cylinder than it
-/// does on the split wall (the offset shell's own sensitivity to where the
-/// rim blend's carrier starts; it already fails some turns of the split one).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn seam_reseam_enabled() -> bool {
-    seam_reseam_enabled_switch()
-}
-
-pub(crate) fn seam_reseam_enabled_switch() -> bool {
-    switch!(live "BREP_FACE_MERGE_RESEAM", true)
 }
 
 /// Prove closure of the complete boundary isocurves. Clamping makes these
@@ -1534,10 +1494,9 @@ pub fn try_merge_pair_lanes(
     let mut shared_newer = HashSet::default();
     let mut shared_edges = HashSet::default();
     // Same-carrier pairs a period apart that `periodic_shared_trim` proves
-    // are the carrier's seam (older coedge, newer coedge, edge), and whether
-    // any noncoincident pair went unproved: the re-seam route reads them.
+    // are the carrier's seam (older coedge, newer coedge, edge): the re-seam
+    // route reads them.
     let mut seam_pairs: Vec<(u64, u64, u64)> = Vec::new();
-    let mut unproved_seam = false;
     // Shared edges the merged face keeps, both ways: on ONE carrier, a pair
     // whose two images lie a period apart is the carrier's seam (the
     // dissolve_slits doctrine), and the union wraps across it. Cancelling it
@@ -1574,16 +1533,13 @@ pub fn try_merge_pair_lanes(
                         // proved periodic seam. An interior partition stays
                         // between faces; retaining it here creates a slit.
                         let proved = periodic_shared_trim(space, first, second);
-                        if shared_trim_certificate_enabled_switch() && !proved
-                        { decline!(older, newer); }
-                        if proved {
-                            seam_pairs.push((first.id, second.id, first.edge_id));
-                        } else {
-                            unproved_seam = true;
+                        if !proved {
+                            decline!(older, newer);
                         }
+                        seam_pairs.push((first.id, second.id, first.edge_id));
                         continue;
                     }
-                } else if shared_trim_certificate_enabled_switch() {
+                } else {
                     decline!(older, newer);
                 }
             }
@@ -1601,7 +1557,6 @@ pub fn try_merge_pair_lanes(
     let mut reseamed = false;
     if shared_older.is_empty()
         && !seam_pairs.is_empty()
-        && !unproved_seam
         && same_carrier
         && !cancel_planar_fold
         && lanes.reseam
@@ -1781,6 +1736,11 @@ pub fn try_merge_pair_lanes(
             // straight to the full-turn lane, which reads it per end.
             if support.slope != 0.0 {
                 fall_through!(older, newer, 'partial_turn);
+            }
+            if let Some(face) =
+                face_merge_source::retain(older, newer, &loops, edges, tolerance)
+            {
+                return Ok(Some(face));
             }
             // Build one revolution carrier covering both patches: seam at the
             // largest angular gap so the merged region never crosses it, then
@@ -2284,7 +2244,7 @@ fn turn_carrier_into_gap(
     Some((surface, turned))
 }
 
-/// The re-seamed face built from a seam-split pair (`seam_reseam_enabled`)
+/// The re-seamed face built from a seam-split pair (the seam rejoin)
 /// stands in for both pieces: every trim on its edge within the validator's
 /// own pcurve acceptance on the pair's extent, and the pieces' combined 3D
 /// area and volume term about the origin reproduced within what trims
@@ -3394,10 +3354,11 @@ fn pair_identity(
     }
     lane.f64(tolerance);
     lane.f64(same_carrier_area_tolerance_ratio);
-    // The two process switches the pair test reads: a decline stored under
-    // one setting is not the reading under the other. The boundary area
-    // check is always on; its bit stays so the keys keep their values.
-    lane.bool(shared_trim_certificate_enabled_switch());
+    // The process switch the pair test reads: a decline stored under one
+    // setting is not the reading under the other. The shared-trim
+    // certificate and the boundary area check are always on; their bits stay
+    // so the keys keep their values.
+    lane.bool(true);
     lane.bool(brep_geometry::env_read::var("BREP_FULL_TURN_MERGE").as_deref() == Ok("0"));
     lane.bool(true);
     for coedge in uses() {

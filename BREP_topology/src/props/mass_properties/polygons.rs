@@ -30,9 +30,6 @@ pub struct TrimPolygon {
     /// vertex has to land on for the chord leaving the last sample to be that
     /// pcurve's closing arc rather than a jump.
     pending_end: Option<[f64; 2]>,
-    /// A vertex further than this from `pending_end` is a jump — a seam
-    /// teleport is a whole period, a stitched pcurve gap is far smaller.
-    jump_tolerance: f64,
 }
 
 /// Whether every control point of `curve` lies on the line through its two
@@ -82,14 +79,11 @@ fn is_straight_polyline(curve: &NurbsCurve) -> bool {
 }
 
 impl TrimPolygon {
-    pub fn new(domain: [f64; 4]) -> Self {
-        let [u0, u1, v0, v1] = domain;
-        let jump_tolerance = 1e-3 * (u1 - u0).abs().min((v1 - v0).abs()).max(1e-300);
+    pub fn new(_domain: [f64; 4]) -> Self {
         Self {
             points: Vec::new(),
             arcs: Vec::new(),
             pending_end: None,
-            jump_tolerance,
         }
     }
 
@@ -101,23 +95,14 @@ impl TrimPolygon {
 
     fn settle_pending(&mut self, next: [f64; 2]) {
         if let Some(end) = self.pending_end.take() {
-            if switch!("BREP_MASS_TRIM_JOINS", true) {
-                // The next coedge need not start at this coedge's end.
-                // Keep the complete arc, then a separate straight join;
-                // otherwise the polygon silently replaces its final chord.
-                if end != next && (self.points.last() != Some(&end)
-                    || self.arcs.last().is_some_and(Option::is_some))
-                {
-                    self.points.push(end);
-                    self.arcs.push(None);
-                }
-                return;
-            }
-            let gap = ((next[0] - end[0]).powi(2) + (next[1] - end[1]).powi(2)).sqrt();
-            if gap > self.jump_tolerance {
-                if let Some(last) = self.arcs.last_mut() {
-                    *last = None;
-                }
+            // The next coedge need not start at this coedge's end.
+            // Keep the complete arc, then a separate straight join;
+            // otherwise the polygon silently replaces its final chord.
+            if end != next && (self.points.last() != Some(&end)
+                || self.arcs.last().is_some_and(Option::is_some))
+            {
+                self.points.push(end);
+                self.arcs.push(None);
             }
         }
     }
@@ -149,10 +134,8 @@ impl TrimPolygon {
                 let point = curve.evaluate(parameter)?;
                 self.push_point([point.x + offset[0], point.y + offset[1]]);
             }
-            if switch!("BREP_MASS_TRIM_JOINS", true) {
-                let point = curve.evaluate(end)?;
-                self.pending_end = Some([point.x + offset[0], point.y + offset[1]]);
-            }
+            let point = curve.evaluate(end)?;
+            self.pending_end = Some([point.x + offset[0], point.y + offset[1]]);
             return Ok(());
         }
         let sample_count = (24usize).max((interior.len() + 1) * 16).min(128);
@@ -181,7 +164,7 @@ impl TrimPolygon {
                 let point = curve.evaluate(parameter)?;
                 self.push_point([point.x + offset[0], point.y + offset[1]]);
             }
-            if !include_end && switch!("BREP_MASS_TRIM_JOINS", true) {
+            if !include_end {
                 let point = curve.evaluate(end)?;
                 self.pending_end = Some([point.x + offset[0], point.y + offset[1]]);
             }
@@ -288,8 +271,7 @@ pub fn trim_polygons_tagged(face: &FaceRecord) -> Result<Vec<TrimPolygon>, Strin
     let surface = &face.surface;
     // This changes only the polygon work count. Every polynomial span keeps
     // its exact arc correction, including its endpoint and real joins.
-    let span_chords = switch!("BREP_MASS_EXACT_DOMAIN_COVER", true)
-        && surface.closed_directions()? == (false, false)
+    let span_chords = surface.closed_directions()? == (false, false)
         && surface.degree_u <= 3 && surface.degree_v <= 3
         && surface.control_points.len() == surface.degree_u + 1
         && surface.control_points[0].len() == surface.degree_v + 1
@@ -442,7 +424,7 @@ pub(super) fn trim_polygons_unwrapped(
 /// A singly-periodic (cylinder/cone) wall whose seam is IMPLICIT: the closed
 /// wall is bounded by two full-wrap rim loops (iso-parametric lines at constant
 /// cross-level) with NO seam edge connecting them — the two-rim-circles form
-/// OCC/STEP emit for a full lateral face. This is the single-periodic analogue
+/// STEP files carry for a full lateral face. This is the single-periodic analogue
 /// of [`biperiodic_band_range`]: each rim is a degenerate iso line in parameter
 /// space, so the raw trim integrates the band between them to ~zero (only the
 /// in-band holes survive — a full cylinder wall collapses to a ~1000x-too-small
@@ -707,13 +689,10 @@ pub fn is_untrimmed(face: &FaceRecord) -> Result<bool, String> {
     let [u0, u1] = ku.domain();
     let [v0, v1] = kv.domain();
     let domain_area = (u1 - u0) * (v1 - v0);
-    if switch!("BREP_MASS_EXACT_DOMAIN_COVER", true)
-        && !trim_on_domain_boundary(face, [u0, u1, v0, v1])? {
+    if !trim_on_domain_boundary(face, [u0, u1, v0, v1])? {
         return Ok(false);
     }
-    // With the boundary proof enabled this checks the winding of a loop
-    // confined to the domain boundary. The legacy path instead treats area
-    // closeness alone as evidence that a fitted trim covers the whole domain.
+    // This checks the winding of a loop confined to the domain boundary.
     Ok((closed_parameter_space_area_on_carrier(face)?.abs() - domain_area).abs() <= 1e-6 * domain_area)
 }
 
@@ -722,8 +701,8 @@ pub fn is_untrimmed(face: &FaceRecord) -> Result<bool, String> {
 /// to a parameter axis, joined end to end, alternating direction, wound
 /// counter-clockwise in uv, every corner within 1e-6 of the domain's span of
 /// the domain. Such a trim is a sub-rectangle of the knot grid and is
-/// integrated by `integration::integrate_iso_rectangle_multi` (lane O,
-/// 2026-10-28). `None` for anything else — a curved or oblique pcurve, a
+/// integrated by `integration::integrate_iso_rectangle_multi`
+/// (2026-10-28). `None` for anything else — a curved or oblique pcurve, a
 /// hole, a clockwise loop (whose meaning the trimmed route decides) — which
 /// keeps the trimmed route. Under `BREP_PROFILE_MASS_FACES` a decline names
 /// its reason on stderr.
@@ -738,7 +717,7 @@ pub fn iso_rectangle_trim(face: &FaceRecord) -> Result<Option<[f64; 4]>, String>
 }
 
 fn iso_rectangle_trim_impl(face: &FaceRecord) -> Result<Result<[f64; 4], &'static str>, String> {
-    iso_rectangle_trim_impl_with_exact(face, switch!("BREP_MASS_EXACT_DOMAIN_COVER", true), Winding::CounterClockwise, false)
+    iso_rectangle_trim_impl_with_exact(face, true, Winding::CounterClockwise, false)
 }
 
 /// `BREP_MASS_ISO_RECT_ROUNDOFF` (default on; `=0` off; `=check` reads both
@@ -750,7 +729,7 @@ fn iso_rectangle_trim_impl(face: &FaceRecord) -> Result<Result<[f64; 4], &'stati
 /// builds are four iso-line trims, yet about two thirds of them read on the
 /// chord-polygon route (about 63 000 stations, 3.4 ms a face, against 0.025 ms
 /// on the iso-rectangle route) because (a) a reversed face never tried the
-/// route, and (b) under `BREP_MASS_EXACT_DOMAIN_COVER` their pcurves' ends
+/// route, and (b) their pcurves' ends
 /// miss each other by 1e-17 to 1e-13 of the span, which the exact recognizer
 /// refuses. Volume plus area was half of every strict fillet case's scored
 /// time.
@@ -794,7 +773,7 @@ pub(crate) fn iso_rect_roundoff_mode() -> crate::env_read::Mode {
 /// trimmed route.
 pub(super) fn iso_rectangle_trim_roundoff(face: &FaceRecord) -> Result<Option<[f64; 4]>, String> {
     let winding = if face.same_sense { Winding::CounterClockwise } else { Winding::Clockwise };
-    Ok(iso_rectangle_trim_impl_with_exact(face, switch!("BREP_MASS_EXACT_DOMAIN_COVER", true), winding, true)?.ok())
+    Ok(iso_rectangle_trim_impl_with_exact(face, true, winding, true)?.ok())
 }
 
 /// Which loop direction [`iso_rectangle_trim_impl_with_exact`] accepts.

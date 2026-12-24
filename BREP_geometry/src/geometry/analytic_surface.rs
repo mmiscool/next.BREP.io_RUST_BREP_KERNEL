@@ -146,10 +146,15 @@ pub fn circle_angle_to_parameter(spans: usize, sweep: f64, angle: f64) -> f64 {
 mod recognition;
 #[path = "analytic_surface/intersect.rs"]
 mod intersect;
+#[path = "analytic_surface/sine_gate.rs"]
+mod sine_gate;
+pub use sine_gate::census as sine_gate_census;
 #[path = "analytic_surface/sphere_cylinder_tangent.rs"]
 mod sphere_cylinder_tangent;
 #[path = "analytic_surface/revolution.rs"]
 mod revolution;
+#[path = "analytic_surface/coaxial_crossing.rs"]
+mod coaxial_crossing;
 #[path = "analytic_surface/partial_cylinder.rs"]
 mod partial_cylinder;
 pub use partial_cylinder::{partial_cylinder_output_mode, recognize_partial_cylinder, PartialCylinder};
@@ -170,16 +175,15 @@ pub use revolution::{revolution_structure, RevolutionStructure};
 pub use revolution::circumcenter;
 pub use recognition::generatrix_is_meridional_half_ray;
 
-/// `BREP_REVOLUTION_FOOT_POLISH` (default OFF): every projection onto a
-/// general revolution takes its foot on to the stationary point
-/// ([`polished_generatrix_foot`]). Off because readers across the kernel are
-/// settled on the projector's early stop: with it on everywhere, six tests of
-/// a full `--lib` run moved (an offset left two shells where one was pinned, a
+/// Whether a projection onto a general revolution takes its foot on to the
+/// stationary point ([`polished_generatrix_foot`]): only inside an
+/// [`ExactRevolutionFoot`]. Everywhere else readers across the kernel are
+/// settled on the projector's early stop: polished everywhere, six tests of a
+/// full `--lib` run moved (an offset left two shells where one was pinned, a
 /// STEP fixture scanned six self-crossing loops for four, three import digests
-/// and a cone union's volume moved). A boolean reads exact feet for its own
-/// pipeline through [`ExactRevolutionFoot`].
+/// and a cone union's volume moved).
 fn revolution_foot_polish() -> bool {
-    EXACT_REVOLUTION_FOOT.with(|depth| depth.get() > 0) || crate::switch!("BREP_REVOLUTION_FOOT_POLISH", false)
+    EXACT_REVOLUTION_FOOT.with(|depth| depth.get() > 0)
 }
 
 thread_local! {
@@ -187,10 +191,9 @@ thread_local! {
 }
 
 /// While one is open on this thread, every projection onto a general
-/// revolution takes its foot on to the stationary point, as under
-/// `BREP_REVOLUTION_FOOT_POLISH`. A boolean's imprint opens one while it
-/// imprints a section circle and while it settles the junctions
-/// (`BREP_BOOLEAN_EXACT_REVOLUTION_FOOT`): the section's pcurve, the piece
+/// revolution takes its foot on to the stationary point. A boolean's imprint opens one while it
+/// imprints a section circle and while it settles the junctions: the
+/// section's pcurve, the piece
 /// ends and the junctions all take feet on the face, and fixing the pcurve
 /// alone left the round of radius 1 about a rim of radius 8, cut by the
 /// coaxial cylinder of radius 8.6, with its section circle settled 2.2e-8 off

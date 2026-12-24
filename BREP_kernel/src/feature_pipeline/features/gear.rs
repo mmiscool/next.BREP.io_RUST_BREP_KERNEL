@@ -14,6 +14,7 @@
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{FeatureContext, FeatureResult, Frame};
 use crate::gears::{spur_solid, GearData, SpurGear};
+use brep_engineering::gears::{self as engineering, ISO_53_TYPE_A};
 use crate::{transform_brep, AffineTransform, BrepSolid, Vec3};
 
 /// Whether `type_code` is a gear feature (`GEAR.<kind>`).
@@ -25,8 +26,6 @@ pub fn is_gear_type(type_code: &str) -> bool {
 pub fn context_applicable(_probe: &crate::feature_pipeline::SelectionProbe) -> bool {
     false
 }
-
-const INCH: f64 = 25.4;
 
 /// A numeric field, or its schema default when the document leaves it out
 /// (a history written by a script names only the fields it changes).
@@ -78,9 +77,9 @@ fn module_of(ctx: &FeatureContext) -> Result<f64, String> {
             if !(dp > 0.0) {
                 return Err(format!("The diametral pitch must be greater than zero (it is {dp})."));
             }
-            INCH / dp
+            engineering::module_from_diametral_pitch(dp)
         }
-        "CIRCULAR_PITCH" => number(ctx, "circularPitch")? / std::f64::consts::PI,
+        "CIRCULAR_PITCH" => engineering::module_from_circular_pitch(number(ctx, "circularPitch")?),
         other => return Err(format!("unknown pitch system `{other}`")),
     };
     if !(module > 0.0) || !module.is_finite() {
@@ -463,13 +462,13 @@ pub mod ring {
                     "hint": "Number of teeth (6 or more); its mating pinion needs fewer."}),
                 "profileShift" => serde_json::json!({"type": "number", "label": "Profile shift", "default_value": 0,
                     "hint": "Profile shift coefficient x: the cutter moved outward by x × module (tip and root circles grow by x × module, the tooth spaces widen)."}),
-                "rootFillet" => serde_json::json!({"type": "number", "label": "Root fillet", "default_value": 0.38, "minimum": 0,
+                "rootFillet" => serde_json::json!({"type": "number", "label": "Root fillet", "default_value": ISO_53_TYPE_A.root_fillet, "minimum": 0,
                     "hint": "Radius of the root fillet × module: an arc tangent to the flank and the root circle."}),
                 "backlash" => serde_json::json!({"type": "number", "label": "Backlash", "default_value": 0, "minimum": 0,
                     "hint": "Circumferential backlash added to each tooth space on the pitch circle, in model units."}),
-                "addendum" => serde_json::json!({"type": "number", "label": "Addendum", "default_value": 1, "exclusiveMinimum": 0,
+                "addendum" => serde_json::json!({"type": "number", "label": "Addendum", "default_value": ISO_53_TYPE_A.addendum, "exclusiveMinimum": 0,
                     "hint": "Addendum coefficient: the inner (tip) radius = pitch radius − (addendum − x) × module."}),
-                "dedendum" => serde_json::json!({"type": "number", "label": "Dedendum", "default_value": 1.25, "exclusiveMinimum": 0,
+                "dedendum" => serde_json::json!({"type": "number", "label": "Dedendum", "default_value": ISO_53_TYPE_A.dedendum, "exclusiveMinimum": 0,
                     "hint": "Dedendum coefficient: the root radius = pitch radius + (dedendum + x) × module."}),
                 _ => value,
             };
@@ -502,30 +501,7 @@ pub mod sprocket {
     use super::*;
     use crate::gears::{sprocket_solid, Sprocket, SprocketForm};
 
-    /// Chain sizes: (option, pitch, roller diameter, inner width), mm. ANSI
-    /// sizes are the ISO 606 A series (25 and 35 are bush chains: their
-    /// "roller" is the bush).
-    pub const CHAINS: [(&str, f64, f64, f64); 19] = [
-        ("ANSI 25", 6.35, 3.30, 3.18),
-        ("ANSI 35", 9.525, 5.08, 4.77),
-        ("ANSI 40", 12.70, 7.92, 7.85),
-        ("ANSI 41", 12.70, 7.77, 6.38),
-        ("ANSI 50", 15.875, 10.16, 9.40),
-        ("ANSI 60", 19.05, 11.91, 12.57),
-        ("ANSI 80", 25.40, 15.88, 15.75),
-        ("ANSI 100", 31.75, 19.05, 18.90),
-        ("ANSI 120", 38.10, 22.23, 25.22),
-        ("ANSI 140", 44.45, 25.40, 25.22),
-        ("ANSI 160", 50.80, 28.58, 31.55),
-        ("ISO 05B", 8.00, 5.00, 3.00),
-        ("ISO 06B", 9.525, 6.35, 5.72),
-        ("ISO 08B", 12.70, 8.51, 7.75),
-        ("ISO 10B", 15.875, 10.16, 9.65),
-        ("ISO 12B", 19.05, 12.07, 11.68),
-        ("ISO 16B", 25.40, 15.88, 17.02),
-        ("ISO 20B", 31.75, 19.05, 19.56),
-        ("ISO 24B", 38.10, 25.40, 25.40),
-    ];
+    pub use brep_engineering::gears::ROLLER_CHAINS as CHAINS;
 
     pub fn execute(ctx: &FeatureContext) -> FeatureResult {
         build(ctx).unwrap_or_else(|error| ctx.fail(error))
@@ -665,44 +641,7 @@ pub mod straight_spline {
     use super::*;
     use crate::gears::{straight_spline_hub, straight_spline_shaft, StraightSpline};
 
-    /// ISO 14 sizes: (option, keys, minor d, major D, key width B), mm.
-    pub const SIZES: [(&str, usize, f64, f64, f64); 35] = [
-        ("Light 6x23x26", 6, 23.0, 26.0, 6.0),
-        ("Light 6x26x30", 6, 26.0, 30.0, 6.0),
-        ("Light 6x28x32", 6, 28.0, 32.0, 7.0),
-        ("Light 8x32x36", 8, 32.0, 36.0, 6.0),
-        ("Light 8x36x40", 8, 36.0, 40.0, 7.0),
-        ("Light 8x42x46", 8, 42.0, 46.0, 8.0),
-        ("Light 8x46x50", 8, 46.0, 50.0, 9.0),
-        ("Light 8x52x58", 8, 52.0, 58.0, 10.0),
-        ("Light 8x56x62", 8, 56.0, 62.0, 10.0),
-        ("Light 8x62x68", 8, 62.0, 68.0, 12.0),
-        ("Light 10x72x78", 10, 72.0, 78.0, 12.0),
-        ("Light 10x82x88", 10, 82.0, 88.0, 12.0),
-        ("Light 10x92x98", 10, 92.0, 98.0, 14.0),
-        ("Light 10x102x108", 10, 102.0, 108.0, 16.0),
-        ("Light 10x112x120", 10, 112.0, 120.0, 18.0),
-        ("Medium 6x11x14", 6, 11.0, 14.0, 3.0),
-        ("Medium 6x13x16", 6, 13.0, 16.0, 3.5),
-        ("Medium 6x16x20", 6, 16.0, 20.0, 4.0),
-        ("Medium 6x18x22", 6, 18.0, 22.0, 5.0),
-        ("Medium 6x21x25", 6, 21.0, 25.0, 5.0),
-        ("Medium 6x23x28", 6, 23.0, 28.0, 6.0),
-        ("Medium 6x26x32", 6, 26.0, 32.0, 6.0),
-        ("Medium 6x28x34", 6, 28.0, 34.0, 7.0),
-        ("Medium 8x32x38", 8, 32.0, 38.0, 6.0),
-        ("Medium 8x36x42", 8, 36.0, 42.0, 7.0),
-        ("Medium 8x42x48", 8, 42.0, 48.0, 8.0),
-        ("Medium 8x46x54", 8, 46.0, 54.0, 9.0),
-        ("Medium 8x52x60", 8, 52.0, 60.0, 10.0),
-        ("Medium 8x56x65", 8, 56.0, 65.0, 10.0),
-        ("Medium 8x62x72", 8, 62.0, 72.0, 12.0),
-        ("Medium 10x72x82", 10, 72.0, 82.0, 12.0),
-        ("Medium 10x82x92", 10, 82.0, 92.0, 12.0),
-        ("Medium 10x92x102", 10, 92.0, 102.0, 14.0),
-        ("Medium 10x102x112", 10, 102.0, 112.0, 16.0),
-        ("Medium 10x112x125", 10, 112.0, 125.0, 18.0),
-    ];
+    pub use brep_engineering::gears::ISO_14_SPLINE_SIZES as SIZES;
 
     pub fn execute(ctx: &FeatureContext) -> FeatureResult {
         build(ctx).unwrap_or_else(|error| ctx.fail(error))
@@ -782,8 +721,9 @@ pub mod straight_spline {
 pub mod involute_spline {
     use super::*;
     use crate::gears::{ring_solid, spur_solid, RingGear, SpurGear};
+    use brep_engineering::gears::{din_5480_shaft_profile_shift, DIN_5480_BROACHING_RACK};
 
-    pub const MODULES: [f64; 16] = [0.5, 0.6, 0.75, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+    pub use brep_engineering::gears::DIN_5480_MODULES as MODULES;
 
     pub fn execute(ctx: &FeatureContext) -> FeatureResult {
         build(ctx).unwrap_or_else(|error| ctx.fail(error))
@@ -796,7 +736,7 @@ pub mod involute_spline {
         }
         let teeth = teeth_of(ctx)?;
         let reference = number(ctx, "referenceDiameter")?;
-        let shift = (reference - module * teeth as f64 - 1.1 * module) / (2.0 * module);
+        let shift = din_5480_shaft_profile_shift(module, teeth, reference);
         if !(-0.05 - 1e-9..=0.45 + 1e-9).contains(&shift) {
             return Err(format!(
                 "A DIN 5480 spline of {teeth} teeth at module {module} needs a reference diameter from {:.4} to {:.4} (profile shift −0.05 to 0.45 × module); {reference} gives {shift:.4}.",
@@ -806,16 +746,17 @@ pub mod involute_spline {
         }
         let length = number(ctx, "length")?;
         let phase = number(ctx, "phase")?;
+        let rack = DIN_5480_BROACHING_RACK;
         match ctx.string("role").as_deref().unwrap_or("SHAFT") {
             "SHAFT" => {
                 let gear = SpurGear {
                     module,
                     teeth,
-                    pressure_angle: 30f64.to_radians(),
+                    pressure_angle: rack.pressure_angle_degrees.to_radians(),
                     profile_shift: shift,
-                    addendum: 0.45,
-                    dedendum: 0.55,
-                    root_fillet: 0.16,
+                    addendum: rack.addendum,
+                    dedendum: rack.dedendum,
+                    root_fillet: rack.root_fillet,
                     backlash: 0.0,
                     face_width: length,
                 };
@@ -831,11 +772,11 @@ pub mod involute_spline {
                 let gear = RingGear {
                     module,
                     teeth,
-                    pressure_angle: 30f64.to_radians(),
+                    pressure_angle: rack.pressure_angle_degrees.to_radians(),
                     profile_shift: shift,
-                    addendum: 0.45,
-                    dedendum: 0.55,
-                    root_fillet: 0.16,
+                    addendum: rack.addendum,
+                    dedendum: rack.dedendum,
+                    root_fillet: rack.root_fillet,
                     backlash: 0.0,
                     face_width: length,
                     rim: (outside - root) / 2.0,
@@ -885,19 +826,7 @@ pub mod timing_pulley {
     use super::*;
     use crate::gears::{timing_pulley_solid, TimingPulley};
 
-    /// Profiles: (option, pitch p, 2a, bw, hg, side angle each way (deg), rb, rt), mm.
-    /// MXL..XXH: ISO 5294 Table 2; T5, T10: manufacturers' pulley drawings to DIN 7721.
-    pub const PROFILES: [(&str, f64, f64, f64, f64, f64, f64, f64); 9] = [
-        ("MXL", 2.032, 0.508, 0.84, 0.69, 20.0, 0.25, 0.13),
-        ("XXL", 3.175, 0.508, 0.96, 0.84, 25.0, 0.35, 0.30),
-        ("XL", 5.08, 0.508, 1.32, 1.65, 25.0, 0.41, 0.64),
-        ("L", 9.525, 0.762, 3.05, 2.67, 20.0, 1.19, 1.17),
-        ("H", 12.7, 1.372, 4.19, 3.05, 20.0, 1.60, 1.60),
-        ("XH", 22.225, 2.794, 7.9, 7.14, 20.0, 1.98, 2.39),
-        ("XXH", 31.75, 3.048, 12.17, 10.31, 20.0, 3.96, 3.18),
-        ("T5", 5.0, 0.84, 1.50, 1.8, 25.0, 0.4, 0.6),
-        ("T10", 10.0, 1.86, 3.4, 3.2, 25.0, 0.6, 0.8),
-    ];
+    pub use brep_engineering::gears::TIMING_BELT_PROFILES as PROFILES;
 
     pub fn execute(ctx: &FeatureContext) -> FeatureResult {
         build(ctx).unwrap_or_else(|error| ctx.fail(error))
@@ -1524,21 +1453,21 @@ fn involute_fields() -> serde_json::Map<String, serde_json::Value> {
             "hint": "Pitch diameter divided by the tooth count, in model units."},
         "diametralPitch": {"type": "number", "label": "Diametral pitch", "default_value": 12, "exclusiveMinimum": 0,
             "hint": "Teeth per inch of pitch diameter (module = 25.4 / DP mm)."},
-        "circularPitch": {"type": "number", "label": "Circular pitch", "default_value": 6.283185307179586, "exclusiveMinimum": 0,
+        "circularPitch": {"type": "number", "label": "Circular pitch", "default_value": engineering::circular_pitch(2.0), "exclusiveMinimum": 0,
             "hint": "Arc from one tooth to the next on the pitch circle (module = circular pitch / π)."},
         "teeth": {"type": "number", "label": "Teeth", "default_value": 20, "minimum": 3,
             "hint": "Number of teeth (3 or more). Few teeth are built with their real generated undercut."},
-        "pressureAngle": {"type": "number", "label": "Pressure angle", "default_value": 20,
+        "pressureAngle": {"type": "number", "label": "Pressure angle", "default_value": ISO_53_TYPE_A.pressure_angle_degrees,
             "hint": "Pressure angle of the generating rack, in degrees (10° to 35°; 14.5°, 20° and 25° are common)."},
         "profileShift": {"type": "number", "label": "Profile shift", "default_value": 0,
             "hint": "Profile shift coefficient x: the cutter moved outward by x × module. Positive x thickens the root and removes undercut."},
         "faceWidth": {"type": "number", "label": "Face width", "default_value": 10, "exclusiveMinimum": 0,
             "hint": "Width of the gear along its axis, in model units."},
-        "addendum": {"type": "number", "label": "Addendum", "default_value": 1, "exclusiveMinimum": 0,
+        "addendum": {"type": "number", "label": "Addendum", "default_value": ISO_53_TYPE_A.addendum, "exclusiveMinimum": 0,
             "hint": "Addendum coefficient ha*: tip radius = pitch radius + (ha* + x) × module."},
-        "dedendum": {"type": "number", "label": "Dedendum", "default_value": 1.25, "exclusiveMinimum": 0,
+        "dedendum": {"type": "number", "label": "Dedendum", "default_value": ISO_53_TYPE_A.dedendum, "exclusiveMinimum": 0,
             "hint": "Dedendum coefficient hf*: root radius = pitch radius − (hf* − x) × module."},
-        "rootFillet": {"type": "number", "label": "Root fillet", "default_value": 0.38, "minimum": 0,
+        "rootFillet": {"type": "number", "label": "Root fillet", "default_value": ISO_53_TYPE_A.root_fillet, "minimum": 0,
             "hint": "Tip radius of the generating cutter as a multiple of the module (ρf*); it shapes the root fillet."},
         "backlash": {"type": "number", "label": "Backlash", "default_value": 0, "minimum": 0,
             "hint": "Circumferential backlash taken off this gear's tooth thickness on the pitch circle, in model units."}
@@ -1615,7 +1544,7 @@ pub mod worm_wheel {
         ordered.insert("pressureAngle".into(), serde_json::json!({"type": "number", "label": "Axial pressure angle", "default_value": 20,
             "hint": "The worm's axial pressure angle (ZA: straight flanks in the axial section), 10° to 35°."}));
         ordered.insert("hand".into(), serde_json::json!({"type": "options", "label": "Hand", "options": ["RIGHT", "LEFT"], "default_value": "RIGHT", "hint": "Hand of the worm's thread (the wheel's teeth lean the same way)."}));
-        ordered.insert("addendum".into(), serde_json::json!({"type": "number", "label": "Addendum", "default_value": 1, "exclusiveMinimum": 0,
+        ordered.insert("addendum".into(), serde_json::json!({"type": "number", "label": "Addendum", "default_value": ISO_53_TYPE_A.addendum, "exclusiveMinimum": 0,
             "hint": "× module, in the mid-plane: the throat diameter is the pitch diameter + 2 × addendum × module."}));
         ordered.insert("dedendum".into(), serde_json::json!({"type": "number", "label": "Dedendum", "default_value": 1.2, "exclusiveMinimum": 0,
             "hint": "× module, in the mid-plane: the hob's tip, the worm's tip plus the clearance."}));
@@ -1690,11 +1619,11 @@ pub mod crown {
             "hint": "Teeth of the mating spur pinion (10 to 100)."}));
         ordered.insert("shaperExtra".into(), serde_json::json!({"type": "number", "label": "Shaper extra teeth", "default_value": 2, "minimum": 1,
             "hint": "The shaper that cuts the crown has this many teeth more than the pinion (1 to 3), so the pinion touches at a point clear of the tooth ends."}));
-        ordered.insert("pressureAngle".into(), serde_json::json!({"type": "number", "label": "Pressure angle", "default_value": 20,
+        ordered.insert("pressureAngle".into(), serde_json::json!({"type": "number", "label": "Pressure angle", "default_value": ISO_53_TYPE_A.pressure_angle_degrees,
             "hint": "The pinion's pressure angle, 14.5° to 30°."}));
-        ordered.insert("addendum".into(), serde_json::json!({"type": "number", "label": "Addendum", "default_value": 1, "exclusiveMinimum": 0,
+        ordered.insert("addendum".into(), serde_json::json!({"type": "number", "label": "Addendum", "default_value": ISO_53_TYPE_A.addendum, "exclusiveMinimum": 0,
             "hint": "× module: the tips above the pitch plane."}));
-        ordered.insert("dedendum".into(), serde_json::json!({"type": "number", "label": "Dedendum", "default_value": 1.25, "exclusiveMinimum": 0,
+        ordered.insert("dedendum".into(), serde_json::json!({"type": "number", "label": "Dedendum", "default_value": ISO_53_TYPE_A.dedendum, "exclusiveMinimum": 0,
             "hint": "× module: the root below the pitch plane (the shaper's addendum, the pinion's plus the clearance)."}));
         ordered.insert("innerRadius".into(), serde_json::json!({"type": "number", "label": "Inner radius", "default_value": 0, "minimum": 0,
             "hint": "Inner radius of the toothed ring, in model units; 0 takes the undercut limit (nearer the axis the tips would want the pinion's flank below its base circle)."}));

@@ -109,21 +109,38 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // Two-sided span: sweep from `-distanceBack` to `+distance` along the plane
     // normal (the two-sided `{distance, distanceBack}` sweep behavior; back is the
     // schema default 10, so this IS the standard extrude).
-    let distance = ctx.number("distance")?;
+    let distance = if super::extrude_up_to::chosen(ctx) { 0.0 } else { ctx.number("distance")? };
     let back = optional_number(ctx, "distanceBack")?;
     let direction = profile.z_axis;
 
-    let (solid, caps) = if draft_deg.abs() > 1e-12 {
-        build_drafted(ctx, profile, from_face, &name, direction, distance, back, draft_deg)?
+    let mut found = FeatureResult::empty(ctx.id.clone(), ctx.feature_type.clone());
+    let (solid, containers) = if super::extrude_up_to::chosen(ctx) {
+        if draft_deg.abs() > 1e-12 {
+            return Err("extrude: a draft angle cannot be combined with ending on faces".into());
+        }
+        let Some(target) = super::extrude_up_to::targets(ctx, &mut found)? else {
+            return Ok(found);
+        };
+        let tag = if ctx.id.is_empty() { String::new() } else { format!("{}:", ctx.id) };
+        let cap_base = if from_face { format!("{tag}{name}") } else { format!("{tag}{name}:PROFILE") };
+        super::extrude_up_to::build(ctx, profile, &cap_base, back, target)?
+    } else if draft_deg.abs() > 1e-12 {
+        let (solid, caps) = build_drafted(ctx, profile, from_face, &name, direction, distance, back, draft_deg)?;
+        (solid, caps.containers())
     } else {
-        build_straight(ctx, profile, from_face, &name, direction, distance, back)?
+        let (solid, caps) = build_straight(ctx, profile, from_face, &name, direction, distance, back)?;
+        (solid, caps.containers())
     };
 
     // Optional boolean fold + result. The cap CONTAINERS ride along so the
     // un-keyed `{cap_base}_START/_END` a pre-per-loop-naming model stored still
     // resolves — to the one cap on a single-loop sketch, to all of them on a
     // multi-loop one.
-    let mut result = common::finalize_solid_grouped(ctx, solid, &ctx.id, &caps.containers());
+    let mut result = common::finalize_solid_grouped(ctx, solid, &ctx.id, &containers);
+    result.unresolved.extend(found.unresolved);
+    if result.fulfilment.is_none() {
+        result.fulfilment = found.fulfilment;
+    }
     if result.error.is_some() {
         return Ok(result);
     }
@@ -306,6 +323,7 @@ fn build_drafted(
     back: f64,
     draft_deg: f64,
 ) -> Result<(BrepSolid, common::CapNames), FeatureRefusal> {
+    let (distance, back) = super::extrude_zero_leg::spans(distance, back, draft_deg);
     if back < -1e-12 {
         return Err("extrude: draft (`draftAngle`) needs `distanceBack` >= 0".into());
     }
@@ -509,8 +527,25 @@ pub fn schema() -> serde_json::Value {
             "default_value": true,
             "hint": "Remove the referenced sketch after creating the extrusion. Turn off to keep it in the scene."
         },
+        "extent": {
+            "type": "options",
+            "options": [super::extrude_up_to::EXTENT_DISTANCE, super::extrude_up_to::EXTENT_FACES],
+            "default_value": super::extrude_up_to::EXTENT_DISTANCE,
+            "label": "Ends",
+            "hint": "Distance: the extrude ends at the distance below. Up to faces: it runs until it meets the chosen faces and ends on them, whatever their shape or tilt."
+        },
+        "upToFaces": {
+            "type": "reference_selection",
+            "selectionFilter": ["FACE"],
+            "multiple": true,
+            "default_value": [],
+            "label": "Up to faces",
+            "hint": "The faces to end on, all of one solid: every face the profile runs into must be chosen (both slopes of a gabled ceiling, both levels of a step). The extrude goes to the side of the sketch the faces are on.",
+            "appliesWhen": { "field": "extent", "is": [super::extrude_up_to::EXTENT_FACES] }
+        },
         "distance": {
             "type": "number",
+            "appliesWhen": { "field": "extent", "is": [super::extrude_up_to::EXTENT_DISTANCE] },
             "default_value": 10,
             "hint": "Extrude distance when no path is provided"
         },
@@ -521,6 +556,7 @@ pub fn schema() -> serde_json::Value {
         },
         "draftAngle": {
             "type": "number",
+            "appliesWhen": { "field": "extent", "is": [super::extrude_up_to::EXTENT_DISTANCE] },
             "default_value": 0,
             "hint": "Draft/taper angle in degrees (positive tapers inward → smaller far cap). Line/arc profiles, single region, no holes; with distanceBack the sketch plane is the parting plane and both sides taper inward away from it; 0 = straight extrude."
         },

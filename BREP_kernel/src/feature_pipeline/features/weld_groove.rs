@@ -11,8 +11,12 @@ use super::fit::{self, Seam, Side, Trim};
 pub(crate) mod edge;
 #[path = "weld_flare.rs"]
 mod flare;
-use crate::feature_pipeline::{FeatureContext, FeatureResult, ScenePoint, SelectionProbe};
-use crate::Vec3;
+#[path = "weld_groove_ring.rs"]
+mod ring;
+pub use ring::CircumferentialGroove;
+use crate::feature_pipeline::{FeatureContext, FeatureResult, SceneMap, ScenePoint, SelectionProbe};
+use crate::{BrepSolid, Vec3};
+use std::sync::Arc;
 
 /// The groove's shape: how each butting face is prepared.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,7 +55,7 @@ pub fn hidden_params(values: &serde_json::Value) -> Vec<&'static str> {
     let shape = values.get("shape").and_then(serde_json::Value::as_str).unwrap_or("V");
     let mut hidden = Vec::new();
     if shape.starts_with("FLARE") {
-        hidden.extend(["grooveAngle", "rootFace", "rootRadius", "bevelFace", "rootReinforcement", "capOverlap", "prepare", "transition", "transitionSlope"]);
+        hidden.extend(["grooveAngle", "rootFace", "rootRadius", "bevelFace", "rootReinforcement", "capOverlap", "prepare", "prepareVariantOnly", "transition", "transitionSlope"]);
         return hidden;
     }
     hidden.push("flareDepth");
@@ -75,6 +79,9 @@ pub fn hidden_params(values: &serde_json::Value) -> Vec<&'static str> {
     let taper = values.get("transition").and_then(serde_json::Value::as_str) != Some("WELD_SLOPE");
     if !(if taper { flag("prepare") } else { flag("generateSolid") }) {
         hidden.push("transitionSlope");
+    }
+    if values["prepareVariantOnly"] == true {
+        hidden.extend(["prepare", "generateSolid", "reinforcement", "rootReinforcement", "capOverlap", "weldColor"]);
     }
     hidden
 }
@@ -117,6 +124,8 @@ pub fn schema() -> serde_json::Value {
                 "hint": "The transition's run per unit of height difference: 2.5 is the 1:2.5 slope AWS D1.1 allows at most; ISO practice often uses 4."},
             "prepare": {"type": "boolean", "label": "Prepare joint", "default_value": true,
                 "hint": "Cut the groove's bevel, J or U (and a TAPER into a thicker part) into the parts. In an assembly the cut belongs to the assembly: that instance shows it, while the part document and the part's other instances stay as they are. Off: the parts must already be prepared."},
+            "prepareVariantOnly": {"type": "boolean", "label": "Prepare variant only", "default_value": false,
+                "hint": "In an assembly, author the groove for a prepared manufacturing variant. Keep the joint and callout in the assembly and cut the stock when the linked part is created."},
             "generateSolid": {"type": "boolean", "label": "Generate weld solid", "default_value": true,
                 "hint": "On by default: build the filled groove as a separate solid. Off keeps the weld, its preparation and its callout."},
             "weldColor": {"type": "color", "label": "Weld colour", "default_value": "#d9822b",
@@ -127,7 +136,74 @@ pub fn schema() -> serde_json::Value {
 }
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
-    build(ctx).unwrap_or_else(|error| ctx.fail(format!("groove weld: {error}")))
+    let built = if ctx.param("prepareVariantOnly").is_some_and(|value| *value == true) {
+        let scene = ctx.scene.nominal_weld_stock();
+        let nominal = FeatureContext { id:ctx.id.clone(), feature_type:ctx.feature_type.clone(), params:ctx.params,
+            persistent:ctx.persistent, env:ctx.env, scene:&scene, later_inputs:None, rejoin_references:None };
+        build(&nominal, None)
+    } else { build(ctx, None) };
+    built.unwrap_or_else(|error| ctx.fail(format!("groove weld: {error}")))
+}
+
+/// Exact manufacture sources for one side of a groove, in assembly coordinates.
+pub(in crate::feature_pipeline) struct Cut {
+    pub tools: Vec<crate::BrepSolid>,
+    pub backing: Vec<crate::BrepSolid>,
+    pub dimensions: serde_json::Value,
+}
+
+/// Contact witnesses and butt-face normal in the occurrence's own coordinates.
+/// The assembly solver can move the occurrence before another cut uses them.
+#[derive(Clone, Debug)]
+pub(in crate::feature_pipeline) struct Backing {
+    normal: Vec3,
+    seam: Seam,
+    across: Vec3,
+    opening: Vec3,
+    profiles: Vec<Vec<Flat>>,
+}
+
+impl Backing {
+    fn slabs(&self, pose: crate::AffineTransform) -> Result<Vec<BrepSolid>, String> {
+        let origin = pose.point(self.seam.start);
+        let seam = Seam::line(origin, rotate(pose, self.seam.tangent), self.seam.length, None);
+        let across = rotate(pose, self.across);
+        let opening = rotate(pose, self.opening);
+        let at = |x, y| origin.add(across.scale(x)).add(opening.scale(y));
+        self.profiles.iter().map(|profile| sweep_backing(&seam, profile, &at)).collect()
+    }
+}
+
+pub(in crate::feature_pipeline) fn preparation(ctx: &FeatureContext, member: &str) -> Result<Cut, String> {
+    let mut cut = Cut { tools: vec![], backing: vec![], dimensions: serde_json::Value::Null };
+    build(ctx, Some((member, &mut cut)))?;
+    if cut.tools.is_empty() { return Err(format!("does not cut {member}")); }
+    Ok(cut)
+}
+
+pub(in crate::feature_pipeline) fn check_backing(slab: &crate::BrepSolid, member: &crate::BrepSolid) -> Result<(), String> {
+    fit::backed(slab, member)?.map_err(|reason| reason.to_string())
+}
+
+fn rigid_member<'a>(scene: &'a SceneMap, name: &str) -> Option<&'a crate::feature_pipeline::ComponentRecord> {
+    scene.owning_component(name).filter(|owner| {
+        !owner.id.contains(':') && owner.pattern.is_none() && owner.flexible.is_none()
+            && owner.solids.iter().any(|solid| solid == name) && owner.transform.is_rigid(1e-9)
+    })
+}
+
+fn rotate(pose: crate::AffineTransform, direction: Vec3) -> Vec3 {
+    let m = pose.elements;
+    Vec3::new(
+        m[0] * direction.x + m[1] * direction.y + m[2] * direction.z,
+        m[4] * direction.x + m[5] * direction.y + m[6] * direction.z,
+        m[8] * direction.x + m[9] * direction.y + m[10] * direction.z,
+    )
+}
+
+fn sweep_backing(seam: &Seam, profile: &[Flat], at: &impl Fn(f64, f64) -> Vec3) -> Result<BrepSolid, String> {
+    let outline = profile.iter().map(|side| side.place(at)).collect::<Vec<_>>();
+    fit::sweep_outline(seam, &outline, &Trim::default())
 }
 
 /// The joint two butting flat faces make: where its section's origin is and
@@ -150,13 +226,9 @@ struct Joint {
     steps: [[f64; 2]; 2],
 }
 
-/// Trapezoid of a verified fill. Each row is [height, left, right] in
-/// the local (across, opening) plane. Bands meet at the actual flank breaks.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct GrooveBand {
-    pub bottom: [f64;3],
-    pub top: [f64;3],
-}
+#[path = "weld_groove_fill.rs"]
+mod fill;
+pub use fill::GrooveBand;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GrooveFill {
@@ -171,43 +243,55 @@ pub struct GrooveFill {
     pub bands:Vec<GrooveBand>,
 }
 
+/// Both independently verified deposits of a closed-root double groove.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DoubleGrooveFill {
+    pub opening: GrooveFill,
+    pub opposite: GrooveFill,
+}
+
 impl Joint {
+    fn preparation_profiles(&self, section: &Section, side: usize, body: &BrepSolid) -> Result<Vec<Vec<Flat>>, String> {
+        let inside = |q: [f64; 2]| {
+            let point = self.origin.add(self.u.scale(q[0])).add(self.w.scale(q[1])).add(self.d.scale(self.length * 0.5));
+            Ok(crate::classify_point(point, body, slab_depth() * 1e-3)?.class == crate::PointClass::In)
+        };
+        let flush = Finish { height: 0., overlap: 0., step: None };
+        let mut profiles = Vec::new();
+        for region in section.regions(flush, flush)? {
+            for (_, contact) in region.contacts.iter().filter(|(index, _)| *index == side) {
+                let profile = slab(contact, &inside).map_err(|error| format!("{}: {error}", self.faces[side].name))?
+                    .ok_or_else(|| format!("{} does not retain backing along the preparation", self.faces[side].name))?;
+                profiles.push(profile);
+            }
+        }
+        Ok(profiles)
+    }
+
+    fn preparation_backing(&self, seam: &Seam, section: &Section, side: usize, body: &BrepSolid) -> Result<Vec<BrepSolid>, String> {
+        let at = |x, y| self.origin.add(self.u.scale(x)).add(self.w.scale(y));
+        self.preparation_profiles(section, side, body)?.iter()
+            .map(|profile| sweep_backing(seam, profile, &at)).collect()
+    }
+
     fn fill(&self,name:&str,region:&Region,split:bool,capped:bool) -> Result<GrooveFill,&'static str> {
         if split { return Err("A double or split groove needs a pass plan for each opening"); }
         if capped { return Err("Reinforcement needs a separate cap or root pass"); }
-        let mut edges = Vec::new();
-        let mut levels = Vec::new();
-        for edge in &region.outline {
-            let Flat::Line(a,b) = *edge else { return Err("Curved groove flanks need a curved fill section") };
-            levels.push(a[1]);
-            if a[1]!=b[1] { edges.push(if a[1]<b[1] {(a,b)} else {(b,a)}); }
-        }
-        levels.sort_by(f64::total_cmp);
-        levels.dedup();
-        let mut bands = Vec::new();
-        for heights in levels.windows(2) {
-            let (y0,y1) = (heights[0],heights[1]);
-            let mut sides = Vec::new();
-            for &(a,b) in &edges {
-                if a[1]<=y0 && b[1]>=y1 {
-                    let x = |y| a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]);
-                    sides.push([x(y0),x(y1)]);
-                }
-            }
-            if sides.len()!=2 { return Err("A groove layer must span one continuous fill"); }
-            sides.sort_by(|a,b|(a[0]+a[1]).total_cmp(&(b[0]+b[1])));
-            let (left,right) = (sides[0],sides[1]);
-            if left[0]>right[0] || left[1]>=right[1] || left[0]<left[1] || right[0]>right[1] {
-                return Err("The groove must open continuously toward the approach face");
-            }
-            bands.push(GrooveBand {bottom:[y0,left[0],right[0]],top:[y1,left[1],right[1]]});
-        }
-        if bands.is_empty() || bands.windows(2).any(|p|p[0].top.iter().zip(p[1].bottom).any(|(a,b)|(a-b).abs()>1e-8)) {
-            return Err("The groove has a step or no supported fill");
-        }
+        self.opening_fill(name, region, false)
+    }
+
+    fn opening_fill(&self, name: &str, region: &Region, opposite: bool) -> Result<GrooveFill, &'static str> {
+        let reflected;
+        let (outline, opening) = if opposite {
+            reflected = region.outline.iter().map(|side| mirror_y(side, 0.0)).collect::<Vec<_>>();
+            (reflected.as_slice(), self.w.scale(-1.0))
+        } else {
+            (region.outline.as_slice(), self.w)
+        };
+        let bands = fill::bands(outline)?;
         Ok(GrooveFill { id:name.into(),faces:self.faces.each_ref().map(|f|f.name.clone()),
             solids:self.faces.each_ref().map(|f|f.solid.clone()),origin:self.origin,across:self.u,
-            opening:self.w,direction:self.d,length:self.length,bands })
+            opening,direction:self.d,length:self.length,bands })
     }
 }
 
@@ -232,7 +316,7 @@ fn boolean(ctx: &FeatureContext, key: &str, default: bool, label: &str) -> Resul
     }
 }
 
-fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
+fn build(ctx: &FeatureContext, mut capture: Option<(&str, &mut Cut)>) -> Result<FeatureResult, String> {
     let shape = match ctx.param("shape") {
         None => Shape::V,
         Some(serde_json::Value::String(value)) => SHAPES.iter().find(|(name, _)| *name == value.as_str()).map(|(_, shape)| *shape)
@@ -240,7 +324,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         Some(_) => return Err("groove must be SQUARE, V, BEVEL, U, J, FLARE_V or FLARE_BEVEL".into()),
     };
     let double = boolean(ctx, "double", false, "Double")?;
+    let variant_only = boolean(ctx, "prepareVariantOnly", false, "Prepare variant only")?;
     if matches!(shape, Shape::FlareV | Shape::FlareBevel) {
+        if capture.is_some() || variant_only { return Err("flare grooves have no stock cutter".into()); }
         return flare::build(ctx, flare::Settings {
             flare: if shape == Shape::FlareV { flare::Flare::V } else { flare::Flare::Bevel },
             double,
@@ -272,7 +358,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     let cap = number(ctx, "reinforcement", 1.0, "reinforcement", false)?;
     let root_bead = if double { 0.0 } else { number(ctx, "rootReinforcement", 0.0, "root reinforcement", false)? };
     let overlap = number(ctx, "capOverlap", 1.0, "cap overlap", false)?;
-    let may_cut = boolean(ctx, "prepare", true, "Prepare joint")?;
+    let may_cut = variant_only || boolean(ctx, "prepare", true, "Prepare joint")?;
     let prepare = shape != Shape::Square && may_cut;
     let taper = match ctx.param("transition") {
         None => true,
@@ -281,16 +367,58 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         Some(_) => return Err("thickness transition must be TAPER or WELD_SLOPE".into()),
     };
     let slope = number(ctx, "transitionSlope", 2.5, "transition slope", true)?;
-    let generate = boolean(ctx, "generateSolid", true, "Generate weld solid")?;
+    let generate = !variant_only && boolean(ctx, "generateSolid", true, "Generate weld solid")?;
     let colour = match ctx.param("weldColor") {
         None => super::WELD_COLOUR.to_string(),
         Some(serde_json::Value::String(hex)) if super::is_hex_colour(hex) => hex.to_ascii_lowercase(),
         Some(_) => return Err("weld colour must be `#rrggbb`".into()),
     };
-    let joint = joint(ctx)?;
+    if ring::selected(ctx) {
+        if shape != Shape::V || double || cap != 0.0 || root_bead != 0.0 {
+            return Err("A circumferential groove currently needs a single external V with flush finishes".into());
+        }
+        if variant_only || capture.is_some() {
+            return Err("Circumferential preparations are available in context only".into());
+        }
+        if !prepare {
+            return Err("Turn on Prepare joint for a circumferential groove on square pipe ends".into());
+        }
+        return ring::build(ctx, angle, root_face, generate, &colour);
+    }
+    let bevelled = match shape {
+        Shape::V | Shape::U => [true, true],
+        Shape::Bevel | Shape::J => [first_bevelled, !first_bevelled],
+        _ => [false, false],
+    };
+    let cuts_prepared_member = |joint: &Joint| {
+        joint.faces.iter().enumerate().any(|(side, face)| {
+            let cuts = (prepare && bevelled[side]) || (taper && joint.steps[side].iter().any(|rise| *rise > 0.0));
+            cuts && ctx.scene.context_member(&face.solid).is_some()
+        })
+    };
+    let live_joint = joint(ctx, ctx.scene);
+    let nominal_joint = if may_cut && capture.is_none() && !variant_only && !ctx.scene.weld_prepared.is_empty()
+        && live_joint.as_ref().map_or(true, cuts_prepared_member)
+    {
+        let stock = ctx.scene.nominal_weld_stock();
+        joint(ctx, &stock).ok().filter(cuts_prepared_member)
+    } else {
+        None
+    };
+    let joint = nominal_joint.map_or(live_joint, Ok)?;
+    if variant_only && !joint.faces.iter().any(|face| ctx.scene.owning_component(&face.solid).is_some()) {
+        return Err("Prepare variant only needs an assembly member".into());
+    }
+    if let Some((name, _)) = &capture {
+        if !joint.faces.iter().any(|face| face.solid == *name) {
+            return Err(format!("does not join {name}"));
+        }
+    }
     let t = joint.thickness;
     let tolerance = 1e-6_f64.max(joint.length.max(t) * 1e-12);
     let stepped = joint.steps.iter().flatten().any(|rise| *rise > 0.0);
+    let chain_scope = matches!(shape, Shape::V | Shape::Bevel) && !double && !stepped
+        && root_face > tolerance && cap == 0.0 && root_bead == 0.0;
     if stepped && taper {
         if !may_cut {
             return Err("the parts are of unequal thickness, and a TAPER transition cuts the thicker one: turn Prepare joint on, or choose the WELD_SLOPE transition".into());
@@ -332,7 +460,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     // member in this assembly only (the part document, the component and its
     // other instances keep the unprepared body; see `SceneMap::weld_prepared`).
     let member = |name: &str| ctx.scene.owning_component(name).is_some_and(|record| record.solids.iter().any(|solid| solid == name));
-    if prepare || (stepped && taper) {
+    if (prepare || (stepped && taper)) && (!variant_only || capture.is_some()) {
         // A cutter for each prepared face, past the faces it opens to and
         // past the seam's ends, reaching just across the face's plane (into
         // the root opening, never into the other part, which is not cut).
@@ -344,9 +472,24 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 Vec::new()
             };
             if (!prepare || section.edges[side] == Edge::Square) && tapers.is_empty() { continue; }
-            if let Some(other) = ctx.scene.context_member(name.as_str()).filter(|other| other.weld != ctx.id) {
-                return Err(format!("{name} is already prepared in this assembly by {}: an instance takes one joint preparation in an assembly (prepare the part in its own document for more)", other.weld));
-            }
+            if capture.as_ref().is_some_and(|(selected, _)| *selected != name) { continue; }
+            let owner = rigid_member(ctx.scene, name);
+            let old = ctx.scene.context_member(name).filter(|step| step.weld != ctx.id);
+            let prior = if let Some(other) = old {
+                let scope_error = || format!("{name} is already prepared in this assembly by {}: a second in-context cut needs two straight, flush, single-sided V or bevel grooves with equal thickness and positive root lands on opposite ends of a rigid top-level member", other.weld);
+                let owner = owner.filter(|_| chain_scope && ctx.scene.weld_prepared[name.as_str()].len() == 1)
+                    .ok_or_else(scope_error)?;
+                let backing = other.groove.as_ref().ok_or_else(scope_error)?;
+                let normal = if side == 0 { joint.u } else { joint.u.scale(-1.0) };
+                if rotate(owner.transform, backing.normal).dot(normal) > -1.0 + 1e-9 {
+                    return Err(scope_error());
+                }
+                Some((other, owner, backing, crate::registered_solid_clone(other.prior)?))
+            } else {
+                None
+            };
+            let volume_before = prior.as_ref().map(|_| crate::solid_signed_volume(body).map(f64::abs)).transpose()?;
+            let mut alone = prior.as_ref().map(|(_, _, _, stock)| stock.clone());
             let shells = body.shells.len();
             // Along the seam the cut runs out past an end only where the part
             // ends there too; a part that runs on keeps its square face past
@@ -373,6 +516,24 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 });
                 outlines.push(("Face", section.cutter(side, margin + rise, run_on)?));
             }
+            if let Some((_, captured)) = capture.as_mut() {
+                let (bevel, radius) = match section.edges[side] {
+                    Edge::Square => (None, None),
+                    Edge::Bevel(angle) => (Some(angle.to_degrees()), None),
+                    Edge::J(radius, angle) => (Some(angle.to_degrees()), Some(radius)),
+                };
+                let across = if side == 0 { joint.u.scale(-1.) } else { joint.u };
+                captured.dimensions = serde_json::json!({
+                    "weld":ctx.id, "side":side+1, "double":double, "bevelDegrees":bevel,
+                    "rootLandMm":bevel.map(|_| root_face), "rootRadiusMm":radius,
+                    "depthMm":bevel.map(|_| depth), "lengthMm":joint.length,
+                    "sectionPoint":at(if side == 0 { 0. } else { joint.gap }, 0.).add(joint.d.scale(joint.length*0.5)),
+                    "sectionNormal":joint.d, "opening":joint.w, "across":across,
+                    "tapers":tapers.iter().map(|(top, rise)| serde_json::json!({
+                        "side":if *top {"Opening"} else {"Back"}, "riseMm":rise, "runMm":rise*slope
+                    })).collect::<Vec<_>>()
+                });
+            }
             for (top, rise) in tapers {
                 outlines.push(("Taper", section.taper(side, top, rise, slope, margin)?));
             }
@@ -384,15 +545,76 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 for (i, face) in cutter.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
                     face.name = Some(format!("{}:Prep{}{kind}{}", ctx.id, side + 1, i + 1));
                 }
+                if let Some((_, captured)) = capture.as_mut() { captured.tools.push(cutter.clone()); }
+                if let (Some(step), Some(stock)) = (old, alone.take()) {
+                    alone = Some(common::subtract_solid(stock, cutter.clone())
+                        .map_err(|reason| format!("{name}: could not check the cutter against nominal stock after {}: {reason}", step.weld))?);
+                }
                 *body = common::subtract_solid(body.clone(), cutter)
-                    .map_err(|refusal| format!("could not prepare {name}: {refusal}"))?;
+                    .map_err(|refusal| match old {
+                        Some(step) => format!("{name}: could not combine this preparation with {}: {refusal}", step.weld),
+                        None => format!("could not prepare {name}: {refusal}"),
+                    })?;
             }
             // An instance prepared in context stays one body.
             if member(name) && body.shells.len() != shells {
-                return Err(format!("preparing {name} would split it into {} bodies", body.shells.len()));
+                return Err(match old {
+                    Some(step) => format!("{name}: the combined preparation with {} would split or remove the member", step.weld),
+                    None => format!("preparing {name} would split it into {} bodies", body.shells.len()),
+                });
+            }
+            if let (Some((other, owner, backing, stock)), Some(alone), Some(before)) = (prior, alone, volume_before) {
+                let volume = crate::solid_signed_volume(&stock)?.abs();
+                let tolerance = (volume * 1e-9).max(1e-8);
+                let remaining = crate::solid_signed_volume(body)?.abs();
+                let removed = before - remaining;
+                let expected = volume - crate::solid_signed_volume(&alone)?.abs();
+                if expected - removed > tolerance {
+                    return Err(format!("{name}: this cutter overlaps the preparation from {}", other.weld));
+                }
+                if removed <= tolerance || body.shells.len() != 1 || !body.validate().is_empty() {
+                    return Err(format!("{name}: could not verify a closed combined preparation with {}", other.weld));
+                }
+                for slab in backing.slabs(owner.transform)? {
+                    check_backing(&slab, body).map_err(|error| format!("{name}: this cut removes backing for {}: {error}", other.weld))?;
+                }
+                let slabs = joint.preparation_backing(&seam, &section, side, body)
+                    .map_err(|error| format!("{name}: preparation alongside {} has lost backing: {error}", other.weld))?;
+                if slabs.is_empty() {
+                    return Err(format!("{name}: no groove backing contacts alongside {}", other.weld));
+                }
+                for slab in &slabs {
+                    check_backing(slab, body).map_err(|error| format!("{name}: preparation alongside {} has lost backing: {error}", other.weld))?;
+                }
+            }
+            if let Some(owner) = owner.filter(|_| chain_scope && capture.is_none()) {
+                // An existing single preparation can still build if it cannot
+                // supply a witness for a future second cut.
+                let local = (|| -> Result<Backing, String> {
+                    let inverse = owner.transform.rigid_inverse()?;
+                    let normal = if side == 0 { joint.u } else { joint.u.scale(-1.0) };
+                    let profiles = joint.preparation_profiles(&section, side, body)?;
+                    if profiles.is_empty() { return Err("no groove backing contacts".into()); }
+                    Ok(Backing {
+                        normal: rotate(inverse, normal),
+                        seam: Seam::line(inverse.point(seam.start), rotate(inverse, seam.tangent), seam.length, None),
+                        across: rotate(inverse, joint.u),
+                        opening: rotate(inverse, joint.w),
+                        profiles,
+                    })
+                })();
+                if let Ok(backing) = local {
+                    result.groove_preparations.push((name.clone(), Arc::new(backing)));
+                }
             }
             cut[side] = true;
         }
+    }
+    if let Some((name, captured)) = capture {
+        if let Some(side) = parts.iter().position(|(body, _)| body == name).filter(|&side| cut[side]) {
+            captured.backing = joint.preparation_backing(&seam, &section, side, &parts[side].1)?;
+        }
+        return Ok(result);
     }
     let mut beads: Vec<(String, crate::BrepSolid)> = Vec::new();
     if generate {
@@ -412,6 +634,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         if regions.is_empty() {
             return Err("a square groove with no root opening and no reinforcement has nothing to fill".into());
         }
+        let separate_openings = double && regions.len() == 2 && joint.gap <= tolerance
+            && root_face > tolerance && cap == 0.0 && matches!(shape, Shape::V | Shape::Bevel);
+        let mut reviewed_openings = Vec::new();
         for (n, region) in regions.iter().enumerate() {
             let name = if n == 0 { ctx.id.clone() } else { format!("{}:Bead{}", ctx.id, n + 1) };
             let outline: Vec<Side> = region.outline.iter().map(|side| side.place(&at)).collect();
@@ -446,11 +671,35 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 }
             }
             // Export only after the actual sweep has passed clearance and backing.
-            match joint.fill(&name,region,double || regions.len()!=1,cap>0. || root_bead>0.) {
-                Ok(fill) => result.groove_fill=Some(fill),
-                Err(why) => result.weld_path_limit=Some(why.into()),
+            if separate_openings {
+                reviewed_openings.push(joint.opening_fill(&name, region, n == 1));
+            } else {
+                match joint.fill(&name,region,double || regions.len()!=1,cap>0. || root_bead>0.) {
+                    Ok(fill) => result.groove_fill=Some(fill),
+                    Err(why) => result.weld_path_limit=Some(why.into()),
+                }
             }
             beads.push((name, bead));
+        }
+        if separate_openings {
+            let mut reviews = reviewed_openings.into_iter();
+            match (reviews.next(), reviews.next()) {
+                (Some(Ok(opening)), Some(Ok(opposite))) => {
+                    result.double_groove_fill = Some(DoubleGrooveFill { opening, opposite });
+                    result.weld_path_limit = Some("Review each double-groove opening separately in Weld Path".into());
+                }
+                (Some(Err(why)), _) => result.weld_path_limit = Some(format!("Opening face: {why}")),
+                (_, Some(Err(why))) => result.weld_path_limit = Some(format!("Opposite face: {why}")),
+                _ => result.weld_path_limit = Some("Both double-groove deposits are required".into()),
+            }
+        } else if double {
+            result.weld_path_limit = Some(if cap > 0.0 {
+                "Double-groove reinforcement needs separate cap passes"
+            } else if joint.gap > tolerance {
+                "A double or split groove with an open root needs a separate deposition boundary for each opening"
+            } else {
+                "Separate opening review needs a flush double V or bevel with a positive root land and two deposits"
+            }.into());
         }
     }
     // The prepared parts replace the parts they were cut from.
@@ -489,14 +738,14 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 /// facing each other across the root opening, the same height across the
 /// joint; an optional edge of either face sets the seam's direction and the
 /// side the groove opens to.
-fn joint(ctx: &FeatureContext) -> Result<Joint, String> {
+fn joint(ctx: &FeatureContext, scene: &SceneMap) -> Result<Joint, String> {
     let names = common::unique_reference_names(ctx.param("seam"));
     let mut faces: Vec<String> = Vec::new();
     let mut edge: Option<String> = None;
     for name in &names {
-        if !ctx.scene.resolve_face_group(name).is_empty() {
+        if !scene.resolve_face_group(name).is_empty() {
             faces.push(name.clone());
-        } else if ctx.scene.resolve_edge(name).is_some() {
+        } else if scene.resolve_edge(name).is_some() {
             if edge.replace(name.clone()).is_some() {
                 return Err("select at most one edge (the seam's direction and the side the groove opens to)".into());
             }
@@ -508,9 +757,9 @@ fn joint(ctx: &FeatureContext) -> Result<Joint, String> {
         return Err("select the two butting faces".into());
     };
     let flat = |name: &str| -> Result<(String, u32, Vec3, Vec3, Vec<Vec3>, Vec<(Vec3, Vec3)>), String> {
-        let group = ctx.scene.resolve_face_group(name);
+        let group = scene.resolve_face_group(name);
         let [face] = group.as_slice() else { return Err(format!("face '{name}' stands for several faces; select one")) };
-        let solid = ctx.scene.solids.iter().filter(|(_, handle)| **handle == face.handle)
+        let solid = scene.solids.iter().filter(|(_, handle)| **handle == face.handle)
             .map(|(name, _)| name.clone()).min().ok_or_else(|| format!("face '{name}' belongs to no resident part"))?;
         crate::with_registered_solid_str(face.handle, |body| {
             let record = body.shells.iter().flat_map(|shell| &shell.faces).find(|f| f.id == face.face_id)
@@ -563,7 +812,7 @@ fn joint(ctx: &FeatureContext) -> Result<Joint, String> {
         points.iter().map(|p| p.sub(on_a).dot(dir)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)))
     };
     let (d, w) = if let Some(edge_name) = &edge {
-        let reference = ctx.scene.resolve_edge(edge_name).expect("resolved above");
+        let reference = scene.resolve_edge(edge_name).expect("resolved above");
         let curve = common::edge_curve(reference)?;
         let [t0, t1] = curve.domain()?;
         let (a, b) = (curve.evaluate(t0)?, curve.evaluate(t1)?);

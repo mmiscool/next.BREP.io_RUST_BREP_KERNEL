@@ -203,7 +203,7 @@ pub struct GenerateContext<'a> {
     pub rough_reference_tool: Option<&'a crate::ToolId>,
     pub turning: Option<&'a TurningInput<'a>>,
     pub mill_turn: Option<&'a MillTurnInput<'a>>,
-    /// The stock as it stands before this operation (lane C7, `stock_sim::job`),
+    /// The stock as it stands before this operation (`stock_sim::job`),
     /// in the setup's machine frame: the linkers' in-process stock seed.
     /// `None`: the linkers keep above the conservative material top.
     pub pre_op_stock: Option<&'a crate::StockEnvelope>,
@@ -496,8 +496,8 @@ pub fn generate(input: &GenerateInput<'_>, runner: &mut Runner<'_>) -> Result<To
 
 /// Generate with resolved model inputs. Existing single-operation arms are unchanged.
 pub fn generate_with_context(input:&GenerateInput<'_>,context:&GenerateContext<'_>,runner:&mut Runner<'_>)->Result<Toolpath,CamError> {
-    // The linkers below read the pre-operation stock from this scope (lane C4).
-    // ... and the finishing adapter the tool's holder (lane C16's shank and
+    // The linkers below read the pre-operation stock from this scope.
+    // ... and the finishing adapter the tool's holder (the shank and
     // holder certification against that stock).
     let holder=input.tools.iter().find(|t|t.id==input.operation.tool).and_then(|t|t.holder.as_ref());
     crate::link::with_pre_op_stock(context.pre_op_stock,||crate::strategy_linking::with_tool_holder(holder,||generate_in_context(input,context,runner)))
@@ -505,6 +505,9 @@ pub fn generate_with_context(input:&GenerateInput<'_>,context:&GenerateContext<'
 
 fn generate_in_context(input:&GenerateInput<'_>,context:&GenerateContext<'_>,runner:&mut Runner<'_>)->Result<Toolpath,CamError> {
     runner.token().check()?;
+    if context.machine.is_some_and(|machine| matches!(machine.kind, crate::MachineKind::Welding { .. })) {
+        return Err(refused(input, "welding machine profiles use the offline weld checker"));
+    }
     if context.resolved_planar.is_some() && !matches!(input.operation.strategy,Strategy::Face(_)|Strategy::Pocket2D(_)|Strategy::Contour2D(_)|Strategy::Slot(_)|Strategy::Trace(_)|Strategy::Chamfer2D(_)|Strategy::Engrave(_)|Strategy::Bore(_)|Strategy::Circular(_)|Strategy::ThreadMill(_)) {
         return Err(refused(input,"resolved planar geometry is not supported by this strategy"));
     }
@@ -596,7 +599,7 @@ fn generate_in_context(input:&GenerateInput<'_>,context:&GenerateContext<'_>,run
             }
             crate::drill::strategy::generate(op, setup, tool, &holes, mesh, tol, runner).map(|out| out.canned)
         }
-        // --- probing (lane C14) and the rotary finish (lane C10) ---
+        // --- probing and the rotary finish ---
         Strategy::ProbeWcs(_) => crate::probe_wcs::generate(op, setup, tool, mesh, tol, runner),
         Strategy::ProbeGeometry(_) => crate::probe_geometry::generate(op, setup, tool, mesh, tol, runner),
         Strategy::RotaryFinish(p) => crate::rotary::generate_rotary_finish(op, p, &cutter_of(tool)?, mesh, index, &heights, &feeds, tol, runner),

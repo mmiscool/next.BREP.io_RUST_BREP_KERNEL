@@ -6,7 +6,7 @@ use super::*;
 mod consumed;
 pub(in crate::blend) use consumed::{abreast as consumed_abreast, clears_strip as consumed_clears_strip, pad_rho as consumed_pad_rho};
 
-// BREP_FILLET_RING_COLLAPSE: a mate face left as two coincident rings is consumed.
+// A mate face left as two coincident rings is consumed.
 #[path = "closed_ring_collapse.rs"]
 mod ring_collapse;
 #[path = "sphere_rechart.rs"]
@@ -14,30 +14,21 @@ mod sphere_rechart;
 #[path = "chamfer_polar.rs"]
 mod chamfer_polar;
 
-/// General closed-edge rolling-ball fillet or chamfer by direct §6.9 topology
-/// surgery. The refusal class of a concave closed rim whose fill overruns the
-/// plane it stands on (lane L, 2026-10-16).
+/// General closed-edge rolling-ball fillet or chamfer by direct §6.9
+/// topology surgery.
+/// The refusal class of a concave closed rim whose fill overruns the plane it
+/// stands on (the one suite case).
 pub const CONCAVE_RIM_OVERRUN_WHAT: &str = "concave_rim_overrun";
 
-/// Lane L (2026-10-16): a CONCAVE closed rim standing on a PLANE — the rim one of
-/// the plane's INNER loops (a boss on a plate) — whose fill reaches past the
-/// plane's OUTER loop is not a face consumed up to one preserved far edge: the
-/// fill overruns the plate, and the body owed is that fill clipped by the plate's
-/// neighbouring faces. The edge-preserving construction found four "far" edges
-/// there and said "ambiguous preserved boundary edge". Read geometrically: the rim
+/// A CONCAVE closed rim standing on a PLANE — the rim one of the plane's INNER
+/// loops (a boss on a plate) — whose fill reaches past the plane's OUTER loop
+/// is not a face consumed up to one preserved far edge: the fill overruns the
+/// plate, and the body owed is that fill clipped by the plate's neighbouring
+/// faces. The edge-preserving construction found four "far" edges there and
+/// said "ambiguous preserved boundary edge". Read geometrically: the rim
 /// sampled, each sample stepped `radius` into the plane square to the rim (the
 /// fill's contact for a boss standing square to the plane), tested against the
 /// outer loop as a polygon in the plane (the chart clamps; the loop does not).
-/// `BREP_CONCAVE_RIM_TRUE_CONTACTS` (default on; `=0` restores the estimate): the
-/// overrun test reads the march's own contacts on the plate where it has them, not
-/// a point a whole radius from the rim. The radius is the contact's reach only
-/// where the wall stands square to the plate; against a ball (a ball standing on a
-/// plate, its rim rounded by 3) the contact lies nearer, at `√((R + r)² − r²) −
-/// R`, 2.416 against 3, and the fill that fits was refused.
-fn concave_rim_true_contacts_on() -> bool {
-    switch!("BREP_CONCAVE_RIM_TRUE_CONTACTS", true)
-}
-
 fn concave_rim_overrun(
     solid: &BrepSolid,
     edge: &EdgeRecord,
@@ -100,7 +91,13 @@ fn concave_rim_overrun(
             }
         }
         let mut overruns = false;
-        if let (true, Some(contacts)) = (concave_rim_true_contacts_on(), contacts.as_ref()) {
+        // The overrun test reads the march's own contacts on the plate where
+        // it has them, not a point a whole radius from the rim. The radius is
+        // the contact's reach only where the wall stands square to the plate;
+        // against a ball (a ball standing on a plate, its rim rounded by 3)
+        // the contact lies nearer, at `√((R + r)² − r²) − R`, 2.416 against 3,
+        // and the fill that fits was refused.
+        if let Some(contacts) = contacts.as_ref() {
             // A contact ON the outer loop (a fill that just touches the
             // plate's edge, tangent to it) has not overrun it: the parity
             // test cannot say which side such a point is on, so its distance
@@ -223,17 +220,13 @@ fn external_cylinder(face: &FaceRecord) -> bool {
     normal.dot(radial) * sign > 1.0 - 1e-8
 }
 
-/// `BREP_BLEND_CLOSED_REFUSAL_REUSE` (on unless `=0`/`off`; `check` reruns and
-/// compares): inside a fillet's group lane, the refusal its closed-rim attempt
-/// got is handed to the single-edge ladder's own closed-rim rungs, which ask
-/// the same question of the same body (the composition's first step is a
-/// clone of it), instead of marching the same rim again. Matched on the edge,
-/// the radius's bits, chamfer, name and the body's serialized content, byte
-/// for byte, so a hit is the call it replaces.
-pub(crate) fn closed_refusal_reuse_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_BLEND_CLOSED_REFUSAL_REUSE", true)
-}
-
+/// A refusal of a closed-rim attempt, remembered: inside a fillet's group
+/// lane, the refusal its closed-rim attempt got is handed to the single-edge
+/// ladder's own closed-rim rungs, which ask the same question of the same
+/// body (the composition's first step is a clone of it), instead of marching
+/// the same rim again. Matched on the edge, the radius's bits, chamfer, name
+/// and the body's serialized content, byte for byte, so a hit is the call it
+/// replaces.
 struct KnownClosedRefusal {
     edge_id: u64,
     radius: u64,
@@ -266,7 +259,7 @@ impl Drop for ClosedRefusalScope {
 /// Remember that [`blend_closed_edge`] refused `solid`'s `edge_id` so, inside
 /// the innermost open [`ClosedRefusalScope`].
 pub(crate) fn remember_closed_refusal(solid: &BrepSolid, edge_id: u64, radius: f64, chamfer: bool, name: Option<&str>, refusal: &KernelRefusal) {
-    if closed_refusal_reuse_mode() == crate::env_read::Mode::Off || crate::blend::network::seam_ball_stopped() {
+    if crate::blend::network::seam_ball_stopped() {
         return;
     }
     let Ok(body) = serde_json::to_vec(solid) else { return };
@@ -291,13 +284,12 @@ pub(crate) fn blend_closed_edge_reusing(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    let mode = closed_refusal_reuse_mode();
     let candidates = KNOWN_CLOSED_REFUSALS.with(|known| {
         known.borrow().iter().any(|entry| {
             entry.edge_id == edge_id && entry.radius == radius.to_bits() && entry.chamfer == chamfer && entry.name.as_deref() == name
         })
     });
-    if mode != crate::env_read::Mode::Off && candidates {
+    if candidates {
         if let Ok(body) = serde_json::to_vec(solid) {
             let known = KNOWN_CLOSED_REFUSALS.with(|known| {
                 known
@@ -315,14 +307,6 @@ pub(crate) fn blend_closed_edge_reusing(
             });
             if let Some(refusal) = known {
                 crate::blend::record_count("count.closed.refusal_reused", 1);
-                if mode == crate::env_read::Mode::Check {
-                    let fresh = blend_closed_edge(solid, edge_id, radius, chamfer, name);
-                    let agrees = matches!(&fresh, Err(error) if error.to_string() == refusal.to_string());
-                    if !agrees {
-                        eprintln!("blend.closed_refusal_reuse DISAGREES: edge {edge_id} remembered {refusal} fresh {:?}", fresh.as_ref().map(|_| "built").map_err(|error| error.to_string()));
-                    }
-                    return fresh;
-                }
                 return Err(refusal);
             }
         }
@@ -331,14 +315,14 @@ pub(crate) fn blend_closed_edge_reusing(
 }
 
 /// [`blend_closed_edge`] with the closed-rim support refit's KNOT-AWARE retry
-/// (lane L, 2026-10-16): where a support pcurve's uniform track misses the floor,
-/// the fit is retried on a track that also samples the rail's own knots
-/// (`project_piece_pcurve_within_knot_retry`). Only for a caller whose refusal is
-/// TERMINAL for the whole operation — the fillet tool's last rung
-/// (`fillet/tool.rs`, `lcount201_knot_aware_last_rung_20261016`) on a refusal
-/// [`is_pcurve_floor_refusal`] reads: roads that call `blend_closed_edge` per
-/// rung and recover a floor miss themselves (the stadium, half-torus and box
-/// ladders) never see it.
+/// (one suite case): where a support pcurve's uniform
+/// track misses the floor, the fit is retried on a track that also samples
+/// the rail's own knots (`project_piece_pcurve_within_knot_retry`).  Only for
+/// a caller whose refusal is TERMINAL for the whole operation — the fillet
+/// tool's last rung (`fillet/tool.rs`, `lcount201_knot_aware_last_rung_20261016`)
+/// on a refusal [`is_pcurve_floor_refusal`] reads: roads that call
+/// `blend_closed_edge` per rung and recover a floor miss themselves (the
+/// stadium, half-torus and box ladders) never see it.
 pub fn blend_closed_edge_knot_aware(
     solid: &BrepSolid,
     edge_id: u64,
@@ -356,12 +340,12 @@ pub fn blend_closed_edge_knot_aware(
     built
 }
 
-/// A refusal for a support pcurve that does not reach the refinement floor —
-/// read off its CLASS and code (`CHAIN_PCURVE_FLOOR_WHAT`,
-/// `CLOSED_SUPPORT_PCURVE_FLOOR_WHAT`), never its wording.
+/// Match a support pcurve floor miss, including a collocation failure
+/// reported while retrying that miss. Initial solve failures are distinct.
 pub fn is_pcurve_floor_refusal(refusal: &KernelRefusal) -> bool {
     matches!(&refusal.class, crate::RefusalClass::NonConvergence { what }
         if what == crate::blend::chain::CHAIN_PCURVE_FLOOR_WHAT || what == CLOSED_SUPPORT_PCURVE_FLOOR_WHAT)
+        || crate::blend::pcurve_retry::retryable(refusal)
 }
 
 /// The code of a closed-rim support refit that misses the floor as shipped.
@@ -581,9 +565,9 @@ fn blend_closed_edge_impl(
     crate::blend::stations::CLOSED_REQUEST_RAILS.with(|slot| slot.set(None));
     prepare_timing.stop();
     // One section turned is the whole blend only when the section does not
-    // vary: `BREP_BLEND_REVOLUTION_SPHERE_PLANE` reads a sphere with a plane
-    // as a revolution only for a constant radius or a setback law (one law
-    // all round), for the whole of this rim's build.
+    // vary: a sphere with a plane is read as a revolution only for a constant
+    // radius or a setback law (one law all round), for the whole of this
+    // rim's build.
     let _sphere_plane = crate::blend::stations::admit_sphere_plane(constant.is_some() || crate::blend::setback::active().is_some());
     let exact_revolution = crate::blend::stations::closed_revolution_axis(&first_mate, &second_mate).is_some();
     let depth_budget = if exact_revolution { 0 } else { MAX_REFINEMENT_DEPTH };
@@ -591,6 +575,8 @@ fn blend_closed_edge_impl(
         crate::blend::record_count("count.closed.exact_lane", 1);
     }
     let march_timing = crate::blend::BlendTimer::start("timing.closed.march_ms");
+    // An instrument: what the anchored
+    // attempt cost before the unanchored retry took the rim.
     let attempt_timing = crate::blend::BlendTimer::start("timing.closed.march.anchored_fallback_ms");
     // An asymmetric chamfer's stations come from its setback law
     // (`blend/setback.rs`): no analytic rim (those solve the rolling ball),
@@ -732,7 +718,7 @@ fn blend_closed_edge_impl(
             return Err(march_error);
         }
         Err(march_error) => {
-            // Lane L (2026-10-16): a concave rim overrunning its plane is
+            // A concave rim overrunning its plane is
             // named before the edge-preserving construction misreads it.
             if let Some(refusal) = concave_rim_overrun(solid, edge, [(first_face, first_loop), (second_face, second_loop)], radius_at(mid_t), None)? {
                 return Err(refusal);
@@ -778,13 +764,14 @@ fn blend_closed_edge_impl(
             support_exits_at(face, if second_side { station.uv2 } else { station.uv1 })
         })
     };
-    // The edge-preserving construction below cannot answer it (it consumes
-    // the mate up to one preserved far boundary; a rolled track has none) and
-    // on the reported bore mouth it said "ambiguous preserved boundary edge"
-    // about a face it was never meant to consume. The crossings are located
-    // and the lane declines BY NAME; the ladder falls through to the cutter
-    // as before. An exit across a sharp boundary, or onto a tangent neighbour
-    // the ball cannot roll onto, keeps the route below unchanged.
+    // A track that leaves its mate across a TANGENT edge is a rollover, not a run-out. The edge-preserving
+    // construction below cannot answer it (it consumes the mate up to one
+    // preserved far boundary; a rolled track has none) and on the reported
+    // bore mouth it said "ambiguous preserved boundary edge" about a face it
+    // was never meant to consume. The crossings are located and the lane
+    // declines BY NAME; the ladder falls through to the cutter as before.
+    // An exit across a sharp boundary, or onto a tangent neighbour the ball
+    // cannot roll onto, keeps the route below unchanged.
     let exits_timing = crate::blend::BlendTimer::start("timing.closed.march.exits_ms");
     // A mate bounded only by parallels of the rim's axis answers for all its
     // stations with ONE probe (`support_exit_between_parallels`); any other
@@ -951,23 +938,14 @@ fn blend_closed_edge_impl(
                     carve_fold = true;
                 }
             }
-            // Lane G row 2 (behind `closed_trim_read_first_on`): each trim
+            // Each trim
             // is first read as shipped at the floor and refitted only on a
-            // miss (`closed_support_trim`); off the switch, the refit as before.
-            let read_first = crate::blend::closed_trim_read_first_switch();
+            // miss (`closed_support_trim`).
             let refit_timing = crate::blend::BlendTimer::start("timing.closed.rows.refit_first_ms");
-            rows.cr_pcurve = if read_first {
-                closed_support_trim(&rows.cr, &rows.cr_pcurve, &first_mate.face.surface)?
-            } else {
-                refit_closed_support_pcurve(&rows.cr, &rows.cr_pcurve, &first_mate.face.surface)?
-            };
+            rows.cr_pcurve = closed_support_trim(&rows.cr, &rows.cr_pcurve, &first_mate.face.surface)?;
             refit_timing.stop();
             let refit_timing = crate::blend::BlendTimer::start("timing.closed.rows.refit_second_ms");
-            rows.cs_pcurve = if read_first {
-                closed_support_trim(&rows.cs, &rows.cs_pcurve, &second_mate.face.surface)?
-            } else {
-                refit_closed_support_pcurve(&rows.cs, &rows.cs_pcurve, &second_mate.face.surface)?
-            };
+            rows.cs_pcurve = closed_support_trim(&rows.cs, &rows.cs_pcurve, &second_mate.face.surface)?;
             refit_timing.stop();
             rows
         }
@@ -1658,7 +1636,7 @@ fn carve_closed_wall(
     crate::blend::carve::fit_crease(&rows.surface, &carved, policy.pcurve_consistency)
 }
 
-/// Lane G row 2 (2026-10-14, `closed_trim_read_first_on`): a closed rail's
+/// A closed rail's
 /// support trim on a PLANE mate is the rail's own control points carried
 /// through the plane's affine chart (an exact image of the rail, the exact
 /// revolution lane's rule for a plane mate's rail, `plane_affine_pcurve`),
@@ -1668,8 +1646,8 @@ fn carve_closed_wall(
 /// any other mate, or an image that misses, takes the refit as before. The
 /// shipped contract (every trim read within the floor) is the refit's own;
 /// what changes is the bytes of a plane trim (the refit's control points are
-/// the track fitter's, these are the rail's own), which is why the road is
-/// behind its switch until its census. The march's own interpolated pcurve
+/// the track fitter's, these are the rail's own), which is why the road was
+/// behind a switch until its census. The march's own interpolated pcurve
 /// was measured as a second candidate and dropped: on the half torus it
 /// reads 8.5e-5 off its rail where the uv track crosses the carrier's knot
 /// lines (the chart is C1 there, a cubic interpolant through the stations is
@@ -1754,7 +1732,8 @@ fn plane_affine_pcurve(rail: &NurbsCurve, surface: &NurbsSurface) -> Option<Nurb
 /// never moves, and a fit read within it the first time ships as before.
 ///
 /// Its first fit, whose floor miss is TERMINAL on this road, takes the
-/// knot-aware retry (lane L, 2026-10-16); the open surgery's own refit
+/// knot-aware retry (one suite case:
+/// `project_piece_pcurve_within_knot_retry`); the open surgery's own refit
 /// (`refit_closed_support_pcurve_read`), which answers a miss with its
 /// fallback, does not.
 pub(in crate::blend) fn refit_closed_support_pcurve(rail: &NurbsCurve, old: &NurbsCurve, surface: &NurbsSurface) -> Result<NurbsCurve, KernelRefusal> {
@@ -1766,7 +1745,7 @@ pub(in crate::blend) fn refit_closed_support_pcurve(rail: &NurbsCurve, old: &Nur
 thread_local! {
     /// Set only while [`blend_closed_edge_knot_aware`] or
     /// [`with_pcurve_knot_retry`] re-runs a blend whose first run was refused
-    /// for a support pcurve off the floor (lane L, 2026-10-16).
+    /// for a support pcurve off the floor.
     static KNOT_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1784,13 +1763,13 @@ pub(in crate::blend) fn refit_closed_support_pcurve_read(
     memo: &mut crate::blend::track_fit::FootMemo,
 ) -> Result<(NurbsCurve, (f64, f64, usize, f64)), KernelRefusal> {
     // The open surgery's refit takes the knot-aware retry only inside
-    // `with_pcurve_knot_retry` (lane L, 2026-10-16, lCount_229).
+    // `with_pcurve_knot_retry`.
     let knot_retry = KNOT_RETRY.with(|flag| flag.get());
     refit_closed_support_pcurve_read_with(rail, old, surface, memo, knot_retry, false)
 }
 
 /// Runs `build` with every support refit taking the knot-aware retry on a
-/// floor miss, restoring the flag after (lane L, 2026-10-16, lCount_229: the
+/// floor miss, restoring the flag after (the
 /// fillet group's network re-run on a pcurve-floor refusal).
 pub fn with_pcurve_knot_retry<T>(build: impl FnOnce() -> T) -> T {
     let previous = KNOT_RETRY.with(|flag| flag.replace(true));
@@ -1816,7 +1795,7 @@ fn refit_closed_support_pcurve_read_with(
     let [d0, d1] = rail.domain().or_refuse(KernelStage::Refine, "domain")?;
     let mut near: Vec<f64> = Vec::new();
     // The FIRST fit's floor miss is terminal here, so it takes the knot-aware
-    // retry (lane L, 2026-10-16, lCount_201); a repair round's miss keeps the
+    // retry; a repair round's miss keeps the
     // last fit, as before.
     let (mut fitted, mut read) = fit_and_read_support(rail, old, surface, &near, memo, knot_retry, verdict_only)?;
     for _ in 0..SHIPPED_READ_REPAIRS {
@@ -1957,7 +1936,7 @@ pub(in crate::blend) fn support_exits_at(face: &FaceRecord, mut uv: [f64; 2]) ->
 }
 
 /// The exit question for a mate bounded only by PARALLELS of the rim's axis
-/// (lane R 2026-10-28, the cylinder rims row: 17 probes per mate were 0.15 ms
+/// (the cylinder rims row: 17 probes per mate were 0.15 ms
 /// of a two-rim fillet's ~1.5 ms).
 ///
 /// A plane normal to the axis or a cylinder/cone about it is cut by the
@@ -2479,9 +2458,19 @@ fn build_surgery(
     if repaired || consumed_strip {
         let problems = result.validate_memoised();
         if !problems.is_empty() {
+            // Turned inside out by the last digit, a consumed bore is as
+            // absent as one left a few ulps tall.
+            if ring_collapse::seamed_faces() {
+                let without = ring_collapse::collapse_coincident_rings(solid, result.clone(), [first.face.id, second.face.id])?;
+                if without.shells.iter().map(|shell| shell.faces.len()).sum::<usize>() < result.shells.iter().map(|shell| shell.faces.len()).sum()
+                    && without.validate_memoised().is_empty()
+                {
+                    return Ok(without);
+                }
+            }
             // A setback that consumed a whole face and left a body that does
             // not stand is refused by name.
-            if let (Some(face_id), true) = (consumed, crate::blend::setback::setback_consumed_face_refusal_on()) {
+            if let Some(face_id) = consumed {
                 return Err(crate::blend::setback::unsupported(
                     "setback_consumes_face",
                     format!(

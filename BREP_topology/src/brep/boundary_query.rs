@@ -20,6 +20,9 @@ use crate::classification::{
 
 #[path = "boundary_query_extrema.rs"]
 mod extrema;
+#[path = "boundary_query_separation.rs"]
+mod separation;
+pub use separation::{solid_separation, Separation};
 
 /// Where a boundary foot lies: inside one face, on one edge, or at a vertex.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -260,7 +263,13 @@ fn outward_normal(face: &FaceRecord, uv: [f64; 2]) -> Option<Vec3> {
 /// along both parameters at five positions round it: their common normal when
 /// they agree (a ball's pole), `None` when they do not (a cone's apex has no
 /// tangent plane).
-fn pole_normal(surface: &crate::NurbsSurface, uv: [f64; 2]) -> Option<Vec3> {
+pub(crate) fn pole_normal(surface: &crate::NurbsSurface, uv: [f64; 2]) -> Option<Vec3> {
+    // The band that says which round positions are at the pole
+    // (`BREP_POLE_NORMAL_LOCAL`, default on; off, the legacy band).
+    crate::band_hygiene::pole_normal(surface, |band| pole_normal_banded(surface, uv, band))
+}
+
+fn pole_normal_banded(surface: &crate::NurbsSurface, uv: [f64; 2], band: &dyn Fn(Vec3) -> f64) -> Option<Vec3> {
     let [u0, u1] = surface.domain_u().ok()?;
     let [v0, v1] = surface.domain_v().ok()?;
     let inward = |at: f64, low: f64, high: f64| at + (0.5 * (low + high) - at) * 1e-6;
@@ -271,7 +280,7 @@ fn pole_normal(surface: &crate::NurbsSurface, uv: [f64; 2]) -> Option<Vec3> {
         // Only the positions that stay at the degenerate point: those whose
         // 3D point is the same as the pole's.
         let (Ok(at), Ok(pole)) = (surface.evaluate(ru, rv), surface.evaluate(u, v)) else { continue };
-        if at.sub(pole).length() > 1e-6 * (1.0 + pole.length()) {
+        if at.sub(pole).length() > band(pole) {
             continue;
         }
         let normal = surface.normal(ru, rv).ok()?;

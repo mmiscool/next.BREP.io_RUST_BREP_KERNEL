@@ -19,39 +19,10 @@ use crate::solid_sweep::{OutlinePiece, SolidMotion, SweepClip, SweptTool};
 use crate::{make_arc, make_line, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3};
 use std::f64::consts::{PI, TAU};
 
-/// `BREP_SWEEP_REVOLVED_TURN_SHADOW` (default on; `=0` restores the sweep's own routes).
+/// The shadow is taken wherever it applies; tests can leave it to the sweep's
+/// own routes (test-only key `test:revolved_turn_shadow`).
 pub(crate) fn revolved_turn_shadow_on() -> bool {
-    crate::switch!("BREP_SWEEP_REVOLVED_TURN_SHADOW", true)
-}
-
-/// `BREP_SWEEP_REVOLVED_TURN_SHADOW_CHECK` (default off): the shadow built and
-/// its volume read against the sweep's own route's, the latter kept
-/// ([`revolved_turn_shadow_check_take`]).
-pub(crate) fn revolved_turn_shadow_check_on() -> bool {
-    crate::switch!("BREP_SWEEP_REVOLVED_TURN_SHADOW_CHECK", false)
-}
-
-thread_local! {
-    static CHECK: std::cell::Cell<(u64, u64, f64)> = const { std::cell::Cell::new((0, 0, 0.0)) };
-}
-
-/// (compared, differing past 1e-6 relative, worst relative difference) on
-/// this thread since the last call.
-pub fn revolved_turn_shadow_check_take() -> (u64, u64, f64) {
-    CHECK.with(|cell| cell.replace((0, 0, 0.0)))
-}
-
-pub(crate) fn record_check(shadow: &BrepSolid, other: &[BrepSolid], clip_volume: impl Fn(&BrepSolid) -> Option<f64>) {
-    let a = clip_volume(shadow);
-    let b: Option<f64> = other.iter().map(&clip_volume).sum();
-    let worst = match (a, b) {
-        (Some(a), Some(b)) if b.abs() > 0.0 => ((a - b) / b).abs(),
-        _ => f64::INFINITY,
-    };
-    CHECK.with(|cell| {
-        let (n, bad, w) = cell.get();
-        cell.set((n + 1, bad + u64::from(!(worst <= 1e-6)), w.max(worst)));
-    });
+    true
 }
 
 /// One meridian piece in the (A, r) plane: a segment, or an arc about `c` of

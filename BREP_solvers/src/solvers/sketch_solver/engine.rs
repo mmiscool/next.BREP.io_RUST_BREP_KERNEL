@@ -75,7 +75,6 @@ impl Engine {
             pass_token: String::new(),
             sig_scratch_before: Vec::new(),
             sig_scratch_after: Vec::new(),
-            min_change: false,
             hold_pins: false,
             pins_failed: false,
         })
@@ -453,6 +452,12 @@ impl Engine {
                 let ids = points.cloned().unwrap_or_default();
                 let pick = |slot: usize| ids.get(slot).cloned().unwrap_or(Value::Null);
                 pending.push(("⇌", vec![pick(0), pick(1), pick(0), pick(2)]));
+            } else if geometry_type == "ellipseArc" {
+                // Fixed geometry: its centre, axis ends and start and end stay
+                // where they are (nothing keeps a moved start on its ellipse).
+                for id in points.into_iter().flatten() {
+                    pending.push(("⏚", vec![id.clone()]));
+                }
             } else if is_spline_geometry_type(geometry_type) {
                 let Some(ids) = points else { continue };
                 if ids.len() < 4 {
@@ -499,24 +504,16 @@ impl Engine {
         let cycle_id = GLOBAL_DISTANCE_SOLVE_CYCLE_ID.fetch_add(1, Ordering::SeqCst) + 1;
 
         self.push_implied_temp_constraints()?;
-        // An interactive drag frame first tries the smallest change from where the
-        // points stand (the previous frame's solve, the dragged points pinned at the
-        // cursor): only what the constraints force moves, so free geometry stays put
-        // instead of drifting frame by frame. When that cannot satisfy every row,
-        // the full relaxation below runs as before.
         self.pass_token = format!("{cycle_id}:drag");
-        let min_changed = self.min_change && self.min_change_solve()?;
-        // HELD DRAG (`BREP_SKETCH_DRAG_HOLD`, default on, `0` restores relaxing a
-        // drag frame like any solve): see `held_drag_step`. A frame it cannot
+        // HELD DRAG: see `held_drag_step`. A frame it cannot
         // answer is reported through `pins_failed`, and the caller solves it again
         // unheld.
-        let held = !min_changed && self.hold_pins && self.held_drag_step()?;
-        if self.hold_pins && !min_changed && !held {
+        let held = self.hold_pins && self.held_drag_step()?;
+        if self.hold_pins && !held {
             self.pins_failed = true;
         }
-        let polish_complete = if min_changed || held {
-            // The min-change solve and the held step met every row to the polish's
-            // own exactness.
+        let polish_complete = if held {
+            // The held step met every row to the polish's own exactness.
             true
         } else {
             'relax: {
@@ -530,16 +527,14 @@ impl Engine {
                 self.pass_token = format!("{cycle_id}:pre");
                 self.process_constraints_of_type(&Filter::Type(CType::Ground, "⏚"))?;
 
-                // WALK FIRST (`BREP_SKETCH_CONTINUATION`, see `continuation.rs`): a
+                // WALK FIRST (see `continuation.rs`): a
                 // solved sketch whose dimension values were edited walks to the new
                 // values from the caller's own coordinates, and relaxation runs only
                 // when that walk cannot meet every row. The walk keeps the shape the
                 // user drew (no tangent changes side, no arc closes), and it is
                 // cheap where relaxation is not: on a keyhole sketch
                 // relaxation runs to its iteration cap.
-                let walk_on = self.settings.newton_polish
-                    && brep_geometry::switch!("BREP_SKETCH_NEAREST_SOLUTION", true)
-                    && brep_geometry::switch!("BREP_SKETCH_CONTINUATION", true);
+                let walk_on = self.settings.newton_polish && super::continuation::walk_enabled();
                 let walked_first = walk_on && self.is_a_dimension_edit(&stored);
                 if walked_first && self.walk_from(&stored) {
                     break 'relax true;
@@ -655,8 +650,7 @@ impl Engine {
                         }
                     }
                 }
-                // NEAREST SOLUTION (`BREP_SKETCH_NEAREST_SOLUTION`, default on, `0`
-                // restores polishing only from where relaxation stopped). Relaxation
+                // NEAREST SOLUTION. Relaxation
                 // that ends with a row still unmet has not found the sketch's
                 // configuration: on a closed loop of tangent arcs and lines its passes
                 // undo one another, and the shape slides further on every pass (a
@@ -675,7 +669,7 @@ impl Engine {
                 let relaxation_unmet = self.constraints.iter().any(|c| {
                     c.error.as_ref().map_or(false, |error| !error.is_null())
                 });
-                if self.settings.newton_polish && brep_geometry::switch!("BREP_SKETCH_NEAREST_SOLUTION", true) {
+                if self.settings.newton_polish {
                     self.polish_nearest_of_relaxed_and(&stored, relaxation_unmet, walk_on && !walked_first)
                 } else {
                     self.newton_polish()

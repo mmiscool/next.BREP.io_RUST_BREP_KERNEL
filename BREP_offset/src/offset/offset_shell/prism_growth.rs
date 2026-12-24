@@ -119,6 +119,7 @@ fn prism_growth_impl(source: &BrepSolid, distance: f64) -> Result<Option<OffsetS
         Ok((d[0], tangent, d[1].cross(d[2]).dot(axis) / (speed * speed * speed)))
     };
     let mut turn_sign = 0.0f64;
+    let (mut least, mut most) = (f64::INFINITY, 0.0f64);
     for k in 0..512 {
         let (_, _, turn) = frame(s0 + period * (k as f64 + 0.5) / 512.0)?;
         if !(turn.abs() > 1e-12) {
@@ -129,6 +130,7 @@ fn prism_growth_impl(source: &BrepSolid, distance: f64) -> Result<Option<OffsetS
         } else if turn.signum() != turn_sign {
             return Err("the profile is not convex".into());
         }
+        (least, most) = (least.min(turn.abs()), most.max(turn.abs()));
     }
     let point_and_offset = |s: f64| -> Result<(Vec3, Vec3), String> {
         let (point, tangent, _) = frame(s)?;
@@ -185,8 +187,7 @@ fn prism_growth_impl(source: &BrepSolid, distance: f64) -> Result<Option<OffsetS
     // The fits, refined until both read their exact points midway between stations.
     let mut fitted = None;
     let mut stations = FIRST_STATIONS;
-    let most = MAX_STATIONS;
-    while stations <= most {
+    while stations <= MAX_STATIONS {
         let parameters: Vec<f64> = (0..=stations).map(|k| std::f64::consts::TAU * k as f64 / stations as f64).collect();
         let mut points = Vec::with_capacity(stations);
         let mut offsets = Vec::with_capacity(stations);
@@ -227,7 +228,37 @@ fn prism_growth_impl(source: &BrepSolid, distance: f64) -> Result<Option<OffsetS
     let top_tube = net(&[&side_top, &top_corner, &top_rail], &[1.0, quarter, 1.0], 2, circle_knots)?;
     // The caps: planes square to the axis through the cap rails, trimmed by them.
     let base = profile.evaluate(s0)?;
-    let reach = 2.0 * (scale + d);
+    let mut reach = 2.0 * (scale + d);
+    if crate::switch!("BREP_OFFSET_PRISM_CAP_DOMAIN", true) {
+        // On a short closed extrusion the only two vertices can be the
+        // ends of the seam. Neither measures the width of the cap around
+        // that seam. Both rails translate the same fitted rim along the
+        // axis. Its positive-weight control hull bounds both projections.
+        // A partial hull gives no bound. Keep the original reach unless
+        // every projection and the padded size are usable.
+        let extent = rim.control_points.iter().try_fold(0.0_f64, |extent, control| {
+            if !control.w.is_finite() || control.w <= 0.0 {
+                return None;
+            }
+            let delta = control.point().ok()?.sub(base);
+            let (x, y) = (delta.dot(ex), delta.dot(ey));
+            (x.is_finite() && y.is_finite()).then(|| extent.max(x.abs()).max(y.abs()))
+        });
+        if let Some(extent) = extent.filter(|&e| e >= reach && (e + d).is_finite() && e + d > e) {
+            // A round post has an exact growth, as a body of revolution. Its
+            // fitted rim, once its caps hold it, would join a union beside
+            // exact circles and leave gaps there.
+            if most - least <= 1e-9 * most {
+                return Err("a short round post is left to the growth of a body of revolution".into());
+            }
+            // Leave one growth distance outside the trim, keeping its
+            // original seam, axes and world-space control points.
+            reach = extent + d;
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("prism cap domain: rail extent {extent} reach {reach}");
+            }
+        }
+    }
     let cap_plane = |level: f64| -> Result<NurbsSurface, String> {
         let corner = |i: f64, j: f64| {
             let p = base.add(axis.scale(level)).add(ex.scale(reach * i)).add(ey.scale(reach * j));

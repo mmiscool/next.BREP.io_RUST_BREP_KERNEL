@@ -126,6 +126,9 @@ pub fn segments(kind: &str, weld: &Value, seam_length: f64, evaluate: Evaluate<'
         (span >= -1e-9 && pitch > 0.0).then(|| ((span.max(0.0) / pitch + 1e-9).floor() + 1.0) as usize)
     };
     match kind {
+        // Setbacks and windows can change both the piece count and length.
+        // This nominal symbol has no single solved count to print.
+        "WELD" if super::super::has_controlled_fillet_stations(weld) => None,
         "WELD" if matches!(text(weld.get("intermittent")), "CHAIN" | "STAGGERED") => {
             let (segment, pitch) = (get("segmentLength", 10.0)?, get("pitch", 25.0)?);
             count(seam_length - segment, pitch)

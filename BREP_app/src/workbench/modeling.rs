@@ -15,6 +15,7 @@ use super::{FeatureInfo, Workbench, WorkbenchButton};
 fn includes(feature: &FeatureInfo<'_>) -> bool {
     !feature.type_code.starts_with("SM.")
         && !matches!(feature.type_code, "ACOMP" | "APAT")
+        && !super::IMPORT_ONLY_FEATURES.contains(&feature.type_code)
         && !super::gears::is_gear_type(feature.type_code)
 }
 

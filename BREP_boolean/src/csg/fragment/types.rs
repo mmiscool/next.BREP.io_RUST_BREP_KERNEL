@@ -62,7 +62,7 @@ pub struct FaceFragmentRecord {
     pub order: Option<FragmentOrder>,
 }
 
-/// What orders a face's fragments (lane X, fillet-bore-notch): the outer
+/// What orders a face's fragments (fillet-bore-notch): the outer
 /// area of the fragment's region in the face's parameter plane, the key the
 /// arrangement returns regions by, and the region's topological key, the
 /// sorted (chain, segment) list of its outer loop, then the sorted lists of
@@ -77,7 +77,7 @@ pub struct FragmentOrder {
 /// ([`canonical_fragment_order`]).
 pub const FRAGMENT_AREA_TIE: f64 = 1e-9;
 
-/// The order the assembler builds `fragments` in (lane X, fillet-bore-notch).
+/// The order the assembler builds `fragments` in (fillet-bore-notch).
 /// A source face's later fragments are named `_1`, `_2`, ... and every id is
 /// minted in this order, and saved documents reference those names, so it must
 /// not follow the last bits of an area. Each (operand, source face) group keeps

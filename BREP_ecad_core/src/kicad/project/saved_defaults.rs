@@ -73,6 +73,9 @@ pub(super) fn other_edition_defaults(settings: &Value, edition: u8) -> Option<St
     }
     if let Some(rules) = settings["rules"].as_object() {
         for (rule, value) in rules {
+            if matches!(rule.as_str(), "min_track_width" | "min_via_diameter" | "min_through_hole_diameter") {
+                continue;
+            }
             if !edition_board_rule(edition, rule, value) && edition_board_rule(theirs, rule, value) {
                 keys.push(format!("rules.{rule}"));
             }

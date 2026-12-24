@@ -2,7 +2,7 @@
 
 use super::pcurve::{EmittedSurface, Pcurve2d, PcurveOutcome, build_pcurve};
 use super::{
-    BrepSolid, FaceRecord, NurbsCurve, NurbsSurface, StepWriter, edge_for, write_edge_geometry,
+    ExportLookup, FaceRecord, NurbsCurve, NurbsSurface, StepWriter, write_edge_geometry,
 };
 use brep_geometry::analytic_surface::{RevolutionStructure, revolution_structure};
 use brep_geometry::{make_revolution, make_revolution_one_span, recognize_circle};
@@ -306,7 +306,7 @@ pub(super) fn chart(surface: &NurbsSurface) -> Option<(EmittedSurface, bool)> {
 }
 
 pub(super) fn preflight(
-    solid: &BrepSolid,
+    lookup: &ExportLookup<'_>,
     face: &FaceRecord,
     chart: &EmittedSurface,
     tolerance: f64,
@@ -315,7 +315,7 @@ pub(super) fn preflight(
     let mut edges = rustc_hash::FxHashSet::default();
     let mut trims = Vec::new();
     for coedge in face.loops.iter().flat_map(|lp| &lp.coedges) {
-        let edge = edge_for(solid, coedge.edge_id)?;
+        let edge = lookup.edge(coedge.edge_id)?;
         if edge.degenerate || !edges.insert(edge.id) {
             return Err(format!("collapsed or repeated edge {}", edge.id));
         }

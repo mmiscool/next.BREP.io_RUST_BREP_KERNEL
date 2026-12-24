@@ -940,3 +940,4 @@ impl<'a> Stream<'a> {
         Ok(FieldDef { name, kind, count, code })
     }
 }
+

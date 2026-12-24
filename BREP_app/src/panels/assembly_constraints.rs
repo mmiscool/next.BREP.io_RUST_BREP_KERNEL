@@ -27,10 +27,10 @@
 //!   **auto-solve** toggle (`settings.assembly_auto_solve`, consulted by the
 //!   engine's mutation path), the **DOF readout** (dof/rank/redundant +
 //!   over-/under-constrained wording), **Show Constraint Graphics**
-//!   (`settings.show_constraint_graphics` — the render flag lane G consumes),
-//!   and **Update components (N)** — the shell-owned [`UpdateComponents`]
-//!   checker supplies N (source-signature comparison); clicking runs the batch
-//!   refresh through the document-transport lane.
+//!   (`settings.show_constraint_graphics` — the flag the viewport graphics read),
+//!   and **Update components (N)** — the shell-owned [`UpdateComponents`] checker
+//!   supplies N (source-signature comparison); clicking runs the batch refresh
+//!   through the document-transport lane.
 //! * `+` dropdown of the ten types (catalogue order), pre-seeding `elements`
 //!   from the current selection filtered by the type's `selectionFilter`.
 //! * Per row: enable checkbox / **edit** (`✎`) / delete / drag-reorder; status

@@ -26,6 +26,20 @@ pub(super) struct Span {
 }
 
 impl Span {
+    /// Keep the source arc on its swept faces through sewing. Final face naming
+    /// consumes the labels, so no selection metadata reaches the model.
+    pub(super) fn label_bend_faces(&self, piece: &mut BrepSolid) {
+        if self.arc.is_none() {
+            return;
+        }
+        let tag = format!("{}{}", super::BEND_FACE_PREFIX, self.path);
+        for face in piece.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
+            if face.name.as_deref() != Some(INTERIOR_CAP) {
+                face.name = Some(tag.clone());
+            }
+        }
+    }
+
     pub(super) fn read(segment: common::PathSegment, section: Option<MemberBendSection>) -> Result<Self, String> {
         let curve = segment.curve;
         let [first, last] = curve.domain()?;
@@ -393,6 +407,7 @@ pub(super) fn build(
             } else {
                 span.mark_caps(&mut piece, Some(section), !first, !last)?;
             }
+            span.label_bend_faces(&mut piece);
             if transport {
                 if let Some(arc) = &span.arc {
                     normal = normal.rotate_about(arc.axis, arc.sweep);
@@ -418,7 +433,7 @@ pub(super) fn build(
     let [start_offset_mm, end_offset_mm] = trim_offsets;
     let finished_length_mm = length - (start_offset_mm + end_offset_mm);
     let stock_plan = stock_plan(allowance, length, finished_length_mm)?;
-    let mut result = finish_body(ctx, body, area * finished_length_mm)?;
+    let mut result = finish_body(ctx, body, area * finished_length_mm, None)?;
     let end_trim = end_planes
         .iter()
         .any(Option::is_some)

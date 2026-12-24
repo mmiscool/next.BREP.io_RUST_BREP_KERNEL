@@ -101,7 +101,7 @@ pub mod heal;
 #[doc(hidden)]
 pub mod accept;
 pub use accept::{
-    accept_sound, accept_sound_against, accept_sound_against_scoped, resolve_face_crossing, resolve_face_crossing_between,
+    accept_proved, accept_sound, accept_sound_against, accept_sound_against_scoped, resolve_face_crossing, resolve_face_crossing_between,
     take_crossing_repairs,
     CrossingRepairRecord,
 };

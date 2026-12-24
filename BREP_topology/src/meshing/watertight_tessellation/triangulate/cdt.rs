@@ -31,8 +31,8 @@ fn boxes_apart(a: [f64; 4], b: [f64; 4], margin: f64) -> bool {
 /// rounds past their larger abscissa by ulps, inside the margin); left of it
 /// every straddling edge counts, and a closed ring straddles a height an
 /// even number of times — so skipping those rings answers the same boolean.
-/// The plate's planar faces asked all 37 rings about each of 1 226 centroids
-/// (the acceptance lane's remaining cost).
+/// The plate's planar faces asked all 37 rings about each of 1 226
+/// centroids.
 pub struct HoleBoxes {
     boxes: Vec<[f64; 4]>,
     margin: f64,
@@ -204,7 +204,7 @@ pub fn valid_planar_pslg(outer: &[FaceVertex], holes: &[Vec<FaceVertex>]) -> boo
     // a point of both boxes. Rings whose boxes sit that far apart hold no
     // such pair at all. Every pair the scan still tests gets the same test,
     // so the boolean is the one the all-pairs scan returned (683 140 pairs on
-    // the plate's 37-ring face, the acceptance lane).
+    // the plate's 37-ring face).
     let margin = epsilon + 4.0 * f64::EPSILON * span;
     let ring_boxes: Vec<[f64; 4]> = rings.iter().map(|ring| ring_box(ring)).collect();
     let segment_box = |a: [f64; 2], b: [f64; 2]| -> [f64; 4] {

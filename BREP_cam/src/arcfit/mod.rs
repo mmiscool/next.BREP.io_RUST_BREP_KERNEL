@@ -1,4 +1,4 @@
-//! Arc fitting (lane C4, row 2): replaces runs of straight cut chords with
+//! Arc fitting (row 2): replaces runs of straight cut chords with
 //! G2/G3 arcs, planar or helical, in the XY, XZ or YZ plane.
 //!
 //! A fitted arc passes through the run's first and last point and stays

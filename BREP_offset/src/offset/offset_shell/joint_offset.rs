@@ -17,10 +17,10 @@ use super::*;
 use crate::{KernelRefusal, NurbsSurface, OrRefuse};
 
 /// The surface normal at `(u, v)`, or — where the parametrization has a pole
-/// there (an exact sphere octant's pole, lane N `BREP_BLEND_EXACT_OCTANT`) and
+/// there (an exact sphere octant's pole) and
 /// the derivative cross product vanishes — the normal read a hair inside the
 /// domain, which on a smooth carrier is the limit the pole's own normal is.
-/// Lane O 2026-10-28: the octant's pole vertex is also a corner the joint
+/// The octant's pole vertex is also a corner the joint
 /// solve moves, and the bare read refused it ("Vec3.normalized: zero-length
 /// vector"). A point the hair cannot read either keeps the refusal.
 fn normal_at_or_near(surface: &NurbsSurface, u: f64, v: f64) -> Result<Vec3, KernelRefusal> {

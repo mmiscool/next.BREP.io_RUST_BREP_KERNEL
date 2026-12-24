@@ -337,10 +337,12 @@ pub(super) fn tessellate_faces_stride_with_parts(
     let fragments = {
         use rayon::prelude::*;
         let sync_work: Vec<SyncFace> = work.iter().map(|&(id, face)| SyncFace(id, face)).collect();
+        // The caller's legacy-rerun forcing reaches each face's job (exactly, set and restored).
+        let carried = brep_geometry::env_read::Carried::here();
         sync_work
             .par_iter()
             .enumerate()
-            .map(|(index, face)| mesh_one(index, face.0, face.1))
+            .map(|(index, face)| carried.run(|| mesh_one(index, face.0, face.1)))
             .collect::<Result<Vec<_>, _>>()?
     };
     #[cfg(not(feature = "parallel"))]

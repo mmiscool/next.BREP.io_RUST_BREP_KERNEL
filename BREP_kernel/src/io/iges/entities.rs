@@ -148,7 +148,7 @@ pub(crate) fn surface_to_128(surface: &NurbsSurface) -> Result<IgesEntity, Strin
     params.push((dv as i64).to_string());
     // A net whose first and last rows coincide is closed in that direction.
     // It is also flagged periodic: the kernel's pcurves on such a carrier may
-    // run past the domain and wrap, and OpenCASCADE only wraps a parameter on a
+    // run past the domain and wrap, and a reader may wrap a parameter only on a
     // surface marked periodic (otherwise it extrapolates the net, which put
     // m0015's seam-crossing edges 2.8 mm off their face).
     let (closed_u, closed_v) = closed_directions(surface)?;

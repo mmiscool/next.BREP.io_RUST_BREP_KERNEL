@@ -152,6 +152,9 @@ pub(super) fn rotate_curve_about_axis(
     NurbsCurve::new(curve.degree, curve.knots.clone(), controls).ok()
 }
 
+/// More hits than this of one meridian on the other surface mean that the meridians overlap.
+const HIT_CAP: usize = 8;
+
 /// Exact intersection of two surfaces of revolution about a COMMON axis:
 /// by rotational symmetry the intersection is the revolution of the 2D
 /// profile intersections, i.e. circular arcs over the angular overlap.
@@ -176,6 +179,18 @@ pub(super) fn intersect_coaxial_revolutions(
     if perpendicular.length() > 1e-9 * scale {
         return None;
     }
+    // (`BREP_COAXIAL_SINE_GATE`): a pair whose axes agree within tolerance over its
+    // reach is admitted as today; any other pair keeps its arcs only when they lie on `second`.
+    let gate = super::sine_gate::coaxial_mode();
+    let tight = gate == crate::env_read::Mode::Off
+        || super::sine_gate::coaxial_tight(
+            a.frame.axis,
+            b.frame.axis,
+            super::sine_gate::reach_from(a.frame.origin, &[first, second]),
+            perpendicular.length(),
+            tolerance,
+            scale,
+        );
     // Angular interval of `second` expressed in `first`'s frame, its start
     // brought into [0, τ) first. `atan2` lands in (-π, π], so an anti-aligned
     // full-sweep `second` read as (start − τ, start) began as low as −3π and
@@ -224,15 +239,20 @@ pub(super) fn intersect_coaxial_revolutions(
     let middle = (intervals[0].0 + intervals[0].1) / 2.0;
     let generatrix = rotate_curve_about_axis(&a.generatrix, a.frame.origin, a.frame.axis, middle)?;
     let hits = crate::intersect_curve_surface(&generatrix, second, tolerance).ok()?;
-    if hits.len() > 8 {
+    let crossing = super::coaxial_crossing::points(&generatrix, second, &hits, HIT_CAP, tolerance.max(1e-7 * scale));
+    if crossing.is_none() && hits.len() > HIT_CAP {
         // A hit spray means the profiles overlap (coincident surfaces);
         // leave that to the cosurface machinery.
         return None;
     }
-    let radius_floor = (tolerance * 10.0).max(1e-9 * scale);
+    let radius_floor = if gate == crate::env_read::Mode::On {
+        super::sine_gate::coaxial_radius_floor(tolerance, scale)
+    } else {
+        (tolerance * 10.0).max(1e-9 * scale)
+    };
     let mut seen: Vec<(f64, f64)> = Vec::new();
     let mut curves = Vec::new();
-    for hit in hits {
+    let points = crossing.unwrap_or_else(|| {
         // TANGENT-CONTACT SKIP: a meridian hit whose curve tangent lies IN
         // the other surface (hit.tangential — computed exactly by the
         // curve×surface intersector, no projector involved) sweeps a CONTACT
@@ -241,12 +261,11 @@ pub(super) fn intersect_coaxial_revolutions(
         // strands one-use edges at assembly. A transversal meridian crossing
         // keeps tangential=false and is unaffected. Escape hatch:
         // BREP_COAXIAL_TANGENT_SKIP=0.
-        if hit.tangential
-            && crate::env_read::var("BREP_COAXIAL_TANGENT_SKIP").as_deref() != Ok("0")
-        {
-            continue;
-        }
-        let (_, radius, axial) = a.frame.cylindrical(hit.point);
+        let skip = crate::env_read::var("BREP_COAXIAL_TANGENT_SKIP").as_deref() != Ok("0");
+        hits.iter().filter(|hit| !(hit.tangential && skip)).map(|hit| hit.point).collect()
+    });
+    for point in points {
+        let (_, radius, axial) = a.frame.cylindrical(point);
         if radius <= radius_floor {
             continue;
         }
@@ -262,6 +281,13 @@ pub(super) fn intersect_coaxial_revolutions(
             curves.push(
                 make_arc(center, a.frame.x_axis, a.frame.y_axis, radius, *lo, *hi).ok()?,
             );
+        }
+    }
+    if !tight {
+        let worst = super::sine_gate::worst_off_surface(&curves, second);
+        super::sine_gate::note_loose(gate, super::sine_gate::Site::CoaxialRevolutions, worst, tolerance);
+        if !super::sine_gate::perpendicular_keeps(gate, super::sine_gate::Site::CoaxialRevolutions, worst, tolerance) {
+            return None;
         }
     }
     Some(curves)

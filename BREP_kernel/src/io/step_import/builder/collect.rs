@@ -57,7 +57,7 @@ impl<'a> SolidBuilder<'a> {
             .ok_or("step_import: VERTEX_POINT missing geometry")?
             .as_ref_id()?;
         let point = self.resolver.point(point_ref)?;
-        // OCC writes ref-distinct duplicate VERTEX_POINTs at the same
+        // Some writers emit ref-distinct duplicate VERTEX_POINTs at the same
         // location (across sub-shells and reused curves). Weld them: loops
         // chain by kernel vertex identity, so coordinate-equal duplicates
         // tear otherwise-closed loops apart at validation.
@@ -89,9 +89,9 @@ impl<'a> SolidBuilder<'a> {
         let args = entity
             .find("EDGE_CURVE")
             .ok_or_else(|| format!("step_import: #{edge_ref} is not an EDGE_CURVE"))?;
-        let start_ref = args[1].as_ref_id()?;
-        let end_ref = args[2].as_ref_id()?;
-        let curve_ref = args[3].as_ref_id()?;
+        let start_ref = arg(args, 1, "EDGE_CURVE")?.as_ref_id()?;
+        let end_ref = arg(args, 2, "EDGE_CURVE")?.as_ref_id()?;
+        let curve_ref = arg(args, 3, "EDGE_CURVE")?.as_ref_id()?;
         let same_sense = args.get(4).map(|value| !value.enum_is("F")).unwrap_or(true);
 
         let start_vertex_id = self.vertex(start_ref)?;
@@ -466,8 +466,8 @@ impl<'a> SolidBuilder<'a> {
             let args = oe
                 .find("ORIENTED_EDGE")
                 .ok_or("step_import: expected ORIENTED_EDGE")?;
-            let edge_ref = args[3].as_ref_id()?;
-            let forward = !args[4].enum_is("F");
+            let edge_ref = arg(args, 3, "ORIENTED_EDGE")?.as_ref_id()?;
+            let forward = !arg(args, 4, "ORIENTED_EDGE")?.enum_is("F");
             let edge_id = self.edge(edge_ref)?;
             specs.push((edge_id, forward));
         }
@@ -477,7 +477,7 @@ impl<'a> SolidBuilder<'a> {
     /// Phase 1 of face construction: resolve the ADVANCED_FACE's carrier
     /// surface and its ordered coedge bounds, but defer pcurve/loop assembly.
     /// Deferring lets a global pre-pass (`relocate_periodic_rim_seams`) first
-    /// re-seat OCC full-cylinder rim circles onto the surface seam meridian —
+    /// re-seat full-cylinder rim circles onto the surface seam meridian —
     /// a mutation of shared edges/vertices that must happen before any face
     /// derives a pcurve from them (caps can precede their walls in the shell).
     pub(super) fn collect_face(&mut self, face_ref: usize) -> Result<PendingFace, String> {
@@ -493,9 +493,9 @@ impl<'a> SolidBuilder<'a> {
             .ok_or_else(|| {
                 format!("step_import: #{face_ref} is not an ADVANCED_FACE/FACE_SURFACE")
             })?;
-        let bound_refs = args[1].as_list()?.to_vec();
-        let surface_ref = args[2].as_ref_id()?;
-        let face_same_sense = !args[3].enum_is("F");
+        let bound_refs = arg(args, 1, "face")?.as_list()?.to_vec();
+        let surface_ref = arg(args, 2, "face")?.as_ref_id()?;
+        let face_same_sense = !arg(args, 3, "face")?.enum_is("F");
 
         // Build the edge topology first so analytic surfaces (whose STEP form
         // is unbounded) can be sized from the face's actual edge geometry.
@@ -513,8 +513,8 @@ impl<'a> SolidBuilder<'a> {
                     "step_import: face bound #{bound_ref} is not FACE_(OUTER_)BOUND"
                 ));
             };
-            let loop_ref = bargs[1].as_ref_id()?;
-            let orientation = !bargs[2].enum_is("F");
+            let loop_ref = arg(bargs, 1, "FACE_BOUND")?.as_ref_id()?;
+            let orientation = !arg(bargs, 2, "FACE_BOUND")?.enum_is("F");
             let mut specs = self.loop_specs(loop_ref)?;
             if !orientation {
                 specs.reverse();
@@ -616,8 +616,8 @@ impl<'a> SolidBuilder<'a> {
         let Some(args) = entity.find("SPHERICAL_SURFACE") else {
             return Ok(None);
         };
-        let frame = self.resolver.placement(args[1].as_ref_id()?)?;
-        let radius = self.resolver.length(args[2].as_real()?.abs());
+        let frame = self.resolver.placement(arg(args, 1, "SPHERICAL_SURFACE")?.as_ref_id()?)?;
+        let radius = self.resolver.length(arg(args, 2, "SPHERICAL_SURFACE")?.as_real()?.abs());
         let bar = (radius * 1e-7).max(1e-12);
         for (specs, _) in bounds {
             for &(edge_id, forward) in specs {
@@ -679,11 +679,11 @@ impl<'a> SolidBuilder<'a> {
         let Some(args) = entity.find("SPHERICAL_SURFACE") else {
             return Ok(None);
         };
-        let frame = self.resolver.placement(args[1].as_ref_id()?)?;
+        let frame = self.resolver.placement(arg(args, 1, "SPHERICAL_SURFACE")?.as_ref_id()?)?;
         // mm, like the sample geometry this seam derivation is compared with
         // (a raw native-unit radius here silently flipped the hemisphere pick
         // for metre-authored files once coordinates were converted).
-        let radius = self.resolver.length(args[2].as_real()?.abs());
+        let radius = self.resolver.length(arg(args, 2, "SPHERICAL_SURFACE")?.as_real()?.abs());
         if radius <= 1e-12 || bounds.len() != 1 || !bounds[0].1 {
             return Ok(None);
         }
@@ -720,7 +720,7 @@ impl<'a> SolidBuilder<'a> {
         let Some(args) = entity.find("SPHERICAL_SURFACE") else {
             return Ok(None);
         };
-        let frame = self.resolver.placement(args[1].as_ref_id()?)?;
+        let frame = self.resolver.placement(arg(args, 1, "SPHERICAL_SURFACE")?.as_ref_id()?)?;
         let loops = bounds
             .iter()
             .map(|(specs, _)| {
@@ -733,7 +733,7 @@ impl<'a> SolidBuilder<'a> {
         Ok(pole_free_axis(&frame, &loops, face_same_sense))
     }
 
-    /// Phase 2 of face construction: stitch OCC full-cylinder rim loops and
+    /// Phase 2 of face construction: stitch full-cylinder rim loops and
     /// derive each loop's pcurves. Runs after `relocate_periodic_rim_seams`,
     /// so any misaligned rim circles have already been re-seated onto the seam
     /// and the (existing) aligned stitch path applies uniformly.
@@ -746,7 +746,7 @@ impl<'a> SolidBuilder<'a> {
             mut bounds,
         } = pending;
 
-        // OCC/FreeCAD represent a full cylinder wall as TWO separate full-circle
+        // Many files represent a full cylinder wall as TWO separate full-circle
         // loops (top + bottom) with no seam ruling; the kernel needs ONE loop
         // with explicit seam edges. Stitch them before building pcurves.
         self.stitch_seam_circle_loops(&surface, &mut bounds)?;
@@ -769,7 +769,7 @@ impl<'a> SolidBuilder<'a> {
             loops,
             name: None,
         };
-        if face.loops.len() == 1 && switch!("BREP_STEP_SEAM_LUNE_FOLLOWS_SENSE", true) {
+        if face.loops.len() == 1 {
             if let Some(turned) = self.seam_lune_turned(&face)? {
                 face.loops[0] = turned;
             }

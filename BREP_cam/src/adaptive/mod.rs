@@ -1,5 +1,5 @@
 //! Adaptive (constant-engagement) clearing, 3D pocket clearing and rest
-//! roughing (lane C6). Everything here works on the planar engine's exact
+//! roughing. Everything here works on the planar engine's exact
 //! regions (`crate::planar`): the material left at a Z level is a region, the
 //! tool-centre feasible set is a region, and the radial engagement of the
 //! tool at a position is the exact angular measure of the tool circle inside

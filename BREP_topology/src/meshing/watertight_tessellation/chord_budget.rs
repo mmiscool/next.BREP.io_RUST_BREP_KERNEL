@@ -49,10 +49,6 @@ impl std::fmt::Display for TessellationError {
 }
 impl std::error::Error for TessellationError {}
 
-pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_TESS_CHORD_BUDGET", true)
-}
-
 fn certificate_spans(curve: &crate::NurbsCurve) -> Option<Vec<Vec<Vec4>>> {
     let p = curve.degree;
     let points = &curve.control_points;

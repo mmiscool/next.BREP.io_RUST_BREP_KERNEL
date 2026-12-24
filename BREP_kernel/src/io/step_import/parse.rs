@@ -217,7 +217,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse one parameter value.
-    fn parse_value(&mut self) -> Result<Value, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
         self.skip_trivia();
         let c = self.peek().ok_or("step_import: unexpected end of value")?;
         match c {
@@ -229,7 +229,7 @@ impl<'a> Parser<'a> {
                 }
             }
             b'\'' => Ok(Value::Str(self.parse_string()?)),
-            b'(' => Ok(Value::List(self.parse_arg_list()?)),
+            b'(' => Ok(Value::List(self.parse_arg_list(depth + 1)?)),
             b'$' => {
                 self.pos += 1;
                 Ok(Value::Unset)
@@ -257,7 +257,7 @@ impl<'a> Parser<'a> {
                 let keyword = self.parse_keyword();
                 self.skip_trivia();
                 if self.peek() == Some(b'(') {
-                    Ok(Value::Typed(keyword, self.parse_arg_list()?))
+                    Ok(Value::Typed(keyword, self.parse_arg_list(depth + 1)?))
                 } else {
                     Ok(Value::Enum(keyword))
                 }
@@ -270,7 +270,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse `( value, value, … )`. The opening paren is consumed here.
-    fn parse_arg_list(&mut self) -> Result<Vec<Value>, String> {
+    fn parse_arg_list(&mut self, depth: usize) -> Result<Vec<Value>, String> {
+        args::check_depth(depth)?;
         self.skip_trivia();
         if self.peek() != Some(b'(') {
             return Err("step_import: expected '('".into());
@@ -288,7 +289,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
                 None => return Err("step_import: unterminated list".into()),
-                _ => items.push(self.parse_value()?),
+                _ => items.push(self.parse_value(depth)?),
             }
         }
     }
@@ -309,7 +310,7 @@ impl<'a> Parser<'a> {
                     }
                     Some(c) if c.is_ascii_alphabetic() => {
                         let keyword = self.parse_keyword();
-                        let args = self.parse_arg_list()?;
+                        let args = self.parse_arg_list(0)?;
                         records.push((keyword, args));
                     }
                     other => {
@@ -326,7 +327,7 @@ impl<'a> Parser<'a> {
             if keyword.is_empty() {
                 return Err("step_import: expected an entity keyword".into());
             }
-            let args = self.parse_arg_list()?;
+            let args = self.parse_arg_list(0)?;
             Ok(Entity {
                 records: vec![(keyword, args)],
             })
@@ -818,7 +819,7 @@ impl<'a> Resolver<'a> {
         let args = entity
             .find("AXIS2_PLACEMENT_3D")
             .ok_or_else(|| format!("step_import: #{id} is not an AXIS2_PLACEMENT_3D"))?;
-        let origin = self.point(args[1].as_ref_id()?)?;
+        let origin = self.point(arg(args, 1, "AXIS2_PLACEMENT_3D")?.as_ref_id()?)?;
         let z = match args.get(2) {
             Some(Value::Ref(axis_ref)) => self.direction(*axis_ref)?,
             _ => Vec3::new(0.0, 0.0, 1.0),
@@ -850,19 +851,19 @@ impl<'a> Resolver<'a> {
         sphere_axis: Option<Vec3>,
     ) -> Result<Option<NurbsSurface>, String> {
         if let Some(args) = entity.find("PLANE") {
-            let frame = self.placement(args[1].as_ref_id()?)?;
+            let frame = self.placement(arg(args, 1, "PLANE")?.as_ref_id()?)?;
             return Ok(Some(build_plane_over(&frame, samples)?));
         }
         if let Some(args) = entity.find("CYLINDRICAL_SURFACE") {
-            let frame = reseam(&self.placement(args[1].as_ref_id()?)?, samples);
-            let radius = self.length(args[2].as_real()?);
+            let frame = reseam(&self.placement(arg(args, 1, "CYLINDRICAL_SURFACE")?.as_ref_id()?)?, samples);
+            let radius = self.length(arg(args, 2, "CYLINDRICAL_SURFACE")?.as_real()?);
             let (base, height, _) = axial_extent(&frame, samples);
             return Ok(Some(build_cylinder(&frame, radius, base, height)?));
         }
         if let Some(args) = entity.find("CONICAL_SURFACE") {
-            let frame = reseam_cone(&self.placement(args[1].as_ref_id()?)?, samples);
-            let radius = self.length(args[2].as_real()?);
-            let semi_angle = self.cone_semi_angle(args[3].as_real()?);
+            let frame = reseam_cone(&self.placement(arg(args, 1, "CONICAL_SURFACE")?.as_ref_id()?)?, samples);
+            let radius = self.length(arg(args, 2, "CONICAL_SURFACE")?.as_real()?);
+            let semi_angle = self.cone_semi_angle(arg(args, 3, "CONICAL_SURFACE")?.as_real()?);
             let (base, height, c_start) = axial_extent(&frame, samples);
             let tan = semi_angle.tan();
             let (base, height, c_start) = cone_cap_to_apex(&frame, samples, radius, tan, (base, height, c_start));
@@ -931,7 +932,7 @@ impl<'a> Resolver<'a> {
             )?));
         }
         if let Some(args) = entity.find("SPHERICAL_SURFACE") {
-            let placement = self.placement(args[1].as_ref_id()?)?;
+            let placement = self.placement(arg(args, 1, "SPHERICAL_SURFACE")?.as_ref_id()?)?;
             let placement = match sphere_axis {
                 Some(axis) => frame_about_axis(&placement, axis)?,
                 None => placement,
@@ -947,28 +948,28 @@ impl<'a> Resolver<'a> {
             } else {
                 reseam(&placement, samples)
             };
-            let radius = self.length(args[2].as_real()?);
+            let radius = self.length(arg(args, 2, "SPHERICAL_SURFACE")?.as_real()?);
             return Ok(Some(build_sphere(&frame, radius)?));
         }
         if let Some(args) = entity.find("TOROIDAL_SURFACE") {
-            let frame = reseam(&self.placement(args[1].as_ref_id()?)?, samples);
-            let major = self.length(args[2].as_real()?);
-            let minor = self.length(args[3].as_real()?);
+            let frame = reseam(&self.placement(arg(args, 1, "TOROIDAL_SURFACE")?.as_ref_id()?)?, samples);
+            let major = self.length(arg(args, 2, "TOROIDAL_SURFACE")?.as_real()?);
+            let minor = self.length(arg(args, 3, "TOROIDAL_SURFACE")?.as_real()?);
             return Ok(Some(build_torus(&frame, major, minor)?));
         }
         if let Some(args) = entity.find("SURFACE_OF_LINEAR_EXTRUSION") {
             // SURFACE_OF_LINEAR_EXTRUSION(name, swept_curve, extrusion VECTOR).
-            // The carrier is conceptually infinite along the sweep (OCC writes
+            // The carrier is conceptually infinite along the sweep (many files write
             // a UNIT vector), so — like the cylinder/cone axial sizing — the
             // v-extent must come from the face's sampled boundary, not the
             // vector's magnitude.
-            let profile_ref = args[1].as_ref_id()?;
-            let vector_ref = args[2].as_ref_id()?;
+            let profile_ref = arg(args, 1, "SURFACE_OF_LINEAR_EXTRUSION")?.as_ref_id()?;
+            let vector_ref = arg(args, 2, "SURFACE_OF_LINEAR_EXTRUSION")?.as_ref_id()?;
             let vector_entity = self.get(vector_ref)?;
             let vector_args = vector_entity.find("VECTOR").ok_or_else(|| {
                 format!("step_import: extrusion axis #{vector_ref} is not a VECTOR")
             })?;
-            let direction = self.direction(vector_args[1].as_ref_id()?)?;
+            let direction = self.direction(arg(vector_args, 1, "VECTOR")?.as_ref_id()?)?;
             let profile = match self.open_conic_generatrix(profile_ref, direction, samples) {
                 Some(conic) => conic,
                 None => self.curve(profile_ref),
@@ -1054,8 +1055,21 @@ impl<'a> Resolver<'a> {
         same_sense: bool,
         closed: bool,
     ) -> Result<NurbsCurve, String> {
+        self.resolve_edge_curve_at(id, p_start, p_end, same_sense, closed, 0)
+    }
+
+    fn resolve_edge_curve_at(
+        &self,
+        id: usize,
+        p_start: Vec3,
+        p_end: Vec3,
+        same_sense: bool,
+        closed: bool,
+        depth: usize,
+    ) -> Result<NurbsCurve, String> {
+        args::check_depth(depth)?;
         let entity = self.get(id)?;
-        // OCC writes edge geometry as a curve-on-surface bundle:
+        // Many files write edge geometry as a curve-on-surface bundle:
         // SURFACE_CURVE / SEAM_CURVE / INTERSECTION_CURVE(name, curve_3d,
         // (pcurve refs…), master). The 3D curve carries the geometry; the
         // pcurve associates are rebuilt by our own projection, so unwrap and
@@ -1066,7 +1080,7 @@ impl<'a> Resolver<'a> {
                     .get(1)
                     .ok_or_else(|| format!("step_import: {wrapper} #{id} missing curve_3d"))?
                     .as_ref_id()?;
-                return self.resolve_edge_curve(inner, p_start, p_end, same_sense, closed);
+                return self.resolve_edge_curve_at(inner, p_start, p_end, same_sense, closed, depth + 1);
             }
         }
         if entity.has("B_SPLINE_CURVE")
@@ -1075,7 +1089,7 @@ impl<'a> Resolver<'a> {
         {
             let curve = self.curve(id)?;
             let authored_closed = bspline_curve_declares_closed(entity);
-            // OCC reuses ONE long spline across several EDGE_CURVEs, each
+            // Some writers reuse ONE long spline across several EDGE_CURVEs, each
             // trimmed to a sub-range purely by its vertices (a SURFACE_CURVE
             // habit). When the edge's vertices project strictly inside the
             // spline's domain, extract that sub-curve; a full-extent edge
@@ -1133,9 +1147,8 @@ impl<'a> Resolver<'a> {
                     projection.distance <= super::geometry::VENDOR_ENDPOINT_HEAL_CEILING
                         && (projection.u <= dom0 + span_tol || projection.u >= dom1 - span_tol)
                 };
-                let one_end_overrun = switch!("BREP_STEP_TRIM_ONE_END_OVERRUN", true);
                 let vertex_names_range = |projection: &crate::CurveProjection, point: Vec3| -> Result<bool, String> {
-                    Ok(near_interior(projection, point)? || (one_end_overrun && at_own_end(projection)))
+                    Ok(near_interior(projection, point)? || at_own_end(projection))
                 };
                 let on_curve = (t_start.distance <= 1e-5 * scale && t_end.distance <= 1e-5 * scale)
                     || (!whole_healable
@@ -1160,6 +1173,12 @@ impl<'a> Resolver<'a> {
                         ) {
                             return Ok(piece);
                         }
+                        closed_trim::failed_join("on_curve");
+                    }
+                    if let Some(piece) = closed_trim::before_plain_split(
+                        &curve, authored_closed, t_start.u, t_end.u, same_sense, periodic_tol,
+                    )? {
+                        return Ok(piece);
                     }
                     let (lo, hi, reversed) = if t_start.u <= t_end.u {
                         (t_start.u, t_end.u, false)
@@ -1202,6 +1221,7 @@ impl<'a> Resolver<'a> {
                         {
                             return Ok(piece);
                         }
+                        closed_trim::failed_join("off_curve");
                     }
                 }
             }
@@ -1238,24 +1258,24 @@ impl<'a> Resolver<'a> {
             };
         }
         if let Some(args) = entity.find("CIRCLE") {
-            let frame = self.placement(args[1].as_ref_id()?)?;
-            let radius = self.length(args[2].as_real()?);
+            let frame = self.placement(arg(args, 1, "CIRCLE")?.as_ref_id()?)?;
+            let radius = self.length(arg(args, 2, "CIRCLE")?.as_real()?);
             return build_conic_edge(&frame, radius, radius, p_start, p_end, same_sense, closed);
         }
         if let Some(args) = entity.find("ELLIPSE") {
-            let frame = self.placement(args[1].as_ref_id()?)?;
-            let semi_major = self.length(args[2].as_real()?);
-            let semi_minor = self.length(args[3].as_real()?);
+            let frame = self.placement(arg(args, 1, "ELLIPSE")?.as_ref_id()?)?;
+            let semi_major = self.length(arg(args, 2, "ELLIPSE")?.as_real()?);
+            let semi_minor = self.length(arg(args, 3, "ELLIPSE")?.as_real()?);
             return build_conic_edge(
                 &frame, semi_major, semi_minor, p_start, p_end, same_sense, closed,
             );
         }
         if let Some(args) = entity.find("HYPERBOLA") {
-            let frame = self.placement(args[1].as_ref_id()?)?;
+            let frame = self.placement(arg(args, 1, "HYPERBOLA")?.as_ref_id()?)?;
             return build_hyperbola_edge(
                 &frame,
-                self.length(args[2].as_real()?),
-                self.length(args[3].as_real()?),
+                self.length(arg(args, 2, "HYPERBOLA")?.as_real()?),
+                self.length(arg(args, 3, "HYPERBOLA")?.as_real()?),
                 p_start,
                 p_end,
                 same_sense,
@@ -1263,10 +1283,10 @@ impl<'a> Resolver<'a> {
             );
         }
         if let Some(args) = entity.find("PARABOLA") {
-            let frame = self.placement(args[1].as_ref_id()?)?;
+            let frame = self.placement(arg(args, 1, "PARABOLA")?.as_ref_id()?)?;
             return build_parabola_edge(
                 &frame,
-                self.length(args[2].as_real()?),
+                self.length(arg(args, 2, "PARABOLA")?.as_real()?),
                 p_start,
                 p_end,
                 same_sense,
@@ -1293,15 +1313,15 @@ impl<'a> Resolver<'a> {
             (None, None) => return None,
         };
         Some((|| {
-            let frame = self.placement(args[1].as_ref_id()?)?;
+            let frame = self.placement(arg(args, 1, "open conic")?.as_ref_id()?)?;
             let across = sweep.dot(frame.z);
             if across.abs() < 1e-9 {
                 return Err("an open conic swept within its own plane".to_string());
             }
             let (first, second) = if parabola {
-                (self.length(args[2].as_real()?), 0.0)
+                (self.length(arg(args, 2, "open conic")?.as_real()?), 0.0)
             } else {
-                (self.length(args[2].as_real()?), self.length(args[3].as_real()?))
+                (self.length(arg(args, 2, "open conic")?.as_real()?), self.length(arg(args, 3, "open conic")?.as_real()?))
             };
             let parameter = |point: Vec3| {
                 let offset = point.sub(frame.origin);
@@ -1336,10 +1356,10 @@ impl<'a> Resolver<'a> {
             entity.find("B_SPLINE_CURVE"),
             entity.find("B_SPLINE_CURVE_WITH_KNOTS"),
         ) {
-            let degree = spline[0].as_int()? as usize;
-            let point_refs = spline[1].as_list()?;
+            let degree = arg(spline, 0, "B_SPLINE_CURVE")?.as_int()? as usize;
+            let point_refs = arg(spline, 1, "B_SPLINE_CURVE")?.as_list()?;
             let (multiplicities, knot_values) = if with_knots.len() >= 2 {
-                (with_knots[0].as_list()?, with_knots[1].as_list()?)
+                (arg(with_knots, 0, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?, arg(with_knots, 1, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?)
             } else {
                 return Err("step_import: B_SPLINE_CURVE_WITH_KNOTS missing knots".into());
             };
@@ -1357,10 +1377,10 @@ impl<'a> Resolver<'a> {
         }
         // Simple non-rational form.
         if let Some(args) = entity.find("B_SPLINE_CURVE_WITH_KNOTS") {
-            let degree = args[1].as_int()? as usize;
-            let point_refs = args[2].as_list()?;
-            let multiplicities = args[6].as_list()?;
-            let knot_values = args[7].as_list()?;
+            let degree = arg(args, 1, "B_SPLINE_CURVE_WITH_KNOTS")?.as_int()? as usize;
+            let point_refs = arg(args, 2, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?;
+            let multiplicities = arg(args, 6, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?;
+            let knot_values = arg(args, 7, "B_SPLINE_CURVE_WITH_KNOTS")?.as_list()?;
             let weights = vec![1.0; point_refs.len()];
             return self.build_curve(degree, point_refs, multiplicities, knot_values, &weights);
         }
@@ -1370,8 +1390,8 @@ impl<'a> Resolver<'a> {
         for kind in IMPLIED_KNOT_CURVES {
             let Some(own) = entity.find(kind) else { continue };
             let (degree, point_refs) = match entity.find("B_SPLINE_CURVE") {
-                Some(spline) => (spline[0].as_int()? as usize, spline[1].as_list()?),
-                None => (own[1].as_int()? as usize, own[2].as_list()?),
+                Some(spline) => (arg(spline, 0, "B_SPLINE_CURVE")?.as_int()? as usize, arg(spline, 1, "B_SPLINE_CURVE")?.as_list()?),
+                None => (arg(own, 1, kind)?.as_int()? as usize, arg(own, 2, kind)?.as_list()?),
             };
             let weights = match entity.find("RATIONAL_B_SPLINE_CURVE") {
                 Some(rational) => rational
@@ -1399,14 +1419,14 @@ impl<'a> Resolver<'a> {
         // ellipse is the affine image of a unit circle; a == b degenerates to
         // a plain circle).
         if let Some(args) = entity.find("CIRCLE") {
-            let frame = self.placement(args[1].as_ref_id()?)?;
-            let radius = self.length(args[2].as_real()?);
+            let frame = self.placement(arg(args, 1, "B_SPLINE_CURVE")?.as_ref_id()?)?;
+            let radius = self.length(arg(args, 2, "B_SPLINE_CURVE")?.as_real()?);
             return build_ellipse_arc(&frame, radius, radius, 0.0, std::f64::consts::TAU);
         }
         if let Some(args) = entity.find("ELLIPSE") {
-            let frame = self.placement(args[1].as_ref_id()?)?;
-            let semi_major = self.length(args[2].as_real()?);
-            let semi_minor = self.length(args[3].as_real()?);
+            let frame = self.placement(arg(args, 1, "B_SPLINE_CURVE")?.as_ref_id()?)?;
+            let semi_major = self.length(arg(args, 2, "B_SPLINE_CURVE")?.as_real()?);
+            let semi_minor = self.length(arg(args, 3, "B_SPLINE_CURVE")?.as_real()?);
             return build_ellipse_arc(&frame, semi_major, semi_minor, 0.0, std::f64::consts::TAU);
         }
         Err(format!(
@@ -1423,7 +1443,7 @@ impl<'a> Resolver<'a> {
         knot_values: &[Value],
         weights: &[f64],
     ) -> Result<NurbsCurve, String> {
-        let mut knots = expand_knots(multiplicities, knot_values)?;
+        let mut knots = expand_knots(multiplicities, knot_values, point_refs.len())?;
         let mut control_points = self.control_points(point_refs, weights)?;
         reparameterize_collapsed_bezier_domain(degree, &mut knots, &control_points)?;
         clamp_spline(degree, &mut knots, &mut control_points)?;
@@ -1440,6 +1460,18 @@ impl<'a> Resolver<'a> {
         sphere_seam: Option<Vec3>,
         sphere_axis: Option<Vec3>,
     ) -> Result<NurbsSurface, String> {
+        self.surface_for_face_at(id, samples, sphere_seam, sphere_axis, 0)
+    }
+
+    fn surface_for_face_at(
+        &self,
+        id: usize,
+        samples: &[Vec3],
+        sphere_seam: Option<Vec3>,
+        sphere_axis: Option<Vec3>,
+        depth: usize,
+    ) -> Result<NurbsSurface, String> {
+        args::check_depth(depth)?;
         let entity = self.get(id)?;
         // OFFSET_SURFACE(name, basis_surface, distance, self_intersect): a copy
         // of the basis carrier shifted along its own normal by `distance`.
@@ -1460,7 +1492,7 @@ impl<'a> Resolver<'a> {
                     .ok_or("step_import: OFFSET_SURFACE missing distance")?
                     .as_real()?,
             );
-            let basis = self.surface_for_face(basis_ref, samples, sphere_seam, sphere_axis)?;
+            let basis = self.surface_for_face_at(basis_ref, samples, sphere_seam, sphere_axis, depth + 1)?;
             // A temporary carrier face with same_sense = true, so
             // stable_face_normal returns the raw du×dv normal. offset_surface
             // shifts by -distance·N, so negate to follow STEP's convention of
@@ -1490,13 +1522,13 @@ impl<'a> Resolver<'a> {
             entity.find("B_SPLINE_SURFACE"),
             entity.find("B_SPLINE_SURFACE_WITH_KNOTS"),
         ) {
-            let degree_u = spline[0].as_int()? as usize;
-            let degree_v = spline[1].as_int()? as usize;
-            let grid = spline[2].as_list()?;
-            let u_mult = with_knots[0].as_list()?;
-            let v_mult = with_knots[1].as_list()?;
-            let u_knots = with_knots[2].as_list()?;
-            let v_knots = with_knots[3].as_list()?;
+            let degree_u = arg(spline, 0, "B_SPLINE_SURFACE")?.as_int()? as usize;
+            let degree_v = arg(spline, 1, "B_SPLINE_SURFACE")?.as_int()? as usize;
+            let grid = arg(spline, 2, "B_SPLINE_SURFACE")?.as_list()?;
+            let u_mult = arg(with_knots, 0, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
+            let v_mult = arg(with_knots, 1, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
+            let u_knots = arg(with_knots, 2, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
+            let v_knots = arg(with_knots, 3, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
             let weights = entity.find("RATIONAL_B_SPLINE_SURFACE").map(|rational| {
                 rational
                     .first()
@@ -1519,13 +1551,13 @@ impl<'a> Resolver<'a> {
         }
         // Simple non-rational form.
         if let Some(args) = entity.find("B_SPLINE_SURFACE_WITH_KNOTS") {
-            let degree_u = args[1].as_int()? as usize;
-            let degree_v = args[2].as_int()? as usize;
-            let grid = args[3].as_list()?;
-            let u_mult = args[8].as_list()?;
-            let v_mult = args[9].as_list()?;
-            let u_knots = args[10].as_list()?;
-            let v_knots = args[11].as_list()?;
+            let degree_u = arg(args, 1, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_int()? as usize;
+            let degree_v = arg(args, 2, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_int()? as usize;
+            let grid = arg(args, 3, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
+            let u_mult = arg(args, 8, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
+            let v_mult = arg(args, 9, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
+            let u_knots = arg(args, 10, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
+            let v_knots = arg(args, 11, "B_SPLINE_SURFACE_WITH_KNOTS")?.as_list()?;
             return self.build_surface(
                 degree_u, degree_v, grid, u_mult, v_mult, u_knots, v_knots, None,
             );
@@ -1535,9 +1567,10 @@ impl<'a> Resolver<'a> {
         for kind in IMPLIED_KNOT_SURFACES {
             let Some(own) = entity.find(kind) else { continue };
             let (degree_u, degree_v, grid) = match entity.find("B_SPLINE_SURFACE") {
-                Some(spline) => (spline[0].as_int()? as usize, spline[1].as_int()? as usize, spline[2].as_list()?),
-                None => (own[1].as_int()? as usize, own[2].as_int()? as usize, own[3].as_list()?),
+                Some(spline) => (arg(spline, 0, "B_SPLINE_SURFACE")?.as_int()? as usize, arg(spline, 1, "B_SPLINE_SURFACE")?.as_int()? as usize, arg(spline, 2, "B_SPLINE_SURFACE")?.as_list()?),
+                None => (arg(own, 1, kind)?.as_int()? as usize, arg(own, 2, kind)?.as_int()? as usize, arg(own, 3, kind)?.as_list()?),
             };
+            args::check_net(grid)?;
             let rows = grid.len();
             let columns = grid.first().ok_or("step_import: empty control net")?.as_list()?.len();
             let knots_u = implied_knots(kind, degree_u, rows)?;
@@ -1571,8 +1604,9 @@ impl<'a> Resolver<'a> {
         v_knots: &[Value],
         weight_grid: Option<&[Value]>,
     ) -> Result<NurbsSurface, String> {
-        let knots_u = expand_knots(u_mult, u_knots)?;
-        let knots_v = expand_knots(v_mult, v_knots)?;
+        args::check_net(grid)?;
+        let knots_u = expand_knots(u_mult, u_knots, grid.len())?;
+        let knots_v = expand_knots(v_mult, v_knots, grid.first().and_then(|v| v.as_list().ok()).map_or(0, <[_]>::len))?;
         self.build_surface_on_knots(degree_u, degree_v, grid, knots_u, knots_v, weight_grid)
     }
 
@@ -1641,6 +1675,7 @@ const IMPLIED_KNOT_SURFACES: [&str; 3] =
 /// `degree` deep and each end knot `degree + 1` deep. Only the spacing matters to the shape, so the
 /// values start where convenient.
 pub(super) fn implied_knots(kind: &str, degree: usize, count: usize) -> Result<Vec<f64>, String> {
+    args::check_degree(degree, count)?;
     if degree == 0 || count < degree + 1 {
         return Err(format!("step_import: {kind} of degree {degree} needs more than {count} control points"));
     }
@@ -1750,8 +1785,8 @@ fn clamp_spline_start<T: SplineElement>(
     // starts its u knots at -5.08e-17 four times and then 0.0 (cubic): every
     // evaluation at the domain start had zero weight and the body was refused.
     // Read with the extra knot dropped the face measures 13.55 mm2 inside its
-    // whole surface's 13.62 mm2; OpenCASCADE's 2514.87 mm2 for it is the zero
-    // weight blowing up its integration, and the body otherwise agrees to 1e-5.
+    // whole surface's 13.62 mm2 (an integration that keeps the zero
+    // weight blows up to 2514.87 mm2), and the body otherwise agrees to 1e-5.
     let first = knots[0];
     let leading = knots.iter().take_while(|knot| (**knot - first).abs() <= crate::curve::KNOT_IDENTITY_TOL).count();
     if leading > p + 1 && points.len() > leading - (p + 1) + p {
@@ -1797,6 +1832,7 @@ pub(super) fn clamp_spline<T: SplineElement>(
     knots: &mut Vec<f64>,
     points: &mut Vec<T>,
 ) -> Result<(), String> {
+    args::check_degree(degree, points.len())?;
     clamp_spline_start(degree, knots, points)?;
     // Clamp the end by symmetry: reverse the parameterization and re-clamp.
     knots.reverse();
@@ -1921,7 +1957,7 @@ pub(super) fn directed_periodic_curve_piece(
     }
 }
 
-pub(super) fn expand_knots(multiplicities: &[Value], knot_values: &[Value]) -> Result<Vec<f64>, String> {
+pub(super) fn expand_knots(multiplicities: &[Value], knot_values: &[Value], poles: usize) -> Result<Vec<f64>, String> {
     if multiplicities.len() != knot_values.len() {
         return Err("step_import: knot multiplicity/value length mismatch".into());
     }
@@ -1930,6 +1966,9 @@ pub(super) fn expand_knots(multiplicities: &[Value], knot_values: &[Value]) -> R
         let count = mult.as_int()?;
         if count < 1 {
             return Err("step_import: non-positive knot multiplicity".into());
+        }
+        if args::guarded() && count as u64 > (2 * poles).saturating_sub(knots.len()) as u64 {
+            return Err("step_import: too many knots for control polygon".into());
         }
         let knot = value.as_real()?;
         for _ in 0..count {
@@ -1951,6 +1990,7 @@ pub(super) fn reparameterize_collapsed_bezier_domain(
     knots: &mut [f64],
     control_points: &[Vec4],
 ) -> Result<bool, String> {
+    args::check_degree(degree, control_points.len())?;
     let order = degree + 1;
     if control_points.len() != order || knots.len() != 2 * order {
         return Ok(false);

@@ -51,10 +51,9 @@
 //! smaller margin and longer ramps, a bounded number of times
 //! ([`ATTEMPTS`]).
 //!
-//! `BREP_BLEND_RADIUS_RELIEF=0`/`off` is the escape hatch: the fold refuses
-//! as it did before 2026-10-21, and a support cusped under the edge's end is
-//! neither admitted by the support check nor tapered before the free end
-//! (`blend/taper_runout.rs`, the concave-sliver report).
+//! Before 2026-10-21 the fold refused, and a support cusped under the edge's
+//! end was neither admitted by the support check nor tapered before the free
+//! end (`blend/taper_runout.rs`, the concave-sliver report).
 
 use crate::topology::{BrepSolid, EdgeRecord};
 use crate::{KernelRefusal, KernelStage, OrRefuse, Vec3};
@@ -79,17 +78,6 @@ const RAMP_SLOPE: [f64; ATTEMPTS] = [0.25, 0.15, 0.1, 0.1];
 
 /// How many plans a relief tries before it gives up.
 pub const ATTEMPTS: usize = 4;
-
-/// `BREP_RELIEF_RAMP_WITHIN_2R` (on by default; `=0` restores the ramps' own
-/// lengths): see the ramp in the plan.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn relief_ramp_within_2r_on() -> bool {
-    relief_ramp_within_2r_switch()
-}
-
-pub(crate) fn relief_ramp_within_2r_switch() -> bool {
-    crate::switch!("BREP_RELIEF_RAMP_WITHIN_2R", true)
-}
 
 /// Ceiling stations per edge, at the midpoints of equal parameter intervals.
 const CEILING_STATIONS: usize = 48;
@@ -146,6 +134,18 @@ const FOLD_MARGIN: f64 = 1e-6;
 /// network's rows-loop refusal, which the next attempt's [`MARGIN`] answers.
 const SECTION_ADVANCE_FLOOR: f64 = 0.1;
 
+/// The thin-wedge reading ([`measure_thin_ceilings`]): no point of the ball's
+/// section may advance more than this many times as fast as the edge does.
+/// In a wedge of angle θ the ball's contacts stand `r cot(θ/2)` from the edge,
+/// so where the edge turns at radius ρ about a point on the far side of the
+/// material they run `1 + r cot(θ/2) / ρ` times as fast as it. The knife-mouth
+/// report (2026-12-21: r 1 on the rim where a bore breaks out through a
+/// sculpted skin, 4 degrees at its tip, the rim turning at 0.43 there): the
+/// rim builds at a constant r 0.03 and not at 0.04; this bar reads 0.015 at
+/// the station nearest the tip and r 1 from 0.7 along the rim, and the relief
+/// builds. At 3 and at 6 it reads 0.010 and 0.023 there and builds as well.
+const SECTION_OUTRUN: f64 = 4.0;
+
 /// Points read across each section by the advance test, contacts included.
 const SECTION_SAMPLES: usize = 8;
 
@@ -179,8 +179,6 @@ const PEAK_LEVELS: usize = 2;
 /// 1e-7 floor by 2.2e-5 at 64 samples and 4.4e-7 at 256.
 const LAW_SAMPLES: usize = 1024;
 
-const RELIEF_DEFAULT: bool = true;
-
 thread_local! {
     /// Set while a relief builds, so the constant builds it makes do not
     /// relieve again.
@@ -188,30 +186,10 @@ thread_local! {
     static MISFIT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `BREP_BLEND_RADIUS_RELIEF=1`/`on` (the default) relieves a folding
-/// constant-radius fillet; `=0`/`off` refuses it as before.
+/// Whether a folding constant-radius fillet is relieved: always, except
+/// under a relief already building.
 pub fn radius_relief_on() -> bool {
-    !RELIEVING.with(|active| active.get()) && relief_switch()
-}
-
-/// The taper network's flush join at a varying radius (a stripe whose law
-/// ramps through a smooth vertex, solved at its END radius there), which the
-/// relief's ramps need: on with the relief, and off under its escape hatch,
-/// where it refuses as before.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn tapered_flush_join_on() -> bool {
-    relief_switch()
-}
-
-pub(crate) fn relief_switch() -> bool {
-    switch!(live "BREP_BLEND_RADIUS_RELIEF", RELIEF_DEFAULT)
-}
-
-
-/// The relief's switch, whether or not a relief is building now.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn relief_enabled() -> bool {
-    relief_switch()
+    !RELIEVING.with(|active| active.get())
 }
 
 /// Is a relief building on this thread ([`Relieving`])?
@@ -248,7 +226,7 @@ fn debug_on() -> bool {
 /// [`CEILING_STATIONS`] station midpoints. A station where even the smallest
 /// ball does not solve reads zero.
 pub fn edge_ceilings(solid: &BrepSolid, edge: &EdgeRecord, radius: f64) -> Result<Vec<(f64, f64)>, KernelRefusal> {
-    Ok(station_ceilings(solid, edge, radius, false, false)?.into_iter().map(|(fraction, ceiling, _)| (fraction, ceiling)).collect())
+    Ok(station_ceilings(solid, edge, radius, false, false, false)?.into_iter().map(|(fraction, ceiling, _)| (fraction, ceiling)).collect())
 }
 
 /// [`edge_ceilings`] with each station's reason: `true` when the first ball
@@ -264,7 +242,10 @@ pub fn edge_ceilings(solid: &BrepSolid, edge: &EdgeRecord, radius: f64) -> Resul
 ///
 /// `past` reads a limit that did not solve by its last ball's fold number
 /// ([`fold_past_radius_mode`]).
-fn station_ceilings(solid: &BrepSolid, edge: &EdgeRecord, radius: f64, strict: bool, past: bool) -> Result<Vec<(f64, f64, bool)>, KernelRefusal> {
+///
+/// `thin` also reads a ball whose section outruns the edge
+/// ([`SECTION_OUTRUN`]) as not fitting.
+fn station_ceilings(solid: &BrepSolid, edge: &EdgeRecord, radius: f64, strict: bool, past: bool, thin: bool) -> Result<Vec<(f64, f64, bool)>, KernelRefusal> {
     let (fold_limit, advance_floor) = if strict { (1.0, 0.0) } else { (FOLD_LIMIT, SECTION_ADVANCE_FLOOR) };
     let (first_face, first_loop, first_coedge) = locate_mate(solid, edge.id, None)?;
     let (second_face, _, second_coedge) = locate_mate(solid, edge.id, Some((first_face.id, first_loop)))?;
@@ -303,7 +284,19 @@ fn station_ceilings(solid: &BrepSolid, edge: &EdgeRecord, radius: f64, strict: b
                     let (_, p1, p2, centre) = tangency_residual(surfaces[0], surfaces[1], rho, uv, point, tangent)?;
                     Ok((uv, p1, p2, centre))
                 };
-                let reading = super::fold::fold_number(r, span, t, uv, &probe, surfaces, scale);
+                // The thin reading's probe step shrinks with the ball: the fold
+                // probe wants its neighbours' centres within a radius of its
+                // own, and beside a thin wedge's tip the centre runs several
+                // times as fast as the edge, so the fixed step reads nothing
+                // for the small balls that do fit there.
+                let probe_span = if thin {
+                    let wide = span * super::fold::PROBE_FRACTION;
+                    let chord = march_section(edge, t + wide, step, "radius relief").ok()?.0.sub(march_section(edge, t - wide, step, "radius relief").ok()?.0).length();
+                    span * (r / (2.0 * SECTION_OUTRUN * chord)).min(1.0)
+                } else {
+                    span
+                };
+                let reading = super::fold::fold_number(r, probe_span, t, uv, &probe, surfaces, scale);
                 if trace_on() {
                     eprintln!("relief probe: edge {} fraction {fraction:.5} r {r:.5} reading {reading:?}", edge.id);
                 }
@@ -311,20 +304,22 @@ fn station_ceilings(solid: &BrepSolid, edge: &EdgeRecord, radius: f64, strict: b
                 // Every section point must advance with the ball, by
                 // SECTION_ADVANCE_FLOOR of the edge's own advance at least
                 // (`check_rows_loop`'s test, on the exact sections).
-                let step = span * super::fold::PROBE_FRACTION;
+                let step = probe_span * super::fold::PROBE_FRACTION;
                 let (before, after) = (march_section(edge, t - step, step, "radius relief").ok()?, march_section(edge, t + step, step, "radius relief").ok()?);
                 let along = after.0.sub(before.0).length();
                 let [(before_contacts, before_centre), (after_contacts, after_centre)] = reading.sections;
                 let ball = after_centre.sub(before_centre).normalized().ok()?;
-                let advance = section_points(before_contacts, before_centre)?
+                let advances: Vec<f64> = section_points(before_contacts, before_centre)?
                     .iter()
                     .zip(&section_points(after_contacts, after_centre)?)
                     .map(|(a, b)| b.sub(*a).dot(ball) / along)
-                    .fold(f64::INFINITY, f64::min);
+                    .collect();
+                let advance = advances.iter().copied().fold(f64::INFINITY, f64::min);
+                let fastest = advances.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 if trace_on() {
-                    eprintln!("relief probe: edge {} fraction {fraction:.5} r {r:.5} section advance {advance:.6}", edge.id);
+                    eprintln!("relief probe: edge {} fraction {fraction:.5} r {r:.5} section advance {advance:.6} fastest {fastest:.6}", edge.id);
                 }
-                let fit = reading.number < fold_limit && advance > advance_floor;
+                let fit = reading.number < fold_limit && advance > advance_floor && !(thin && fastest > SECTION_OUTRUN);
                 if fit {
                     if reading.number > nearest_fold.get().1 {
                         nearest_fold.set((r, reading.number));
@@ -512,6 +507,25 @@ pub fn measure_ceilings(solid: &BrepSolid, edge_ids: &[u64], radius: f64) -> Res
         .collect()
 }
 
+/// [`measure_ceilings`] read for a THIN WEDGE as well: a ball whose section
+/// outruns the edge ([`SECTION_OUTRUN`]) does not fit. The fold number and
+/// the advance floor read the curvature a ball rolls over, and a knife edge
+/// has none: every station reads the requested ball as fitting while its
+/// contacts stand many radii from the edge, the march's stations there land
+/// far apart and the fitted rows loop. Read only where the other readings
+/// found nothing short (`relieve_fold`).
+pub fn measure_thin_ceilings(solid: &BrepSolid, edge_ids: &[u64], radius: f64) -> Result<Vec<Vec<(f64, f64)>>, KernelRefusal> {
+    edge_ids
+        .iter()
+        .map(|id| {
+            let edge = solid.edges.iter().find(|edge| edge.id == *id).ok_or_else(|| {
+                KernelRefusal::internal(KernelStage::Collect, "relief_edge", format!("radius relief: edge {id} not found"))
+            })?;
+            Ok(station_ceilings(solid, edge, radius, false, false, true)?.into_iter().map(|(fraction, ceiling, _)| (fraction, ceiling)).collect())
+        })
+        .collect()
+}
+
 /// The selection with its CONTINUATION edges joined: where exactly two
 /// selected edges meet at a vertex as one carrier continued (the same two
 /// faces, tangent — `coalesce::merge_curve_continuation_edges_at`'s own
@@ -547,10 +561,10 @@ pub fn join_continuations(solid: &BrepSolid, edge_ids: &[u64]) -> Option<BrepSol
 /// elsewhere on them? The first edge where it folds, with its least strict
 /// ceiling among the stations whose limit is a fold (`station_ceilings`): a
 /// station whose ball merely does not solve says nothing about the shape, and
-/// the network's own refusal stands for it. A selection the ball fits NOWHERE
-/// is not a local relief: a full round of a rod end (the ball the size of the
-/// rim) has its own lanes past the network, which build it to the closed
-/// form.
+/// the network's own refusal stands for it. A selection the ball fits
+/// NOWHERE is not a local relief: a full round of a rod end (the ball the
+/// size of the rim, `suite_fillet_dependability`) has its own lanes past
+/// the network, which build it to the closed form.
 pub fn first_misfit(solid: &BrepSolid, edge_ids: &[u64], radius: f64) -> Option<(u64, f64)> {
     if MISFIT_OFF.with(|off| off.get()) {
         return None;
@@ -575,7 +589,7 @@ fn first_misfit_reading(solid: &BrepSolid, edge_ids: &[u64], radius: f64, past: 
     let mut fits_somewhere = false;
     for &edge_id in edge_ids {
         let edge = solid.edges.iter().find(|edge| edge.id == edge_id)?;
-        let Ok(ceilings) = station_ceilings(solid, edge, radius, true, past) else {
+        let Ok(ceilings) = station_ceilings(solid, edge, radius, true, past, false) else {
             continue;
         };
         fits_somewhere |= ceilings.iter().any(|(_, c, _)| *c >= radius);
@@ -794,7 +808,7 @@ pub fn plan_relief(
         return Ok(None);
     }
     let plateau = |members: &[usize]| members.iter().map(|&n| target[n]).fold(f64::INFINITY, f64::min);
-    // `BREP_RELIEF_RAMP_WITHIN_2R`: the first plan's ramps end within 2R of
+    // The first plan's ramps end within 2R of
     // their zones (0.9 of it), so a run that far from a relieved round has
     // the requested radius, the ordinary fillet there (brep-conformance's
     // tight chains bound the result by that); a plan that folds is planned
@@ -803,7 +817,7 @@ pub fn plan_relief(
     // most R/10 apart (an edge up to about a hundred R long), else the
     // interpolated law would stretch the ramp past 2R again.
     let finest = graph.adjacency.iter().flatten().map(|&(_, span)| span).fold(0.0f64, f64::max);
-    let within = relief_ramp_within_2r_switch() && attempt == 0 && finest <= 0.1 * radius;
+    let within = attempt == 0 && finest <= 0.1 * radius;
     let ramp = |level: f64| {
         let length = (radius - level) / RAMP_SLOPE[attempt];
         if within { length.min(1.8 * radius) } else { length }

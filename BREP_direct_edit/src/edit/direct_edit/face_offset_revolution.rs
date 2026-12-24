@@ -90,7 +90,7 @@ pub fn offset_revolution_face_unchecked(
         return Ok(result);
     }
     let trace = BoundaryTrace::open(solid, face_id, distance);
-    let outcome = offset_general_revolution_face(
+    let outcome = iso_trim::recover(|check| offset_general_revolution_face(
         solid,
         face_id,
         distance,
@@ -99,7 +99,8 @@ pub fn offset_revolution_face_unchecked(
         fit_tolerance,
         scale,
         &trace,
-    );
+        check,
+    ));
     trace.outcome(&outcome);
     outcome
 }
@@ -130,6 +131,7 @@ fn offset_general_revolution_face(
     fit_tolerance: f64,
     scale: f64,
     trace: &BoundaryTrace,
+    check: &mut iso_trim::Check,
 ) -> Result<BrepSolid, KernelRefusal> {
     let (shell_index, face_index) = find_face(solid, face_id).ok_or_else(|| {
         KernelRefusal::internal(
@@ -352,6 +354,13 @@ fn offset_general_revolution_face(
     // rims' old parameters there. A GENERAL boundary is a transfer of the old
     // one, so it keeps its source parameter: w = (s − s₀)/(s₁ − s₀).
     let uv_tolerance = 1e-7;
+    // Shared edges still use the rim or meridian chosen against their
+    // fixed neighbour. Only an intrinsic trim defines its own image.
+    let mut classify = |coedge: &CoedgeRecord| -> Result<Option<IsoKind>, KernelRefusal> {
+        let intrinsic = !matches!(check, iso_trim::Check::Off) && faces_of_edge.get(&coedge.edge_id)
+            .is_some_and(|ids| ids.iter().all(|&id| id == face_id));
+        iso_kind(&coedge.pcurve, uv_tolerance, intrinsic.then_some(&mut *check))
+    };
     let pcurves = face
         .loops
         .iter()
@@ -359,7 +368,7 @@ fn offset_general_revolution_face(
             loop_record
                 .coedges
                 .iter()
-                .map(|coedge| match iso_kind(&coedge.pcurve, uv_tolerance)? {
+                .map(|coedge| match classify(coedge)? {
                     Some(_) => span.carry_pcurve(&coedge.pcurve),
                     None => span.transfer_pcurve(&coedge.pcurve),
                 })
@@ -420,7 +429,7 @@ fn offset_general_revolution_face(
             // start/end meridian (or the intrinsic full-sweep seam).
             let mut general_image = false;
             let mut meridian = false;
-            let mut curve = match iso_kind(&coedge.pcurve, uv_tolerance)? {
+            let mut curve = match classify(coedge)? {
                 Some(IsoKind::ConstantV) => {
                     let [q0, _] = pcurve.domain().or_refuse(KernelStage::Refine, "domain")?;
                     let w = pcurve.evaluate(q0).or_refuse(KernelStage::Refine, "evaluate")?.y;
@@ -542,7 +551,7 @@ fn offset_general_revolution_face(
                     reversed_curve = true;
                 }
             }
-            let native = match iso_kind(&coedge.pcurve, uv_tolerance)? {
+            let native = match classify(coedge)? {
                 Some(IsoKind::ConstantU(u)) => {
                     let [v0, v1] = offset.domain_v().or_refuse(KernelStage::Refine, "domain_v")?;
                     Some(crate::sweep_topology::parameter_line(u, v0, u, v1)
@@ -702,7 +711,7 @@ fn solve_rim_span(
             v_min = v_min.min(uv.y);
             v_max = v_max.max(uv.y);
         }
-        if !matches!(iso_kind(&coedge.pcurve, uv_tolerance)?, Some(IsoKind::ConstantV)) {
+        if !matches!(iso_kind(&coedge.pcurve, uv_tolerance, None)?, Some(IsoKind::ConstantV)) {
             continue;
         }
         let incident = faces_of_edge.get(&coedge.edge_id).cloned().unwrap_or_default();
@@ -884,16 +893,22 @@ enum IsoKind {
     ConstantU(f64),
 }
 
-fn iso_kind(pcurve: &NurbsCurve, uv_tolerance: f64) -> Result<Option<IsoKind>, KernelRefusal> {
+fn iso_kind(
+    pcurve: &NurbsCurve,
+    uv_tolerance: f64,
+    check: Option<&mut iso_trim::Check>,
+) -> Result<Option<IsoKind>, KernelRefusal> {
     let [q0, q1] = pcurve.domain().or_refuse(KernelStage::Classify, "domain")?;
     let uv0 = pcurve.evaluate(q0).or_refuse(KernelStage::Classify, "evaluate")?;
     let uv1 = pcurve.evaluate(q1).or_refuse(KernelStage::Classify, "evaluate")?;
     let uvm = pcurve.evaluate(0.5 * (q0 + q1)).or_refuse(KernelStage::Classify, "evaluate")?;
     Ok(
         if (uv0.y - uv1.y).abs() <= uv_tolerance && (uv0.y - uvm.y).abs() <= uv_tolerance {
-            Some(IsoKind::ConstantV)
+            (!check.is_some_and(|c| c.use_image(pcurve, iso_trim::Axis::V, uv0, uv1, uv_tolerance)))
+                .then_some(IsoKind::ConstantV)
         } else if (uv0.x - uv1.x).abs() <= uv_tolerance && (uv0.x - uvm.x).abs() <= uv_tolerance {
-            Some(IsoKind::ConstantU(uv0.x))
+            (!check.is_some_and(|c| c.use_image(pcurve, iso_trim::Axis::U, uv0, uv1, uv_tolerance)))
+                .then_some(IsoKind::ConstantU(uv0.x))
         } else {
             None
         },

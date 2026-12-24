@@ -24,11 +24,13 @@ mod mixed_curved;
 mod mixed_support;
 mod patch;
 mod ribbon_star;
+mod rim_loop;
 mod crossed;
 
 pub use convex::round_convex_corner;
 #[allow(unused_imports)] // consumed by the network orchestrator and its cfg(test) siblings
 pub(in crate::blend) use crossed::{hood_rows, march_rib, HoodFrame};
+pub(in crate::blend) use ball::OCTANT_DOT;
 pub use ball::{corner_faces, solve_corner_ball, solve_rail_rail_point, RailRailPoint, RailRailStripe};
 pub(super) use keep_open::build_keep_open_surgery;
 pub use mixed_concave::round_concave_chain_corner;
@@ -44,11 +46,10 @@ use mixed_support::{
     locate_mixed_junction_arc, rebuild_mixed_corner_run,
 };
 pub(in crate::blend) use mixed_support::cylinder_wall_carrier;
+pub(in crate::blend) use patch::build_corner_patch_with_limit;
 pub use patch::{build_chamfer_corner_facet, build_corner_patch_exact, build_general_corner_patch};
 pub(in crate::blend) use ribbon_star::{build_n_sided_star, build_n_sided_star_with, build_ribbon_star_patch, RibbonRib};
-#[allow(deprecated)]
-pub use ribbon_star::{is_n_sided_undercut_refusal, n_sided_star_on, N_SIDED_FOLD_WHAT, N_SIDED_UNDERCUT_WHAT};
-pub(crate) use ribbon_star::{n_sided_star_switch, n_sided_fold_reach_switch};
+pub use ribbon_star::{is_n_sided_undercut_refusal, N_SIDED_FOLD_WHAT, N_SIDED_UNDERCUT_WHAT};
 use patch::build_octant_face;
 
 /// Partition a cyclic loop from a retained anchor, preserving traversal order.

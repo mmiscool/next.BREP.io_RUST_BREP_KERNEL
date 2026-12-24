@@ -179,11 +179,10 @@ pub(super) enum MiterClosure {
 
 /// Whether a symmetric seam between two exact cylinder walls is written as
 /// the plane conic it is ([`exact_plane_seam`]) instead of fitted: inside the
-/// mitre corner style ([`super::network::with_mitre_sharp_corners`]), or with
-/// `BREP_MITER_EXACT_PLANE_SEAM` `1`/`on` (default off: every other miter
-/// keeps the fitted seam it has always had, byte for byte).
+/// mitre corner style ([`super::network::with_mitre_sharp_corners`]) only;
+/// every other miter keeps the fitted seam it has always had.
 fn exact_plane_seam_on() -> bool {
-    super::network::mitre_sharp_corners_on() || switch!(live "BREP_MITER_EXACT_PLANE_SEAM", false)
+    super::network::mitre_sharp_corners_on()
 }
 
 /// The seam of two equal-radius cylinder walls whose axes cross, exactly.
@@ -353,75 +352,7 @@ pub(super) fn canal_distance(center: &crate::NurbsCurve, point: Vec3) -> Result<
             }
         }
     }
-    let projected = crate::project_point_to_curve(center, point).or_refuse(KernelStage::Refine, "project_point_to_curve")?.distance;
-    if !global_canal_on() {
-        return Ok(projected);
-    }
-    Ok(projected.min(nearest_over_basins(center, point)?))
-}
-
-/// Lane R 2026-10-28 (`BREP_MITER_GLOBAL_CANAL=1`, default off): the canal
-/// distance as the least distance over EVERY basin of the centre row, not
-/// the one basin the curve projector's coarse sweep seeds.
-///
-/// (The two basins there were the creased-rim split's closed-curve pieces
-/// wrapping round the crease; with open pieces lCount_12 builds with this
-/// switch off. It stays as the projector-independent reading.) Here the row
-/// is sampled at 16 points per knot span, every local minimum of the sampled
-/// distance is refined by Newton on (C − p)·C′ = 0 inside its bracket, and
-/// the least is taken; `canal_distance` keeps the projector's answer when it
-/// is already the least.
-pub(super) fn global_canal_on() -> bool {
-    switch!("BREP_MITER_GLOBAL_CANAL", false)
-}
-
-
-/// The least distance from `point` to `curve` over every local minimum of its
-/// distance sampled at 16 points per knot span, each refined by Newton inside
-/// its bracket (see [`global_canal_on`]).
-fn nearest_over_basins(curve: &crate::NurbsCurve, point: Vec3) -> Result<f64, KernelRefusal> {
-    const PER_SPAN: usize = 16;
-    let [start, end] = curve.domain().or_refuse(KernelStage::Refine, "domain")?;
-    let mut breaks: Vec<f64> = vec![start];
-    for knot in &curve.knots {
-        if *knot > start && *knot < end && breaks.last().is_some_and(|last| knot > last) {
-            breaks.push(*knot);
-        }
-    }
-    breaks.push(end);
-    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(breaks.len() * PER_SPAN);
-    for pair in breaks.windows(2) {
-        for index in 0..PER_SPAN {
-            let u = pair[0] + (pair[1] - pair[0]) * index as f64 / PER_SPAN as f64;
-            let distance = curve.evaluate(u).or_refuse(KernelStage::Refine, "evaluate")?.sub(point).length();
-            samples.push((u, distance));
-        }
-    }
-    let distance = curve.evaluate(end).or_refuse(KernelStage::Refine, "evaluate")?.sub(point).length();
-    samples.push((end, distance));
-    let mut best = samples.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
-    for index in 0..samples.len() {
-        let here = samples[index].1;
-        let left = if index > 0 { samples[index - 1].1 } else { f64::INFINITY };
-        let right = if index + 1 < samples.len() { samples[index + 1].1 } else { f64::INFINITY };
-        if !(here <= left && here <= right) {
-            continue;
-        }
-        let low = samples[index.saturating_sub(1)].0;
-        let high = samples[(index + 1).min(samples.len() - 1)].0;
-        let (u, _) = crate::projection::curve_foot_newton(curve, point, samples[index].0, [low, high],
-            crate::projection::CurveFootPolicy {
-                domain: crate::projection::FootDomain::Clamp,
-                iterations: 30,
-                slope_guard: 0.0,
-                step_limit: f64::INFINITY,
-                parameter_tolerance: 1e-15,
-                mode: crate::projection::FootMode::Stationary { positive_slope: true, relative_step: true },
-            }).or_refuse(KernelStage::Refine, "curve_foot_newton")?;
-        let distance = curve.evaluate(u).or_refuse(KernelStage::Refine, "evaluate")?.sub(point).length();
-        best = best.min(distance);
-    }
-    Ok(best)
+    Ok(crate::project_point_to_curve(center, point).or_refuse(KernelStage::Refine, "project_point_to_curve")?.distance)
 }
 
 /// How far `point` stands off `surface` the way the marches here solve "on":
@@ -517,13 +448,6 @@ fn bisect(
         }
     }
     Ok((low + high) * 0.5)
-}
-
-/// `BREP_BLEND_SHALLOW_MITER` (default on since 2026-11-28; `=0` off): a miter whose two stripes leave
-/// the corner nearly end to end, refused because its seam march lost the
-/// shared rail, is re-marched across the strips.
-fn shallow_miter_on() -> bool {
-    switch!(live "BREP_BLEND_SHALLOW_MITER", true)
 }
 
 thread_local! {
@@ -646,13 +570,12 @@ pub(super) fn solve_miter(
     // branch of the tube intersection through the corner ball's contact (the
     // long one where the stripes overlap) and lose the shared rail there, or
     // run on to an exit its connector cannot close. A refused corner whose
-    // stripes leave it end to end is re-marched across the strips
-    // (`BREP_BLEND_SHALLOW_MITER`); a re-march that also fails, or a corner
+    // stripes leave it end to end is re-marched across the strips; a re-march that also fails, or a corner
     // that is not end to end, keeps the first refusal.
     let first_try = match solve(false) {
         // Any refusal of the row-parameter march: on the wrong branch it may
         // also run on to a seam whose connector cannot reach the sharp edge.
-        Err(refusal) if shallow_miter_on() => {
+        Err(refusal) => {
             match solve_ordered(false, true) {
                 Ok(closure) => {
                     super::record_count("count.miter.shallow", 1);
@@ -678,8 +601,10 @@ pub(super) fn solve_miter(
         // and the fit bowed 1.9e-4 over the last span on every rung. Only a
         // seam refused for leaving its carriers is re-marched with the
         // two-crossing ordering; a re-march that also fails keeps the first
-        // refusal, so every corner that builds today is untouched.
-        Err(refusal) if is_marched_fit_off_carriers(&refusal) && miter_curved_crossings_on() => {
+        // refusal, so every corner that builds today is untouched (before
+        // 2026-11-07 such a seam stayed on the first far-rail crossing and
+        // refused).
+        Err(refusal) if is_marched_fit_off_carriers(&refusal) => {
             match solve(true) {
                 Ok(closure) => {
                     if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
@@ -714,17 +639,6 @@ pub(super) fn solve_miter(
         other => other,
     }
 }
-
-/// `BREP_BLEND_MITER_CURVED_CROSSINGS=0`/`off` keeps a curved canal pair's
-/// seam on the first far-rail crossing even when its fit leaves its carriers
-/// (the refusal before 2026-11-07); on (the default) such a seam is
-/// re-marched with the two-crossing ordering straight canals always use.
-const MITER_CURVED_CROSSINGS_DEFAULT: bool = true;
-
-fn miter_curved_crossings_on() -> bool {
-    switch!(live "BREP_BLEND_MITER_CURVED_CROSSINGS", MITER_CURVED_CROSSINGS_DEFAULT)
-}
-
 
 /// [`solve_miter`] with the section-crossing ordering chosen: `curved_crossings`
 /// applies the two-crossing ordering of two straight canals to any canal pair.
@@ -884,7 +798,7 @@ fn solve_miter_ordered(
         })
     };
 
-    // The shallow re-march (`BREP_BLEND_SHALLOW_MITER`): the seam across the
+    // The shallow re-march: the seam across the
     // strips, marched in the section fraction, each station the row parameter
     // where stripe 0's section point meets the sibling's canal, searched out
     // from the previous one (the first from the corner ball's own station).

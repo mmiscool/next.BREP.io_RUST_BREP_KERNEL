@@ -1,91 +1,26 @@
+#[path = "local_loops.rs"]
+mod local_loops;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 use super::types::{Chain, ChainSource};
 use super::sampling::{enforce_boundary_crossing_parity, refine_near_hints, sag_refine_chain, sample_boundary_chain, sample_chain, trimmed_curve};
 pub use super::loops::{build_loop, edge_for, interior_points, pcurve_for, point_in_polygon, segment_tag, tag_chain, vertex_point};
-pub use super::loop_split::{fragments_agree, loop_split_census, loop_split_face, loop_split_mode, LoopSplitMode};
+pub use super::loop_split::{fragments_agree, loop_split_census, loop_split_face};
 
 /// Imprint id-index shared across every face of one operand. Built ONCE in
 /// `fragment_solid`; without it each face rebuilt `pieces_by_id`/`vertex_by_id`
 /// over ALL pieces (O(F*(P + P*V))) and linear-scanned `by_face`. Lookup-only,
 /// so every face gets the identical pieces/points the scans returned.
-/// `BREP_FRAGMENT_SMALL_RING` (default on; `0`/`off` restores the old
-/// thinning): a chain smaller than the arrangement's junction radius keeps its
-/// shape (see SMALL RING in `fragment_face_arranged`) instead of collapsing
-/// onto its ends.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn small_ring_enabled() -> bool {
-    small_ring_enabled_switch()
-}
-
-pub(crate) fn small_ring_enabled_switch() -> bool {
-    switch!("BREP_FRAGMENT_SMALL_RING", true)
-}
-
-/// `BREP_FRAGMENT_RING_THIN_TO_SIZE` (default on): a closed chain smaller than
-/// twice the face's junction radius is thinned at a tenth of its own size.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn ring_thin_to_size_enabled() -> bool {
-    ring_thin_to_size_switch()
-}
-
-fn ring_thin_to_size_switch() -> bool {
-    switch!("BREP_FRAGMENT_RING_THIN_TO_SIZE", true)
-}
-
-/// `BREP_FRAGMENT_CHAIN_SPACING` (default on; `=0` restores the original chain): a section chain of eight or
-/// more steps, each shorter than three arrangement tolerances, keeps no interior
-/// point within one tolerance of the point kept before it or of its end.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn chain_spacing_enabled() -> bool {
-    chain_spacing_switch()
-}
-
-fn chain_spacing_switch() -> bool {
-    switch!("BREP_FRAGMENT_CHAIN_SPACING", true)
-}
-
-/// `BREP_BRIDGE_T_JUNCTION_ANCHOR` (default on; `=0` restores): a cut end lying
-/// on the run of another cut chain is a T-junction the arrangement nodes
-/// exactly, not half of a broken cut, so it is no bridge candidate. Without
-/// this, two independent T-ends close together on one chain read as a broken
-/// junction and are welded to their midpoint, or refused as a missing piece.
-fn bridge_t_junction_anchor_enabled() -> bool {
-    switch!("BREP_BRIDGE_T_JUNCTION_ANCHOR", true)
-}
-
-/// `BREP_BRIDGE_BOUNDARY_T_JUNCTION_ANCHOR` (default on; `=0` restores): a cut end lying on
-/// the run of one of the face's own BOUNDARY chains is a T-junction with the
-/// trim, which the arrangement nodes like any cut meeting the boundary, so it is
-/// no bridge candidate either. Cause (a reported box and pin model at 2.51 and
-/// 2.52): on the wall offset x = d, the bore and floor sections end on the
-/// opening edge 0.25 apart. Their other ends lie within the junction radius of
-/// the front offset's section (d - 2.5 = 0.01 from them), which reads them as
-/// anchored, so the two ends on the opening edge read as a broken cut and were
-/// welded to their midpoint, deleting the short bore arc there.
-fn bridge_boundary_t_junction_anchor_enabled() -> bool {
-    switch!("BREP_BRIDGE_BOUNDARY_T_JUNCTION_ANCHOR", true)
-}
-
-/// `BREP_BRIDGE_SKIP_CROSSING_PAIRS` (default on; `=0` restores): two loose cut ends whose
-/// chains cross each other are not a broken cut. The crossing is their
-/// junction, which the arrangement nodes, and its degree-1 pruning drops both
-/// overshoot stubs, so the pair is never bridged. Cause (a reported
-/// box and pin model at 2.54): on the floor offset, the wall and bore sections cross
-/// 0.061 from the wall section's end, inside the junction radius 0.064, so the
-/// overshoot exclusion did not see it; their ends lay 0.066 apart, just past
-/// that radius, so both read as loose and were welded to their midpoint, which
-/// left the loops open.
-fn bridge_skip_crossing_pairs_enabled() -> bool {
-    switch!("BREP_BRIDGE_SKIP_CROSSING_PAIRS", true)
-}
-
 pub struct FragmentIndex<'a> {
+    crossing_inputs: &'a [BrepSolid],
+    resolved_rims: &'a [[Vec3; 2]],
     pub by_face: HashMap<(u8, u64), &'a [u64]>,
     pub pieces_by_id: HashMap<u64, &'a ImprintPieceRecord>,
     pub(super) vertex_points: HashMap<u64, Vec3>,
     pub(super) cosurface_pairs: HashSet<(FaceKey, FaceKey)>,
     opposite_cylinders: HashSet<FaceKey>,
+    // Present only with the source resolution and all opposing operands.
+    pub(super) snap: Option<snap_resolution::Limit<'a>>,
     /// `BREP_FEATURE_SCALE_OPERAND_SLIVERS`: the operand slivers' regions.
     pub(super) operand_sliver_regions: Vec<crate::spatial::Aabb>,
 }
@@ -101,8 +36,11 @@ impl<'a> FragmentIndex<'a> {
                 .or_insert_with(|| entry.piece_ids.as_slice());
         }
         FragmentIndex {
+            crossing_inputs: &[],
+            resolved_rims: &imprint.resolved_rims,
             by_face,
             opposite_cylinders: HashSet::default(),
+            snap: None,
             cosurface_pairs: imprint.cosurface_pairs.iter()
                 .flat_map(|&(a,b)| [(a,b),(b,a)]).collect(),
             operand_sliver_regions: imprint
@@ -272,8 +210,8 @@ fn boundary_has_cosurface_partner(
 /// Whether a cut of `face` may be read by the arrangement as the other
 /// operand's copy of one of the face's boundary edges
 /// ([`boundary_has_cosurface_partner`], [`boundary_is_cosurface_corner`]):
-/// the loop split has no such reading, so under `BREP_LOOP_SPLIT_COSURFACE`
-/// it leaves such a face to the arrangement.
+/// the loop split has no such reading, so it leaves such a face to the
+/// arrangement.
 pub(super) fn cosurface_copy_possible(solid: &BrepSolid, face: &FaceRecord, face_key: FaceKey, piece_ids: &[u64], index: &FragmentIndex) -> bool {
     piece_ids.iter().filter_map(|id| index.pieces_by_id.get(id)).any(|piece| {
         face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| {
@@ -323,10 +261,9 @@ fn boundary_is_cosurface_corner(
 /// Search tolerance only nominates a nearby boundary; positive separation in
 /// model space and parallel interior tangents establish a resolvable strip.
 ///
-/// FEATURE SCALE B4 (`BREP_FEATURE_SCALE_FRAGMENT`, default on, `=0` off): a
-/// strip between two CUTS is measured the same way. brep-bench
-/// tangent/hairline-slot: the saw's two walls cross the cube's top 1e-6
-/// apart, under the 1.4e-5 resolution of its 10-wide chart, so the
+/// FEATURE SCALE B4: a strip between two CUTS is measured the same way.
+/// brep-bench tangent/hairline-slot: the saw's two walls cross the cube's top
+/// 1e-6 apart, under the 1.4e-5 resolution of its 10-wide chart, so the
 /// arrangement read them as one line and the strip between them was never
 /// formed.
 fn thin_boundary_resolution(
@@ -340,7 +277,7 @@ fn thin_boundary_resolution(
     let mut resolution: Option<(f64, f64)> = None;
     // The wedges' resolution, kept apart: it narrows the arrangement and the
     // sampling but not the bands a chain end is matched in. Whether a lens
-    // asked for it ([`lens_enabled`]).
+    // asked for it.
     let mut wedged: Option<(f64, f64)> = None;
     let mut lens_found = false;
     let mut take_wedge = |found: Option<(f64, f64, bool)>| {
@@ -376,7 +313,7 @@ fn thin_boundary_resolution(
             }
             let strip = strip_between(face, &cut, &boundary.pcurve, search);
             take(match strip {
-                None if crate::feature_scale::fragment_switch() => {
+                None => {
                     let touch = near_touch(face, &cut, &boundary.pcurve, search);
                     if touch.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
                         eprintln!("feature_scale: face {} near touch cut p{piece_id} / boundary e{} -> {touch:?}", face.id, boundary.edge_id);
@@ -391,42 +328,38 @@ fn thin_boundary_resolution(
                 eprintln!("feature_scale: face {} wedge cut p{piece_id} / boundary e{} -> {found:?}", face.id, boundary.edge_id);
             }
             take_wedge(found);
-            if end_gap_switch() {
-                let gap = end_gap(face, &cut, &boundary.pcurve, search);
-                if gap.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
-                    eprintln!("feature_scale: face {} end gap cut p{piece_id} / boundary e{} -> {gap:?}", face.id, boundary.edge_id);
-                }
-                feature_found |= gap.is_some();
-                take(gap);
+            let gap = end_gap(face, &cut, &boundary.pcurve, search);
+            if gap.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
+                eprintln!("feature_scale: face {} end gap cut p{piece_id} / boundary e{} -> {gap:?}", face.id, boundary.edge_id);
             }
+            feature_found |= gap.is_some();
+            take(gap);
         }
     }
-    if crate::feature_scale::fragment_switch() {
-        for (i, cut) in cuts.iter().enumerate() {
-            for other in &cuts[i + 1..] {
-                let strip = strip_between(face, cut, other, search);
-                let found = strip.or_else(|| near_touch(face, cut, other, search));
-                let wedged_pair = match (wedge(face, cut, other, search), wedge(face, other, cut, search)) {
-                    (Some(x), Some(y)) => Some((x.0.min(y.0), x.1.min(y.1), x.2 || y.2)),
-                    (x, y) => x.or(y),
-                };
-                if wedged_pair.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
-                    eprintln!("feature_scale: face {} wedge cut pair {i} -> {wedged_pair:?}", face.id);
-                }
-                take_wedge(wedged_pair);
-                if found.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
-                    eprintln!("feature_scale: face {} cut pair {i} {} -> {} {found:?}", face.id, if strip.is_some() { "strip" } else { "near touch" }, i);
-                }
-                feature_found |= found.is_some();
-                take(found);
+    for (i, cut) in cuts.iter().enumerate() {
+        for other in &cuts[i + 1..] {
+            let strip = strip_between(face, cut, other, search);
+            let found = strip.or_else(|| near_touch(face, cut, other, search));
+            let wedged_pair = match (wedge(face, cut, other, search), wedge(face, other, cut, search)) {
+                (Some(x), Some(y)) => Some((x.0.min(y.0), x.1.min(y.1), x.2 || y.2)),
+                (x, y) => x.or(y),
+            };
+            if wedged_pair.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
+                eprintln!("feature_scale: face {} wedge cut pair {i} -> {wedged_pair:?}", face.id);
             }
+            take_wedge(wedged_pair);
+            if found.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
+                eprintln!("feature_scale: face {} cut pair {i} {} -> {} {found:?}", face.id, if strip.is_some() { "strip" } else { "near touch" }, i);
+            }
+            feature_found |= found.is_some();
+            take(found);
         }
     }
-    // A lens of the face's own boundary (`BREP_FEATURE_SCALE_LENS`): two
+    // A lens of the face's own boundary: two
     // coedges leaving both of their ends together, a cap 1.8e-6 deep between
     // two crossing circles, which no cut touches. Only pairs whose ends meet
     // are read.
-    if lens_enabled() {
+    {
         let coedges: Vec<&NurbsCurve> = face.loops.iter().flat_map(|lp| &lp.coedges).map(|coedge| &coedge.pcurve).collect();
         let ends = |curve: &NurbsCurve| -> Option<[Vec3; 2]> {
             let [lo, hi] = curve.domain().ok()?;
@@ -471,7 +404,11 @@ fn thin_boundary_resolution(
 /// a resolution finer than `search` yet no finer than the identity band along
 /// the chart's stiffer direction (the isotropic band takes the softer one,
 /// which on such a chart is wider than the wedge): a narrower wedge, or a
-/// tangent departure, is left to the bands as before.
+/// tangent departure, is left to the bands as before. A LENS, a wedge whose
+/// two curves share both ends, which that reading declines (parting under
+/// 8e-7 a tenth of the way along the cut, or asking a resolution under the
+/// identity band), is read again halfway, and one parting by eight
+/// resolutions there is resolved no finer than the identity band.
 fn wedge(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -> Option<(f64, f64, bool)> {
     let [lo, hi] = cut.domain().ok()?;
     let [other_lo, other_hi] = other.domain().ok()?;
@@ -513,7 +450,7 @@ fn wedge(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -
                 continue;
             }
             // How far the two part in model space and in the chart, a tenth of
-            // the way along the cut and (`BREP_FEATURE_SCALE_LENS`) halfway:
+            // the way along the cut and halfway:
             // a LENS, the cut and the other leaving both of its ends together
             // (a cap's rim and the crossing circle 1.8e-6 inside it), parts
             // most at its middle, by less than 8e-7 at a tenth.
@@ -557,7 +494,7 @@ fn wedge(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -
             // Where the ordinary reading declines (parting under 8e-7 a tenth
             // along, or a resolution under the identity band), a lens is read
             // halfway instead.
-            let lens = if two_ended && lens_enabled() && (space <= 8e-7 || resolution < identity) {
+            let lens = if two_ended && (space <= 8e-7 || resolution < identity) {
                 parting(0.5).filter(|(space, _)| *space > 8e-7 && end_gaps.is_some_and(|ends| *space > 2.0 * ends))
             } else {
                 None
@@ -583,7 +520,7 @@ fn wedge(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -
             if lens.is_some_and(|(_, chart)| chart < 8.0 * resolution) {
                 continue;
             }
-            let wanted = (resolution, search.min(resolution * 16.0).min(sampling.unwrap_or(f64::INFINITY)), lens.is_some());
+            let wanted = (resolution, search.min(resolution * if lens.is_some() { 16.0 } else { crate::imprint::contact::wedge_sampling() }).min(sampling.unwrap_or(f64::INFINITY)), lens.is_some());
             found = Some(match found {
                 Some((x, y, l)) => (x.min(wanted.0), y.min(wanted.1), l || wanted.2),
                 None => wanted,
@@ -593,17 +530,7 @@ fn wedge(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -
     found
 }
 
-/// FEATURE SCALE, lens (`BREP_FEATURE_SCALE_LENS`, default on, `=0` off): a
-/// [`wedge`] whose two curves share both ends, which the ordinary reading
-/// declines (parting under 8e-7 a tenth of the way along the cut, or asking a
-/// resolution under the identity band), is read again halfway, and one
-/// parting by eight resolutions there is resolved no finer than the identity
-/// band.
-fn lens_enabled() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_LENS", true)
-}
-
-/// FEATURE SCALE, end gap (`BREP_FEATURE_SCALE_END_GAP`, default on, `=0` off): an
+/// FEATURE SCALE, end gap: an
 /// open cut that ENDS near a boundary edge of the face without ending on it.
 /// `near_touch` declines every approach at a cut's end, because a marched cut
 /// stops a few 1e-6 short of the boundary it ends on and resolving to that
@@ -618,15 +545,6 @@ fn lens_enabled() -> bool {
 /// more than the weld floor in model space (so a marched cut's slack is not
 /// one) and within the wide bands in the chart; the face's resolutions are
 /// then taken to that gap, as for a near touch.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn end_gap_enabled() -> bool {
-    end_gap_switch()
-}
-
-fn end_gap_switch() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_END_GAP", true)
-}
-
 fn end_gap(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -> Option<(f64, f64)> {
     // Planar faces whose cut and boundary are both straight: the regime the
     // measure was read on. Curved faces and curved trims keep their bands
@@ -670,7 +588,7 @@ fn end_gap(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64)
     found
 }
 
-/// FEATURE SCALE B4, near touch (`BREP_FEATURE_SCALE_FRAGMENT`): the
+/// FEATURE SCALE B4, near touch: the
 /// resolutions a cut needs where it comes closer to `other` than the
 /// arrangement resolves without meeting it. brep-bench
 /// tangent/bore-a-micron-from-the-wall: the bore's circle on each cap passes
@@ -689,13 +607,7 @@ fn near_touch(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f
     }
     let held = crate::projection::HeldCurve::new(other.clone());
     let quick = NearTouchQuick { held: &held, spans: span_hulls(other) };
-    let found = near_touch_search(face, cut, other, search, Some(&quick));
-    if near_touch_held_check() {
-        let fresh = near_touch_search(face, cut, other, search, None);
-        let bits = |found: Option<(f64, f64)>| found.map(|(a, b)| (a.to_bits(), b.to_bits()));
-        assert_eq!(bits(found), bits(fresh), "near touch held check: held {found:?} vs fresh {fresh:?}");
-    }
-    found
+    near_touch_search(face, cut, other, search, Some(&quick))
 }
 
 /// [`near_touch`] projects onto `other`
@@ -704,15 +616,8 @@ fn near_touch(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f
 /// projections; the same answers bit for bit) and its closest-approach scan
 /// projects only the samples whose distance bound from `other`'s span hulls
 /// could reach the scan's minimum. The scan's pick, the first sample at the
-/// least distance, is the same. `BREP_NEAR_TOUCH_HELD_CHECK=1` searches both
-/// ways (the held search and the full scan with fresh projections) and stops
-/// on any difference.
-fn near_touch_held_check() -> bool {
-    crate::switch!("BREP_NEAR_TOUCH_HELD_CHECK", false)
-}
-
-/// What the quick search holds for `other`: the held curve and the boxes of
-/// its spans' control points.
+/// least distance, is the same. What that quick search holds for `other`: the
+/// held curve and the boxes of its spans' control points.
 struct NearTouchQuick<'a> {
     held: &'a crate::projection::HeldCurve,
     spans: Option<Vec<crate::spatial::Aabb>>,
@@ -995,12 +900,11 @@ fn fragment_face_stages(
     if !piece_ids.is_empty() {
         profile.cut_faces += 1;
     }
-    // LOOP SPLIT (`fragment/loop_split.rs`): a face whose pieces are simple is
-    // split loop by loop; `check` runs both paths and returns the
-    // arrangement's; `on` returns the split's where it applies.
-    let mode = loop_split_mode();
+    // LOOP SPLIT (`fragment/loop_split.rs`): a face
+    // whose pieces are simple is split loop by loop, and the split's
+    // fragments are returned where it applies.
     let mut split_result: Option<Result<Vec<FaceFragmentRecord>, super::loop_split::Decline>> = None;
-    if mode != LoopSplitMode::Off && !piece_ids.is_empty() {
+    if !piece_ids.is_empty() {
         let started = profile.enabled.then(Instant::now);
         let outcome = loop_split_face(solid, operand, face, face_key, piece_ids, index)?;
         if let Some(started) = started {
@@ -1010,18 +914,12 @@ fn fragment_face_stages(
             Ok(_) => profile.loop_split_faces += 1,
             Err(_) => profile.loop_split_declined += 1,
         }
-        // A cosurface face under `BREP_LOOP_SPLIT_COSURFACE=check` is split
-        // for the census only: the arrangement's fragments are returned.
-        let cosurface_check = super::loop_split::has_cosurface_partner(index, face_key)
-            && super::loop_split::cosurface_mode() == crate::env_read::Mode::Check;
-        if mode == LoopSplitMode::On && !cosurface_check {
-            if let Ok(fragments) = outcome {
-                if brep_geometry::env_read::var("BREP_DEBUG_FRAG_COUNT").is_ok() {
-                    eprintln!("frag count: operand {operand} face {} pieces {:?} loop-split -> {} fragments", face.id, piece_ids, fragments.len());
-                }
-                *lap_start = profile.enabled.then(Instant::now);
-                return Ok(fragments);
+        if let Ok(fragments) = outcome {
+            if brep_geometry::env_read::var("BREP_DEBUG_FRAG_COUNT").is_ok() {
+                eprintln!("frag count: operand {operand} face {} pieces {:?} loop-split -> {} fragments", face.id, piece_ids, fragments.len());
             }
+            *lap_start = profile.enabled.then(Instant::now);
+            return Ok(fragments);
         }
         split_result = Some(outcome);
         *lap_start = profile.enabled.then(Instant::now);
@@ -1077,6 +975,14 @@ fn fragment_face_arranged(
     let diagonal =
         ((u_domain[1] - u_domain[0]).powi(2) + (v_domain[1] - v_domain[0]).powi(2)).sqrt();
     let original_resolution = 1e-7f64.max(diagonal * 1e-6);
+    let original_resolution = if !index.crossing_inputs.is_empty() {
+        crate::imprint::distinct_crossings::chart_band(face_key,
+            piece_ids.iter().filter_map(|id| index.pieces_by_id.get(id).copied()),
+            index.crossing_inputs, original_resolution)
+    } else { original_resolution };
+    let original_resolution = if index.resolved_rims.is_empty() { original_resolution } else {
+        crate::imprint::registry_resolution::straight_split::chart_band(face, index.resolved_rims, original_resolution)
+    };
     let (strip_resolution, feature_strip, wedge_resolution, lens_face) = thin_boundary_resolution(solid, face, face_key, piece_ids, index, original_resolution);
     let (band_tolerance, band_sampling) = strip_resolution
         .unwrap_or((original_resolution, original_resolution));
@@ -1088,7 +994,14 @@ fn fragment_face_arranged(
         Some((arrangement, sampling)) => (band_tolerance.min(arrangement), band_sampling.min(sampling)),
         None => (band_tolerance, band_sampling),
     };
-    // FEATURE SCALE B4 (`BREP_FEATURE_SCALE_FRAGMENT`): with a thin strip
+    let arrangement_tolerance = if crate::imprint::loopback::enabled() {
+        piece_ids.iter().filter_map(|id| {
+            let piece = index.pieces_by_id.get(id)?;
+            if piece.start_vertex_id != piece.end_vertex_id { return None; }
+            crate::imprint::loopback::chart_band(&face.surface, pcurve_for(piece, face_key).ok()?, arrangement_tolerance)
+        }).fold(arrangement_tolerance, f64::min)
+    } else { arrangement_tolerance };
+    // FEATURE SCALE B4: with a thin strip
     // between two cuts or a near touch on the face, a chain end is matched to another vertex's image only within
     // the strip's own sampling bound in the chart and 1e-7 in model space
     // (`strip_between` admits only strips over 8e-7 wide), not 100
@@ -1379,14 +1292,13 @@ fn fragment_face_arranged(
         (distances[index] <= arrangement_tolerance * 50.0).then_some(index)
     };
 
-    // RIM BRIDGE (`BREP_RIM_BRIDGE`, default on, `=0` off; the imprint mints the
-    // bridge): a straight section a few `tol / |tan·n|` long between two
-    // rim pierces, one end on a vertex of this face's rim (within the weld)
+    // RIM BRIDGE (the imprint mints the bridge): a straight section a few
+    // `tol / |tan·n|` long between two rim pierces, one end on a vertex of this face's rim (within the weld)
     // and the other a distinct vertex just inside it. The far end lies far closer to the rim in the chart
     // than in space, so rule 3 below (a cut end onto a same-side boundary
     // image, no 3-D check) would fold the bridge onto the rim vertex and the
     // sections meeting it would skip it. Its ends keep their own images.
-    let bridge_keys: HashSet<String> = if rim_bridge_enabled() {
+    let bridge_keys: HashSet<String> = {
         let weld = crate::tolerance::assembler_weld(1e-7);
         // The face's own boundary vertices: a bridge has one end on its rim.
         let mut rim_points = Vec::new();
@@ -1415,12 +1327,10 @@ fn fragment_face_arranged(
             })
             .flat_map(|piece| [format!("i:{}", piece.start_vertex_id), format!("i:{}", piece.end_vertex_id)])
             .collect()
-    } else {
-        HashSet::default()
     };
     // Vertices where two or more cut pieces of this face meet: an interior
     // junction of the section, never a boundary vertex it merely nears.
-    let junction_keys: HashSet<String> = if crate::switch!("BREP_NEAR_SEAM_CLOSED_RUN", true) {
+    let junction_keys: HashSet<String> = {
         let mut seen: HashMap<u64, usize> = HashMap::default();
         for piece in active_pieces.iter().filter_map(|piece_id| pieces_by_id.get(piece_id)) {
             if piece.start_vertex_id != piece.end_vertex_id {
@@ -1429,14 +1339,15 @@ fn fragment_face_arranged(
             }
         }
         seen.into_iter().filter(|(_, uses)| *uses >= 2).map(|(id, _)| format!("i:{id}")).collect()
-    } else {
-        HashSet::default()
     };
     // A straight cylinder section can bound a planar strip narrower than the
     // image band. Preserve its endpoint when it already maps to its 3D vertex.
     let exact_cut_images = !index.opposite_cylinders.is_empty()
         && face.surface.is_affine().unwrap_or(false)
         && !index.cosurface_pairs.iter().any(|(first, _)| *first == face_key);
+    let resolution = index.snap.and_then(|limit| {
+        limit.closed_cut(solid, index, face, face_key, &active_pieces)
+    });
     let mut add_chain = |mut points: Vec<Vec2>,
                          source: ChainSource,
                          vertex_start_key: String,
@@ -1464,21 +1375,34 @@ fn fragment_face_arranged(
                 })
             };
             let exact_endpoint = exact_cut && at_vertex(point);
-            let preserves_endpoint = |image| !exact_endpoint || at_vertex(image);
+            let preserves_endpoint = |image, anchor| {
+                (index.resolved_rims.is_empty()
+                    || crate::imprint::registry_resolution::preserves_image(
+                        index.resolved_rims, face, point3, point, image,
+                    ))
+                    && (!exact_endpoint || at_vertex(image))
+                    && (is_boundary
+                        || resolution.is_none_or(|limit| {
+                            limit.image(solid, index, face.id, point3, anchor)
+                        }))
+            };
             let bridged = bridge_keys.contains(&key);
             let junction = junction_keys.contains(&key);
             let images = vertex_images.entry(key).or_default();
             let canonical = images
                 .iter()
                 .copied()
-                .find(|image| image.sub(point).length() <= snap_threshold && preserves_endpoint(*image))
+                // The same key already represents one physical vertex.
+                .find(|image| {
+                    image.sub(point).length() <= snap_threshold && preserves_endpoint(*image, point3)
+                })
                 .or_else(|| {
                     endpoint_images
                         .iter()
                         .find(|(candidate3, candidate)| {
                             candidate3.sub(point3).length() <= image_band_3d
                                 && candidate.sub(point).length() <= image_band
-                                && preserves_endpoint(*candidate)
+                                && preserves_endpoint(*candidate, *candidate3)
                         })
                         .map(|candidate| candidate.1)
                 })
@@ -1499,7 +1423,7 @@ fn fragment_face_arranged(
                                     && (boundary_vertex_anchor_off
                                         || (!is_boundary && !junction)
                                         || candidate3.sub(point3).length() <= 1e-5)
-                                    && preserves_endpoint(*candidate)
+                                    && preserves_endpoint(*candidate, *candidate3)
                             })
                             .map(|(candidate, _)| *candidate)
                     })
@@ -1527,7 +1451,7 @@ fn fragment_face_arranged(
                 kept
             };
             let mut kept = thin(junction_radius);
-            // SMALL RING (`BREP_FRAGMENT_SMALL_RING`): a chain that lies wholly
+            // SMALL RING: a chain that lies wholly
             // inside the junction radius of its own ends (the 0.028 pinhole on a
             // plane charted over [0, 30]², radius 0.064) loses every interior
             // point: a closed one bounds nothing and two half-circles fold onto
@@ -1549,8 +1473,7 @@ fn fragment_face_arranged(
                     }
                 })
                 .fold(0.0, f64::max);
-            // RING THIN TO SIZE (`BREP_FRAGMENT_RING_THIN_TO_SIZE`, default
-            // on): the junction radius is read from the face's chart, so on
+            // RING THIN TO SIZE: the junction radius is read from the face's chart, so on
             // a cap cut from a cube 1e4 across (radius 21.2) a section circle
             // 22.19 across kept only the points of its far side: two chords
             // across its middle closed it, they crossed the inner circle's
@@ -1559,8 +1482,8 @@ fn fragment_face_arranged(
             // A closed chain less than twice the radius across (its bulge is
             // then its reach from its own vertex) is thinned as a small ring
             // is, at a tenth of its own size; an open one is left as it was.
-            let undersized = ring_thin_to_size_switch() && closed && bulge < 2.0 * junction_radius;
-            if (kept.len() < if closed { 4 } else { 3 } || undersized) && small_ring_enabled_switch() {
+            let undersized = closed && bulge < 2.0 * junction_radius;
+            if kept.len() < if closed { 4 } else { 3 } || undersized {
                 // On a lens's face the arcs bound a strip eight resolutions
                 // wide, at least one of them bulging by four.
                 if bulge > arrangement_tolerance * if lens_face { 4.0 } else { 10.0 } {
@@ -1568,7 +1491,7 @@ fn fragment_face_arranged(
                 }
             }
             points = kept;
-            // CHAIN SPACING (`BREP_FRAGMENT_CHAIN_SPACING`, default on): the
+            // CHAIN SPACING: the
             // arrangement merges nodes within its tolerance, so a run of
             // points closer than that is not a polyline to it. A ball a hair
             // off a rod's axis meets the rod in a loop that the ball's seam
@@ -1586,7 +1509,7 @@ fn fragment_face_arranged(
                 points.len() > 8
                     && points.windows(2).all(|pair| pair[1].sub(pair[0]).length() < 3.0 * arrangement_tolerance)
             };
-            if chain_spacing_switch() && !is_boundary && points.len() > 2 && crowded() {
+            if !is_boundary && points.len() > 2 && crowded() {
                 let end = points[points.len() - 1];
                 let reach = arrangement_tolerance;
                 let mut spaced = vec![points[0]];
@@ -1655,22 +1578,23 @@ fn fragment_face_arranged(
     // seam-image copy — which is the period window the face's material lives
     // in. See the cut-chain period lift below.
     let mut band_hull = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
-    // BOUNDARY-VERTEX HINTS (2026-11-02): a curved boundary chord is refined
-    // where ANOTHER boundary vertex of the face lies within its length, exactly
-    // as `refine_near_hints` already refines it near a cut's endpoints.
-    // `sample_boundary_chain` only keeps a chord within a ten-thousandth of the
-    // domain diagonal of its pcurve, and that bound cannot see a second loop:
-    // the plate's top face (diagonal 222) drew its r 10.7 blend-corner arc at
-    // 16 chords sagging 0.0128, while the corner vertex of the hole the earlier
-    // subtracts cut sits 0.011 inside that arc. The hole loop poked through the
-    // outer loop's polyline, the arrangement cut the rim at the chord crossings
+    // BOUNDARY-VERTEX HINTS (the `seed-starter` B99 step,
+    // 2026-11-02): a curved boundary chord is refined where ANOTHER boundary
+    // vertex of the face lies within its length, exactly as `refine_near_hints`
+    // already refines it near a cut's endpoints. `sample_boundary_chain` only
+    // keeps a chord within a ten-thousandth of the domain diagonal of its
+    // pcurve, and that bound cannot see a second loop: the plate's top face
+    // (diagonal 222) drew its r 10.7 blend-corner arc at 16 chords sagging
+    // 0.0128, while the corner vertex of the hole the earlier subtracts cut
+    // sits 0.011 inside that arc. The hole loop poked through the outer
+    // loop's polyline, the arrangement cut the rim at the chord crossings
     // (0.04 from the true arc, on the far side of the hole vertex), and the
-    // subtract refused with four one-use rim edges and a 0.0125 vertex gap. The
-    // face's own vertices are hints, so a chord that a neighbouring vertex
-    // approaches within its length is drawn sixteen times finer there (sag 5e-5
-    // against the 0.011 clearance). A chord's own endpoints are not hints for
-    // it (every chord ends at a vertex), and a straight pcurve has no chords to
-    // refine.
+    // subtract refused with four one-use rim edges and a 0.0125 vertex gap.
+    // The face's own vertices are hints, so a chord that a neighbouring
+    // vertex approaches within its length is drawn sixteen times finer there
+    // (sag 5e-5 against the 0.011 clearance). A chord's own endpoints are
+    // not hints for it (every chord ends at a vertex), and a straight
+    // pcurve has no chords to refine.
     let mut boundary_vertex_hints: Vec<Vec2> = Vec::new();
     for loop_record in &face.loops {
         for coedge in &loop_record.coedges {
@@ -2018,18 +1942,18 @@ fn fragment_face_arranged(
         // along this face's seam) is inside the snap band, and snapping it
         // onto the domain edge moved that vertex to the seam: the section's
         // short piece then closed into a whole ring and the face never split.
-        // With `BREP_NEAR_SEAM_CLOSED_RUN` an end snaps across a closed
+        // An end snaps across a closed
         // direction (onto the seam) only when the edge's image is at least as
         // near the piece's own vertex as its place is. The end's own vertex is
         // the piece's vertex nearest its image (the piece's vertex order need
         // not follow its pcurve). A snap onto an OPEN domain edge is a rim, not
-        // a seam, and always snaps: an offset's intersection vertex a few 1e-6
+        // a seam. Unless a separate inner loop is proven, an offset's vertex a few 1e-6
         // inside a quarter cylinder's rim is that rim's vertex, and keeping it
         // in place stranded the section's piece one-use beside the rim.
         let closed_axes = face.surface.closed_directions().unwrap_or((false, false));
         let keeps_vertex = |snapped: Vec2, original: Vec2, _vertex_id: u64| -> bool {
             let onto_seam = (closed_axes.0 && snapped.x != original.x) || (closed_axes.1 && snapped.y != original.y);
-            if !crate::switch!("BREP_NEAR_SEAM_CLOSED_RUN", true) || !onto_seam {
+            if !onto_seam {
                 return true;
             }
             let (Ok(at), Ok(moved)) = (face.surface.evaluate(original.x, original.y), face.surface.evaluate(snapped.x, snapped.y)) else {
@@ -2071,6 +1995,8 @@ fn fragment_face_arranged(
             let snapped = snap_endpoint_to_domain(points[0]);
             if keeps_vertex(snapped, points[0], piece.start_vertex_id)
                 && !exact_end_off_edge(snapped, points[0], piece.start_vertex_id)
+                && resolution.is_none_or(|r| r.rim(solid, index, face, points[0], snapped, piece))
+                && !super::curved_end_snap::keeps_place(face, face_key, piece, index, points[0], snapped)
             {
                 points[0] = snapped;
             }
@@ -2079,6 +2005,8 @@ fn fragment_face_arranged(
             let snapped = snap_endpoint_to_domain(points[last]);
             if keeps_vertex(snapped, points[last], piece.end_vertex_id)
                 && !exact_end_off_edge(snapped, points[last], piece.end_vertex_id)
+                && resolution.is_none_or(|r| r.rim(solid, index, face, points[last], snapped, piece))
+                && !super::curved_end_snap::keeps_place(face, face_key, piece, index, points[last], snapped)
             {
                 points[last] = snapped;
             }
@@ -2840,24 +2768,26 @@ fn fragment_face_arranged(
                 })
             })
         };
-        let boundary_anchor = bridge_boundary_t_junction_anchor_enabled();
+        // A cut end lying on the run of another chain, a cut or one of the
+        // face's own boundary chains, is a T-junction the arrangement nodes
+        // exactly, not half of a broken cut, so it is no bridge candidate.
+        // Otherwise two independent T-ends close together on one chain read
+        // as a broken junction and were welded to their midpoint.
         let lies_on_another_cut_run = |i: usize, point: Vec2| -> bool {
-            bridge_t_junction_anchor_enabled()
-                && chains.iter().enumerate().any(|(j, other)| {
-                    j != i
-                        && !dropped_chains.contains(&j)
-                        && (boundary_anchor || matches!(other.source, ChainSource::Cut { .. }))
-                        && other.segments.iter().any(|&(a, b)| {
-                            let along = b.sub(a);
-                            let span = along.dot(along);
-                            let t = if span > 0.0 {
-                                (point.sub(a).dot(along) / span).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            a.add(along.scale(t)).sub(point).length() <= arrangement_tolerance
-                        })
-                })
+            chains.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && !dropped_chains.contains(&j)
+                    && other.segments.iter().any(|&(a, b)| {
+                        let along = b.sub(a);
+                        let span = along.dot(along);
+                        let t = if span > 0.0 {
+                            (point.sub(a).dot(along) / span).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        a.add(along.scale(t)).sub(point).length() <= arrangement_tolerance
+                    })
+            })
         };
         let mut loose: Vec<(usize, bool, Vec2)> = Vec::new();
         for (i, c) in chains.iter().enumerate() {
@@ -2894,7 +2824,9 @@ fn fragment_face_arranged(
         if debug && !loose.is_empty() {
             eprintln!("  junction_radius={junction_radius:.6} bridge_band={bridge_band:.6} loose={loose:?}");
         }
-        let skip_crossing_pairs = bridge_skip_crossing_pairs_enabled();
+        // Two loose cut ends whose chains cross each other are not a broken
+        // cut: the crossing is their junction, which the arrangement nodes,
+        // and its degree-1 pruning drops both overshoot stubs.
         let chains_cross = |i: usize, j: usize| -> bool {
             chains[i].segments.iter().any(|&(a0, a1)| {
                 chains[j].segments.iter().any(|&(b0, b1)| {
@@ -2908,7 +2840,7 @@ fn fragment_face_arranged(
                 if loose[a].0 == loose[b].0 {
                     continue; // never bridge a chain to itself
                 }
-                if skip_crossing_pairs && chains_cross(loose[a].0, loose[b].0) {
+                if chains_cross(loose[a].0, loose[b].0) {
                     if debug {
                         eprintln!("  loose ends of chains {} and {} are not bridged: the chains cross", loose[a].0, loose[b].0);
                     }
@@ -3229,7 +3161,7 @@ fn fragment_face_arranged(
     }
     profile.dedup_bridge += profile.lap(lap_start);
     profile.arranged_faces += 1;
-    // LENS PAIRS APART (`BREP_LENS_PAIR_APART_CHECK` reports the pairs): on a
+    // LENS PAIRS APART: on a
     // lens's face, two open chains sharing both ends and
     // parting on one side between them (a cap's rim and the other prism's
     // section a hair inside it, both sampled at one set of stations) are
@@ -3239,15 +3171,9 @@ fn fragment_face_arranged(
     // node of two samples there, or of two chords crossing at a grazing
     // angle, a chord away from the true crossing: the runs ended there and
     // the loop's vertex stood 0.025 off its edge.
-    let lens_apart_check = lens_face && crate::switch!("BREP_LENS_PAIR_APART_CHECK", false);
     let lens_pairs: Vec<crate::LensPair> = if lens_face {
         let shapes: Vec<(Vec2, Vec2, &[(Vec2, Vec2)])> = chains.iter().map(|chain| (chain.start, chain.end, chain.segments.as_slice())).collect();
-        let pairs = lens_pairs(&shapes, arrangement_tolerance);
-        if lens_apart_check && !pairs.is_empty() {
-            let shown: Vec<(u64, u64, f64, f64)> = pairs.iter().map(|pair| (pair.first, pair.second, pair.ends[0].2, pair.ends[1].2)).collect();
-            eprintln!("lens pairs apart: face {} pairs (first, second, start zone, end zone) {shown:?}", face.id);
-        }
-        pairs
+        lens_pairs(&shapes, arrangement_tolerance)
     } else {
         Vec::new()
     };
@@ -3307,6 +3233,12 @@ fn fragment_face_arranged(
             .collect()
     };
     let mut fragments = Vec::new();
+    let mode = if face.loops.len() >= local_loops::MIN_LOOPS {
+        crate::mode_switch!("BREP_FRAGMENT_LOCAL_LOOPS", true)
+    } else {
+        crate::env_read::Mode::Off
+    };
+    let mut region_queries = local_loops::Queries::new(face, mode);
     for mut region in regions {
         super::loops::detach_touched_closed_boundaries(&mut region, &chains, arrangement_tolerance)?;
         let order = FragmentOrder {
@@ -3320,14 +3252,28 @@ fn fragment_face_arranged(
             super::loops::interior_points_clear_of(&region.outer, &region.holes, &stray_pieces, region.area, 3)
         };
         let interior_ms = profile.lap(&mut region_lap).as_secs_f64() * 1000.0;
-        let candidates: Vec<Vec2> = arranged.iter().copied().map(wrap_back).collect();
+        let mut candidates: Vec<Vec2> = arranged.iter().copied().map(wrap_back).collect();
+        // A point the chords put outside a region thinner than their sag (`true_point.rs`).
+        if super::true_point::enabled() && stray_pieces.is_empty() {
+            if let Some(&test) = candidates.first() {
+                // A region outside the trimmed face is dropped below without its loops ever being
+                // built, so loops that do not build here are a doubt, never a refusal.
+                let curves = std::iter::once(&region.outer)
+                    .chain(&region.holes)
+                    .map(|cycle| build_loop(cycle, reverse_loops, &chains, arrangement_tolerance, &face.surface).ok().flatten())
+                    .collect::<Option<Vec<_>>>();
+                if let Some(points) = curves.and_then(|loops| super::true_point::replacement(&loops, test, arrangement_tolerance)) {
+                    candidates = points;
+                }
+            }
+        }
         let Some(&test_uv) = candidates.first() else {
             if debug {
                 eprintln!("  region area={:.6e}: no interior point", region.area);
             }
             continue;
         };
-        let mut containment = parameter_point_in_face(face, test_uv, 1e-9).or_refuse(KernelStage::Fragment, "parameter_point_in_face")?;
+        let mut containment = region_queries.classify(test_uv, 1e-9).or_refuse(KernelStage::Fragment, "parameter_point_in_face")?;
         // TRIM-FRAME CONTAINMENT. A face whose own pcurves run past its
         // carrier's domain (helmet Face_15: its trim spans u in
         // [-0.178, 0.298] on a carrier closed in u, drawn without a hop) is
@@ -3344,7 +3290,7 @@ fn fragment_face_arranged(
             && (arranged[0].x != test_uv.x || arranged[0].y != test_uv.y)
             && brep_geometry::env_read::var("BREP_REGION_TRIM_FRAME").as_deref() != Ok("0")
         {
-            containment = parameter_point_in_face(face, arranged[0], 1e-9).or_refuse(KernelStage::Fragment, "parameter_point_in_face")?;
+            containment = region_queries.classify(arranged[0], 1e-9).or_refuse(KernelStage::Fragment, "parameter_point_in_face")?;
             if debug {
                 eprintln!(
                     "  region area={:.6e} test=({:.9},{:.9}) asked in the trim's frame at ({:.9},{:.9}): {:?}",
@@ -3412,7 +3358,7 @@ fn fragment_face_arranged(
         }
         let mut extra_test_points = Vec::new();
         for &candidate in candidates.iter().skip(1) {
-            if parameter_point_in_face(face, candidate, 1e-9).or_refuse(KernelStage::Fragment, "parameter_point_in_face")? == PolygonClass::Inside {
+            if region_queries.classify(candidate, 1e-9).or_refuse(KernelStage::Fragment, "parameter_point_in_face")? == PolygonClass::Inside {
                 extra_test_points.push(face.surface.evaluate(candidate.x, candidate.y).or_refuse(KernelStage::Fragment, "evaluate")?);
             }
         }
@@ -3804,7 +3750,7 @@ pub fn fragment_solid_against(
     imprint: &ImprintResultRecord,
     other: Option<(crate::Aabb, f64)>,
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
-    fragment_against(solid, operand, imprint, other, None)
+    fragment_against(solid, operand, imprint, other, None, &[])
 }
 
 pub(crate) fn fragment_boolean_operand(
@@ -3814,17 +3760,22 @@ pub(crate) fn fragment_boolean_operand(
     other: Option<(crate::Aabb, f64)>,
     opposite: &BrepSolid,
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
-    fragment_against(solid, operand, imprint, other, Some(opposite))
+    fragment_against(
+        solid, operand, imprint, other, Some(opposite), std::slice::from_ref(opposite),
+    )
 }
 
-fn fragment_against(
+pub(crate) fn fragment_against(
     solid: &BrepSolid,
     operand: u8,
     imprint: &ImprintResultRecord,
     other: Option<(crate::Aabb, f64)>,
     opposite: Option<&BrepSolid>,
+    others: &[BrepSolid],
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
     let mut index = FragmentIndex::build(imprint);
+    index.snap = snap_resolution::Limit::read(others);
+    if crate::imprint::distinct_crossings::enabled() { index.crossing_inputs = others; }
     if let Some(opposite) = opposite {
         index.opposite_cylinders = opposite.shells.iter().flat_map(|shell| &shell.faces)
             .filter(|face| matches!(face.surface.analytic(),
@@ -3886,12 +3837,6 @@ fn fragment_solid_indexed(
     Ok(fragments)
 }
 
-
-/// `BREP_RIM_BRIDGE` (default on, `=0` off): the fragment side of the imprint's rim
-/// bridge (see RIM BRIDGE in `fragment_face_arranged`).
-fn rim_bridge_enabled() -> bool {
-    crate::switch!("BREP_RIM_BRIDGE", true)
-}
 
 /// The lens pairs among `chains` (start, end, segments) that an arrangement
 /// at `tolerance` keeps apart in their end zones:

@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "guide_domain.rs"]
+mod guide_domain;
+
+const GUIDE_TOLERANCE: f64 = 1e-6;
+
 /// Mean of a section's sampled curve points — the section CENTROID used both
 /// to place the section on the guide and to project it onto the guide.
 fn guided_section_centroid(curves: &[NurbsCurve]) -> Result<Vec3, KernelRefusal> {
@@ -197,10 +202,27 @@ fn loft_profile_brep_guided_core(
     name: Option<&str>,
     rotate_to_frame: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
+    crate::profile_bands::repair::loft(sections, true, |sections| {
+        let build = |guide: &NurbsCurve, extent_limit| {
+            loft_profile_brep_guided_core_original(sections, guide, name, rotate_to_frame, extent_limit)
+        };
+        build(guide, GUIDE_TOLERANCE).or_else(|old| {
+            guide_domain::recover(sections, guide, old, build)
+        })
+    })
+}
+
+fn loft_profile_brep_guided_core_original(
+    sections: &[Vec<NurbsCurve>],
+    guide: &NurbsCurve,
+    name: Option<&str>,
+    rotate_to_frame: bool,
+    extent_limit: f64,
+) -> Result<BrepSolid, KernelRefusal> {
     // Loft carries no face names; accept `name` for ABI symmetry with the other
     // builders (the app stamps names onto the emitted face order).
     let _ = name;
-    let tolerance = 1e-6;
+    let tolerance = GUIDE_TOLERANCE;
     let section_count = sections.len();
     if section_count < 2 {
         return Err(KernelRefusal::input(
@@ -229,7 +251,7 @@ fn loft_profile_brep_guided_core(
             .or_refuse(KernelStage::Collect, "guide")?;
         guide_extent = guide_extent.max(point.sub(guide_start).length());
     }
-    if guide_extent <= tolerance {
+    if guide_extent <= extent_limit {
         return Err(KernelRefusal::input(
             KernelStage::Collect,
             "guide_extent",

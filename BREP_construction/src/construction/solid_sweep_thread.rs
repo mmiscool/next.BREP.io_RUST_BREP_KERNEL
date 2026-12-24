@@ -18,6 +18,11 @@
 use crate::{TwoTurns, Vec3};
 use std::f64::consts::{PI, TAU};
 
+#[path = "solid_sweep_thread_face.rs"]
+mod face;
+#[path = "solid_sweep_thread_measure.rs"]
+mod measure;
+
 /// A screw thread on a pitch surface of revolution, between two end planes square to its axis.
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadTool {
@@ -289,8 +294,7 @@ pub fn window(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> Vec<(f64, f64)> 
 /// that far outside the sweep, and only its sign counts beyond.
 pub const WINDOW_BAND: f64 = 1.0;
 
-/// `BREP_THREAD_WINDOW_GEAR_TURN` (default on; `0` carries the point back by
-/// both turns): where the thread's axis is the motion's first axis itself
+/// Where the thread's axis is the motion's first axis itself
 /// (the same point and direction, to the bit), [`within`] carries the point
 /// back by the gear's turn alone. The tool's own turn is about the axis the
 /// test measures from, so it changes neither the point's distance from that
@@ -301,14 +305,7 @@ pub const WINDOW_BAND: f64 = 1.0;
 /// in the two rotations' sines.
 fn window_gear_turn(tool: &ThreadTool, motion: &TwoTurns) -> bool {
     let same = |a: Vec3, b: Vec3| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits();
-    crate::switch!("BREP_THREAD_WINDOW_GEAR_TURN", true) && same(tool.axis_point, motion.axes[0].0) && same(tool.axis_direction, motion.axes[0].1)
-}
-
-/// `BREP_THREAD_HOLDS_BOUND` (default on, `0` reads every sample and every refinement step):
-/// [`swept_holds`] passes the samples and refinement steps its rate bound, taken twice over,
-/// shows cannot be positive or refined; the same answer.
-fn holds_bound_on() -> bool {
-    crate::switch!("BREP_THREAD_HOLDS_BOUND", true)
+    same(tool.axis_point, motion.axes[0].0) && same(tool.axis_direction, motion.axes[0].1)
 }
 
 /// [`within`] where the gear's turn alone carries the point back
@@ -434,10 +431,9 @@ pub fn swept_margin(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> (f64, u32)
 pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
     let (step, rate) = time_scale(tool, motion, x);
     let reader = MarginReader::new(tool, motion);
-    // (`BREP_THREAD_HOLDS_BOUND`) The same bound, taken twice over and less a rounding margin,
+    // The same bound, taken twice over and less a rounding margin,
     // passes what cannot change the answer: the samples it shows below `-reach` (neither
     // positive nor refined), and a refinement once its bracket is shown below zero.
-    let bound = holds_bound_on();
     let (fast, slack) = (2.0 * rate, 1e-9 * (1.0 + x.length() + tool.axis_point.length() + tool.reach()));
     let windows = window(tool, motion, x);
     // (`BREP_THREAD_HOLDS_WARM`) First the sample nearest the time the last point read held at.
@@ -479,7 +475,7 @@ pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
                     return held(time(i));
                 }
                 samples.push(m);
-                if bound && fast > 0.0 && spacing > 0.0 {
+                if fast > 0.0 && spacing > 0.0 {
                     // Each of the next k samples reads at most m + 2·rate·k·spacing, below -reach.
                     let room = -reach - slack - m;
                     let k = (room / (fast * spacing)).floor();
@@ -504,7 +500,7 @@ pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
                         return held(if fc > 0.0 { c } else { d });
                     }
                     // Every margin in [l, h] is below zero: no read of this bracket is positive.
-                    if bound && fc.max(fd) + fast * (h - l) < -slack {
+                    if fc.max(fd) + fast * (h - l) < -slack {
                         below = true;
                         break;
                     }
@@ -841,20 +837,6 @@ struct SliceLoop {
     smooth: Option<Vec<Vec3>>,
     centre: f64,
     delta: f64,
-}
-
-/// `BREP_THREAD_SMOOTH_SLICES` (on unless =0): a tooth space's slices carry their bottoms as the
-/// five pieces a thread cuts, each a cubic through points on the sweep's boundary, where every
-/// slice reads so (a wheel cut across its rim does; the face gears' spaces, one side of which the
-/// thread's corner traces whole, do not); off, or where one does not, as chords between points
-/// resampled from the trace. On, a wheel's slices are also tried 21 and 19 to the blank first.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn smooth_slices_on() -> bool {
-    smooth_slices_on_switch()
-}
-
-pub(crate) fn smooth_slices_on_switch() -> bool {
-    crate::switch!("BREP_THREAD_SMOOTH_SLICES", true)
 }
 
 /// Where a slice's middle (its bottom between the strips) starts in its loop, and its length.
@@ -1284,9 +1266,13 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
     let mut sections: Vec<Vec<Vec3>> = vec![Vec::new(); radii.len()];
     let mut smoothed: Vec<Option<Vec<Vec3>>> = vec![None; radii.len()];
     let mut centres = vec![0.0; radii.len()];
+    // A tooth space's slices carry their bottoms as the five pieces a thread cuts, each a cubic
+    // through points on the sweep's boundary, where every slice reads so (a wheel cut across its
+    // rim does; the face gears' spaces, one side of which the thread's corner traces whole, do
+    // not); where one does not, as chords between points resampled from the trace.
     // A slice is laid smooth only while every slice before it was: one that keeps its chords
     // decides for the space.
-    let mut smooth = smooth_slices_on_switch() && smooth_sides(count).is_some();
+    let mut smooth = smooth_sides(count).is_some();
     let first = slice(tool, motion, blank, family, pitch, radii[mid], seed, None, count, smooth).map_err(fail)?;
     let (centre, middle_delta) = (first.centre, first.delta);
     smooth &= first.smooth.is_some();
@@ -1298,7 +1284,7 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
             (near, strip) = (centre, middle_delta);
         }
         // (The debug print reads every slice, whatever the ones before it did.)
-        let attempt = smooth || (smooth_slices_on_switch() && crate::debug_flag!("BREP_DEBUG_THREAD_SMOOTH"));
+        let attempt = smooth || crate::debug_flag!("BREP_DEBUG_THREAD_SMOOTH");
         let traced = slice(tool, motion, blank, family, pitch, radii[k], near, Some((near, strip)), count, attempt).map_err(fail)?;
         smooth &= traced.smooth.is_some();
         (sections[k], smoothed[k]) = (traced.points, traced.smooth);
@@ -1357,13 +1343,77 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
 /// [`thread_cut_gear`] at the kernel's own resolution: 15 slices (13 across the ring from a
 /// thirtieth of its width inside the bore to as far outside the rim, and one a twelfth of its width
 /// beyond each edge), 180 points each, the first space sought near half a pitch.
+///
+/// With `BREP_THREAD_SPACE_CORNERS` on (default off) the space is read exactly instead
+/// ([`face`]), its fillets whole. Where that reading declines or its cut refuses, the space is
+/// traced as before and measured against the sweep ([`measure`]): one on its boundary, to the
+/// kernel's own resolution, makes the gear, and one off it is refused, with how far and why.
+///
+/// The exact reading is not held to that bar: the cases' spiroid stands up to 3.9e-5 off the sweep
+/// along one line near the rim (the bar there is 1.5e-5), however finely it is sliced, and is
+/// returned; its volume and area are within 5e-8.
 pub fn thread_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teeth: usize) -> Result<crate::BrepSolid, crate::KernelRefusal> {
     let width = blank.outer - blank.inner;
     let (from, to) = (blank.inner - width / 30.0, blank.outer + width / 30.0);
     let mut radii = vec![blank.inner - width / 12.0];
     radii.extend((0..13).map(|k| from + (to - from) * k as f64 / 12.0));
     radii.push(blank.outer + width / 12.0);
-    thread_cut_gear(tool, motion, blank, teeth, &radii, 0.5 * TAU / teeth.max(1) as f64, 180)
+    let seed = 0.5 * TAU / teeth.max(1) as f64;
+    if !crate::switch!("BREP_THREAD_SPACE_CORNERS", false) {
+        return thread_cut_gear(tool, motion, blank, teeth, &radii, seed, 180);
+    }
+    let why = match exact_gear(tool, motion, blank, teeth) {
+        Ok(gear) => return Ok(gear),
+        Err(why) => why,
+    };
+    let refuse = |message: String| {
+        let message = format!("threadSweep: the gear's tooth space cannot be read exactly ({why}), and {message}");
+        crate::KernelRefusal::unsupported(crate::KernelStage::Classify, "thread_gear", message)
+    };
+    if teeth < 2 || !(blank.inner > 0.0 && width > 0.0 && blank.face.min(blank.face_outer) > blank.bottom) {
+        return Err(refuse("the ring is no blank".into()));
+    }
+    let (space, dividers) = traced_space(tool, motion, blank, Family::Cylinders, TAU / teeth as f64, &radii, seed, 180)?;
+    let (off, bar) = (measure::space_off(tool, motion, blank, teeth, &space).map_err(refuse)?, measure::resolution(blank));
+    if off > bar {
+        return Err(refuse(format!("traced it stands {off:.1e} off the sweep, over {bar:.1e}")));
+    }
+    gear_of_space(tool, motion, blank, teeth, &radii, &dividers, &[space])
+}
+
+/// [`thread_gear`] with its space read exactly ([`face::face_space`]): on cylinders across the
+/// ring, closer together towards its edges (just inside the bore a worm's reach can end, and the
+/// space's walls there change with the radius as a square root), and one beyond each edge to close
+/// it. A cut that meets the loft's own end edges too closely can refuse, so three layouts are
+/// tried in turn: how many cylinders, and how far outside the rim they run, as shares of the width.
+fn exact_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teeth: usize) -> Result<crate::BrepSolid, String> {
+    if teeth < 2 || !(blank.inner > 0.0 && blank.outer > blank.inner && blank.face.min(blank.face_outer) > blank.bottom) {
+        return Err("a gear needs two teeth or more and a ring of positive size".into());
+    }
+    let width = blank.outer - blank.inner;
+    let mut last = String::new();
+    for (count, beyond) in [(25, 60.0), (25, 40.0), (29, 60.0)] {
+        let (from, to) = (blank.inner - width / 120.0, blank.outer + width / beyond);
+        let mut radii = vec![blank.inner - width / 12.0];
+        radii.extend((0..count).map(|k| from + (to - from) * 0.5 * (1.0 - (PI * k as f64 / (count - 1) as f64).cos())));
+        radii.push(blank.outer + width / 12.0);
+        // What the reading declines it declines at any layout.
+        let space = face::face_space(tool, motion, blank, teeth, &radii)?;
+        let mut cutters = vec![space.solid];
+        if space.pointed {
+            let (o, d, _, _) = gear_frame(motion);
+            let turn = |v: Vec3| v.rotate_about(d, TAU / teeth as f64);
+            let (x, y, z) = (turn(Vec3::new(1.0, 0.0, 0.0)), turn(Vec3::new(0.0, 1.0, 0.0)), turn(Vec3::new(0.0, 0.0, 1.0)));
+            let w = o.sub(turn(o));
+            let next = crate::AffineTransform::new([x.x, y.x, z.x, w.x, x.y, y.y, z.y, w.y, x.z, y.z, z.z, w.z, 0.0, 0.0, 0.0, 1.0])?;
+            cutters.push(crate::transform_brep(&cutters[0], next, false)?);
+        }
+        match gear_of_space(tool, motion, blank, teeth, &radii, &space.dividers, &cutters) {
+            Ok(gear) => return Ok(gear),
+            Err(refusal) => last = refusal.to_string(),
+        }
+    }
+    Err(last)
 }
 
 /// The wheel the thread cuts across the rim of `blank` (a ring from `inner`, 0 for a disk, to its
@@ -1387,8 +1437,7 @@ pub fn thread_wheel(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, tee
     // is left is the loft between slices, and the cases' wheel reads within 1e-6 of its reference
     // from 17 slices on (area -2.7e-6 at 13, -8e-7 at 17, within 2e-7 at 19, 21, 25 and 37; its
     // volume within 2e-7 at all of them).
-    // With the switch off the layouts are the three the chords were given.
-    let layouts: &[(usize, f64)] = if smooth_slices_on_switch() { &[(21, 0.7), (19, 0.5), (13, 0.7), (17, 0.3), (11, 0.5)] } else { &[(13, 0.7), (17, 0.3), (11, 0.5)] };
+    let layouts: &[(usize, f64)] = &[(21, 0.7), (19, 0.5), (13, 0.7), (17, 0.3), (11, 0.5)];
     let mut last = None;
     for perturbation in [false, true] {
         for end in [thick / 12.0, thick / 24.0, thick / 48.0] {
@@ -1549,6 +1598,15 @@ pub fn thread_cut_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, 
     }
     let pitch = TAU / teeth as f64;
     let (space, dividers) = traced_space(tool, motion, blank, Family::Cylinders, pitch, radii, seed, count)?;
+    gear_of_space(tool, motion, blank, teeth, radii, &dividers, &[space])
+}
+
+/// The gear whose spaces are the first of `spaces` turned round, cut from `blank`: its cell between
+/// the dividers through `dividers` (one at each of `radii`) and those a pitch back, less each of
+/// `spaces`, copied round the axis and sewn.
+fn gear_of_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teeth: usize, radii: &[f64], dividers: &[f64], spaces: &[crate::BrepSolid]) -> Result<crate::BrepSolid, crate::KernelRefusal> {
+    let fail = |message: String| crate::KernelRefusal::unsupported(crate::KernelStage::Classify, "thread_gear", format!("threadSweep: {message}"));
+    let pitch = TAU / teeth as f64;
     let (o, d, e1, e2) = gear_frame(motion);
     // The divider after the space by radius, with the ring's own radii as ends.
     let middle: Vec<(f64, f64)> = radii.iter().copied().zip(dividers.iter().copied()).collect();
@@ -1602,7 +1660,7 @@ pub fn thread_cut_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, 
             .map_err(fail)?;
         operands.push(crate::revolve_profile_brep_seamed(&profile, o, d, TAU).map_err(fail)?);
     }
-    operands.push(space.clone());
+    operands.extend_from_slice(spaces);
     // The space holds all the cut between the tooth middles and a little past them, and the
     // dividers run through those middles, so the space alone is cut from the cell.
     // Each cut in turn: the cap (when the face is a cone), then the space.

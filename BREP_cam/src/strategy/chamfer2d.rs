@@ -1,4 +1,4 @@
-//! 2D chamfer (lane C5 row 6): a chamfer mill or V-bit runs along the
+//! 2D chamfer: a chamfer mill or V-bit runs along the
 //! selected top edges with its tip `width + tip_offset` below the edge and
 //! its axis offset from the edge by `tip_offset * tan(half angle)`, so the
 //! cone's flank cuts a chamfer of the given width (for a 45-degree cutter

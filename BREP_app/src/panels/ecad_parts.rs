@@ -342,6 +342,18 @@ fn adopt_unbound_components(doc: &mut Document) {
     // its editors hold their own first-frame shape unwritten (`viewport::ecad`'s
     // `store`): what it shows is what it holds, free components and all.
     if doc.engine.history.locked().is_some() { return; }
+    // A component that names its occurrence is bound, so a document whose every
+    // component names one has nothing to adopt: said off the stored blocks as
+    // they stand, before the whole document is written out and read back (and
+    // both sheets read), which on a 740-part board took 1.2 s of its opening
+    // frame to find nothing. Anything else takes the full test below.
+    let names_occurrence = |component: &Value| component["part"]["instance"].is_string();
+    let history = &doc.engine.history;
+    if [history.pcb_block(), history.diagram_block()].into_iter().flatten()
+        .all(|block| block["components"].as_array().is_none_or(|components| components.iter().all(names_occurrence)))
+    {
+        return;
+    }
     let Ok(mut draft) = serde_json::from_str::<Value>(&doc.engine.history.request_json()) else { return; };
     let before = draft.clone();
     let key = doc.edit_key();

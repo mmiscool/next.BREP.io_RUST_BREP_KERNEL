@@ -345,6 +345,7 @@ impl Document {
             version: 1,
             nets,
             diagnostics,
+            references: self.components.iter().map(|c| (c.id, c.reference.clone())).collect(),
         }
     }
 }

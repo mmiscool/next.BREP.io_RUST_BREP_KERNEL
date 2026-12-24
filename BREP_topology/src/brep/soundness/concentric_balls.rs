@@ -1,7 +1,4 @@
-//! Concentric balls certificate (`BREP_SOUNDNESS_CONCENTRIC_BALLS`, default
-//! on, `=0` restores the full scan; `BREP_SOUNDNESS_CONCENTRIC_BALLS_CHECK=1` runs the full scan as well,
-//! returns ITS report, and says so on stderr when the scan flags a body the
-//! certificate passed).
+//! Concentric balls certificate.
 //!
 //! A body of one shell whose faces are native balls (every stored bit what
 //! `make_sphere_surface` builds, as the sphere certificate requires) about ONE
@@ -37,12 +34,9 @@ macro_rules! decline {
 /// Recognition slack relative to the body's size.
 const DELTA: f64 = 1e-12;
 
+/// Always, except where a test holds the certificate off to read the full scan.
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_SOUNDNESS_CONCENTRIC_BALLS", true)
-}
-
-pub(super) fn check_mode() -> bool {
-    crate::switch!("BREP_SOUNDNESS_CONCENTRIC_BALLS_CHECK", false)
+    true
 }
 
 

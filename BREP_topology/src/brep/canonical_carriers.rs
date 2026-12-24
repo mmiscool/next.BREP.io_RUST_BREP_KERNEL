@@ -1,4 +1,4 @@
-//! Canonical carriers for imported faces (`BREP_CANONICAL_CARRIERS`).
+//! Canonical carriers for imported faces.
 //!
 //! The recogniser (`recognition.rs`) takes an analytic carrier only in the
 //! parametrisation the kernel's own constructors produce: the circle along
@@ -41,17 +41,6 @@ pub enum CanonicalRewrite {
 pub struct CanonicalReport {
     /// `(face id, rewrite)` for every face rewritten.
     pub rewritten: Vec<(u64, CanonicalRewrite)>,
-}
-
-/// Whether the import lanes canonicalise carriers: on unless
-/// `BREP_CANONICAL_CARRIERS=0` restores the verbatim import.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn canonical_carriers_enabled() -> bool {
-    canonical_carriers_enabled_switch()
-}
-
-pub(crate) fn canonical_carriers_enabled_switch() -> bool {
-    switch!(live "BREP_CANONICAL_CARRIERS", true)
 }
 
 const PLANE_TOLERANCE: f64 = 1e-9;
@@ -138,8 +127,7 @@ fn reparametrise(face: &mut FaceRecord) -> Option<CanonicalRewrite> {
         match candidate.analytic() {
             None => continue,
             // A sphere stays as it came until the offset shell reads a
-            // transposed sphere the way it reads the NURBS one (lane S,
-            // smOffsetTest_ShellBrep_814).
+            // transposed sphere the way it reads the NURBS one.
             Some(crate::AnalyticSurface::Sphere { .. }) => continue,
             Some(_) => {}
         }

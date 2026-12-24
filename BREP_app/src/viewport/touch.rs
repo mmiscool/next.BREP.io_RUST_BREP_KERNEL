@@ -449,3 +449,122 @@ impl TouchNavigation {
     }
 }
 
+/// When a finger went down and came up, for the presses this pass handles, in
+/// egui's time. An app too busy to draw takes a tap late, and egui stamps it
+/// with the pass that takes it; whoever received the touch knows better.
+#[derive(Clone, Copy, Default)]
+struct FingerTimes {
+    down: Option<f64>,
+    up: Option<f64>,
+}
+
+/// A moment on the clock touches are timed by: in a browser, seconds on
+/// `performance.now()`'s clock, which is egui's.
+#[cfg(target_arch = "wasm32")]
+type Moment = f64;
+#[cfg(not(target_arch = "wasm32"))]
+type Moment = std::time::Instant;
+
+thread_local! {
+    /// The last finger down and the last finger up not yet taken by a pass.
+    static FINGER: std::cell::Cell<(Option<Moment>, Option<Moment>)> = const { std::cell::Cell::new((None, None)) };
+}
+
+/// A finger went down, or came up, at `at`. Called on the thread that runs the
+/// passes, by whoever received the touch: the page, the desktop event loop or
+/// the stream.
+pub(crate) fn note_finger(down: bool, at: Moment) {
+    FINGER.with(|finger| {
+        let (pressed, released) = finger.get();
+        finger.set(if down { (Some(at), released) } else { (pressed, Some(at)) });
+    });
+}
+
+/// Keep the browser's own time of every touch. Called once, as the page starts;
+/// it listens in the capture phase because the canvas stops the events.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn listen_for_finger_times(document: &web_sys::Document) -> Result<(), wasm_bindgen::JsValue> {
+    use wasm_bindgen::{closure::Closure, JsCast};
+    for (name, down) in [("touchstart", true), ("touchend", false)] {
+        let keep = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            note_finger(down, event.time_stamp() / 1000.0);
+        });
+        document.add_event_listener_with_callback_and_bool(name, keep.as_ref().unchecked_ref(), true)?;
+        keep.forget();
+    }
+    Ok(())
+}
+
+/// Hand this pass the finger times that came with its touches. Called by the
+/// app's `raw_input_hook`. A pass without touches leaves them for the one that
+/// has them.
+pub(crate) fn take_finger_times(ctx: &egui::Context, raw: &egui::RawInput) {
+    let touched = raw.events.iter().any(|event| matches!(event, Event::Touch { .. }));
+    let (down, up) = if touched { FINGER.with(std::cell::Cell::take) } else { (None, None) };
+    #[cfg(target_arch = "wasm32")]
+    let time = |at: Moment| Some(at);
+    #[cfg(not(target_arch = "wasm32"))]
+    let time = |at: Moment| raw.time.map(|now| now - at.elapsed().as_secs_f64());
+    let times = FingerTimes { down: down.and_then(time), up: up.and_then(time) };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("brep-finger-times"), times));
+}
+
+/// The longest (seconds) a busy app is believed to sit on a touch.
+pub(crate) const LATEST_TOUCH: f64 = 10.0;
+
+/// Tells the second tap of a double tap on a folder from a tap of its own. One
+/// tap enters a folder, and the second lands on whatever row the folder draws
+/// under the finger: it must not select or open that.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FolderTaps {
+    pressed: Option<f64>,
+    released: Option<f64>,
+    /// The tap that changed the folder: when it was released, and the pass
+    /// that took it.
+    entered: Option<(f64, f64)>,
+    /// The first pass after that one, which draws the new folder.
+    drawn: Option<f64>,
+}
+
+impl FolderTaps {
+    /// Take this pass's presses. Call it once a pass, before the rows.
+    pub(crate) fn note(&mut self, ctx: &egui::Context) {
+        let times = ctx.data(|d| d.get_temp::<FingerTimes>(egui::Id::new("brep-finger-times"))).unwrap_or_default();
+        let (now, pressed, released) = ctx.input(|i| (i.time, i.pointer.any_pressed(), i.pointer.any_released()));
+        self.note_at(now, pressed.then(|| times.down.unwrap_or(now)), released.then(|| times.up.unwrap_or(now)));
+    }
+
+    fn note_at(&mut self, now: f64, pressed: Option<f64>, released: Option<f64>) {
+        // A time after the pass, or long before it, is from a browser whose
+        // event clock is not the page's: go by the pass.
+        let real = |at: f64| if at <= now && now - at < LATEST_TOUCH { at } else { now };
+        self.pressed = pressed.map(real).or(self.pressed);
+        self.released = released.map(real).or(self.released);
+        if self.drawn.is_none() && self.entered.is_some_and(|(_, taken)| now > taken) {
+            self.drawn = Some(now);
+        }
+    }
+
+    /// The tap being handled changed the folder.
+    pub(crate) fn entered(&mut self, ctx: &egui::Context) {
+        self.entered_at(ctx.input(|i| i.time));
+    }
+
+    fn entered_at(&mut self, now: f64) {
+        self.entered = Some((self.released.unwrap_or(now), now));
+        self.drawn = None;
+    }
+
+    /// Whether the tap being handled was meant for the folder just left: the
+    /// finger pressed within egui's double-click delay of the tap that entered,
+    /// or before the new folder was drawn.
+    pub(crate) fn is_second_of_double_tap(&self, ctx: &egui::Context) -> bool {
+        self.is_second(ctx.options(|o| o.input_options.max_double_click_delay))
+    }
+
+    fn is_second(&self, delay: f64) -> bool {
+        let (Some((entered, _)), Some(pressed)) = (self.entered, self.pressed) else { return false };
+        pressed - entered <= delay || self.drawn.is_none_or(|drawn| pressed < drawn)
+    }
+}
+

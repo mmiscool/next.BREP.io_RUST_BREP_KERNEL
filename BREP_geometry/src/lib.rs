@@ -44,7 +44,7 @@ use wasm_bindgen::prelude::*;
 
 
 /// One environment variable read through its call site's once-cell
-/// ([`env_read::read`], lane O row 19): `std::env::var(name).ok()` as an
+/// ([`env_read::read`]): `std::env::var(name).ok()` as an
 /// `Option<Cow<str>>`, kept for the process when `BREP_ENV_READ_ONCE` is on.
 /// Only for variables nothing sets at run time.
 #[macro_export]
@@ -166,6 +166,10 @@ pub mod text;
 #[path = "geometry/tolerance.rs"]
 #[doc(hidden)]
 pub mod tolerance;
+/// Size-aware tolerance helpers, re-exported from [`tolerance`].
+#[path = "geometry/scale_frame.rs"]
+#[doc(hidden)]
+pub mod scale_frame;
 pub use tolerance::{
     curve_model_scale, model_scale, report_scale_migration, SolidScale,
     offset_construction_band, vertex_tolerance_from_edges, KernelTolerances,
@@ -296,6 +300,9 @@ pub use projection::{
 #[doc(hidden)]
 pub mod curve_surface_intersection;
 pub use curve_surface_intersection::{intersect_curve_surface, CurveSurfaceIntersection};
+#[path = "intersect/relative_floor.rs"]
+#[doc(hidden)]
+pub mod relative_floor;
 #[path = "intersect/exact_line_surface.rs"]
 #[doc(hidden)]
 pub mod exact_line_surface;
@@ -320,8 +327,7 @@ pub use surface_surface_intersection::{
     SurfaceIntersectionOptions,
 };
 pub use surface_surface_intersection::TRANSVERSE_SEED_CROSS;
-#[allow(deprecated)]
-pub use surface_surface_intersection::{carriers_proved_apart, hull_sets_proved_apart, separation_prefilter_enabled, SpanHullSet};
+pub use surface_surface_intersection::{carriers_proved_apart, hull_sets_proved_apart, SpanHullSet};
 #[path = "intersect/tangent_curve.rs"]
 #[doc(hidden)]
 pub mod tangent_curve;
@@ -330,8 +336,7 @@ pub mod tangent_curve;
 pub mod crossing_node;
 #[path = "intersect/node_near_miss.rs"]
 mod node_near_miss;
-#[allow(deprecated)]
-pub use crossing_node::{crossing_node_split_enabled, split_at_crossing_nodes};
+pub use crossing_node::split_at_crossing_nodes;
 pub use tangent_curve::{
     classify_tangent_contact_at, find_tangent_contact, trace_tangent_curve, TangentContact,
     EXTENDED_RANK_FLOOR,

@@ -4,6 +4,9 @@
 //! The surgery still splits at the shared edges of the original solid.
 use super::*;
 
+#[path = "chamfer_cap_trims.rs"]
+mod trims;
+
 // Two clamped spans meeting at a control row need just one copy of
 // that row and a knot of multiplicity degree. Translate the neighbour
 // before and after the original domain, leaving the original UVs intact.
@@ -100,7 +103,7 @@ pub(super) fn try_cap(
         };
         charts.push(ChainSegment { edge, forward: segment.forward, first: mate(0), second: mate(1) });
     }
-    let mut budget = ChainBudget::for_chain(&charts, CHAIN_PER_SEGMENT).ok()?;
+    let mut budget = ChainBudget::uniform(CHAIN_PER_SEGMENT, charts.len());
     let _scope = dense_contact_scope();
     loop {
         let result = build_closed_smooth_chain(solid, &charts, radius, true, name, &budget, FoldPolicy::Refuse, bar);
@@ -111,6 +114,11 @@ pub(super) fn try_cap(
                 }
                 if crate::debug_flag!("BREP_DEBUG_CHAMFER_CAP") {
                     eprintln!("chamfer cap: continued across faces {} and {}", f.id, g.id);
+                }
+                if crate::switch!("BREP_CHAMFER_CAP_TRIMS", true) {
+                    if let Some(repaired) = trims::on_original_walls(solid, &body, [f.id, g.id]) {
+                        return Some(repaired);
+                    }
                 }
                 return Some(body);
             }

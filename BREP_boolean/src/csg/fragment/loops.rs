@@ -169,41 +169,18 @@ struct InteriorSegmentNode {
     end: usize,
     children: Option<[usize; 2]>,
 }
-/// SEQUENTIAL CUT SPEED (`BREP_SEQUENTIAL_CUT_SPEED`, default on; `=0`
-/// restores the earlier code, `=check` runs it and compares): exact levers
-/// for many cuts made one after another in one body (a plate taking 400 holes
-/// one at a time spends each cut on work that grows with the plate). Each
-/// lever leaves every result bit unchanged. Returns (on, check).
-pub(crate) fn sequential_cut_speed() -> (bool, bool) {
-    if crate::env_read!("BREP_SEQUENTIAL_CUT_SPEED").as_deref() == Some("check") {
-        return (false, true);
-    }
-    (crate::switch!("BREP_SEQUENTIAL_CUT_SPEED", true), false)
-}
-
-/// Check mode: a lever's two readings differed. Appended to the file
-/// `BREP_SEQUENTIAL_CUT_SPEED_CENSUS` names, when set, one line per mismatch.
-pub(crate) fn sequential_cut_speed_mismatch(lever: &str) {
-    if let Ok(path) = brep_geometry::env_read::var("BREP_SEQUENTIAL_CUT_SPEED_CENSUS") {
-        use std::io::Write;
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "mismatch {lever}");
-        }
-    }
-}
-
 impl InteriorSegmentIndex {
-    /// `select`: split each node at its median by a partial selection
-    /// instead of a full sort. The split edge, the two halves' contents and
+    /// Each node splits at its median by a partial selection, not a full
+    /// sort. The split edge, the two halves' contents and
     /// so every node's box can differ, but a query still reads the exact
     /// minimum over every edge (boxes only skip edges that cannot lower it),
     /// so the distance is the same to the bit.
-    fn new(edges: Vec<(Vec2, Vec2)>, select: bool) -> Self {
+    fn new(edges: Vec<(Vec2, Vec2)>) -> Self {
         let mut index = Self { edges, nodes: Vec::new() };
-        index.build(0, index.edges.len(), select);
+        index.build(0, index.edges.len());
         index
     }
-    fn build(&mut self, start: usize, end: usize, select: bool) -> usize {
+    fn build(&mut self, start: usize, end: usize) -> usize {
         let mut low = Vec2 { x: f64::INFINITY, y: f64::INFINITY };
         let mut high = Vec2 { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY };
         for &(a, b) in &self.edges[start..end] {
@@ -224,13 +201,9 @@ impl InteriorSegmentIndex {
                 first.total_cmp(&second)
             };
             let middle = start + (end - start) / 2;
-            if select {
-                self.edges[start..end].select_nth_unstable_by(middle - start, order);
-            } else {
-                self.edges[start..end].sort_by(order);
-            }
-            let left = self.build(start, middle, select);
-            let right = self.build(middle, end, select);
+            self.edges[start..end].select_nth_unstable_by(middle - start, order);
+            let left = self.build(start, middle);
+            let right = self.build(middle, end);
             self.nodes[id].children = Some([left, right]);
         }
         id
@@ -309,31 +282,17 @@ pub fn interior_points_in_polygons_indexed(
     let outer_edges = edges(outer_polygon);
     let hole_edges: Vec<Vec<(Vec2, Vec2)>> = hole_polygons.iter().map(|hole| edges(hole)).collect();
     let edge_count = outer_edges.len() + hole_edges.iter().map(Vec::len).sum::<usize>();
-    let (select_split, select_check) = sequential_cut_speed();
     let use_index = indexed && edge_count >= 64
         && std::iter::once(&outer_edges).chain(hole_edges.iter()).flatten().all(|(a, b)| a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite());
     let all_edges = || std::iter::once(&outer_edges).chain(hole_edges.iter()).flatten().copied().collect::<Vec<_>>();
-    let index = use_index.then(|| InteriorSegmentIndex::new(all_edges(), select_split));
-    // Check mode: the selection-split index answers every query beside the
-    // sorted one, and any difference is reported.
-    let check_index = (use_index && select_check).then(|| InteriorSegmentIndex::new(all_edges(), true));
+    let index = use_index.then(|| InteriorSegmentIndex::new(all_edges()));
     let outer_parity = PolygonParityIndex::new(outer_polygon);
     let hole_parity: Vec<Option<PolygonParityIndex<'_>>> = hole_polygons.iter()
         .map(|hole| PolygonParityIndex::new(hole)).collect();
     let inside_outer = |point: Vec2| outer_parity.as_ref().map_or_else(|| point_in_polygon(point, outer_polygon), |index| index.contains(point));
     let inside_hole = |hole: usize, point: Vec2| hole_parity[hole].as_ref().map_or_else(|| point_in_polygon(point, &hole_polygons[hole]), |index| index.contains(point));
     let distance = |candidate: Vec2| match &index {
-        Some(index) => {
-            let reading = index.distance(candidate);
-            if let Some(check) = &check_index {
-                let other = check.distance(candidate);
-                if other.to_bits() != reading.to_bits() {
-                    eprintln!("BREP_SEQUENTIAL_CUT_SPEED check: interior distance {reading:e} sorted vs {other:e} selected");
-                    sequential_cut_speed_mismatch("interior_index");
-                }
-            }
-            reading
-        }
+        Some(index) => index.distance(candidate),
         None => {
             let mut clearance = f64::INFINITY;
             for cycle in std::iter::once(&outer_edges).chain(hole_edges.iter()) {
@@ -540,7 +499,7 @@ pub(super) fn tag_seg(tag: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// A region's topological key (lane X row 9): the sorted (chain, segment)
+/// A region's topological key: the sorted (chain, segment)
 /// list of its outer loop, then the sorted lists of its holes. It reads no
 /// coordinate, so congruent regions are ordered the same whatever the last
 /// bits of their areas.
@@ -692,12 +651,6 @@ impl LoopUse for UseView {
     fn a(&self) -> Vec2 { self.a }
     fn b(&self) -> Vec2 { self.b }
     fn chain(&self) -> Result<usize, KernelRefusal> { Ok(self.chain) }
-}
-
-/// `BREP_FRAGMENT_CLOSED_PARTIAL` (default on; `=0` restores the refusal):
-/// see CLOSED PARTIAL in the loop builder.
-fn closed_partial_enabled() -> bool {
-    switch!("BREP_FRAGMENT_CLOSED_PARTIAL", true)
 }
 
 fn build_loop_uses<U: LoopUse>(
@@ -865,7 +818,7 @@ fn build_loop_uses<U: LoopUse>(
                     continue;
                 }
             }
-            // CLOSED PARTIAL (`BREP_FRAGMENT_CLOSED_PARTIAL`, default on): a
+            // CLOSED PARTIAL: a
             // CLOSED chain another chain of the face crosses is used in arcs,
             // one per region it bounds: a one-call imprint mints sections of
             // several members on one carrier, and they cross one another (the
@@ -875,7 +828,7 @@ fn build_loop_uses<U: LoopUse>(
             // the carrier between the run's ends, in the run's direction; a run
             // over the chain's own start is cut there into two coedges, and the
             // regions on its two sides both cut it there.
-            if chain_closed && !complete && closed_partial_enabled() {
+            if chain_closed && !complete {
                 let (carrier_pcurve, carrier_curve, lift) = match &chain.source {
                     ChainSource::Boundary { coedge, curve } => (&coedge.pcurve, curve, Vec2 { x: 0.0, y: 0.0 }),
                     ChainSource::Cut { pcurve, curve, lift, .. } => (pcurve, curve, *lift),

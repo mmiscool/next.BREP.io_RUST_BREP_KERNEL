@@ -1,5 +1,4 @@
-//! Curved-neighbour blend patches (lane K2, `BREP_SOUNDNESS_BLEND_CURVED`, on
-//! by default, `=0` to disable): the blend-band body certificate (`blend_patch.rs`) extended to
+//! Curved-neighbour blend patches: the blend-band body certificate (`blend_patch.rs`) extended to
 //! patches RATIONAL IN BOTH DIRECTIONS, and to a patch that meets a native
 //! CYLINDER or a face on a recognised TORUS. That is the shape a fillet leaves
 //! on a cylinder rim or a torus, and the torus faces themselves; nothing here
@@ -11,12 +10,6 @@ pub use super::tube_grid::{bezier_spans, injective, Cell, MAX_CELLS};
 pub use super::*;
 
 pub type Decline = &'static str;
-
-pub(super) fn enabled() -> bool {
-    // On by default (promoted 2026-10-16); `BREP_SOUNDNESS_BLEND_CURVED=0`
-    // (any value but 1/on) restores the blend row without curved neighbours.
-    switch!(live "BREP_SOUNDNESS_BLEND_CURVED", true)
-}
 
 // What is proved, on top of blend_patch.rs and analytic_body.rs.
 //
@@ -247,35 +240,20 @@ pub fn revolved_arc(s: &NurbsSurface) -> Option<RevolvedArc> {
 /// every point's distance to the cylinder is its ρ − R to within `offset`,
 /// so `ρmax − R + offset ≤ tau` (inside) or `ρmin − R − offset ≥ −tau`
 /// (outside) proves the side. Anything else — a partial band, a tilted or
-/// shifted cylinder, a torus — reads the cells ([`one_sided`]) as before
-/// (lane R1, `BREP_SOUNDNESS_ONE_SIDED_REVOLUTION`).
+/// shifted cylinder, a torus — reads the cells ([`one_sided`]).
 pub fn one_sided_patch(record: &FaceRecord, nets: &[Net], implicit: &Implicit, tau: f64) -> bool {
-    if one_sided_revolution_switch() {
-        if let (Some(arc), Implicit::Cylinder { base, axis, radius }) = (revolved_arc(&record.surface), implicit) {
-            if axis.cross(arc.axis).length() <= DELTA {
-                let d = base.sub(arc.origin);
-                let offset = d.sub(arc.axis.scale(d.dot(arc.axis))).length();
-                if arc.rho[1] - radius + offset <= tau || arc.rho[0] - radius - offset >= -tau {
-                    crate::blend_timing::record_count("count.soundness.one_sided_closed_form", 1);
-                    return true;
-                }
+    if let (Some(arc), Implicit::Cylinder { base, axis, radius }) = (revolved_arc(&record.surface), implicit) {
+        if axis.cross(arc.axis).length() <= DELTA {
+            let d = base.sub(arc.origin);
+            let offset = d.sub(arc.axis.scale(d.dot(arc.axis))).length();
+            if arc.rho[1] - radius + offset <= tau || arc.rho[0] - radius - offset >= -tau {
+                crate::blend_timing::record_count("count.soundness.one_sided_closed_form", 1);
+                return true;
             }
         }
-        crate::blend_timing::record_count("count.soundness.one_sided_cells", 1);
     }
+    crate::blend_timing::record_count("count.soundness.one_sided_cells", 1);
     one_sided(nets, implicit, tau)
-}
-
-/// Lane R1 (grant b): [`one_sided_patch`]'s closed form. On by default
-/// (promoted 2026-10-18 on the 98 + 144 census);
-/// `BREP_SOUNDNESS_ONE_SIDED_REVOLUTION=0` (or `off`) reads the cells.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn one_sided_revolution_on() -> bool {
-    one_sided_revolution_switch()
-}
-
-fn one_sided_revolution_switch() -> bool {
-    switch!("BREP_SOUNDNESS_ONE_SIDED_REVOLUTION", true)
 }
 
 /// Cheap shape checks, no cells: a face this module could read as a patch.
@@ -707,6 +685,5 @@ pub(super) fn net_box(net: &Net) -> (Vec3, Vec3) {
     }
     (lo, hi)
 }
-
 
 

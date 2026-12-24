@@ -483,11 +483,8 @@ pub fn update_component_transform(
     let delta = compose(&new_transform, &record.transform.rigid_inverse()?)?;
     let port_ids = record.ports.clone();
 
-    // Phase 1 (fallible): resolve + re-pose every member. A member a weld
-    // prepared in context has two bodies, the component's own and the
-    // prepared one under its name: both move (the weld re-cuts from the
-    // component's when it rebuilds, and a scene the weld never rebuilds,
-    // such as the assembly session's own solve, still shows it in place).
+    // Pose the current body and every prior body in a preparation chain.
+    // An assembly solve may withdraw a cut and rebuild it from any of them.
     let mut posed: Vec<(u32, BrepSolid)> = Vec::with_capacity(record.solids.len());
     let mut prepared_by: Vec<String> = Vec::new();
     for name in &record.solids {
@@ -497,11 +494,11 @@ pub fn update_component_transform(
             .copied()
             .ok_or_else(|| format!("component '{id}': member '{name}' is not scene-resident"))?;
         let mut handles = vec![handle];
-        if let Some(member) = scene.context_member(name) {
-            if member.prior != handle {
-                handles.push(member.prior);
+        if scene.context_member(name).is_some() {
+            for step in &scene.weld_prepared[name] {
+                handles.push(step.prior);
+                prepared_by.push(step.weld.clone());
             }
-            prepared_by.push(member.weld.clone());
         }
         for handle in handles {
             if posed.iter().any(|(seen, _)| *seen == handle) {
@@ -672,7 +669,6 @@ impl SceneMap {
     /// Contract surface for the Wave-2 constraint/selection lanes.
     #[allow(dead_code)]
     pub fn resolve_component(&self, id: &str) -> Option<&ComponentRecord> {
-        super::early_cutoff::note_read(id);
         self.components.get(id).or_else(|| self.occurrences.get(id))
     }
 

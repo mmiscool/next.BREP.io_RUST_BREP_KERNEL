@@ -4,18 +4,15 @@ use super::*;
 /// In-segment stations per chain segment, for a wall that does not fold.
 pub const CHAIN_PER_SEGMENT: usize = 24;
 
+/// How many in-segment stations each segment of a chain gets at one rung of the ladder.
 ///
 /// The ladder climbs the `rung` (24, 48, 96, ...), which used to be every
 /// segment's count whatever its length: on the 2026-09-02 collar the two arcs
 /// are 20 % and 80 % of the edge, so the long arc's chords were four times
 /// the short arc's and every rung's miss sat in the long arc while the short
-/// one read three to five decades under the bar. [`ChainBudget::for_chain`]
-/// shares the rung's `rung × segments` stations out IN PROPORTION TO ARC
-/// LENGTH, with a floor of a quarter of the rung so a short arc keeps a grid
-/// of its own; a chain whose segments are equal in length gets `rung` in
-/// every segment, exactly the old grid. Behind
-/// [`crate::blend::chain_arc_stations_on`]; [`ChainBudget::uniform`] is the
-/// old grid, which the switch's off side and the march's own unit tests use.
+/// one read three to five decades under the bar. Sharing the stations out
+/// by arc length (`BREP_BLEND_CHAIN_ARC_STATIONS`, default off) was retired
+/// unpromoted in 0.41.0: every chain marches [`ChainBudget::uniform`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainBudget {
     /// The rung the ladder climbed to: the per-segment count of the uniform
@@ -30,41 +27,6 @@ impl ChainBudget {
     /// The old grid: `rung` stations in every one of `segments` segments.
     pub fn uniform(rung: usize, segments: usize) -> Self {
         ChainBudget { rung, counts: vec![rung; segments] }
-    }
-
-    /// The rung's stations shared out by arc length (the switch on), else
-    /// the uniform grid.
-    pub(in crate::blend) fn for_chain(segments: &[ChainSegment<'_>], rung: usize) -> Result<Self, KernelRefusal> {
-        if !crate::blend::chain_arc_stations_on() || segments.len() < 2 {
-            return Ok(Self::uniform(rung, segments.len()));
-        }
-        let mut lengths = Vec::with_capacity(segments.len());
-        for segment in segments {
-            let length = crate::edge_arc_length(segment.edge)
-                .map_err(|error| KernelRefusal::internal(KernelStage::Refine, "edge_arc_length", error))?;
-            if !(length.is_finite() && length > 0.0) {
-                return Err(KernelRefusal::input(KernelStage::Collect, "chain_segment_length", format!(
-                    "blend chain: edge {} has no arc length to share stations by ({length})",
-                    segment.edge.id
-                )));
-            }
-            lengths.push(length);
-        }
-        Ok(Self::by_lengths(rung, &lengths))
-    }
-
-    /// The allocation itself, from the segment lengths: `rung × n` stations
-    /// in proportion, each rounded, none under a quarter of the rung (and
-    /// never under 2, the middle station's own grid).
-    pub fn by_lengths(rung: usize, lengths: &[f64]) -> Self {
-        let total: f64 = lengths.iter().sum();
-        let stations = (rung * lengths.len()) as f64;
-        let floor = (rung / 4).max(2);
-        let counts = lengths
-            .iter()
-            .map(|length| ((stations * length / total).round() as usize).max(floor))
-            .collect();
-        ChainBudget { rung, counts }
     }
 
     /// This segment's in-segment station count.
@@ -96,7 +58,7 @@ impl ChainBudget {
 
 /// A ladder that topped out without passing, as its refusal reads it: the
 /// best rung's per-segment count and reading, and every rung's reading in the
-/// order climbed (lane L, 2026-10-16, lCount_234). The top rung alone misleads:
+/// order climbed. The top rung alone misleads:
 /// it can reach the station ceiling before any local round, so its reading is
 /// the raw first round's, not the closest the ladder came.
 pub(super) fn ladder_trend(trend: &[(usize, f64)]) -> (usize, f64, String) {
@@ -108,27 +70,21 @@ pub(super) fn ladder_trend(trend: &[(usize, f64)]) -> (usize, f64, String) {
     (best_rung, best, listing.join(", "))
 }
 
-/// `BREP_CHAIN_LADDER_SKIP_CEILING_RUNG` (default on since 0.37.0;
-/// `=0` off). A plain closed or open chain ladder that is still
+/// A plain closed or open chain ladder that is still
 /// too coarse at a rung whose doubling would reach [`CHAIN_CARVE_MAX_PER_SEGMENT`]
 /// refuses there instead of climbing to it. That rung's uniform grid already
 /// stands at the station ceiling, so it gets no local round at all: it passes
 /// only if every interval of the unrefined grid passes at once, and its
-/// reading is the raw first round's (lane L, 2026-10-16). In the 2026-12-06
+/// reading is the raw first round's. In the 2026-12-06
 /// census (540 climbs: blend and lifted lib filters, `--test all` fillet, the
 /// bench) no climb passed there, and no plain chain passed above 192. The
 /// carve's ladder and a station failure's climb are unchanged. The refusal
 /// names the last rung climbed as the ladder's top and lists the rungs read.
-pub(super) fn ceiling_rung_skip_on() -> bool {
-    switch!(live "BREP_CHAIN_LADDER_SKIP_CEILING_RUNG", true)
-}
-
+///
 /// Whether a plain ladder too coarse at `budget` stops here: the next rung
-/// would pass the ceiling (always), or reach it (with
-/// [`ceiling_rung_skip_on`]).
+/// would reach or pass the ceiling.
 pub(super) fn plain_ladder_topped(budget: &ChainBudget) -> bool {
-    let next = budget.largest() * 2;
-    next > CHAIN_CARVE_MAX_PER_SEGMENT || (next >= CHAIN_CARVE_MAX_PER_SEGMENT && ceiling_rung_skip_on())
+    budget.largest() * 2 >= CHAIN_CARVE_MAX_PER_SEGMENT
 }
 
 /// Diagnostic census of every ladder climb (`BREP_LADDER_CENSUS=<file>`,
@@ -853,7 +809,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// `BREP_CHAIN_DENSE_REUSE` (on unless `=0`/`off`): a chain ladder's dense
+/// A chain ladder's dense
 /// contacts, kept for the ladder's duration. Each contact is the continuation
 /// of its interval's LEFT station alone — nothing carries from one contact to
 /// the next — so it is a function of the segment, that station (t, uv,
@@ -864,18 +820,12 @@ thread_local! {
 /// only the failing ones. A hit returns the stored outcome: byte-identical by
 /// construction. `BREP_CHAIN_DENSE_REUSE_CHECK=1` re-solves each hit and
 /// panics on a disagreement; `=<path>` also appends each verdict to that file.
-fn dense_reuse_on() -> bool {
-    switch!(live "BREP_CHAIN_DENSE_REUSE", true)
-}
-
+///
 /// Keeps dense contacts until dropped (restoring whatever an enclosing ladder
 /// kept), so nothing outlives the ladder that solved it.
 pub(crate) struct DenseContactScope(Option<Option<std::collections::HashMap<Vec<u64>, DenseOutcome>>>);
 
 pub(crate) fn dense_contact_scope() -> DenseContactScope {
-    if !dense_reuse_on() {
-        return DenseContactScope(None);
-    }
     DenseContactScope(Some(DENSE_CONTACTS_KEPT.with(|kept| kept.replace(Some(Default::default())))))
 }
 

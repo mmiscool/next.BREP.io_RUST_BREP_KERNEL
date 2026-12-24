@@ -1,6 +1,6 @@
 //! Per-node layout decisions anchored to segment names and directed ends.
 //! The solver returns only planes. No member ever reads a neighbouring body.
-use super::{Member,Frame,MemberEnd,frame_corner,CornerKind,Value,BTreeSet,text};
+use super::{Member,Frame,MemberEnd,frame_corner,CornerKind,Value,BTreeSet,text,compound};
 use crate::Vec3;
 
 const JOIN:f64=1e-7;
@@ -60,6 +60,9 @@ pub(super) fn apply(members:&mut [Member],lines:&[Value],p:&Value,gap:f64) -> Re
         Some(v)=>v.as_array().ok_or("Expected a list of corner overrides")?.as_slice(),
         None=>&[],
     };
+    if overrides.iter().filter(|rule| rule["corner"]=="COMPOUND COPE").count() > 1 {
+        return Err("Choose one compound cope per frame layout".into());
+    }
     let mut used=BTreeSet::new();
     for (point,group) in nodes {
         let through:Vec<_>=members.iter().enumerate().filter(|(_,m)|interior(m,point)).map(|(i,_)|i).collect();
@@ -89,12 +92,24 @@ pub(super) fn apply(members:&mut [Member],lines:&[Value],p:&Value,gap:f64) -> Re
             members[b].limits[j]=right;
             continue;
         }
-        if !matches!(mode,"PRIORITY"|"BUTT FIRST"|"BUTT SECOND") { return Err("Choose a corner rule".into()); }
-        let first=through.first().copied().unwrap_or_else(||group[if mode=="BUTT SECOND" {1} else {0}].0);
+        let cope = if mode=="COMPOUND COPE" {
+            if gap!=0. { return Err(format!("{} {}: a compound cope uses zero gap",text(rule,"line"),text(rule,"end"))); }
+            Some(compound::at_node(lines, rule, &group, &through)?)
+        } else { None };
+        if !matches!(mode,"PRIORITY"|"BUTT FIRST"|"BUTT SECOND"|"COMPOUND COPE") { return Err("Choose a corner rule".into()); }
+        let target = cope.as_ref().map(|(index,_)| *index);
+        let first=through.first().copied().unwrap_or_else(|| {
+            if let Some(target)=target {
+                group.iter().find(|&&(i,_)|i!=target).unwrap().0
+            } else {
+                group[if mode=="BUTT SECOND" {1} else {0}].0
+            }
+        });
         let lead=match rule.get("through") {
             Some(v) if !v.is_null()=>lines.iter().position(|line|line==v).ok_or("Through rail is missing")?,
             _=>first,
         };
+        if Some(lead)==target { return Err(format!("{}: the coped branch cannot run through the node",lines[lead])); }
         if !through.is_empty() && first!=lead { return Err("The continuous rail must run through the T".into()); }
         let index=if through.is_empty() {
             group.iter().find(|&&(i,_)|i==lead).ok_or("Choose a through member at this node")?.1
@@ -103,7 +118,7 @@ pub(super) fn apply(members:&mut [Member],lines:&[Value],p:&Value,gap:f64) -> Re
         let mut extension:f64=f64::INFINITY;
         let mut branches:Vec<End>=vec![];
         for &(i,end) in &group {
-            if i==lead { continue; }
+            if i==lead || Some(i)==target { continue; }
             let e=&members[i].ends[end];
             let cut=if through.is_empty() {
                 let [far,cut]=frame_corner::solve_corner([rail.clone(),e.clone()],CornerKind::ButtFirst,gap)?;
@@ -121,8 +136,15 @@ pub(super) fn apply(members:&mut [Member],lines:&[Value],p:&Value,gap:f64) -> Re
         if through.is_empty() {
             members[lead].limits[index]=Frame::from_origin_normal(rail.node.add(rail.inward.scale(extension)),rail.inward)?;
         }
+        if let Some((index,cope))=cope { members[index].compound=Some(cope); }
     }
-    if used.len()!=overrides.len() { return Err("A corner override has no matching meeting end".into()); }
+    if let Some((_,rule))=overrides.iter().enumerate().find(|(index,_)|!used.contains(index)) {
+        if rule["corner"]=="COMPOUND COPE" {
+            let names=rule["tools"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+            return Err(format!("{} {} does not meet the selected cope neighbours {names}",text(rule,"line"),text(rule,"end")));
+        }
+        return Err("A corner override has no matching meeting end".into());
+    }
     Ok(())
 }
 

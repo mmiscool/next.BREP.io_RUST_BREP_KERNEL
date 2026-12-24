@@ -23,8 +23,12 @@ fn input(what: &'static str, message: String) -> KernelRefusal {
 ///
 /// Refuses fewer than four faces, a face of fewer than three corners, an
 /// index past `points`, a face that is not flat or has no area, faces that
-/// do not close (every edge must be used once each way) and faces that form
-/// more than one closed part.
+/// do not close (every edge must be used once each way) and closed parts
+/// other than one outer shell holding voids (each void's faces turned into
+/// it, its corners inside the outer shell and outside every other void).
+///
+/// The solid's shells are the closed parts, numbered by their first face,
+/// each holding its faces in the order given.
 pub fn make_polyhedron_brep(points: &[Vec3], faces: &[Vec<usize>]) -> Result<BrepSolid, KernelRefusal> {
     if faces.len() < 4 {
         return Err(input("polyhedron_faces", format!("{} faces bound no solid", faces.len())));
@@ -63,23 +67,29 @@ pub fn make_polyhedron_brep(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Bre
     if sides.keys().any(|&(a, b)| !sides.contains_key(&(b, a))) {
         return Err(input("polyhedron_closure", "the faces do not close: an edge has no face on its other side".into()));
     }
-    // One polyhedron: every face reaches every other across edges (closed
-    // parts apart could lie one through another).
-    let mut reached = vec![false; faces.len()];
-    let mut stack = vec![0usize];
-    reached[0] = true;
-    while let Some(f) = stack.pop() {
-        let face = &faces[f];
-        for k in 0..face.len() {
-            let other = sides[&(face[(k + 1) % face.len()], face[k])];
-            if !reached[other] {
-                reached[other] = true;
-                stack.push(other);
+    // The closed parts: faces reaching one another across edges.
+    let mut part = vec![usize::MAX; faces.len()];
+    let mut parts = 0;
+    for start in 0..faces.len() {
+        if part[start] != usize::MAX {
+            continue;
+        }
+        part[start] = parts;
+        let mut stack = vec![start];
+        while let Some(f) = stack.pop() {
+            let face = &faces[f];
+            for k in 0..face.len() {
+                let other = sides[&(face[(k + 1) % face.len()], face[k])];
+                if part[other] == usize::MAX {
+                    part[other] = parts;
+                    stack.push(other);
+                }
             }
         }
+        parts += 1;
     }
-    if reached.iter().any(|&r| !r) {
-        return Err(input("polyhedron_parts", "the faces form more than one closed part".into()));
+    if parts > 1 {
+        nested_shells(points, faces, &part, parts)?;
     }
     let line = |a: usize, b: usize| make_line(points[a], points[b]).or_refuse(KernelStage::Collect, "polyhedron.edge");
     let mut sheets = Vec::with_capacity(faces.len());
@@ -118,5 +128,44 @@ pub fn make_polyhedron_brep(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Bre
         sheets.push(face_from_surface_trimmed(&plane, &[edges])?);
     }
     solid_from_sheets(&sheets, flat)
+}
+
+/// More than one closed part is one solid only as one outer shell (its
+/// faces outward: positive volume) holding voids (faces turned into the void:
+/// negative volume), each void's corners inside the outer shell and outside
+/// every other void. Anything else, bodies apart or touching, is refused.
+fn nested_shells(points: &[Vec3], faces: &[Vec<usize>], part: &[usize], parts: usize) -> Result<(), KernelRefusal> {
+    let refused = || input("polyhedron_parts", "the faces form more than one closed part, not one shell with voids inside it".into());
+    let shell = |p: usize| faces.iter().zip(part).filter(move |(_, &q)| q == p).map(|(f, _)| f);
+    // Each part's triangles, fanned from its face's first corner.
+    let triangles = |p: usize| shell(p).flat_map(|f| (1..f.len() - 1).map(move |k| [points[f[0]], points[f[k]], points[f[k + 1]]]));
+    let volume = |p: usize| triangles(p).map(|[a, b, c]| a.dot(b.cross(c))).sum::<f64>() / 6.0;
+    // Winding number of the part about `x` (its solid angle over 4 pi); NaN on the part's surface.
+    let winding = |p: usize, x: Vec3| {
+        let angle: f64 = triangles(p)
+            .map(|[a, b, c]| {
+                let (a, b, c) = (a.sub(x), b.sub(x), c.sub(x));
+                let (la, lb, lc) = (a.length(), b.length(), c.length());
+                let numerator = a.dot(b.cross(c));
+                let denominator = la * lb * lc + a.dot(b) * lc + a.dot(c) * lb + b.dot(c) * la;
+                if la == 0.0 || lb == 0.0 || lc == 0.0 { f64::NAN } else { 2.0 * numerator.atan2(denominator) }
+            })
+            .sum();
+        angle / (4.0 * std::f64::consts::PI)
+    };
+    let volumes: Vec<f64> = (0..parts).map(volume).collect();
+    let outer: Vec<usize> = (0..parts).filter(|&p| volumes[p] > 0.0).collect();
+    let [outer] = outer[..] else { return Err(refused()) };
+    let corners = |p: usize| shell(p).flatten().map(|&i| points[i]);
+    for void in (0..parts).filter(|&p| p != outer) {
+        if !(volumes[void] < 0.0) || !corners(void).all(|x| (winding(outer, x) - 1.0).abs() < 0.25) {
+            return Err(refused());
+        }
+        let apart = (0..parts).filter(|&q| q != outer && q != void).all(|q| corners(void).all(|x| winding(q, x).abs() < 0.25));
+        if !apart {
+            return Err(refused());
+        }
+    }
+    Ok(())
 }
 

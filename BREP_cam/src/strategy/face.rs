@@ -1,4 +1,4 @@
-//! Facing (lane C5 row 3): parallel passes over the stock top down to the
+//! Facing: parallel passes over the stock top down to the
 //! finished face in depth levels. The pass area is the selected faces'
 //! outlines (or the stock outline) grown by the cutter radius plus the pass
 //! extension, so the cutter fully clears every edge; passes are zig-zag or

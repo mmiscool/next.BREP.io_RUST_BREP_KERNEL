@@ -3,8 +3,7 @@ use crate::curve::{basis_functions_into, knot_clamp, knot_find_span, MAX_STACK_D
 use crate::{NurbsSurface, Vec3, Vec4};
 
 pub(super) struct Row {
-    basis: Basis,
-    collapsed: Option<Vec<Vec4>>,
+    collapsed: Vec<Vec4>,
 }
 
 pub(super) struct Basis {
@@ -21,9 +20,8 @@ fn basis(knots: &[f64], degree: usize, parameter: f64) -> Basis {
 }
 
 /// Bound to one immutable, validated patch and its fixed section parameters.
-/// The historical road shares basis construction and preserves the original
-/// accumulation order. The compact road also shares the u-direction sums
-/// across the fixed v sections; each point still divides by its weight.
+/// Rows share basis construction and the u-direction sums across the fixed
+/// v sections; each point still divides by its weight.
 pub(super) struct WallSamples<'a> {
     surface: &'a NurbsSurface,
     sections: Vec<Basis>,
@@ -40,36 +38,23 @@ impl<'a> WallSamples<'a> {
     pub(super) fn row(&self, u: f64) -> Row {
         let surface = self.surface;
         let basis = basis(&surface.knots_u, surface.degree_u, u);
-        // Tensor-product factorization is part of the optional compact-row
-        // representation. All section points and wall checks are retained.
-        let collapsed = if switch!("BREP_COMPACT_CLOSED_ROWS", true) {
-            let mut columns = vec![Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }; surface.control_points[0].len()];
-            for (i, value) in basis.values[..=surface.degree_u].iter().enumerate() {
-                for (column, control) in columns.iter_mut().zip(&surface.control_points[basis.span-surface.degree_u+i]) {
-                    *column = column.add(control.scale(*value));
-                }
+        // Tensor-product factorization is the compact-row representation.
+        // All section points and wall checks are retained.
+        let mut collapsed = vec![Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }; surface.control_points[0].len()];
+        for (i, value) in basis.values[..=surface.degree_u].iter().enumerate() {
+            for (column, control) in collapsed.iter_mut().zip(&surface.control_points[basis.span-surface.degree_u+i]) {
+                *column = column.add(control.scale(*value));
             }
-            Some(columns)
-        } else { None };
-        Row { basis, collapsed }
+        }
+        Row { collapsed }
     }
 
     pub(super) fn point(&self, row: &Row, section: usize) -> Result<Vec3, String> {
         let surface = self.surface;
         let column = &self.sections[section];
         let mut point = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
-        if let Some(columns) = &row.collapsed {
-            for (j, value) in column.values[..=surface.degree_v].iter().enumerate() {
-                point = point.add(columns[column.span-surface.degree_v+j].scale(*value));
-            }
-            return point.point();
-        }
-        let row = &row.basis;
-        for (i, value_u) in row.values[..=surface.degree_u].iter().enumerate() {
-            let controls = &surface.control_points[row.span - surface.degree_u + i];
-            for (j, value_v) in column.values[..=surface.degree_v].iter().enumerate() {
-                point = point.add(controls[column.span - surface.degree_v + j].scale(value_u * value_v));
-            }
+        for (j, value) in column.values[..=surface.degree_v].iter().enumerate() {
+            point = point.add(row.collapsed[column.span-surface.degree_v+j].scale(*value));
         }
         point.point()
     }

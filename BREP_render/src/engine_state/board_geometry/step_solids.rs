@@ -519,7 +519,7 @@ pub(crate) fn board_step_solids(board: &Board, netlist: Option<&Netlist>) -> Opt
         board
     } else {
         let mut copy = board.clone();
-        let empty = Netlist { version: 1, nets: vec![], diagnostics: vec![] };
+        let empty = Netlist { version: 1, nets: vec![], diagnostics: vec![], references: Default::default() };
         if let Err(error) = copy.try_fill_zones(netlist.unwrap_or(&empty)) {
             out.skipped.push(error);
             return Some(out);

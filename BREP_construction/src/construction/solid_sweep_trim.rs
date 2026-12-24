@@ -22,19 +22,6 @@ fn frag<T>(result: Result<T, String>, what: &'static str) -> Result<T, KernelRef
     result.or_refuse(KernelStage::Fragment, what)
 }
 
-/// Always true. A loop through two preimages of one world point (a double
-/// curve's end on its sheet: the sheet meets itself there) runs on through
-/// both instead of being split there as a pinch
-/// ([`Arrangement::split_pinched_loops`]), so each such vertex keeps one link;
-/// such a face is then cut between the two preimages
-/// ([`ConvexSweep::cut_self_meeting_loops`]) so no face uses an edge twice;
-/// and a ring tumbled through a whole turn is taken (the time cap 360°). This
-/// was a switch, on by default since 0.28.0; it no longer reads one.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn tip_splice_on() -> bool {
-    true
-}
-
 /// `BREP_SWEEP_SHORT_RETURNING_SPLIT` (default off, `=1` on): a ring
 /// envelope's double curve that runs out to a tip and back is split at its tip
 /// however short it is ([`Arrangement::split_returning_self_arcs`]). Otherwise
@@ -58,13 +45,6 @@ thread_local! {
 /// (`Arrangement::contract_unmated_end_slivers`).
 pub fn trim_end_slivers_take() -> u64 {
     END_SLIVERS.with(|cell| cell.replace(0))
-}
-
-/// Always true: a tumbled convex polyhedron is swept by the trim engine. This
-/// was a switch, on by default since 0.27.0; it no longer reads one.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn trim_engine_on() -> bool {
-    true
 }
 
 fn refuse(what: &'static str, message: String) -> KernelRefusal {
@@ -320,7 +300,7 @@ pub trait Depth {
     /// Whether [`Depth::depth`] is the exact signed distance to the tool's
     /// boundary everywhere, outside as well (so it never reads above the
     /// ball's clearance, a negative depth included): the competitor scan's
-    /// anchor floor (`BREP_SWEEP_SCAN_ANCHOR_FLOOR`) may then be negative.
+    /// anchor floor may then be negative.
     fn exact_distance(&self) -> bool {
         false
     }
@@ -420,9 +400,6 @@ pub struct PoseGrid {
     /// The farthest a pose's centre lies from the origin (for rounding).
     farthest: f64,
     times: Vec<f64>,
-    /// Whether the times are the equally spaced ones of [`PoseGrid::new`]
-    /// (else increasing, and a pose is found by search).
-    uniform: bool,
     poses: Vec<Rigid>,
     centres: Vec<Vec3>,
     reach: f64,
@@ -449,22 +426,11 @@ impl PoseGrid {
         let _stage = brep_geometry::profile::Stage::open("trim.sampling.poses");
         let count = count.max(2);
         let times: Vec<f64> = (0..count).map(|i| t0 + (t1 - t0) * i as f64 / (count - 1) as f64).collect();
-        Self::with_times(motion, tool, times, true)
+        Self::with_times(motion, tool, times)
     }
 
-    /// [`PoseGrid::new`] at the given times (a grid denser where the motion's
-    /// sheets change fast): None unless there are two or more, strictly
-    /// increasing and finite.
-    pub fn new_with_times<T: Depth>(motion: &TwoTurnMotion, tool: &T, times: Vec<f64>) -> Option<PoseGrid> {
-        if times.len() < 2 || !times.iter().all(|t| t.is_finite()) || !times.windows(2).all(|w| w[1] > w[0]) {
-            return None;
-        }
-        Some(Self::with_times(motion, tool, times, false))
-    }
-
-    /// The grid at `times`; `uniform` when they are equally spaced (a pose
-    /// is then found by its index, else by search).
-    fn with_times<T: Depth>(motion: &TwoTurnMotion, tool: &T, times: Vec<f64>, uniform: bool) -> PoseGrid {
+    /// The grid at `times`, equally spaced (a pose is found by its index).
+    fn with_times<T: Depth>(motion: &TwoTurnMotion, tool: &T, times: Vec<f64>) -> PoseGrid {
         let poses: Vec<Rigid> = times.iter().map(|&t| motion.pose(t)).collect();
         let (centre, reach) = tool.centre_and_reach();
         let centres: Vec<Vec3> = poses.iter().map(|p| p.apply(centre)).collect();
@@ -489,7 +455,7 @@ impl PoseGrid {
         let seconds = times.iter().map(|&t| Rigid::turn(motion.points[1], motion.directions[1], motion.rates[1] * t)).collect();
         let farthest = centres.iter().map(|c: &Vec3| c.length()).fold(0.0, f64::max);
         let gap = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
-        PoseGrid { motion: *motion, seconds, farthest, times, uniform, poses, centres, reach, speed_bound, gap, planes }
+        PoseGrid { motion: *motion, seconds, farthest, times, poses, centres, reach, speed_bound, gap, planes }
     }
 
     pub fn times(&self) -> &[f64] {
@@ -945,26 +911,7 @@ impl PoseGrid {
         self.deepest_with(self.table_for(tool), tool, y, speed, own, ranges)
     }
 
-    fn deepest_with<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, speed: (f64, Vec3, f64), own: usize, ranges: [(usize, usize); 2]) -> (f64, usize) {
-        match scan_anchor_floor_mode() {
-            crate::env_read::Mode::Off => self.deepest_scan(table, tool, y, speed, own, ranges, false),
-            crate::env_read::Mode::On => self.deepest_scan(table, tool, y, speed, own, ranges, true),
-            crate::env_read::Mode::Check => {
-                let old = self.deepest_scan(table, tool, y, speed, own, ranges, false);
-                let new = self.deepest_scan(table, tool, y, speed, own, ranges, true);
-                let same = old.0.to_bits() == new.0.to_bits() && old.1 == new.1;
-                SCAN_ANCHOR_FLOOR_TALLY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if !same {
-                    SCAN_ANCHOR_FLOOR_TALLY[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("trim.scan_anchor_floor DISAGREE own={own} best={:e}/{:e} at={}/{}", old.0, new.0, old.1, new.1);
-                }
-                old
-            }
-        }
-    }
-
-    /// [`PoseGrid::deepest_with`]'s scan. With `anchor_floor`
-    /// (`BREP_SWEEP_SCAN_ANCHOR_FLOOR`), the poses every run reads anyway
+    /// [`PoseGrid::deepest`]'s scan. The poses every run reads anyway
     /// (each range's first pose and every `RUN`th after, and its last) are
     /// read first, and the deepest of them is a floor: a run whose bound is
     /// under the floor, or a pose whose ball is (by more than the rounding
@@ -974,39 +921,35 @@ impl PoseGrid {
     /// the tests are strict). The ball holds the depth only where it is not
     /// negative, or everywhere for a tool whose depth is the exact distance
     /// ([`Depth::exact_distance`]); a negative floor is used only for such a
-    /// tool, and under any other the scan is the old one, the anchors'
+    /// tool, and under any other the scan is the plain one, the anchors'
     /// reads reused.
-    #[allow(clippy::too_many_arguments)]
-    fn deepest_scan<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, speed: (f64, Vec3, f64), own: usize, ranges: [(usize, usize); 2], anchor_floor: bool) -> (f64, usize) {
+    fn deepest_with<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, speed: (f64, Vec3, f64), own: usize, ranges: [(usize, usize); 2]) -> (f64, usize) {
         const RUN: usize = 16;
         let (rate, slack) = self.scan_slack(y, speed);
         let mut best = f64::NEG_INFINITY;
         let mut at = own;
         // Each range's anchors and their depths, read once, in scan order.
         let mut anchors: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut floor = f64::NEG_INFINITY;
-        if anchor_floor {
-            for (k, &(start, end)) in ranges.iter().enumerate() {
-                if start >= end {
-                    continue;
-                }
-                let mut a = start;
-                anchors[k].push(self.depth_with(table, tool, a, y));
-                while a + 1 < end {
-                    let b = (a + RUN).min(end - 1);
-                    anchors[k].push(self.depth_with(table, tool, b, y));
-                    a = b;
-                }
+        for (k, &(start, end)) in ranges.iter().enumerate() {
+            if start >= end {
+                continue;
             }
-            floor = anchors.iter().flatten().fold(f64::NEG_INFINITY, |m, &d| m.max(d));
-            // The ball holds a depth only where the depth is not negative (y
-            // in the tool), unless the tool's depth is the exact distance: a
-            // convex tool's faces read a point outside nearer than the ball
-            // does, so a pose or run under a negative floor may still be the
-            // one the scan keeps. No floor then.
-            if !(floor >= 0.0 || tool.exact_distance()) {
-                floor = f64::NEG_INFINITY;
+            let mut a = start;
+            anchors[k].push(self.depth_with(table, tool, a, y));
+            while a + 1 < end {
+                let b = (a + RUN).min(end - 1);
+                anchors[k].push(self.depth_with(table, tool, b, y));
+                a = b;
             }
+        }
+        let mut floor = anchors.iter().flatten().fold(f64::NEG_INFINITY, |m, &d| m.max(d));
+        // The ball holds a depth only where the depth is not negative (y
+        // in the tool), unless the tool's depth is the exact distance: a
+        // convex tool's faces read a point outside nearer than the ball
+        // does, so a pose or run under a negative floor may still be the
+        // one the scan keeps. No floor then.
+        if !(floor >= 0.0 || tool.exact_distance()) {
+            floor = f64::NEG_INFINITY;
         }
         // The pose-by-pose rule, `value` the pose's depth when already known.
         let step = |i: usize, value: Option<f64>, best: &mut f64, at: &mut usize| {
@@ -1025,13 +968,13 @@ impl PoseGrid {
                 continue;
             }
             let mut read = anchors[k].iter().copied();
-            let mut depth = |i: usize| if anchor_floor { read.next().expect("an anchor read for each") } else { self.depth_with(table, tool, i, y) };
+            let mut depth = || read.next().expect("an anchor read for each");
             let mut a = start;
-            let mut da = depth(a);
+            let mut da = depth();
             step(a, Some(da), &mut best, &mut at);
             while a + 1 < end {
                 let b = (a + RUN).min(end - 1);
-                let db = depth(b);
+                let db = depth();
                 let bound = 0.5 * (da + db) + 0.5 * rate * (self.times[b] - self.times[a]).abs() + slack;
                 if bound > best && !(bound < floor) {
                     for i in a + 1..b {
@@ -1093,15 +1036,6 @@ pub fn trim_edge_floor_on() -> bool {
     crate::switch!("BREP_SWEEP_TRIM_EDGE_FLOOR", false)
 }
 
-/// Whether the trim grid reads a node's sign alone where it is shown kept
-/// (`ConvexSweep::shown_kept`: no fold, and every pose outside its own-time
-/// basin holds it shallower than the search near a trim can add), its full
-/// value only where a crossing needs it (default on, `=0` reads every such
-/// value; the same contour).
-fn grid_kept_on() -> bool {
-    crate::switch!("BREP_SWEEP_GRID_KEPT", true)
-}
-
 /// Poses a basin jump tries to pass at once, and single steps after a failed
 /// try before the next.
 const BASIN_RUN: usize = 32;
@@ -1150,18 +1084,6 @@ struct RingWalk {
 }
 
 static RING_BASIN_JUMP_TALLY: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-
-/// `BREP_SWEEP_SCAN_ANCHOR_FLOOR` (default on since 0.37.0, `=0` off; `=check` runs both scans and
-/// prints a `trim.scan_anchor_floor DISAGREE` line where they differ, the
-/// old one deciding): the competitor scan reads its anchor poses first and
-/// passes every run and pose shown shallower than the deepest of them.
-fn scan_anchor_floor_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_SWEEP_SCAN_ANCHOR_FLOOR", true)
-}
-
-/// Check mode's tally for `BREP_SWEEP_SCAN_ANCHOR_FLOOR`: scans compared, and
-/// how many disagreed (printed with each sheet's segments).
-static SCAN_ANCHOR_FLOOR_TALLY: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// The bracket `(lo, hi)` of [0, 1], at most 2^-48 wide, about where `f`
 /// leaves the sign class of `f0 = f(0)` (positive, or not) for that of
@@ -1470,11 +1392,8 @@ pub struct ConvexSweep<'a> {
     /// A ring's seam: the angle about its axis where its sheets' two halves
     /// meet (0 for a polyhedron).
     seam: f64,
-    /// A ring's envelope chart stretched about where its grazing branches all
-    /// but meet (`ring::RingWarp`; None: the chart is (ψ fraction, τ)).
-    warp: Option<ring::RingWarp>,
     /// A ring's collars about the points its whole tube circle grazes
-    /// (`BREP_SWEEP_RING_COLLAR`); their discs are cut from the envelopes.
+    /// ([`ring::RingCollar`]); their discs are cut from the envelopes.
     collars: Vec<ring::RingCollar>,
 }
 
@@ -1490,7 +1409,7 @@ struct FaceFrame {
 impl<'a> ConvexSweep<'a> {
     pub fn new(tool: &'a Convex, motion: &'a TwoTurnMotion, grid: &'a PoseGrid) -> Self {
         let (_, reach) = tool.centre_and_reach();
-        ConvexSweep { tool: Tool::Convex(tool), motion, grid, size: reach, seam: 0.0, warp: None, collars: Vec::new() }
+        ConvexSweep { tool: Tool::Convex(tool), motion, grid, size: reach, seam: 0.0, collars: Vec::new() }
     }
 
     /// The sweep of a ring, where the ring's grazing loop is two branches
@@ -1509,16 +1428,16 @@ impl<'a> ConvexSweep<'a> {
         }
         let seam = seam.rem_euclid(std::f64::consts::TAU);
         let (_, reach) = Depth::centre_and_reach(torus);
-        let sweep = ConvexSweep { tool: Tool::Ring(torus), motion, grid, size: reach, seam, warp: None, collars: Vec::new() };
+        let sweep = ConvexSweep { tool: Tool::Ring(torus), motion, grid, size: reach, seam, collars: Vec::new() };
         const ROUND: usize = 64;
-        // Under the collar switch a circle grazed all round at an isolated
+        // A circle grazed all round at an isolated
         // point is the collar's (a pose may land on one by chance, at one or
         // two of the stations); more of a pose's circles grazed all round is
         // not two branches (a motion standing still grazes every circle).
         // An isolated point lands on a station at one pose at most: a station
         // grazed all round at two poses is a circle that keeps grazing, no
         // collar's.
-        let allowed = if ring::ring_collar_on_switch() { 2 } else { 0 };
+        let allowed = 2;
         let mut grazed_before = vec![false; ROUND];
         for &t in &grid.times {
             let grazed: Vec<usize> = (0..ROUND).filter(|&k| sweep.ring_branches(t, std::f64::consts::TAU * k as f64 / ROUND as f64).is_none()).collect();
@@ -1576,13 +1495,7 @@ impl<'a> ConvexSweep<'a> {
     fn own_index(&self, t: f64) -> usize {
         let n = self.grid.times.len();
         let (t0, t1) = (self.grid.times[0], self.grid.times[n - 1]);
-        if self.grid.uniform {
-            return (((t - t0) / (t1 - t0) * (n - 1) as f64).round().max(0.0) as usize).min(n - 1);
-        }
-        // Unequal times (a stretched grid): the nearest of them.
-        let times = &self.grid.times;
-        let k = times.partition_point(|&s| s < t).min(n - 1);
-        if k > 0 && (t - times[k - 1]).abs() <= (times[k] - t).abs() { k - 1 } else { k }
+        (((t - t0) / (t1 - t0) * (n - 1) as f64).round().max(0.0) as usize).min(n - 1)
     }
 
     /// A cap's chart: the bilinear map of the unit square onto its polygon
@@ -1607,10 +1520,9 @@ impl<'a> ConvexSweep<'a> {
     }
 
     /// [`ConvexSweep::point`]'s world point alone: on a ring's envelope read
-    /// without the point's fold measure (`ring_world`, under
-    /// `BREP_SWEEP_RING_WORLD`), the same bits.
+    /// without the point's fold measure (`ring_world`), the same bits.
     pub fn point_world(&self, sheet: SheetId, p: [f64; 2]) -> Option<Vec3> {
-        if sheet.is_ring() && ring::ring_world_on_switch() {
+        if sheet.is_ring() {
             return self.ring_world(sheet, p);
         }
         self.point(sheet, p).map(|q| q.world)
@@ -1973,10 +1885,6 @@ impl<'a> ConvexSweep<'a> {
             v
         };
         let (along_r, along_c) = (graded(nr), graded(nc));
-        if matches!(scan_anchor_floor_mode(), crate::env_read::Mode::Check) {
-            let tally = |k: usize| SCAN_ANCHOR_FLOOR_TALLY[k].load(std::sync::atomic::Ordering::Relaxed);
-            eprintln!("trim.scan_anchor_floor sheet={sheet:?} compared={} disagree={}", tally(0), tally(1));
-        }
         if matches!(ring_basin_jump_mode(), crate::env_read::Mode::Check) {
             let tally = |k: usize| RING_BASIN_JUMP_TALLY[k].load(std::sync::atomic::Ordering::Relaxed);
             eprintln!("trim.ring_basin_jump sheet={sheet:?} compared={} disagree={} tried={} passed={} poses_passed={} poses_walked={}", tally(0), tally(1), tally(2), tally(3), tally(4), tally(5));
@@ -1996,9 +1904,10 @@ impl<'a> ConvexSweep<'a> {
         // beside its own, then the pose that hid the last node of its row read
         // in full (`seed`, kept per row, so the reads do not depend on how the
         // rows are shared out).
-        // And a node shown kept (`BREP_SWEEP_GRID_KEPT`); it leaves its row's
-        // seed as it was, which only changes which nodes are read by sign.
-        let kept = grid_kept_on();
+        // And a node shown kept (`ConvexSweep::shown_kept`: no fold, and every
+        // pose outside its own-time basin holds it shallower than the search
+        // near a trim can add); it leaves its row's seed as it was, which only
+        // changes which nodes are read by sign.
         let node = |i: usize, j: usize, seed: &mut Option<usize>| -> (f64, bool) {
             let Some(point) = self.point(sheet, param(i, j)) else {
                 return (-1.0, false);
@@ -2010,7 +1919,7 @@ impl<'a> ConvexSweep<'a> {
             if seed.is_some_and(|s| self.hidden_by(sheet, &point, s)) || self.hidden_by(sheet, &point, own + 1) || (own > 0 && self.hidden_by(sheet, &point, own - 1)) {
                 return (-1.0, true);
             }
-            if kept && self.shown_kept(sheet, &point) {
+            if self.shown_kept(sheet, &point) {
                 return (1.0, true);
             }
             let (value, active) = self.value(sheet, &point);
@@ -2028,7 +1937,12 @@ impl<'a> ConvexSweep<'a> {
         let nodes: Vec<Vec<(f64, bool)>> = {
             use rayon::prelude::*;
             let forced = forced_switches();
-            (0..nr).into_par_iter().map(|i| with_forced(&forced, || row(i))).collect()
+            // The legacy rerun's thread-local forcing, carried into the pool rows.
+            let floor = brep_geometry::relative_floor::forced_state();
+            (0..nr)
+                .into_par_iter()
+                .map(|i| brep_geometry::relative_floor::with_forced_state(floor, || with_forced(&forced, || row(i))))
+                .collect()
         };
         #[cfg(not(feature = "parallel"))]
         let nodes: Vec<Vec<(f64, bool)>> = (0..nr).map(row).collect();
@@ -2371,8 +2285,8 @@ impl<'a> ConvexSweep<'a> {
             let winding = if lp.area < 0.0 { -1.0 } else { 1.0 };
             let holes: Vec<Vec<[f64; 2]>> = Vec::new();
             // A ring envelope's world reads on one scanline share their few
-            // poses (`BREP_SWEEP_RING_POSE_MEMO`): one memo per scanline.
-            let memo_on = sheet.is_ring() && ring::ring_world_on_switch() && ring::ring_pose_memo_on_switch();
+            // poses: one memo per scanline.
+            let memo_on = sheet.is_ring();
             let integrand = |p: [f64; 2], memo: &std::cell::RefCell<ring::PoseMemo>| -> Option<f64> {
                 let world = |p: [f64; 2]| {
                     let q = [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)];
@@ -2431,14 +2345,15 @@ impl<'a> ConvexSweep<'a> {
             let part = {
                 use rayon::prelude::*;
                 let forced = forced_switches();
+                let floor = brep_geometry::relative_floor::forced_state();
                 // Each scanline's terms, added after in the order one sum
                 // takes them (the same bits).
                 let lines: Vec<(Vec<f64>, usize)> = (0..scanlines).into_par_iter().map(|k| {
-                    with_forced(&forced, || {
+                    brep_geometry::relative_floor::with_forced_state(floor, || with_forced(&forced, || {
                         let (mut terms, mut m) = (Vec::new(), 0usize);
                         line(k, &mut |t| terms.push(t), &mut m);
                         (terms, m)
-                    })
+                    }))
                 }).collect();
                 misses += lines.iter().map(|x| x.1).sum::<usize>();
                 let mut part = 0.0;
@@ -4618,8 +4533,5 @@ impl Arrangement {
 
 #[path = "solid_sweep_trim_ring.rs"]
 mod ring;
-// `ring_trim_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use ring::{next_fit_counts, ring_trim_on, sweep_ring_tumbled, RING_BRANCH_MARGIN};
-pub(crate) use ring::ring_trim_on_switch;
+pub use ring::{next_fit_counts, sweep_ring_tumbled, RING_BRANCH_MARGIN};
 

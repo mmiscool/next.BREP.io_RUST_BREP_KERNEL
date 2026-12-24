@@ -137,7 +137,7 @@ pub fn planar_chart_overrun(
     Ok(Some(excursion))
 }
 
-/// `BREP_BLEND_CHART_BEFORE_GATE` (on unless `=0`/`off`; promoted 2026-11-19): the body a validate GATE
+/// The body a validate GATE
 /// inside an operation judges, with its planar charts fitted to its trims
 /// first. A surgery that trims past a planar carrier's chart leaves the trim
 /// clamped onto the chart's boundary and defers the widening to
@@ -145,14 +145,11 @@ pub fn planar_chart_overrun(
 /// returns. A gate that validates before that pass judges the folded trim:
 /// on a boss fillet's side walls the folded pcurves stood 0.06-0.37 off their
 /// edges (the edges themselves in the plane to 1e-12), and validate's
-/// size-coupled bar passed them. With the switch the gate reads the widened
-/// body, which is the one the operation returns. A widening the pass refuses
+/// size-coupled bar passed them. The gate reads the widened body (since
+/// 2026-11-19), which is the one the operation returns. A widening the pass refuses
 /// (an edge off the plane) leaves the body as it was, so the gate and the
 /// later pass decide it as before.
 pub fn chart_fitted_for_gate(input: &BrepSolid, result: BrepSolid) -> BrepSolid {
-    if !crate::switch!(live "BREP_BLEND_CHART_BEFORE_GATE", true) {
-        return result;
-    }
     let mut fitted = result.clone();
     match fit_planar_charts_to_trims(input, &mut fitted) {
         Ok(_) => fitted,
@@ -333,9 +330,7 @@ pub fn fit_planar_charts_to_trims(
             // crown fillet at inch size, where the flat top's plane cuts the
             // wall), and no trim in the plane follows such an edge closer
             // than that. So the trim is held to the floor ALONG the plane and
-            // the edge to the band across it (`BREP_BLEND_CHART_MISS_IN_PLANE`,
-            // default on; `=0` holds the whole distance to the floor).
-            let in_plane = crate::switch!("BREP_BLEND_CHART_MISS_IN_PLANE", true);
+            // the edge to the band across it.
             let mut miss = 0.0_f64;
             for step in 0..=VERIFY_SAMPLES {
                 let t = p0 + (p1 - p0) * step as f64 / VERIFY_SAMPLES as f64;
@@ -343,7 +338,7 @@ pub fn fit_planar_charts_to_trims(
                 let point = plane.evaluate(uv.x, uv.y).or_refuse(KernelStage::Sew, "evaluate")?;
                 let foot = crate::project_point_to_curve(curve, point).or_refuse(KernelStage::Sew, "project_point_to_curve")?;
                 let mut distance = foot.distance;
-                if in_plane && distance > PCURVE_REFINEMENT_TOLERANCE {
+                if distance > PCURVE_REFINEMENT_TOLERANCE {
                     let away = foot.point.sub(point);
                     let height = away.dot(after);
                     if height.abs() <= band {
@@ -367,9 +362,9 @@ pub fn fit_planar_charts_to_trims(
 }
 
 // ======================================================================
-// Lane L (2026-10-15): an exactly RULED carrier must hold its trims too.
+// An exactly RULED carrier must hold its trims too.
 //
-// smFilletTest lCount_1 (cyl_cyl_219, r 1, edges 6 and 10) shipped a body
+// Two crossing cylinders filleted at r 1 shipped a body
 // failing `validate()`: each blend ends on a NURBS side face (2 x 9 control
 // points, degree 1 along u) as an EXTEND landing, so that face's boundary on
 // the floor is extended to u = -1, a radius past its domain [0, 10], and the
@@ -389,49 +384,8 @@ pub fn fit_planar_charts_to_trims(
 // measured miss, so a body whose trims all follow their edges is never moved.
 // ======================================================================
 
-/// Whether the ruled re-span also takes ANALYTIC non-planar carriers (an
-/// exactly ruled cylinder or cone): on unless
-/// `BREP_BLEND_RULED_CHART_ANALYTIC=0`/`off`.
-///
-/// The 2026-11-07 "fillet fails" report: a revolve's end cap meets the
-/// revolved inner wall (a cylinder) and floor (a cone, ruled along v) at a
-/// re-entrant corner. Filleting the cap/cylinder edge alone runs the floor's
-/// trims 0.33 past the cone's domain (v to 0.9013 of [0.0839, 0.8849]); the
-/// pcurves followed their edges on the extension, but every `evaluate` of the
-/// carrier clamps, so the next boolean's test point for that sliver of floor
-/// landed ON the old circle edge, classified On and was dropped (the group
-/// miter then refused with one-use edges). An analytic carrier was skipped
-/// here only because the pass was written for free-form side faces.
-pub(in crate::blend) fn ruled_chart_analytic_on() -> bool {
-    switch!(live "BREP_BLEND_RULED_CHART_ANALYTIC", true)
-}
-
-
 /// Samples per coedge when measuring whether its pcurve follows its edge.
 const RULED_MISS_SAMPLES: usize = 32;
-
-/// `BREP_BLEND_RULED_SUPPORT_REFIT` (2026-12-07, `=0` off): a support rail
-/// that runs past an exactly ruled carrier's domain ALONG the ruled direction
-/// is refitted on the carrier re-spanned to hold it
-/// ([`ruled_support_respan`]), not on the clamped chart.
-///
-/// The 2026-12-05 sphere-cylinder report (a cylinder unioned with a sphere
-/// through its bottom rim), filleted on its three concave edges with "Wrap
-/// sharp corners" off: each corner is a miter, two concave blends over the
-/// convex rim, and the side blend's contact on the cylinder runs 0.251 below
-/// the rim to the seam where it meets the bottom blend. The cylinder is ruled
-/// (degree one along its axis), so that contact lies on its exact
-/// continuation (1.04e-7 off it), but the open surgery's support refit
-/// projected the rail onto the clamped chart: the track folded at the rim
-/// and the fit missed it by 1.898e-5 there, against the 1e-7 floor. The
-/// network refused and a free-end fallback grew the cylinder's wall 0.763
-/// below its rim, leaving two slivers of the bottom face. On the re-spanned
-/// carrier (the same parameterisation, as [`fit_ruled_charts_to_trims`]
-/// builds it after the operation) the track does not fold, and the trim the
-/// refit ships is read at the floor there.
-pub(in crate::blend) fn ruled_support_refit_on() -> bool {
-    switch!(live "BREP_BLEND_RULED_SUPPORT_REFIT", true)
-}
 
 /// `surface` re-spanned along its exactly ruled direction to hold the curve
 /// `at` over `[t0, t1]`, when that curve runs more than `band` past the
@@ -450,10 +404,20 @@ pub(in crate::blend) fn ruled_support_respan(
     band: f64,
     on_bar: f64,
 ) -> Result<Option<crate::NurbsSurface>, KernelRefusal> {
+    // ANALYTIC non-planar carriers that are exactly ruled (a cylinder, a cone)
+    // are re-spanned too. The 2026-11-07 "fillet fails" report: a revolve's end
+    // cap meets the revolved inner wall (a cylinder) and floor (a cone, ruled
+    // along v) at a re-entrant corner. Filleting the cap/cylinder edge alone
+    // runs the floor's trims 0.33 past the cone's domain (v to 0.9013 of
+    // [0.0839, 0.8849]); the pcurves followed their edges on the extension, but
+    // every `evaluate` of the carrier clamps, so the next boolean's test point
+    // for that sliver of floor landed ON the old circle edge, classified On and
+    // was dropped (the group miter then refused with one-use edges). An
+    // analytic carrier was skipped here only because the pass was written for
+    // free-form side faces.
     match surface.analytic() {
         None => {}
         Some(AnalyticSurface::Plane { .. }) => return Ok(None),
-        Some(_) if !ruled_chart_analytic_on() => return Ok(None),
         Some(_) => {}
     }
     let Some(along_u) = exact_ruled_direction(surface) else { return Ok(None) };
@@ -594,7 +558,7 @@ fn exact_ruled_direction(surface: &crate::NurbsSurface) -> Option<bool> {
 
 /// The foot of `point` on `surface`'s EXTENSION: the clamped projection as
 /// the seed, then unclamped Newton on `derivatives_extended`.  (u, v, distance).
-pub(in crate::blend) fn extended_foot(surface: &crate::NurbsSurface, point: Vec3) -> Result<(f64, f64, f64), KernelRefusal> {
+pub(crate) fn extended_foot(surface: &crate::NurbsSurface, point: Vec3) -> Result<(f64, f64, f64), KernelRefusal> {
     let seed = crate::project_point_to_surface(surface, point).or_refuse(KernelStage::Sew, "project_point_to_surface")?;
     extended_foot_from(surface, point, [seed.u, seed.v])
 }
@@ -649,7 +613,7 @@ fn fit_ruled_charts_to_trims(input: &BrepSolid, result: &mut BrepSolid) -> Resul
     let band = crate::blend::consumed_band(input).min(crate::blend::consumed_band(result));
     // A trim MISSES its edge, and an edge lies ON the extension, by the
     // kernel's own contract for a fitted edge on its face — fitted transverse
-    // curves stand a few microns off their faces (2e-6 to 5e-6 on lCount_1's
+    // curves stand a few microns off their faces (2e-6 to 5e-6 on that case's
     // in-domain faces), the clamped trim this pass repairs a full radius.
     let consistency = crate::KernelTolerances::for_solid(input, 1e-7)
         .pcurve_consistency
@@ -678,7 +642,6 @@ fn fit_ruled_charts_to_trims(input: &BrepSolid, result: &mut BrepSolid) -> Resul
             match surface.analytic() {
                 None => {}
                 Some(AnalyticSurface::Plane { .. }) => continue,
-                Some(_) if !ruled_chart_analytic_on() => continue,
                 Some(_) => {}
             }
             let Some(along_u) = exact_ruled_direction(surface) else {

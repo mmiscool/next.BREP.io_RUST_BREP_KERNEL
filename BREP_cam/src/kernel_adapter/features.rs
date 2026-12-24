@@ -1,5 +1,5 @@
-//! Analytic carriers of a kernel body's faces in machine space (lane C13
-//! row 1), for `features::recognize`. Planes, cylinders, cones, spheres and
+//! Analytic carriers of a kernel body's faces in machine space,
+//! for `features::recognize`. Planes, cylinders, cones, spheres and
 //! tori come straight from the kernel's recognised carriers; a general
 //! surface of revolution (what an extruded arc or a fillet along a straight
 //! edge recognises as) is classified by sampling its generatrix.

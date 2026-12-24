@@ -4,8 +4,7 @@
 //! support to the rolling ball. A closed round whose rail leaves the first
 //! across that parallel (the media brief's elbow, item C: a tube meeting a
 //! turned body's cylinder 1 below the body's top round, rounded at radius 1.5
-//! and 2) was marched on the first face's extension and refused. Behind
-//! `BREP_FILLET_REVOLVED_SUPPORT_MERGE` (default on; `=0` off), and only for
+//! and 2) was marched on the first face's extension and refused. Only for
 //! a selection that refuses on the body as it came, such a pair is given ONE
 //! carrier, each row around being the two faces' own rows joined at the
 //! parallel (C1 in parameter), and merged into one face before the round.
@@ -18,11 +17,6 @@
 //! parallel and lose tangency to the spline.
 use super::*;
 use super::edges::resolve_edge_by_point;
-
-/// `BREP_FILLET_REVOLVED_SUPPORT_MERGE` (default on; `=0` off).
-pub(super) fn revolved_support_merge_on() -> bool {
-    switch!(live "BREP_FILLET_REVOLVED_SUPPORT_MERGE", true)
-}
 
 fn faces_of_edge(solid: &BrepSolid, edge_id: u64) -> Vec<&FaceRecord> {
     solid
@@ -281,10 +275,6 @@ fn shrunk(face: &FaceRecord) -> (crate::NurbsSurface, f64, f64) {
 /// The body with every G1 pair of revolved supports the selection's round
 /// reaches across merged into one face, or `None` when there is none.
 pub(super) fn merge_revolved_supports(solid: &BrepSolid, edge_points: &[Vec3], radius: f64) -> Option<BrepSolid> {
-    if !revolved_support_merge_on() {
-        return None;
-    }
-
     merge_supports(solid, edge_points, radius, false)
 }
 

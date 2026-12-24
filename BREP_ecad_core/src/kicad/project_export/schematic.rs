@@ -2,6 +2,7 @@ use super::{Definition, Ids, Project, Sheet, angle, mm, quoted, xy};
 use crate::hierarchy::repeated::RepeatedHierarchy;
 use crate::hierarchy::{Hierarchy, Port, PortShape};
 use crate::kicad::project_net_classes::LABEL_PROPERTY;
+use crate::note::{Colour, Horizontal, LineStyle, Note, Vertical};
 use crate::{Component, Document, Graphic, Label, Point, Uuid, on_segment};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -24,12 +25,21 @@ pub(super) fn check_part(part: &Component) -> Result<(), String> {
     {
         return error("a physical, placed schematic part");
     }
-    if symbol.unit_count > 1
-        || !part.gates.is_empty()
-        || symbol.graphic_gates.iter().any(|&g| g != 0)
-        || symbol.pins.iter().any(|pin| pin.unit != 0 || pin.gate != 0)
-    {
-        return error("multi-unit or split-gate symbol");
+    let gate_count = symbol.gate_count();
+    if symbol.unit_count > 1 || symbol.pins.iter().any(|pin| pin.unit != 0) {
+        return error("multiple electrical port groups");
+    }
+    if gate_count > 0 {
+        if gate_count < 2
+            || !part.gates.iter().map(|gate| gate.gate).eq(1..=gate_count)
+            || (1..=gate_count).any(|gate| !symbol.pins.iter().any(|pin| pin.gate == gate))
+            || symbol.pins.iter().any(|pin| pin.gate == 0)
+            || (0..symbol.graphics.len()).any(|index| symbol.graphic_gate(index) == 0)
+        {
+            return error("a fully placed, pin-bearing symbol unit for every gate");
+        }
+    } else if !part.gates.is_empty() {
+        return error("consistent schematic gates");
     }
     if !part.pin_functions.is_empty() || symbol.pins.iter().any(|pin| !pin.alternates.is_empty()) {
         return error("alternate pin functions");
@@ -289,6 +299,11 @@ pub(super) fn write(project: &Project<'_>, root: Uuid, is_child: bool, ids: &mut
                     .or_else(|| project.repeated.map(|h| &h.root_global_labels)),
             ),
         };
+    let notes = match (is_child, project.hierarchy, project.repeated) {
+        (true, Some(hierarchy), _) => &hierarchy.child.notes,
+        (true, _, Some(repeated)) => &repeated.child.notes,
+        _ => &schematic.notes,
+    };
     let mut points = junctions.clone();
     points.extend(labels.iter().map(|label| label.at));
     points.extend(ports.iter().map(|port| port.at));
@@ -346,6 +361,7 @@ pub(super) fn write(project: &Project<'_>, root: Uuid, is_child: bool, ids: &mut
         )
         .unwrap();
     }
+    write_notes(&mut out, notes, ids);
     for label in labels {
         let rotation = angle(label.rotation);
         let at = xy(label.at);
@@ -384,69 +400,91 @@ pub(super) fn write(project: &Project<'_>, root: Uuid, is_child: bool, ids: &mut
         let symbol_id = part.child.map_or(component.id, |(_, slot)| slot);
         let definition = &project.definitions[part.definition];
         let library = quoted(&definition.library_id());
-        let at = component.at;
-        writeln!(
-            out,
-            "  (symbol (lib_id {library}) (at {} {}) (unit 1)",
-            xy(at),
-            angle(component.rotation)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "    (in_bom yes) (on_board yes) (dnp no) (uuid \"{}\")",
-            symbol_id
-        )
-        .unwrap();
-        property(
-            &mut out,
-            "Reference",
-            &component.reference,
-            component.transform(Point::new(3810, -3810)),
-            false,
-        );
-        property(
-            &mut out,
-            "Value",
-            &component.value,
-            component.transform(Point::new(3810, 3810)),
-            false,
-        );
-        property(&mut out, "Footprint", &definition.library_id(), at, true);
-        for pin in &component.symbol.pins {
+        let count = component.gates.len().max(1);
+        for index in 0..count {
+            let gate = component.gates.get(index);
+            let at = gate.map_or(component.at, |gate| gate.at);
+            let rotation = gate.map_or(component.rotation, |gate| gate.rotation);
+            let mirrored = component.mirror ^ gate.is_some_and(|gate| gate.reverse_mirror);
+            let gate_number = gate.map_or(0, |gate| gate.gate);
+            let unit = gate_number.max(1);
+            let placed_id = if unit == 1 { symbol_id } else { ids.next() };
+            let local = |point: Point| match gate {
+                Some(gate) => component.gate_transform(gate.gate, point.offset(gate.pivot)),
+                None => component.transform(point),
+            };
+            // KiCad turns a symbol, then mirrors it; the native mirror comes first,
+            // so a mirrored part's turn runs the other way ([`crate::Component::mirror`]).
+            let (turns, mirror) = if mirrored {
+                ((4 - rotation % 4) % 4, " (mirror y)")
+            } else {
+                (rotation, "")
+            };
             writeln!(
                 out,
-                "    (pin {} (uuid \"{}\"))",
-                quoted(&pin.number),
-                ids.next()
+                "  (symbol (lib_id {library}) (at {} {}){mirror} (unit {unit})",
+                xy(at),
+                angle(turns)
             )
             .unwrap();
-        }
-        write!(out, "    (instances (project {}", quoted(project.stem)).unwrap();
-        if !shared_instances.is_empty() {
-            for instance in &shared_instances {
-                let reference = references[&instance.components[&symbol_id]];
-                write!(
+            writeln!(
+                out,
+                "    (in_bom {}) (on_board yes) (dnp {}) (uuid \"{}\")",
+                if component.fitting.exclude_from_bom { "no" } else { "yes" },
+                if component.fitting.do_not_populate { "yes" } else { "no" },
+                placed_id
+            )
+            .unwrap();
+            property(
+                &mut out,
+                "Reference",
+                &component.reference,
+                local(Point::new(3810, -3810)),
+                false,
+            );
+            property(
+                &mut out,
+                "Value",
+                &component.value,
+                local(Point::new(3810, 3810)),
+                false,
+            );
+            property(&mut out, "Footprint", &definition.library_id(), at, true);
+            for pin in component.symbol.pins.iter().filter(|pin| pin.gate == gate_number) {
+                writeln!(
                     out,
-                    " (path \"/{root}/{}\" (reference {}) (unit 1))",
-                    instance.id,
-                    quoted(reference)
+                    "    (pin {} (uuid \"{}\"))",
+                    quoted(&pin.number),
+                    ids.next()
                 )
                 .unwrap();
             }
-        } else {
-            let path = part.child.map_or_else(
-                || format!("/{root}"),
-                |(sheet, _)| format!("/{root}/{}", sheet.id),
-            );
-            write!(
-                out,
-                " (path \"{path}\" (reference {}) (unit 1))",
-                quoted(&component.reference)
-            )
-            .unwrap();
+            write!(out, "    (instances (project {}", quoted(project.stem)).unwrap();
+            if !shared_instances.is_empty() {
+                for instance in &shared_instances {
+                    let reference = references[&instance.components[&symbol_id]];
+                    write!(
+                        out,
+                        " (path \"/{root}/{}\" (reference {}) (unit {unit}))",
+                        instance.id,
+                        quoted(reference)
+                    )
+                    .unwrap();
+                }
+            } else {
+                let path = part.child.map_or_else(
+                    || format!("/{root}"),
+                    |(sheet, _)| format!("/{root}/{}", sheet.id),
+                );
+                write!(
+                    out,
+                    " (path \"{path}\" (reference {}) (unit {unit}))",
+                    quoted(&component.reference)
+                )
+                .unwrap();
+            }
+            out += "))\n  )\n";
         }
-        out += "))\n  )\n";
     }
     if is_child {
         for port in ports {
@@ -580,13 +618,35 @@ fn write_definition(out: &mut String, definition: &Definition<'_>, name: &str) {
         );
     }
     let leaf = &definition.name;
-    writeln!(out, "      (symbol \"{leaf}_0_1\"").unwrap();
-    for graphic in &symbol.graphics {
+    if symbol.gate_count() == 0 {
+        writeln!(out, "      (symbol \"{leaf}_0_1\"").unwrap();
+        write_graphics(out, symbol, 0, Point::default());
+        writeln!(out, "      )\n      (symbol \"{leaf}_1_1\"").unwrap();
+        write_pins(out, symbol, 0, Point::default());
+        out.push_str("      )\n");
+    } else {
+        for gate in &definition.component.gates {
+            let unit = gate.gate;
+            writeln!(out, "      (symbol \"{leaf}_{unit}_1\"").unwrap();
+            write_graphics(out, symbol, unit, gate.pivot);
+            write_pins(out, symbol, unit, gate.pivot);
+            out.push_str("      )\n");
+        }
+    }
+    out.push_str("    )\n");
+}
+
+fn write_graphics(out: &mut String, symbol: &crate::Symbol, gate: u32, pivot: Point) {
+    let local = |point: Point| Point::new(point.x - pivot.x, point.y - pivot.y);
+    for (index, graphic) in symbol.graphics.iter().enumerate() {
+        if symbol.graphic_gate(index) != gate {
+            continue;
+        }
         match graphic {
             Graphic::Path(points) => {
                 out.push_str("        (polyline (pts");
                 for &point in points {
-                    write!(out, " (xy {})", symbol_xy(point)).unwrap();
+                    write!(out, " (xy {})", symbol_xy(local(point))).unwrap();
                 }
                 writeln!(out, ") {STROKE} (fill (type none)))").unwrap();
             }
@@ -594,7 +654,7 @@ fn write_definition(out: &mut String, definition: &Definition<'_>, name: &str) {
                 writeln!(
                     out,
                     "        (circle (center {}) (radius {}) {STROKE} (fill (type none)))",
-                    symbol_xy(*center),
+                    symbol_xy(local(*center)),
                     mm(*radius)
                 )
                 .unwrap();
@@ -607,12 +667,14 @@ fn write_definition(out: &mut String, definition: &Definition<'_>, name: &str) {
             } => {
                 let size = mm(*size);
                 writeln!(out, "        (text {} (at {} {}) (effects (font (size {size} {size})) (justify left top)))",
-                    quoted(text), symbol_xy(*at), angle * 10).unwrap();
+                    quoted(text), symbol_xy(local(*at)), angle * 10).unwrap();
             }
         }
     }
-    writeln!(out, "      )\n      (symbol \"{leaf}_1_1\"").unwrap();
-    for pin in &symbol.pins {
+}
+
+fn write_pins(out: &mut String, symbol: &crate::Symbol, gate: u32, pivot: Point) {
+    for pin in symbol.pins.iter().filter(|pin| pin.gate == gate) {
         let delta = Point::new(pin.end.x - pin.at.x, pin.end.y - pin.at.y);
         let direction = match (delta.x.signum(), delta.y.signum()) {
             (-1, _) => 180,
@@ -625,8 +687,8 @@ fn write_definition(out: &mut String, definition: &Definition<'_>, name: &str) {
             out,
             "        (pin {} line (at {} {direction}) (length {len}){}",
             pin.electrical_type,
-            symbol_xy(pin.at),
-            hidden(pin.hidden)
+            symbol_xy(Point::new(pin.at.x - pivot.x, pin.at.y - pivot.y)),
+            if pin.hidden { " (hide yes)" } else { "" }
         )
         .unwrap();
         writeln!(
@@ -637,7 +699,6 @@ fn write_definition(out: &mut String, definition: &Definition<'_>, name: &str) {
         )
         .unwrap();
     }
-    out.push_str("      )\n    )\n");
 }
 
 fn property(out: &mut String, name: &str, value: &str, at: Point, hidden: bool) {
@@ -654,4 +715,72 @@ fn property(out: &mut String, name: &str, value: &str, at: Point, hidden: bool) 
 
 fn symbol_xy(point: Point) -> String {
     xy(Point::new(point.x, -point.y))
+}
+
+/// A page's notes as KiCad sheet text, polylines and images.
+fn write_notes(out: &mut String, notes: &[Note], ids: &mut Ids) {
+    let colour = |colour: &Option<Colour>| {
+        colour.map_or_else(String::new, |c| {
+            let alpha = format!("{:.3}", f64::from(c.alpha) / 1000.);
+            let alpha = alpha.trim_end_matches('0').trim_end_matches('.');
+            format!(" (color {} {} {} {alpha})", c.red, c.green, c.blue)
+        })
+    };
+    for note in notes {
+        match note {
+            Note::Text(text) => {
+                let mut font = format!("(size {} {})", mm(text.height), mm(text.width));
+                if text.bold {
+                    font += " (bold yes)";
+                }
+                if text.italic {
+                    font += " (italic yes)";
+                }
+                font += &colour(&text.colour);
+                let horizontal = match text.horizontal {
+                    Horizontal::Left => Some("left"),
+                    Horizontal::Center => None,
+                    Horizontal::Right => Some("right"),
+                };
+                let vertical = match text.vertical {
+                    Vertical::Top => Some("top"),
+                    Vertical::Center => None,
+                    Vertical::Bottom => Some("bottom"),
+                };
+                let words: Vec<_> = [horizontal, vertical].into_iter().flatten().collect();
+                let justify =
+                    if words.is_empty() { String::new() } else { format!(" (justify {})", words.join(" ")) };
+                writeln!(
+                    out,
+                    "  (text {} (exclude_from_sim no) (at {} {}) (effects (font {font}){justify}) (uuid \"{}\"))",
+                    quoted(&text.text),
+                    xy(text.at),
+                    text.angle,
+                    ids.next()
+                )
+                .unwrap();
+            }
+            Note::Line(line) => {
+                let points: Vec<_> = line.points.iter().map(|p| format!("(xy {})", xy(*p))).collect();
+                let style = match line.style {
+                    LineStyle::Default => "default",
+                    LineStyle::Solid => "solid",
+                    LineStyle::Dash => "dash",
+                    LineStyle::Dot => "dot",
+                    LineStyle::DashDot => "dash_dot",
+                    LineStyle::DashDotDot => "dash_dot_dot",
+                };
+                writeln!(
+                    out,
+                    "  (polyline (pts {}) (stroke (width {}) (type {style}){}) (fill (type none)) (uuid \"{}\"))",
+                    points.join(" "),
+                    mm(line.width),
+                    colour(&line.colour),
+                    ids.next()
+                )
+                .unwrap();
+            }
+            Note::Image(image) => super::images::write(out, image, ids),
+        }
+    }
 }

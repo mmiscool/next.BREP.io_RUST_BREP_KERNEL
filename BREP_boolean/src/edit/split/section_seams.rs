@@ -143,6 +143,47 @@ fn hits_on_caps(solid: &BrepSolid, caps: &[usize], proof: SectionPierces) -> usi
     }).count()
 }
 
+fn verified_carriers(solid: &BrepSolid, origin: Vec3, cylinders: [SectionLensCylinder; 2], band: f64) -> Option<f64> {
+    // The cap endpoints can carry the model tolerance from the split. The
+    // carriers themselves must agree to round-off for an exact ellipse read.
+    let carrier_band = cylinders.iter().map(|cylinder| {
+        cylinder.radius.max(cylinder.origin.sub(origin).length())
+    }).fold(1.0_f64, f64::max) * 512.0 * f64::EPSILON;
+    let carrier_band = carrier_band.min(band);
+    let source_shell = solid.shells.first()?;
+    let mut source_counts = [0; 2];
+    for face in &source_shell.faces {
+        let side = SectionLensCylinder::from_face(face, carrier_band)?;
+        let owner = cylinders.iter().position(|cylinder| side.same_as(*cylinder, carrier_band))?;
+        source_counts[owner] += 1;
+    }
+    if source_counts != [2, 2] {
+        return None;
+    }
+    Some(carrier_band)
+}
+
+/// Prove the source is the closed intersection of two outward cylinder
+/// walls. Each wall is split by one seam. All four remaining edges pass
+/// from one cylinder to the other, with no end cap or additional trim.
+#[doc(hidden)]
+pub fn source_section_lens(solid: &BrepSolid, origin: Vec3, unit: Vec3) -> Option<([SectionLensCylinder; 2], [Vec3; 2])> {
+    let (proof, cylinders, _) = lens_supports(solid, origin, unit)?;
+    let band = verified_carriers(solid, origin, cylinders, proof.band)?;
+    let faces = &solid.shells.first()?.faces;
+    for edge in solid.edges.iter().filter(|edge| edge.curve.degree != 1) {
+        let mut owners = [0; 2];
+        for face in faces.iter().filter(|face| face.loops[0].coedges.iter().any(|c| c.edge_id == edge.id)) {
+            let side = SectionLensCylinder::from_face(face, band)?;
+            owners[cylinders.iter().position(|c| side.same_as(*c, band))?] += 1;
+        }
+        if owners != [1, 1] {
+            return None;
+        }
+    }
+    solid.validate().is_empty().then_some((cylinders, proof.hits))
+}
+
 /// Evidence joining the four existing cap edges to the two exact carriers.
 #[doc(hidden)]
 pub struct CompleteSectionLens {
@@ -166,22 +207,7 @@ pub fn complete_section_lens(
     if !solid.validate().is_empty() || hits_on_caps(cut, &[cap], proof) != 2 {
         return None;
     }
-    // The cap endpoints can carry the model tolerance from the split. The
-    // carriers themselves must agree to round-off for an exact ellipse read.
-    let carrier_band = cylinders.iter().map(|cylinder| {
-        cylinder.radius.max(cylinder.origin.sub(origin).length())
-    }).fold(1.0_f64, f64::max) * 512.0 * f64::EPSILON;
-    let carrier_band = carrier_band.min(proof.band);
-    let source_shell = solid.shells.first()?;
-    let mut source_counts = [0; 2];
-    for face in &source_shell.faces {
-        let side = SectionLensCylinder::from_face(face, carrier_band)?;
-        let owner = cylinders.iter().position(|cylinder| side.same_as(*cylinder, carrier_band))?;
-        source_counts[owner] += 1;
-    }
-    if source_counts != [2, 2] {
-        return None;
-    }
+    let carrier_band = verified_carriers(solid, origin, cylinders, proof.band)?;
     let faces: Vec<_> = cut.shells.iter().flat_map(|shell| &shell.faces).collect();
     let [region] = faces.get(cap)?.loops.as_slice() else { return None };
     let [a, b, c, d] = region.coedges.as_slice() else { return None };

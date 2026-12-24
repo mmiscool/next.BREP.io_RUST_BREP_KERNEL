@@ -362,6 +362,10 @@ fn resolve_linear_delta(
     Ok(Some(direction.scale(distance / span_divisor)))
 }
 
+fn circle_axis_enabled() -> bool {
+    crate::switch!("BREP_PATTERN_CIRCLE_AXIS", true)
+}
+
 /// `computeAxisFromEdge` + center: `Ok(None)` when a named `axisRef` did not
 /// resolve. With no `axisRef`, the axis defaults `(0,1,0)` through the origin.
 fn resolve_circular_axis(
@@ -380,6 +384,9 @@ fn resolve_circular_axis(
             // both are EDGE objects for `computeAxisFromEdge`.
             let resolved = if let Some(edge_ref) = ctx.scene.resolve_edge(&name) {
                 Some(crate::with_registered_solid_str(edge_ref.handle, |solid| {
+                    if circle_axis_enabled() {
+                        return super::pattern_edge_axis::resolve(solid, edge_ref.edge_id, &name, &ctx.id, &mut result.notes);
+                    }
                     edge_axis(solid, edge_ref.edge_id)
                 })?)
             } else {
@@ -787,7 +794,11 @@ pub fn schema() -> serde_json::Value {
             "multiple": false,
             "default_value": null,
             "label": "Axis",
-            "hint": "CIRCULAR: the edge or sketch line the copies turn about; the axis runs from its start to its end through its start point. Empty: world +Y through the origin"
+            "hint": if circle_axis_enabled() {
+                "Choose a straight edge or sketch line, or turn about the normal through the centre of a circle or arc. Leave empty for world +Y through the origin."
+            } else {
+                "CIRCULAR: the edge or sketch line the copies turn about; the axis runs from its start to its end through its start point. Empty: world +Y through the origin"
+            }
         },
         "centerOffset": {
             "type": "number",

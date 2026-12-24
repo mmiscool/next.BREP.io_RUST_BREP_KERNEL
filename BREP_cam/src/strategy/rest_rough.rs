@@ -1,4 +1,4 @@
-//! Rest roughing (lane C6 row 5): contour-parallel clearing restricted to the
+//! Rest roughing: contour-parallel clearing restricted to the
 //! material a previous operation left, taken from the simulated dexel stock
 //! (`RestSource::Stock`) or from what a larger reference tool could not reach
 //! (`RestSource::ReferenceTool`). Per level the current tool's feasible set

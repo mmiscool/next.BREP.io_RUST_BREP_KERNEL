@@ -210,9 +210,16 @@ pub fn render_rgba_from(capture: &Capture, size: u32, basis: Basis) -> Option<Ve
     ]);
     for body in &capture.bodies {
         let screen: Vec<[f64; 3]> = body.positions.iter().map(|&p| projection.project(f64s(p))).collect();
+        // A vertex's shade, from its own normal, once per vertex rather than
+        // once per triangle that uses it; a vertex with no normal is shaded
+        // from each triangle's face (`None` here), as before.
+        let mut vertex_shade: Vec<Option<Option<f32>>> = vec![None; body.positions.len()];
         for (tri, idx) in body.indices.chunks_exact(3).enumerate() {
             let [a, b, c] = [idx[0] as usize, idx[1] as usize, idx[2] as usize];
             let (pa, pb, pc) = (screen[a], screen[b], screen[c]);
+            if !covers_a_sample([pa, pb, pc], w) {
+                continue;
+            }
             let normal_at = |i: usize| -> [f64; 3] {
                 match body.normals.get(i) {
                     Some(&n) if n != [0.0; 3] => normalize(f64s(n)),
@@ -227,7 +234,14 @@ pub fn render_rgba_from(capture: &Capture, size: u32, basis: Basis) -> Option<Ve
                 let n = if dot(n, back) < 0.0 { [-n[0], -n[1], -n[2]] } else { n };
                 (0.34 + 0.56 * dot(n, key).max(0.0) + 0.10 * dot(n, back).max(0.0)) as f32
             };
-            let (sa, sb, sc) = (shade(normal_at(a)), shade(normal_at(b)), shade(normal_at(c)));
+            let mut shade_at = |i: usize| -> f32 {
+                let own = *vertex_shade[i].get_or_insert_with(|| match body.normals.get(i) {
+                    Some(&n) if n != [0.0; 3] => Some(shade(normalize(f64s(n)))),
+                    _ => None,
+                });
+                own.unwrap_or_else(|| shade(normal_at(i)))
+            };
+            let (sa, sb, sc) = (shade_at(a), shade_at(b), shade_at(c));
             let rgb = body.colors[tri];
             fill_triangle(&mut depth, &mut color, w, [pa, pb, pc], [sa, sb, sc], rgb);
         }
@@ -274,23 +288,73 @@ pub fn render_rgba_from(capture: &Capture, size: u32, basis: Basis) -> Option<Ve
     Some(out)
 }
 
+/// Whether a screen triangle's bounding box holds a sample's centre
+/// (`x + 0.5`, `y + 0.5`) on the `w`-sample square. A triangle colours only
+/// the samples whose centres it holds ([`fill_triangle`]), and those lie in
+/// its box, so one whose box holds none colours nothing and is not shaded:
+/// on a dense board most triangles are smaller than a sample (a 740-part
+/// board's 2.2 million took 2.1 s to draw on every Save).
+fn covers_a_sample(p: [[f64; 3]; 3], w: usize) -> bool {
+    let holds = |axis: usize| {
+        let lo = p.iter().map(|q| q[axis]).fold(f64::INFINITY, f64::min);
+        let hi = p.iter().map(|q| q[axis]).fold(f64::NEG_INFINITY, f64::max);
+        // The first and last sample centres inside [lo, hi], within the square.
+        let first = (lo - 0.5).ceil().max(0.0);
+        let last = (hi - 0.5).floor().min(w as f64 - 1.0);
+        first <= last
+    };
+    holds(0) && holds(1)
+}
+
 /// Fill one screen triangle with Gouraud-interpolated shade, depth-tested.
 fn fill_triangle(depth: &mut [f32], color: &mut [[f32; 4]], w: usize, p: [[f64; 3]; 3], shade: [f32; 3], rgb: [f32; 3]) {
     let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
     if area.abs() < 1e-12 {
         return;
     }
-    let min_x = p.iter().map(|q| q[0]).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
-    let max_x = (p.iter().map(|q| q[0]).fold(f64::NEG_INFINITY, f64::max).ceil() as i64).min(w as i64 - 1);
-    let min_y = p.iter().map(|q| q[1]).fold(f64::INFINITY, f64::min).floor().max(0.0) as usize;
-    let max_y = (p.iter().map(|q| q[1]).fold(f64::NEG_INFINITY, f64::max).ceil() as i64).min(w as i64 - 1);
-    if max_x < 0 || max_y < 0 {
+    // The samples whose centres (`x + 0.5`) lie in the triangle's box: no
+    // other sample can pass the inside test below, so none other is visited.
+    let span = |axis: usize| {
+        let lo = p.iter().map(|q| q[axis]).fold(f64::INFINITY, f64::min);
+        let hi = p.iter().map(|q| q[axis]).fold(f64::NEG_INFINITY, f64::max);
+        ((lo - 0.5).ceil().max(0.0), (hi - 0.5).floor().min(w as f64 - 1.0))
+    };
+    let ((x0, x1), (y0, y1)) = (span(0), span(1));
+    if !(x0 <= x1 && y0 <= y1) {
         return;
     }
+    let (min_x, max_x, min_y, max_y) = (x0 as usize, x1 as i64, y0 as usize, y1 as i64);
     let inv_area = 1.0 / area;
     for y in min_y..=max_y as usize {
         let cy = y as f64 + 0.5;
-        for x in min_x..=max_x as usize {
+        // Where this row's centre line crosses the triangle, widened by a
+        // sample each way for rounding: a long thin triangle lying across the
+        // picture (a pour's running trapezoid) has a box of thousands of
+        // samples and covers a few in each row. The inside test below still
+        // decides every sample.
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (a, b) in [(p[0], p[1]), (p[1], p[2]), (p[2], p[0])] {
+            if (a[1] - cy) * (b[1] - cy) > 0.0 {
+                continue;
+            }
+            if a[1] == b[1] {
+                lo = lo.min(a[0].min(b[0]));
+                hi = hi.max(a[0].max(b[0]));
+            } else {
+                let x = a[0] + (cy - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        if lo > hi {
+            continue;
+        }
+        let from = ((lo - 1.5).ceil().max(min_x as f64)) as usize;
+        let to = ((hi + 0.5).floor()).min(max_x as f64);
+        if to < from as f64 {
+            continue;
+        }
+        for x in from..=to as usize {
             let cx = x as f64 + 0.5;
             let w0 = ((p[1][0] - cx) * (p[2][1] - cy) - (p[2][0] - cx) * (p[1][1] - cy)) * inv_area;
             let w1 = ((p[2][0] - cx) * (p[0][1] - cy) - (p[0][0] - cx) * (p[2][1] - cy)) * inv_area;

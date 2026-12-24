@@ -7,6 +7,10 @@ use super::{
 use crate::{Netlist, Point, Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// How far short of the hole-to-copper clearance a gap may be and still meet
+/// it, in micrometres.
+const HOLE_GAP_SLACK: f64 = 0.5;
+
 pub(super) struct Drill<'a> {
     pub(super) hole: CopperItem,
     pub(super) net: Option<&'a str>,
@@ -73,7 +77,10 @@ impl Board {
             return vec![];
         }
         let clearance = self.rules.hole_to_copper_clearance.max(0);
-        let too_close = |gap: f64| gap == 0. || gap < f64::from(clearance);
+        // KiCad 9 and 10 pass a gap half a micrometre short of the rule (0.1995 mm
+        // against 0.2 mm) and flag one 0.6 short, so a gap that meets the rule
+        // to within that is no finding.
+        let too_close = |gap: f64| gap == 0. || gap < f64::from(clearance) - HOLE_GAP_SLACK;
         let copper: Vec<_> = bare
             .items
             .iter()

@@ -211,26 +211,24 @@ fn winding_loops_integral_oriented(
     let mut rules = rule::SurfaceRules::new(&face.surface)?;
     for loop_record in &face.loops {
         let mut joins = Vec::new();
-        if switch!("BREP_MASS_TRIM_JOINS", true) {
-            for (index, coedge) in loop_record.coedges.iter().enumerate() {
-                let next = &loop_record.coedges[(index + 1) % loop_record.coedges.len()];
-                let end = coedge.pcurve.evaluate(coedge.pcurve.domain()?[1])?;
-                let mut start = next.pcurve.evaluate(next.pcurve.domain()?[0])?;
-                // Reconnect in the covering chart. A whole-period seam jump
-                // is not a closing chord, but the remaining real gap is.
-                if p_is_u || periodic_cross {
-                    start.x += ((end.x - start.x) / (u1 - u0)).round() * (u1 - u0);
-                }
-                if !p_is_u || periodic_cross {
-                    start.y += ((end.y - start.y) / (v1 - v0)).round() * (v1 - v0);
-                }
-                // The primitive's differential is du (or dv). A join with
-                // exactly zero travel in that direction contributes zero.
-                if if p_is_u { end.x != start.x } else { end.y != start.y } {
-                    joins.push(crate::make_line(
-                        Vec3::new(end.x, end.y, 0.0), Vec3::new(start.x, start.y, 0.0),
-                    )?);
-                }
+        for (index, coedge) in loop_record.coedges.iter().enumerate() {
+            let next = &loop_record.coedges[(index + 1) % loop_record.coedges.len()];
+            let end = coedge.pcurve.evaluate(coedge.pcurve.domain()?[1])?;
+            let mut start = next.pcurve.evaluate(next.pcurve.domain()?[0])?;
+            // Reconnect in the covering chart. A whole-period seam jump
+            // is not a closing chord, but the remaining real gap is.
+            if p_is_u || periodic_cross {
+                start.x += ((end.x - start.x) / (u1 - u0)).round() * (u1 - u0);
+            }
+            if !p_is_u || periodic_cross {
+                start.y += ((end.y - start.y) / (v1 - v0)).round() * (v1 - v0);
+            }
+            // The primitive's differential is du (or dv). A join with
+            // exactly zero travel in that direction contributes zero.
+            if if p_is_u { end.x != start.x } else { end.y != start.y } {
+                joins.push(crate::make_line(
+                    Vec3::new(end.x, end.y, 0.0), Vec3::new(start.x, start.y, 0.0),
+                )?);
             }
         }
         for curve in loop_record.coedges.iter().map(|coedge| &coedge.pcurve).chain(joins.iter()) {

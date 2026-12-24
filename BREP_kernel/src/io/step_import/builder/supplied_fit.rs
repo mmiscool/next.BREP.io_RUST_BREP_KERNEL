@@ -91,7 +91,7 @@ impl<'a> SolidBuilder<'a> {
         }
 
         // The supplied trim has to reach THIS edge's vertices. It does not when
-        // the bundle's curve spans more than the edge does — an OCC habit of
+        // the bundle's curve spans more than the edge does — a writer's habit of
         // reusing one long curve across several EDGE_CURVEs trimmed only by
         // their vertices — and a pcurve fitted to the wrong span would close a
         // loop on geometry the edge does not own.

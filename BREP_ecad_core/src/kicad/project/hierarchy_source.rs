@@ -9,6 +9,8 @@ pub(super) struct Source {
     /// One parsed schematic per child file, in the order of the layout's files.
     pub schematics: Vec<Expr>,
     pub layout: Layout,
+    /// What the reading changed, named for the user.
+    pub warnings: Vec<String>,
 }
 
 pub(super) enum Layout {
@@ -37,6 +39,56 @@ pub(super) fn check_project_settings(settings: &Value) -> Result<(), String> {
 }
 
 pub(super) fn read(
+    root: &Expr,
+    project: &str,
+    child_file: impl FnMut(&str) -> Result<ChildSchematic, String>,
+) -> Result<Option<Source>, String> {
+    let mut source = read_layout(root, project, child_file)?;
+    if let Some(Source { layout: Layout::Repeated(hierarchy), warnings, .. }) = &mut source {
+        let order: Vec<Uuid> = root
+            .list()
+            .iter()
+            .filter(|item| item.head() == "sheet")
+            .map(|sheet| uuid(sheet, "child sheet instance"))
+            .collect::<Result<_, _>>()?;
+        warnings.extend(renumber_pages(hierarchy, &order));
+    }
+    Ok(source)
+}
+
+/// KiCad lets two sheet symbols carry one page number (placements of one
+/// sheet often do); BREP numbers each page once. In the root's order the
+/// first keeps its number and each later one takes the next number no sheet
+/// uses, named in the warning. The export writes the new numbers.
+fn renumber_pages(hierarchy: &mut RepeatedHierarchy, order: &[Uuid]) -> Option<String> {
+    let mut instances: Vec<&mut ChildInstance> = hierarchy
+        .instances
+        .iter_mut()
+        .chain(hierarchy.other_files.iter_mut().flat_map(|file| file.instances.iter_mut()))
+        .collect();
+    instances.sort_by_key(|instance| order.iter().position(|id| *id == instance.id));
+    let numbers: BTreeSet<String> = instances.iter().map(|i| i.page_number.clone()).collect();
+    let mut next = numbers.iter().filter_map(|n| n.parse::<u64>().ok()).max().unwrap_or(1);
+    let mut used = BTreeSet::new();
+    let mut moved = Vec::new();
+    for instance in instances {
+        if instance.page_number.trim().is_empty() || used.insert(instance.page_number.clone()) {
+            continue;
+        }
+        next += 1;
+        moved.push(format!("'{}' {} to {next}", instance.name, instance.page_number));
+        instance.page_number = next.to_string();
+        used.insert(instance.page_number.clone());
+    }
+    (!moved.is_empty()).then(|| {
+        format!(
+            "KiCad sheets share page numbers; BREP numbers each page once, so later sheets are renumbered in the root's order: {}",
+            moved.join(", ")
+        )
+    })
+}
+
+fn read_layout(
     root: &Expr,
     project: &str,
     mut child_file: impl FnMut(&str) -> Result<ChildSchematic, String>,
@@ -94,6 +146,7 @@ pub(super) fn read(
                 labels: Vec::new(),
                 global_labels: BTreeSet::new(),
                 ports,
+                notes: Vec::new(),
             },
         })
     } else {
@@ -112,6 +165,7 @@ pub(super) fn read(
     Ok(Some(Source {
         schematics: vec![schematic],
         layout,
+        warnings: Vec::new(),
     }))
 }
 
@@ -159,6 +213,7 @@ fn read_files(
             other_files: sheet_files,
             imported_net_names: Vec::new(),
         }),
+        warnings: Vec::new(),
     })
 }
 
@@ -235,32 +290,73 @@ fn shared_child(id: Uuid, ports: Vec<Port>) -> SharedChild {
         ports,
         no_connects: Vec::new(),
         power_flags: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
 /// Select the active project's annotation for exactly this occurrence path.
+/// The instance annotation of `item` for the sheet path `path`. KiCad files
+/// each annotation under the name the project had when it was saved, and keeps
+/// the old ones when the project is renamed; like KiCad, the record for the
+/// path is read under any project name. The current project's record wins;
+/// failing that, the records under earlier names are taken when they agree on
+/// the reference, unit and page, and refused by name when they do not.
 pub(super) fn instance_record<'a>(
     item: &'a Expr,
     project: &str,
     path: &str,
     name: &str,
 ) -> Result<&'a Expr, String> {
-    let mut matches = item
+    let records: Vec<(&str, &Expr)> = item
         .child("instances")
         .into_iter()
         .flat_map(|items| items.list())
-        .filter(|record| record.head() == "project" && record.arg(1) == project)
-        .flat_map(|record| record.list())
-        .filter(|record| record.head() == "path" && record.arg(1) == path);
-    let record = matches.next().ok_or_else(|| {
-        format!("'{name}' has no KiCad instance annotation for '{path}' in project '{project}'")
-    })?;
-    if matches.next().is_some() {
+        .filter(|record| record.head() == "project")
+        .flat_map(|record| record.list().iter().map(move |path| (record.arg(1), path)))
+        .filter(|(_, record)| record.head() == "path" && record.arg(1) == path)
+        .collect();
+    let current: Vec<_> = records.iter().filter(|(owner, _)| *owner == project).collect();
+    match current.as_slice() {
+        [(_, record)] => return Ok(record),
+        [] => {}
+        _ => {
+            return Err(format!(
+                "'{name}' has duplicate KiCad instance annotations for '{path}'"
+            ));
+        }
+    }
+    let annotation = |record: &Expr| {
+        ["reference", "unit", "page"].map(|key| record.child(key).map(|value| value.arg(1).to_owned()))
+    };
+    let Some(&(first_project, first)) = records.first() else {
         return Err(format!(
-            "'{name}' has duplicate KiCad instance annotations for '{path}'"
+            "'{name}' has no KiCad instance annotation for '{path}' in project '{project}' or under an earlier project name"
+        ));
+    };
+    if let Some((other, _)) = records.iter().find(|(_, record)| annotation(record) != annotation(first)) {
+        return Err(format!(
+            "'{name}' has KiCad instance annotations for '{path}' that differ between earlier project names '{first_project}' and '{other}'"
         ));
     }
-    Ok(record)
+    Ok(first)
+}
+
+/// The earlier project names an annotation was read under: for each symbol
+/// and sheet in `source` with no annotation under `project`, the project
+/// names its annotations are filed under.
+pub(super) fn earlier_project_names(source: &Expr, project: &str, names: &mut BTreeSet<String>) {
+    for item in source.list().iter().filter(|item| matches!(item.head(), "symbol" | "sheet")) {
+        let owners: Vec<_> = item
+            .child("instances")
+            .into_iter()
+            .flat_map(|items| items.list())
+            .filter(|record| record.head() == "project")
+            .map(|record| record.arg(1))
+            .collect();
+        if !owners.contains(&project) {
+            names.extend(owners.into_iter().map(str::to_owned));
+        }
+    }
 }
 
 fn sheet_instance(sheet: &Expr, page: &str) -> Result<ChildInstance, String> {

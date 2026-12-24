@@ -131,16 +131,11 @@ pub(super) fn blend_consumed_strip(
         Some(rows) => rows?,
         None => {
             let mut rows = fit_closed_rows(&stations, &parameters, false)?;
-            let read_first = crate::blend::closed_trim_read_first_switch();
             for (rail, pcurve, surface) in [
                 (&rows.cr, &mut rows.cr_pcurve, &first.face.surface),
                 (&rows.cs, &mut rows.cs_pcurve, &second.face.surface),
             ] {
-                *pcurve = if read_first {
-                    closed_support_trim(rail, pcurve, surface)?
-                } else {
-                    refit_closed_support_pcurve(rail, pcurve, surface)?
-                };
+                *pcurve = closed_support_trim(rail, pcurve, surface)?;
             }
             rows
         }

@@ -254,14 +254,13 @@ pub(super) fn enforce_boundary_crossing_parity(
     // crossing — chain endpoints legitimately sit ON boundary junctions and
     // the arrangement cannot distinguish below its own slack anyway.
     let exclusion = tolerance * 50.0;
-    // Sequential cut speed (see `loops::sequential_cut_speed`): the boundary
-    // segments a polyline segment's box can meet come from a grid over their
-    // boxes instead of a scan of all of them. Every segment the box test
-    // below admits shares a cell with the query, so the count is the same.
-    let (grid_on, grid_check) = super::loops::sequential_cut_speed();
-    let grid = (grid_on || grid_check).then(|| BoundaryGrid::new(boundaries)).flatten();
+    // The boundary segments a polyline segment's box can meet come from a
+    // grid over their boxes instead of a scan of all of them. Every segment
+    // the box test below admits shares a cell with the query, so the count is
+    // the same.
+    let grid = BoundaryGrid::new(boundaries);
     let visit = std::cell::RefCell::new((vec![0u32; boundaries.len()], 0u32));
-    let crossings_with = |polyline: &[Vec2], anchor_start: Vec2, anchor_end: Vec2, use_grid: bool| -> usize {
+    let crossings = |polyline: &[Vec2], anchor_start: Vec2, anchor_end: Vec2| -> usize {
         let mut count = 0usize;
         let mut candidates: Vec<usize> = Vec::new();
         for pair in polyline.windows(2) {
@@ -272,8 +271,8 @@ pub(super) fn enforce_boundary_crossing_parity(
             let high_y = p.y.max(q.y) + exclusion;
             let direction = q.sub(p);
             candidates.clear();
-            match (&grid, use_grid) {
-                (Some(grid), true) => {
+            match &grid {
+                Some(grid) => {
                     let mut visit = visit.borrow_mut();
                     let (stamps, stamp) = &mut *visit;
                     *stamp = stamp.wrapping_add(1);
@@ -283,7 +282,7 @@ pub(super) fn enforce_boundary_crossing_parity(
                     }
                     grid.candidates(low_x, high_x, low_y, high_y, stamps, *stamp, &mut candidates);
                 }
-                _ => candidates.extend(0..boundaries.len()),
+                None => candidates.extend(0..boundaries.len()),
             }
             for (a, b) in candidates.iter().map(|&i| &boundaries[i]) {
                 if a.x.max(b.x) < low_x
@@ -317,17 +316,6 @@ pub(super) fn enforce_boundary_crossing_parity(
                     continue;
                 }
                 count += 1;
-            }
-        }
-        count
-    };
-    let crossings = |polyline: &[Vec2], anchor_start: Vec2, anchor_end: Vec2| -> usize {
-        let count = crossings_with(polyline, anchor_start, anchor_end, grid_on);
-        if grid_check && grid.is_some() {
-            let other = crossings_with(polyline, anchor_start, anchor_end, true);
-            if other != count {
-                eprintln!("BREP_SEQUENTIAL_CUT_SPEED check: boundary crossings {count} scanned vs {other} from the grid (face {face_id})");
-                super::loops::sequential_cut_speed_mismatch("crossing_grid");
             }
         }
         count

@@ -120,9 +120,6 @@ impl CertifiedRuling {
     pub fn sweep_sign(&self) -> [i8; 2] {
         self.sweep_sign
     }
-    pub fn ruling_xy(&self) -> [f64; 2] {
-        self.ruling_xy
-    }
     pub fn source_profiles(&self) -> &[NurbsCurve; 2] {
         &self.source_profiles
     }

@@ -1,4 +1,4 @@
-//! Machine kinematics (lane C10, row 1): forward and inverse kinematics of
+//! Machine kinematics (row 1): forward and inverse kinematics of
 //! 3-, 4- and 5-axis mills from the shared [`Machine`] definition.
 //!
 //! Conventions (sections 1-3):
@@ -320,6 +320,9 @@ impl Chain {
             MachineKind::Mill3 => Chain { kind: ChainKind::Mill3, joints: Vec::new() },
             MachineKind::Lathe => {
                 return Err(KinematicsError::InvalidMachine("lathe kinematics are not a milling chain".into()))
+            }
+            MachineKind::Welding { .. } => {
+                return Err(KinematicsError::InvalidMachine("use the offline weld machine checker for a welding profile".into()))
             }
             MachineKind::Mill4 { rotary } => {
                 Chain { kind: ChainKind::Mill4, joints: vec![joint(rotary, Carrier::Table, wcs_origin)?] }

@@ -4,7 +4,7 @@ use super::*;
 // existing absolute floor: neither world position nor unrelated large features
 // justify merging separate vertices or collapsing an edge. Widening this band
 // requires bounded, measured representation error (not a model-size heuristic).
-const IMPORT_IDENTITY_TOLERANCE: f64 = 1e-7;
+pub(in crate::step_import) const IMPORT_IDENTITY_TOLERANCE: f64 = 1e-7;
 
 struct SolidBuilder<'a> {
     resolver: &'a Resolver<'a>,
@@ -46,12 +46,9 @@ struct SolidBuilder<'a> {
     /// projection onto one carrier: their standoff from another carrier is
     /// the pass's, not the file's, and the closure gate says which.
     reconciled_edges: HashSet<u64>,
-    /// The body's face count in the file (every shell of a BREP_WITH_VOIDS):
-    /// the projected-foot refinement runs only on bodies at or under
-    /// `BREP_STEP_REFINE_BODY_FACES` (see `refines_projected_feet`).
-    body_faces: usize,
+    two_face: two_face::Review,
     /// The body is an OPEN_SHELL: a sheet the importer refuses as a solid
-    /// (its edges are used once), so the projected-foot refinement is skipped.
+    /// (its edges are used once), so repairs that assume closed loops skip it.
     open_shell: bool,
 }
 
@@ -106,13 +103,19 @@ struct PendingFace {
 }
 
 pub(in crate::step_import) mod alias_verdicts;
+mod chord_section;
+mod clamped_boundary;
 mod closure;
 mod collect;
+pub(in crate::step_import) mod equator_tori;
 mod fold_lens;
+mod path_head_to_tail;
+mod reciprocal_vertex;
 mod reconciled_trims;
 pub(in crate::step_import) mod readings;
 mod supplied_fit;
 mod seams;
+mod two_face;
 pub(in crate::step_import) mod planar_split;
 mod rims;
 pub(in crate::step_import) mod loops;

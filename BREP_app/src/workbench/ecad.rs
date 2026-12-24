@@ -114,6 +114,20 @@ impl Editors {
         self.pcb.set_view(view);
     }
 
+    /// [`Self::pin_view`] for an editor the host has not yet handed the sheet:
+    /// the view and the tools are held, and nothing is brought in line, since
+    /// the editor holds only its empty stand-in and the host's pull replaces it
+    /// (`Editor::set_document`) before the board is drawn. Bringing the stand-in
+    /// in line seated every offered part on an empty sheet, one free-spot
+    /// search each, for nothing: 3.1 s of the opening frame of a 740-part
+    /// board, all of it thrown away by the pull. The board the pull hands over
+    /// follows the parts on the frame it is drawn (`Editor::show`).
+    pub fn hold_view(&mut self, id: &str) {
+        let Some(Bench { target: Target::Pcb, view: Some(view), harness, .. }) = bench(id).copied() else { return };
+        self.pcb.harness_tools = harness;
+        self.pcb.view = view;
+    }
+
     /// Ask `target`'s editor to select the pin or pad numbered `number` the
     /// next time it draws. The Qualify panel's jump: a connection point, its
     /// pin and its pad all carry ONE name, so the number is the whole ask.
@@ -276,8 +290,8 @@ pub fn ecad_action(id: &str) -> Option<(Target, &str)> {
 /// (`board.layer.1` .. `board.layer.6`).
 pub const LAYER_MENU_ID: &str = "pcb.board.layer";
 
-/// The six Context actions that only abandon the gesture in progress and
-/// return to Select — five run `Editor::cancel`, the route one drops the draft
+/// The eight Context actions that only abandon the gesture in progress and
+/// return to Select — seven run `Editor::cancel`, the route one drops the draft
 /// and selects `BoardTool::Select`. The row's Select button and Escape
 /// (`sheet.cancel`, `board.cancel`) already do that, so they are not buttons.
 pub const PUT_DOWN: &[&str] = &[
@@ -286,6 +300,8 @@ pub const PUT_DOWN: &[&str] = &[
     "sheet.label.done",
     "sheet.move.cancel",
     "sheet.junction.done",
+    "sheet.text.done",
+    "sheet.line.done",
     "board.route.done",
 ];
 
@@ -294,6 +310,7 @@ pub const PUT_DOWN: &[&str] = &[
 /// read from the predicate it declares.
 const DISABLED_BECAUSE: &[(&str, &str)] = &[
     ("sheet.wire.finish", "no wire is being drawn"),
+    ("sheet.line.finish", "a line needs two points before it can be finished"),
     ("board.route.via", "a via needs a track being drawn on a board with more than one copper layer"),
     ("board.route.finish", "no track is being drawn"),
     ("board.zone.finish", "a zone needs three corners before it can be closed"),

@@ -290,6 +290,8 @@ impl FootprintEditor {
                 model: None,
                 courtyard_margin: None,
                 graphics: vec![],
+                embedded: vec![],
+                apertures: vec![],
             },
             None,
             vec![],
@@ -1287,6 +1289,7 @@ impl FootprintEditor {
                     trapezoid_delta: Default::default(),
                     polygon,
                     vias: None,
+                    zone_connection: None,
                 });
                 return;
             }
@@ -1354,6 +1357,7 @@ impl FootprintEditor {
             ui.label("Pin");
             ui.small(link_note(PadLink::Mechanical));
             ui.small("An unplated hole is drilled, not plated: it cannot carry a pin.");
+            ui.small(unplated_copper_note(pad));
         } else {
             let link = link_of(&pad.number, &pins, known);
             ui.label("Pin");
@@ -1582,6 +1586,21 @@ impl FootprintEditor {
             layers.no_paste = false;
             layers.paste_margin = None;
             layers.paste_windows = None;
+        }
+        {
+            // The pad's own connection to the zones of its net, or the zone's.
+            use brep_ecad_core::board::zones::PadZoneConnection as Z;
+            let choices = [
+                (None, "inherit", "Inherit from zone"),
+                (Some(Z::None), "none", "None"),
+                (Some(Z::Thermal), "thermal", "Thermal"),
+                (Some(Z::Solid), "solid", "Solid"),
+                (Some(Z::ThroughHoleThermal), "through_hole_thermal", "Thermal for PTH only"),
+            ];
+            ui.horizontal(|ui| {
+                hits.enum_dropdown(ui, "zone_connection", &choices, &mut pad.zone_connection);
+                ui.label("Zone connection");
+            });
         }
         if kind == PadKind::SurfaceMount {
             // A thermal pad's vias, through the board under it.
@@ -2399,6 +2418,7 @@ impl FootprintEditor {
                     trapezoid_delta: Default::default(),
                     polygon: vec![],
                     vias: None,
+                    zone_connection: None,
                 });
             }
             DrawTool::Line | DrawTool::Rectangle | DrawTool::Circle | DrawTool::Arc | DrawTool::Text
@@ -2805,6 +2825,15 @@ pub(crate) const MAX_PAINTED_CORNER: f32 = 250.;
 fn pad_back_changed(was_back: bool, front_cu: bool, back_cu: bool) -> bool {
     (front_cu != back_cu) && (back_cu != was_back)
 }
+/// What copper an unplated hole has, and so which clearance holds at it.
+fn unplated_copper_note(pad: &Pad) -> &'static str {
+    if pad.is_bare_hole() {
+        "No copper round it (the pad is no larger than its drill): copper keeps only the hole clearance from it."
+    } else {
+        "Copper round it on the outer layers (the pad is larger than its drill): that copper keeps the copper clearance."
+    }
+}
+
 fn kind_name(kind: PadKind) -> &'static str {
     match kind {
         PadKind::SurfaceMount => "Surface mount",

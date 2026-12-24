@@ -12,7 +12,7 @@ pub use crate::topology::{
     BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, LoopRecord, ShellRecord, VertexRecord,
 };
 pub use crate::{
-    apply_edge_splits, build_imprints, classify_point, DiagnosticSeverity,
+    apply_edge_splits, classify_point, DiagnosticSeverity,
     KernelDiagnostics, KernelOutcome, KernelStage, KernelTolerances, PointClass, Vec2, Vec3,
 };
 pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -68,8 +68,12 @@ struct Carrier {
 
 #[path = "offset_shell/carriers.rs"]
 pub mod carriers;
+#[path = "offset_shell/cone_factor.rs"]
+mod cone_factor;
 #[path = "offset_shell/smooth_sync.rs"]
 mod smooth_sync;
+#[path = "offset_shell/bound_ruling.rs"]
+mod bound_ruling;
 #[path = "offset_shell/carrier_rebuild.rs"]
 pub mod carrier_rebuild;
 #[path = "offset_shell/connectors.rs"]
@@ -107,6 +111,12 @@ mod joint_offset;
 pub mod refusals;
 #[path = "offset_shell/torus_body.rs"]
 pub mod torus_body;
+#[path = "offset_shell/outward_miter.rs"]
+mod outward_miter;
+#[path = "offset_shell/sharp_witness.rs"]
+mod sharp_witness;
+#[path = "offset_shell/layered_growth.rs"]
+mod layered_growth;
 #[path = "offset_shell/bore_dimples.rs"]
 mod bore_dimples;
 #[path = "offset_shell/revolved_parallel.rs"]
@@ -129,6 +139,8 @@ mod full_turn;
 mod rim_witness;
 #[path = "offset_shell/tangent_rim_cuts.rs"]
 mod tangent_rim_cuts;
+#[path = "offset_shell/smooth_opening.rs"]
+mod smooth_opening;
 #[path = "offset_shell/opening_surface_cut.rs"]
 mod opening_surface_cut;
 #[path = "offset_shell/outward_side_widen.rs"]

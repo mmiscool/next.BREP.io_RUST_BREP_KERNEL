@@ -13,17 +13,7 @@
 //! read-only [`SketchDiagnostics`] the overlay coloring + DOF readout consume.
 
 use super::doc::{SketchDiagnostics, SketchDoc};
-use brep_kernel::{solve_sketch, solve_sketch_drag, solve_sketch_min_change, SolveSketchRequest};
-
-/// Whether a drag frame solves for the least motion from the previous frame
-/// (`BREP_SKETCH_DRAG_MIN_CHANGE=1`; OFF by default). The frame meets every
-/// constraint exactly while each line the drag does not hold by an end keeps its
-/// length, so a point held on a line with a free far end, or a line parallel to a
-/// fixed one, turns its line instead of stretching or collapsing it, and geometry
-/// the drag never forces stays where it was.
-pub fn drag_min_change() -> bool {
-    brep_kernel::switch!("BREP_SKETCH_DRAG_MIN_CHANGE", false)
-}
+use brep_kernel::{solve_sketch, solve_sketch_drag, SolveSketchRequest};
 
 /// User-tunable 2D solver knobs (the "Solver Settings" section), all optional
 /// — `None` keeps the kernel's default. Held on the [`super::SketchSession`] and
@@ -89,22 +79,10 @@ pub fn solve_held_drag_with(
     solve_entry(doc, settings, pins, Entry::HeldDrag)
 }
 
-/// Like [`solve_with`], for one interactive drag frame: the kernel's
-/// [`solve_sketch_min_change`] first moves the free points by the smallest step that
-/// meets every constraint, and relaxes as [`solve_with`] does only when it cannot.
-pub fn solve_drag_with(
-    doc: &SketchDoc,
-    settings: &SketchSolverSettings,
-    pins: &[serde_json::Value],
-) -> Result<(SketchDoc, SketchDiagnostics), String> {
-    solve_entry(doc, settings, pins, Entry::MinChange)
-}
-
 #[derive(Clone, Copy)]
 enum Entry {
     Plain,
     HeldDrag,
-    MinChange,
 }
 
 fn solve_entry(
@@ -128,7 +106,6 @@ fn solve_entry(
     let response = match entry {
         Entry::Plain => solve_sketch(&request)?,
         Entry::HeldDrag => solve_sketch_drag(&request)?,
-        Entry::MinChange => solve_sketch_min_change(&request)?,
     };
     let solved = response
         .get("sketch")

@@ -93,6 +93,21 @@ impl Piece {
         }
     }
 
+    /// Whether `x`, on this piece's line or circle, lies on the piece itself.
+    fn holds(&self, x: P2, tol: f64) -> bool {
+        if length(sub(x, self.start)) <= tol || length(sub(x, self.end)) <= tol {
+            return true;
+        }
+        match (self.arc, self.turn()) {
+            (Some((c, _, ccw)), Some(turn)) => (if ccw { Self::ccw_turn(c, self.start, x) } else { Self::ccw_turn(c, x, self.start) }) < turn,
+            _ => {
+                let d = sub(self.end, self.start);
+                let t = dot(d, sub(x, self.start));
+                t > 0.0 && t < dot(d, d)
+            }
+        }
+    }
+
     /// The points where this piece's line or circle meets `other`'s.
     fn meets(&self, other: &Piece) -> Vec<P2> {
         match (self.arc, other.arc) {
@@ -208,7 +223,11 @@ fn read_axis(solid: &BrepSolid, tol: f64) -> Option<Axis> {
 /// on the axis where the face closes onto it), its curve off its carrier
 /// sampled along the meridian. None where the face is not one piece of a
 /// turned part.
-fn read_piece(face: &FaceRecord, solid: &BrepSolid, axis: &Axis, tol: f64) -> Option<Piece> {
+///
+/// A ball's or a ring's face whose surface runs on past it (cut by a boolean
+/// out of the whole ball or ring) is read with `trimmed`: its arc is the one of
+/// the two between its ends whose middle lies in the face.
+fn read_piece(face: &FaceRecord, solid: &BrepSolid, axis: &Axis, trimmed: bool, tol: f64) -> Option<Piece> {
     // The ends: every boundary edge is a circle about the axis (one height and
     // radius at all its points), a point (degenerate), or the face's own seam.
     let mut ends: Vec<P2> = Vec::new();
@@ -293,10 +312,50 @@ fn read_piece(face: &FaceRecord, solid: &BrepSolid, axis: &Axis, tol: f64) -> Op
         (ends[0], ends[1])
     } else if length(sub(first, ends[1])) <= tol && length(sub(last, ends[0])) <= tol {
         (ends[1], ends[0])
+    } else if trimmed {
+        // Off the frame's own meridian, where a face often has its seam.
+        let aside = axis.radial.scale(0.8).add(axis.axis.cross(axis.radial).scale(0.6));
+        let mut covered = [true, false].into_iter().map(|ccw| Piece { start: ends[0], end: ends[1], arc: Some((c, r, ccw)), face: Some(face.id) }).filter(|piece| {
+            let half = 0.5 * piece.turn().unwrap_or(0.0) * if piece.arc.is_some_and(|arc| arc.2) { 1.0 } else { -1.0 };
+            let angle = (ends[0][1] - c[1]).atan2(ends[0][0] - c[0]) + half;
+            let (radius, height) = (c[0] + r * angle.cos(), c[1] + r * angle.sin());
+            let middle = axis.origin.add(aside.scale(radius)).add(axis.axis.scale(height));
+            radius > tol
+                && crate::project_point_to_surface(&face.surface, middle).is_ok_and(|foot| {
+                    matches!(crate::parameter_point_in_face(face, crate::Vec2 { x: foot.u, y: foot.v }, 1e-9), Ok(crate::PolygonClass::Inside))
+                })
+        });
+        return match (covered.next(), covered.next()) {
+            (Some(piece), None) => Some(piece),
+            _ => None,
+        };
     } else {
         return None;
     };
     Some(Piece { start, end, arc: Some((c, r, signed > 0.0)), face: Some(face.id) })
+}
+
+/// A full turn of a circular arc, including the arc a previous cap move
+/// left. Recover the tube centre and radii using the same exact control-net
+/// check as the other turned edits.
+pub(super) fn torus_band_geometry(
+    face: &FaceRecord,
+    solid: &BrepSolid,
+    tol: f64,
+) -> Option<(crate::RevolutionFrame, f64, f64)> {
+    let AnalyticSurface::Revolution { frame, sweep, .. } = face.surface.analytic()? else {
+        return None;
+    };
+    if (*sweep - std::f64::consts::TAU).abs() > 1e-10 {
+        return None;
+    }
+    let axis = Axis { origin: frame.origin, axis: frame.axis, radial: frame.x_axis };
+    let ([major, height], minor, true) = read_piece(face, solid, &axis, false, tol)?.arc? else {
+        return None;
+    };
+    let mut frame = frame.clone();
+    frame.origin = axis.world([0.0, height]);
+    Some((frame, major, minor))
 }
 
 /// The (radius, height) of a curve that is exactly a circle about the axis, or
@@ -461,7 +520,7 @@ pub(super) fn heal_turned(solid: &BrepSolid, face_ids: &[u64]) -> Option<Result<
             }
         }
     }
-    let pieces: Vec<Piece> = faces.iter().map(|face| read_piece(face, solid, &axis, tol)).collect::<Option<_>>()?;
+    let pieces: Vec<Piece> = faces.iter().map(|face| read_piece(face, solid, &axis, false, tol)).collect::<Option<_>>()?;
     let mut loop_ = chain(pieces, tol)?;
     let deleted = |p: &Piece| p.face.is_some_and(|id| face_ids.contains(&id));
     if loop_.iter().all(|p| deleted(p)) || !loop_.iter().any(|p| deleted(p)) {
@@ -583,12 +642,22 @@ fn segment_distance(a: (P2, P2), b: (P2, P2)) -> f64 {
 /// Where `a` (run to its end) and `b` (run from its start) meet once moved: their
 /// own end and start where those still coincide (a tangent join offset alike),
 /// else the meeting of their lines or circles nearest the two.
-fn join(a: &Piece, b: &Piece, tol: f64) -> Option<P2> {
+///
+/// With `stay`, a piece named there (one that did not move) is cut where the
+/// other crosses it before it is run on past its end: of the meetings, those on
+/// it are taken first.
+fn join(a: &Piece, b: &Piece, stay: [bool; 2], tol: f64) -> Option<P2> {
     let hint = [0.5 * (a.end[0] + b.start[0]), 0.5 * (a.end[1] + b.start[1])];
     if length(sub(a.end, b.start)) <= tol {
         return Some(hint);
     }
-    a.meets(b).into_iter().filter(|x| x[0] >= -tol).min_by(|x, y| length(sub(*x, hint)).total_cmp(&length(sub(*y, hint))))
+    let mut meetings: Vec<P2> = a.meets(b).into_iter().filter(|x| x[0] >= -tol).collect();
+    for (piece, stays) in [(a, stay[0]), (b, stay[1])] {
+        if stays && meetings.iter().any(|x| piece.holds(*x, tol)) {
+            meetings.retain(|x| piece.holds(*x, tol));
+        }
+    }
+    meetings.into_iter().min_by(|x, y| length(sub(*x, hint)).total_cmp(&length(sub(*y, hint))))
 }
 
 /// Whether the piece `new`, moved and re-trimmed, has run past itself: a line
@@ -621,7 +690,58 @@ fn turned_over(old: &Piece, new: &Piece, tol: f64) -> bool {
 /// lane reads or its switch is off; the body it builds is checked for
 /// soundness.
 pub fn offset_turned_faces(solid: &BrepSolid, face_ids: &[u64], distance: f64) -> Option<Result<BrepSolid, KernelRefusal>> {
-    if !offset_turned_on() || !distance.is_finite() || distance == 0.0 {
+    if !offset_turned_on() {
+        return None;
+    }
+    offset_meridian(solid, face_ids, distance, false, "offset_faces")
+}
+
+/// `BREP_MOVE_TURNED_SHOULDER`: [`move_turned_shoulder`] (off by default).
+fn move_shoulder_on() -> bool {
+    crate::switch!("BREP_MOVE_TURNED_SHOULDER", false)
+}
+
+/// The flats `face_ids` of a turned part moved by `translation` along its axis,
+/// as far as it goes: past the ends of the walls next to them, which then go,
+/// on to whatever piece of the part they next cross. A flat square to the axis
+/// moved along it is that flat offset, so this is [`offset_turned_faces`]' move
+/// of the meridian, but that a wall left where it is is cut where the flat
+/// crosses it, not run on to a nearer meeting past its end.
+///
+/// None where a face named is not such a flat, two of them face opposite ways,
+/// `translation` is not along the axis, or the part is not one this lane reads.
+pub fn move_turned_shoulder(solid: &BrepSolid, face_ids: &[u64], translation: Vec3) -> Option<Result<BrepSolid, KernelRefusal>> {
+    if !move_shoulder_on() {
+        return None;
+    }
+    let scale = crate::solid_model_scale(solid).max(1.0);
+    let mut distance: Option<f64> = None;
+    for id in face_ids {
+        let face = solid.shells.iter().flat_map(|shell| &shell.faces).find(|face| face.id == *id)?;
+        // Flat, whatever its carrier is called: a revolved line's flat ring is a surface of
+        // revolution. A surface lies in its control points' hull.
+        let ([u0, u1], [v0, v1]) = (face.surface.domain_u().ok()?, face.surface.domain_v().ok()?);
+        let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+        let (point, normal) = (face.surface.evaluate(u, v).ok()?, face.surface.normal(u, v).ok()?.normalized().ok()?);
+        let normal = normal.scale(if face.same_sense { 1.0 } else { -1.0 });
+        for control in face.surface.control_points.iter().flatten() {
+            if control.point().ok()?.sub(point).dot(normal).abs() > 1e-9 * scale {
+                return None;
+            }
+        }
+        let along = translation.dot(normal);
+        if translation.sub(normal.scale(along)).length() > 1e-9 * translation.length() || distance.is_some_and(|d| d * along <= 0.0) {
+            return None;
+        }
+        distance = distance.or(Some(along));
+    }
+    offset_meridian(solid, face_ids, distance?, true, "move_faces")
+}
+
+/// [`offset_turned_faces`], and with `stay` [`move_turned_shoulder`]: `op` is the
+/// operation a refusal names.
+fn offset_meridian(solid: &BrepSolid, face_ids: &[u64], distance: f64, stay: bool, op: &str) -> Option<Result<BrepSolid, KernelRefusal>> {
+    if !distance.is_finite() || distance == 0.0 {
         return None;
     }
     let faces: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
@@ -638,7 +758,7 @@ pub fn offset_turned_faces(solid: &BrepSolid, face_ids: &[u64], distance: f64) -
             }
         }
     }
-    let pieces: Vec<Piece> = faces.iter().map(|face| read_piece(face, solid, &axis, tol)).collect::<Option<_>>()?;
+    let pieces: Vec<Piece> = faces.iter().map(|face| read_piece(face, solid, &axis, stay, tol)).collect::<Option<_>>()?;
     let meridian = chain(pieces, tol)?;
     let n = meridian.len();
     let moved: Vec<bool> = meridian.iter().map(|p| p.face.is_some_and(|id| face_ids.contains(&id))).collect();
@@ -652,7 +772,6 @@ pub fn offset_turned_faces(solid: &BrepSolid, face_ids: &[u64], distance: f64) -
         return None;
     }
     let ccw = area > 0.0;
-    let op = "offset_faces";
     let topology = |message: &str| Some(Err(KernelRefusal::ill_posed(KernelStage::Refine, "turned_offset_topology", format!("{op}: {message}"))));
     let mut alive = vec![true; n];
     let offset: Vec<Piece> = meridian
@@ -701,7 +820,7 @@ pub fn offset_turned_faces(solid: &BrepSolid, face_ids: &[u64], distance: f64) -
                 joins.push(meridian[a].end);
                 continue;
             }
-            match join(&offset[a], &offset[b], tol) {
+            match join(&offset[a], &offset[b], [stay && !moved[a], stay && !moved[b]], tol) {
                 Some(x) => joins.push(x),
                 None => {
                     // A piece the moved one no longer reaches goes; two moved

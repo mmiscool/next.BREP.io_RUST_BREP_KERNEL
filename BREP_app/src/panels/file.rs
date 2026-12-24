@@ -806,6 +806,13 @@ pub(crate) enum ImportKind {
     /// Parasolid binary (`.x_b`, `.xmt_bin`, a `.p_b` partition): straight to
     /// the Import 3D Model feature, which reads the bytes.
     ParasolidBinary,
+    /// OpenCASCADE BRep text (`.brep`, `.brp`): straight to the Import 3D
+    /// Model feature. Not a native document, whose retired name was
+    /// `.BREP.json`: that ends in `json`.
+    OpencascadeBrep,
+    /// A FreeCAD document (`.FCStd`): the final shapes of its objects, into
+    /// one Import 3D Model feature.
+    Fcstd,
     /// A SolidWorks part (`.sldprt`): its body, a Parasolid partition, into
     /// the Import 3D Model feature.
     SolidWorksPart,
@@ -818,6 +825,9 @@ pub(crate) enum ImportKind {
     ThreeMf,
     /// OBJ: reconstructed in the background into an IMPORT3D feature.
     Obj,
+    /// OpenSCAD (`.scad`): the program evaluated exactly and written as a
+    /// feature history, in a document of its own.
+    Scad,
 }
 
 /// Every extension the app imports, lowercase without the dot, and its kind.
@@ -834,16 +844,20 @@ pub(crate) const IMPORT_TABLE: &[(&str, ImportKind)] = &[
     ("x_b", ImportKind::ParasolidBinary),
     ("xmt_bin", ImportKind::ParasolidBinary),
     ("p_b", ImportKind::ParasolidBinary),
+    ("brep", ImportKind::OpencascadeBrep),
+    ("brp", ImportKind::OpencascadeBrep),
+    ("fcstd", ImportKind::Fcstd),
     ("sldprt", ImportKind::SolidWorksPart),
     ("sldasm", ImportKind::SolidWorksAssembly),
     ("stl", ImportKind::Stl),
     ("3mf", ImportKind::ThreeMf),
     ("obj", ImportKind::Obj),
+    ("scad", ImportKind::Scad),
     ("kicad_sym", ImportKind::Kicad),
     ("kicad_mod", ImportKind::Kicad),
     ("kicad_pro", ImportKind::KicadProject),
     ("kicad_sch", ImportKind::KicadCompanion),
-    ("kicad_pcb", ImportKind::KicadCompanion),
+    ("kicad_pcb", ImportKind::KicadProject),
     ("epro", ImportKind::EasyEdaPro),
     ("json", ImportKind::ProjectJson),
     ("zip", ImportKind::ProjectZip),
@@ -852,7 +866,7 @@ pub(crate) const IMPORT_TABLE: &[(&str, ImportKind)] = &[
 /// The extensions of [`IMPORT_TABLE`], for the explorer's filter and the
 /// system file chooser (a test holds the two lists equal).
 const IMPORT_EXTENSIONS: &[&str] =
-    &["step", "stp", "p21", "iges", "igs", "x_t", "xmt_txt", "p_t", "x_b", "xmt_bin", "p_b", "sldprt", "sldasm", "stl", "3mf", "obj", "kicad_sym", "kicad_mod", "kicad_pro", "kicad_sch", "kicad_pcb", "epro", "json", "zip"];
+    &["step", "stp", "p21", "iges", "igs", "x_t", "xmt_txt", "p_t", "x_b", "xmt_bin", "p_b", "brep", "brp", "fcstd", "sldprt", "sldasm", "stl", "3mf", "obj", "scad", "kicad_sym", "kicad_mod", "kicad_pro", "kicad_sch", "kicad_pcb", "epro", "json", "zip"];
 
 /// The import kind of a file name or path, by its last extension in any case;
 /// `None` for a model document or anything the app does not import. Model
@@ -870,6 +884,8 @@ pub(crate) fn import_kind_with_contents(name: &str, bytes: &[u8]) -> Option<Impo
     let kind = listed_import_kind(name)?;
     match kind {
         ImportKind::ProjectJson | ImportKind::ProjectZip => kicad_project::identify(kind, bytes),
+        // A native document whose name lost its last extension (`Part.BREP`).
+        ImportKind::OpencascadeBrep if bytes.trim_ascii_start().starts_with(b"{") => None,
         _ => Some(kind),
     }
 }
@@ -896,6 +912,14 @@ fn is_iges_name(name: &str) -> bool {
 /// binary (`.x_t`, `.x_b`, …, any case).
 fn is_parasolid_name(name: &str) -> bool {
     matches!(import_kind(name), Some(ImportKind::Parasolid | ImportKind::ParasolidBinary))
+}
+
+/// The status line after an OpenSCAD import.
+fn scad_status(name: &str, done: &openscad_import::ScadImported) -> String {
+    match done.warnings.len() {
+        0 => format!("imported {name}"),
+        n => format!("imported {name} ({n} warnings)"),
+    }
 }
 
 /// The name a file imported into a tab of its own is shown under: the file's
@@ -926,6 +950,7 @@ mod component_part;
 mod kicad_project;
 mod native_choice;
 mod open_held;
+pub(crate) mod openscad_import;
 mod save_chain;
 
 /// A Save's new PLM revisions, in flight ([`FileDialog::poll_owned_revisions`]).
@@ -1019,6 +1044,9 @@ pub struct FileDialog {
     /// before the STEP polls: probe ids are per engine, so each pending read
     /// is polled only against the engine that runs it.
     step_view: u64,
+    /// Set by [`Self::import_into_new_tab`] around its import: the active
+    /// tab is the new one, so an OpenSCAD import does not open another.
+    import_tab_fresh: bool,
     /// A step-images or offline-player export held until its geometry or tool
     /// pictures arrive. PDFs use their own incremental job below.
     pending_instructions_export: Option<String>,
@@ -1151,6 +1179,7 @@ impl FileDialog {
             pending_step_probe: None,
             pending_step_build: None,
             step_view: 0,
+            import_tab_fresh: false,
             pending_instructions_export: None,
             instructions_pdf: None,
             pending_stl_import: None,
@@ -1622,7 +1651,7 @@ impl FileDialog {
                 });
                 let options = FileExplorerOptions {
                     hit_prefix: "import",
-                    empty_label: "(no STEP, IGES, STL, 3MF, OBJ, or KiCad files)",
+                    empty_label: "(no STEP, IGES, BRep, FreeCAD, STL, 3MF, OBJ, OpenSCAD, or KiCad files)",
                     row_icon: "\u{1F5CE}",
                     current: None,
                     allow_delete: false,
@@ -1657,7 +1686,7 @@ impl FileDialog {
             match store.begin_import_filtered(("CAD / mesh", EXTENSIONS)) {
                 Ok(()) => {
                     self.status =
-                        "choose a STEP, IGES, Parasolid, STL, 3MF, OBJ, or KiCad file\u{2026}".into();
+                        "choose a STEP, IGES, Parasolid, OpenCASCADE BRep, FreeCAD, STL, 3MF, OBJ, OpenSCAD, or KiCad file\u{2026}".into();
                     self.open = false;
                 }
                 Err(e) => self.status = format!("import failed: {e}"),
@@ -2054,7 +2083,12 @@ impl FileDialog {
         // The drawing sheets of THIS document: the sheet button writes the open
         // one (else the first), so it is offered only when there is one to
         // write — the BOM row's gating, for the same reason.
-        let has_sheets = !docs.engine().sheet_state().sheets.is_empty();
+        let sheets = docs.engine().sheet_state();
+        let has_sheets = !sheets.sheets.is_empty();
+        let has_sheet_bends = has_sheets && docs.engine().resolve_sheet("").ok()
+            .and_then(|id| sheets.find_sheet(&id))
+            .and_then(|sheet| sheet.bend_schedule())
+            .is_some();
         let has_instructions = docs.engine().is_instructions();
         // The board's manufacturing files: offered once the PCB has parts on
         // its board, the BOM row's gating for the same reason.
@@ -2066,7 +2100,7 @@ impl FileDialog {
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("brep-file-export")).show(ctx, |ui| {
             // Wide enough for the 3D formats on one line; each group wraps
-            // rather than widening the modal (lane U audit item 7).
+            // rather than widening the modal.
             ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 440.0));
             ui.heading("Export model");
             ui.add_space(4.0);
@@ -2107,6 +2141,16 @@ impl FileDialog {
                 self.hit("export:parasolidbinary", &xb);
                 if xb.clicked() {
                     chosen = Some("parasolidbinary");
+                }
+                let brep = ui.add(crate::ui_kit::Button::new("OpenCASCADE BRep (.brep)"));
+                self.hit("export:opencascade_brep", &brep);
+                if brep.clicked() {
+                    chosen = Some("opencascade_brep");
+                }
+                let fcstd = ui.add(crate::ui_kit::Button::new("FreeCAD (.FCStd)"));
+                self.hit("export:fcstd", &fcstd);
+                if fcstd.clicked() {
+                    chosen = Some("fcstd");
                 }
                 let json = ui.add(crate::ui_kit::Button::new("Model (.nbrep)"));
                 self.hit("export:json", &json);
@@ -2229,6 +2273,13 @@ impl FileDialog {
                         chosen = Some("bendscsv");
                     }
                 }
+                if docs.engine().has_stock_plan() {
+                    let stock = ui.add(crate::ui_kit::Button::new("Stock plan (CSV)"));
+                    self.hit("export:stockplancsv", &stock);
+                    if stock.clicked() {
+                        chosen = Some("stockplancsv");
+                    }
+                }
             });
             group(ui, "Drawing");
             ui.horizontal_wrapped(|ui| {
@@ -2260,6 +2311,13 @@ impl FileDialog {
                 self.hit("export:sheetpdf3d", &pdf3d);
                 if pdf3d.clicked() {
                     chosen = Some("sheetpdf3d");
+                }
+                if has_sheet_bends {
+                    let schedule = ui.add(crate::ui_kit::Button::new("Drawing Bend schedule (CSV)"));
+                    self.hit("export:sheetbendscsv", &schedule);
+                    if schedule.clicked() {
+                        chosen = Some("sheetbendscsv");
+                    }
                 }
             });
             group(ui, "Electronics");
@@ -3498,11 +3556,30 @@ impl FileDialog {
             return self.export_kicad_project(docs, store);
         }
         let name = self.effective_name(docs);
-        if format == "bendscsv" {
+        let schedule_csv = match format {
+            "bendscsv" => Some(("Export bend schedule", "bends.csv", docs.engine().export_bend_schedule_csv())),
+            "sheetbendscsv" => match docs.engine().export_sheet_bend_schedule_csv("") {
+                Ok((text, _)) => Some(("Export drawing bend schedule", "sheet.bends.csv", text)),
+                Err(error) => {
+                    self.status = format!("Drawing bend schedule export failed: {error}");
+                    docs.engine_mut().push_notice(self.status.clone());
+                    return false;
+                }
+            },
+            "stockplancsv" => match docs.engine().export_stock_plan_csv() {
+                Ok((text, _)) => Some(("Export stock plan", "stock-plan.csv", text)),
+                Err(error) => {
+                    docs.engine_mut().push_notice(error);
+                    return false;
+                }
+            },
+            _ => None,
+        };
+        if let Some((title, extension, text)) = schedule_csv {
             let request = SaveRequest {
-                title: "Export bend schedule".into(),
-                file_name: format!("{name}.bends.csv"),
-                body: SaveBody::NewText(docs.engine().export_bend_schedule_csv()),
+                title: title.into(),
+                file_name: format!("{name}.{extension}"),
+                body: SaveBody::NewText(text),
             };
             let pending = PendingSave { request, detail: String::new(), label: None, warnings: vec![], preview: false };
             return self.deliver(docs, store, pending) != Delivery::Failed;
@@ -3701,6 +3778,18 @@ impl FileDialog {
                 }
             };
         }
+        if format == "fcstd" {
+            return match state.export_fcstd_selected(&name, None) {
+                Ok(bytes) => {
+                    let request = SaveRequest { title: "Export FreeCAD".into(), file_name: format!("{name}.FCStd"), body: SaveBody::Bytes(bytes) };
+                    self.deliver(docs, store, export(request)) != Delivery::Failed
+                }
+                Err(e) => {
+                    self.status = format!("export failed: {e}");
+                    false
+                }
+            };
+        }
         if format == "stl" {
             return match state.export_stl_bytes_with_quality(mesh_quality) {
                 Ok(bytes) => {
@@ -3717,6 +3806,7 @@ impl FileDialog {
             "stlascii" => (state.export_stl_text_with_quality(mesh_quality), "stl"),
             "obj" => (state.export_obj_text_with_quality(mesh_quality), "obj"),
             "iges" => (state.export_iges_text_selected(&name, None), "igs"),
+            "opencascade_brep" => (state.export_opencascade_brep_selected(None), "brep"),
             "json" => (Ok(state.history_request_json()), "nbrep"),
             // The document's name becomes the root PRODUCT's — an assembly
             // exports as `<name>` with its parts named under it.
@@ -4476,6 +4566,18 @@ impl FileDialog {
                 self.import_text(state, &name, &bytes, Self::import_step)
             }
             ImportKind::ParasolidBinary => self.import_parasolid_bytes(state, &name, &bytes),
+            ImportKind::OpencascadeBrep => {
+                self.status = match state.import_opencascade_brep_feature(&bytes) {
+                    Ok(_) => format!("imported {name}"),
+                    Err(e) => format!("import failed: {e}"),
+                };
+            }
+            ImportKind::Fcstd => {
+                self.status = match state.import_fcstd_feature(&bytes) {
+                    Ok(_) => format!("imported {name}"),
+                    Err(e) => format!("import failed: {e}"),
+                };
+            }
             ImportKind::SolidWorksPart | ImportKind::SolidWorksAssembly => {
                 match state.import_solidworks_feature(&bytes, &name, kind == ImportKind::SolidWorksAssembly) {
                     Ok(_) => self.status = format!("imported {name}"),
@@ -4485,6 +4587,18 @@ impl FileDialog {
             ImportKind::Stl => self.stage_mesh_preview(MeshImportFormat::Stl, name, bytes),
             ImportKind::ThreeMf => self.stage_mesh_preview(MeshImportFormat::ThreeMf, name, bytes),
             ImportKind::Obj => self.import_obj(state, &name, &bytes),
+            ImportKind::Scad => {
+                // A history of its own, in a new part document (the one
+                // `import_into_new_tab` has just opened, or a new one).
+                if !self.import_tab_fresh {
+                    self.new_document(docs, DocumentClass::Normal);
+                    docs.active_mut().set_label(Some(import_document_name(&name)));
+                }
+                self.status = match openscad_import::import_scad(docs.engine_mut(), browse_store(Purpose::Imports, store), &name, &bytes, &Default::default()) {
+                    Ok(done) => scad_status(&name, &done),
+                    Err(e) => format!("import failed: {e}"),
+                };
+            }
             ImportKind::KicadProject | ImportKind::KicadCompanion | ImportKind::EasyEdaPro |
             ImportKind::EasyEdaStandard | ImportKind::ProjectJson | ImportKind::ProjectZip =>
                 unreachable!("handled before CAD import"),
@@ -4515,7 +4629,7 @@ impl FileDialog {
     ) -> Option<Result<(), String>> {
         match kind {
             ImportKind::KicadProject => Some(kicad_project::open(docs, browse_store(Purpose::Imports, store), name, bytes)),
-            ImportKind::KicadCompanion => Some(Err("Choose the KiCad .kicad_pro with its matching .kicad_sch and .kicad_pcb beside it".into())),
+            ImportKind::KicadCompanion => Some(Err("Choose the KiCad .kicad_pro with its .kicad_sch and .kicad_pcb beside it, or the .kicad_pcb to open the board alone".into())),
             ImportKind::EasyEdaPro => Some(Err("EasyEDA Pro project import is not supported".into())),
             ImportKind::EasyEdaStandard => Some(Err("EasyEDA Standard project import is not supported".into())),
             _ => None,
@@ -4551,11 +4665,15 @@ impl FileDialog {
         docs.active_mut().set_label(Some(title.clone()));
         let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name).to_string();
         self.status.clear();
-        // A SolidWorks assembly reads its parts from beside it: it keeps its path.
-        let given = if kind == ImportKind::SolidWorksAssembly { file_name.to_string() } else { base };
+        // A SolidWorks assembly reads its parts, and an OpenSCAD program its
+        // included files, from beside it: they keep their path.
+        let given = if matches!(kind, ImportKind::SolidWorksAssembly | ImportKind::Scad) { file_name.to_string() } else { base };
         // The new tab is the view this import's STEP read belongs to.
         self.step_view = docs.view_id();
-        if self.import_file(kind, docs, store, given, bytes) {
+        self.import_tab_fresh = true;
+        let imported = self.import_file(kind, docs, store, given, bytes);
+        self.import_tab_fresh = false;
+        if imported {
             self.close_after_import();
         }
         if self.status.starts_with("import failed") {
@@ -4563,6 +4681,36 @@ impl FileDialog {
             return Err(self.status.clone());
         }
         Ok(())
+    }
+
+    /// An OpenSCAD program, with any files it includes given by name (the
+    /// rest read from beside it), into a new tab named after it: the
+    /// automation's `doc_import_scad`. A refusal leaves no tab behind.
+    pub(crate) fn import_scad_into_new_tab(
+        &mut self,
+        docs: &mut Documents,
+        store: &dyn ModelStore,
+        name: &str,
+        text: &str,
+        given: &std::collections::BTreeMap<String, String>,
+    ) -> Result<openscad_import::ScadImported, String> {
+        self.cancel_pending_step_import(docs.engine_mut());
+        let before = docs.active_index();
+        self.new_document(docs, DocumentClass::Normal);
+        docs.active_mut().set_label(Some(import_document_name(name)));
+        match openscad_import::import_scad(docs.engine_mut(), browse_store(Purpose::Imports, store), name, text.as_bytes(), given) {
+            Ok(done) => {
+                self.status = scad_status(name, &done);
+                Ok(done)
+            }
+            Err(e) => {
+                docs.close(docs.active_index());
+                docs.activate(before);
+                self.status = format!("import failed: {e}");
+                docs.engine_mut().push_notice(self.status.clone());
+                Err(self.status.clone())
+            }
+        }
     }
 
     fn import_text(
@@ -5669,7 +5817,7 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "file", prefix: "cancel", meaning: "close the modal", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:cancel", meaning: "keep the dirty document open", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:discard", meaning: "discard the dirty document", command: None },
-    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), binary STL as export:stl and ASCII STL as export:stlascii, export:obj, export:glb, export:3mf, the Bambu Studio-shaped 3MF (touching bodies as one multipart object, a filament per colour) as export:3mfbambu, export:json, export:bomcsv, export:bomjson, the Bend schedule CSV as export:bendscsv, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom, and the editable KiCad project as export:kicadproject (choose KiCad 10 or 9 at export:kicad-version, with open rows export:kicad-version#10 and #9); for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml). Mesh quality uses export:mesh-quality and its open rows export:mesh-quality:<index>; Custom has export:mesh-chord and export:mesh-angle. Explicit quality offers the prepared-mesh chord check at export:mesh-report-accuracy.", command: None },
+    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), OpenCASCADE BRep text as export:opencascade_brep, a FreeCAD document as export:fcstd, binary STL as export:stl and ASCII STL as export:stlascii, export:obj, export:glb, export:3mf, the Bambu Studio-shaped 3MF (touching bodies as one multipart object, a filament per colour) as export:3mfbambu, export:json, export:bomcsv, export:bomjson, the document Bend schedule CSV as export:bendscsv, the drawing Bend schedule CSV as export:sheetbendscsv, the saved stock plan CSV as export:stockplancsv, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom, and the editable KiCad project as export:kicadproject (choose KiCad 10 or 9 at export:kicad-version, with open rows export:kicad-version#10 and #9); for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml). Mesh quality uses export:mesh-quality and its open rows export:mesh-quality:<index>; Custom has export:mesh-chord and export:mesh-angle. Explicit quality offers the prepared-mesh chord check at export:mesh-report-accuracy.", command: None },
     HitKeyDoc { panel: "file", prefix: "flat:", meaning: "export the flat pattern (flat:dxf, flat:svg)", command: None },
     HitKeyDoc { panel: "file", prefix: "savefile:", meaning: "the Save-file chooser a desktop export opens after its format click, for WHERE the file goes: savefile:name is the file name field, and its explorer over this machine's files publishes the explorer's key set under the `savefile` prefix (savefile:<file name> a row to overwrite, savefile:crumb:<i>, savefile:place:<label>, savefile:up, savefile:path-edit, …); `save` writes the file where the explorer is, `cancel` drops it. In the browser an export is a download and the chooser never opens", command: None },
     HitKeyDoc { panel: "file", prefix: "stepassembly:", meaning: "a STEP-with-structure import choice (assembly, bodies, flatten, cancel)", command: None },

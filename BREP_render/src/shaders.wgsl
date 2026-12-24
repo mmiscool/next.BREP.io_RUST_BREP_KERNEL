@@ -117,6 +117,22 @@ fn fs_context(in: MeshOut) -> @location(0) vec4<f32> {
     return vec4<f32>(mesh_color(in), style.color.a);
 }
 
+struct TransparentOut {
+    @location(0) color: vec4<f32>,
+    @location(1) weight: f32,
+}
+
+@fragment
+fn fs_transparent(in: MeshOut) -> TransparentOut {
+    // Favor nearer faces in the color average, with a continuous weight so
+    // neighboring triangles can never flip the order of two layers.
+    let opacity = style.color.a;
+    let near = 1.0 - clamp(in.position.z, 0.0, 1.0);
+    let weight = opacity * (0.01 + near * near * near);
+    let color = clamp(mesh_color(in), vec3(0.0), vec3(1.0));
+    return TransparentOut(vec4(color * weight, opacity), weight);
+}
+
 // Wireframe: the tessellated triangle mesh drawn as lines. Flat base color (no
 // lighting), lifted a touch so the mesh reads clearly against the background.
 @fragment

@@ -397,19 +397,6 @@ pub fn recut_moved_planes_rigid(
         // A turned face's TANGENT curved neighbours (see `tangent_surround`).
         let mut tangent_bands: HashSet<u64> = HashSet::default();
         let polygon = trim_polygon(solid, face, normal, edge_band)?;
-        if !polygon.islands.is_empty() && motion.rotation.is_some() && !turned_islands_enabled() {
-            return Err(KernelRefusal::unsupported(
-                KernelStage::Classify,
-                "island_trim",
-                format!(
-                    "{OP}: face {id}{} has {} loops and the motion turns it, so its island's walls \
-                     would have to be cut along the hinge as well; this road carries an island only \
-                     on a translation, refusing rather than filling the island",
-                    named(face),
-                    face.loops.len()
-                ),
-            ));
-        }
         for source in &polygon.sources {
             let &EdgeSource::Neighbour(neighbour) = source else { continue };
             if neighbour_planes.contains_key(&neighbour) || tangent_bands.contains(&neighbour) {
@@ -672,7 +659,7 @@ pub fn recut_moved_planes_rigid(
         // over each convex cell of the island, the slab bounded by the
         // island's walls, which is subtracted from that direction's tool.
         //
-        // A TURN (`BREP_RECUT_TURNED_ISLANDS`): the island is cut along the
+        // A TURN: the island is cut along the
         // same hinge as the trim, so each of its cells lies on one side of it
         // and moves one way, read at the cell's own seat exactly as the trim's
         // cells are; the cell kept out is the WEDGE between the old and the new
@@ -1622,14 +1609,6 @@ fn loop_polygon(
         let _ = &mut points;
     }
     Ok(TrimPolygon { frame, points, sources, islands: Vec::new() })
-}
-
-/// `BREP_RECUT_TURNED_ISLANDS` (default on; `=0` restores): the re-cut road carries a face
-/// with islands through a TURN as well as a translation, each island cut along
-/// the hinge like the trim (the island block of `recut_moved_planes_rigid`);
-/// off, a turned face with an island refuses `island_trim`.
-fn turned_islands_enabled() -> bool {
-    switch!(live "BREP_RECUT_TURNED_ISLANDS", true)
 }
 
 /// Cut a trim polygon into convex cells: first along its own reflex corners

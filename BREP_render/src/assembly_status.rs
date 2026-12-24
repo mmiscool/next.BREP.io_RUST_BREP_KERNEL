@@ -1,6 +1,6 @@
 //! The ONE assembly-constraint status → label/color map. Both the Assembly
-//! Constraints panel's row status labels AND the viewport overlay labels (lane G)
-//! read THIS module — the status vocabulary and its colors are never re-declared
+//! Constraints panel's row status labels AND the viewport overlay labels read
+//! THIS module — the status vocabulary and its colors are never re-declared
 //! anywhere else (the UI-consistency directive).
 //!
 //! Colors are the captured palette: grey `#8e8e93` (disabled), green `#30d158`

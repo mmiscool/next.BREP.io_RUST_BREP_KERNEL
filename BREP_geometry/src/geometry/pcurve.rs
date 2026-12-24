@@ -4,6 +4,16 @@ pub use crate::{
     Vec4, KNOT_IDENTITY_TOL,
 };
 
+#[path = "pcurve_midpoint.rs"]
+mod midpoint;
+
+#[path = "pcurve_scale.rs"]
+mod pcurve_scale;
+
+#[path = "pcurve_keep_better_miss.rs"]
+mod keep_better_miss;
+pub use pcurve_scale::census as pcurve_scale_census;
+
 const EPSILON: f64 = crate::tolerance::FP_FLOOR;
 const LINEAR_TOLERANCE: f64 = crate::tolerance::DEFAULT_MODEL;
 
@@ -125,8 +135,7 @@ thread_local! {
 pub struct PcurveSampleScope<'a>(std::marker::PhantomData<(&'a NurbsSurface, &'a NurbsCurve)>);
 impl<'a> PcurveSampleScope<'a> {
     pub fn open(surface: &'a NurbsSurface, curve: &'a NurbsCurve, enabled: bool) -> Self {
-        Self::open_limit(surface, curve, enabled, switch!("BREP_PCURVE_SAMPLE_ROLLOVER", false),
-            if larger_working_set() { 65536 } else { PCURVE_SAMPLE_CACHE_LIMIT })
+        Self::open_limit(surface, curve, enabled, false, PCURVE_SAMPLE_CACHE_LIMIT)
     }
 
     pub fn open_limit(surface: &'a NurbsSurface, curve: &'a NurbsCurve, enabled: bool, rollover: bool, point_limit: usize) -> Self {
@@ -155,13 +164,6 @@ impl Drop for PcurveSampleScope<'_> {
     }
 }
 pub const PCURVE_SAMPLE_CACHE_LIMIT: usize = 16384;
-
-/// Exact reuse distances put the measured fit/point working sets above the
-/// old ceilings. This experiment retains the first entries under larger,
-/// fixed limits; it never evicts useful early stations or changes a reader.
-pub fn larger_working_set() -> bool {
-    switch!("BREP_PCURVE_WORKING_SET", false)
-}
 
 /// The old policy retains only the first stations of a fit, even when later
 /// verification passes repeatedly visit a different working set. Rollover
@@ -320,11 +322,10 @@ pub fn invert_checked_uncached(surface: &NurbsSurface, point: Vec3) -> Result<([
     }
     let projection = project_point_to_surface(surface, point)?;
     // Retain the projector's actual result, before the ordinary inverter
-    // reduces it to parameters and distance. A later precision scope still
-    // refines this input; it does not reconstruct a foot from rounded data.
+    // reduces it to parameters and distance.
     if !crate::projection::global_site_filter_active() {
         FOOT_MEMO.with(|memo| {
-            if let Some(open) = memo.borrow_mut().as_mut().filter(|m| !m.precision && std::ptr::eq(m.surface,surface)) {
+            if let Some(open) = memo.borrow_mut().as_mut().filter(|m| std::ptr::eq(m.surface,surface)) {
                 let key = point_bits(point);
                 if DEFER_FOOT_INSERTS.with(|cell|cell.get()) {
                     open.pending_global.push((key,Some(projection)));
@@ -412,100 +413,6 @@ fn hold_pole_row_ends(surface: &NurbsSurface, points: &mut [Vec3], parameters: &
         points[last].x = pole_longitude(points, parameters, last, last - 1, last - 2);
     }
     Ok(())
-}
-
-/// `BREP_PCURVE_SPHERE_POLE_ENDS` (default OFF, `1` on): a trim on the analytic
-/// sphere that ENDS at a pole, where the projector answers an arbitrary
-/// longitude, holds the longitude it reaches the pole at
-/// ([`pole_longitude`]) to a sliver of the parameter short of the pole and
-/// links along the collapsed row to the station's own (u, v), so the loop's
-/// parameter-space closure is unchanged. Off, the interpolant runs through
-/// the arbitrary longitude and swings sideways in its last spans: the octant
-/// pocket's meridian read 1e-3 off its edge near the pole (box − ball r = 5,
-/// pcurve u 0.75 -> 1.0 at the pole; 3.9e-3 once pushed to r = 19.5), and a
-/// great circle through both poles (a sphere about x cut by z = 0) 1.07e-3,
-/// its half ball 7.9e-6 short. Not on the branch-reset path, where the band
-/// stations beside an end keep raw longitudes while the regular runs are
-/// unwrapped apart, so an extrapolation from both would mix branches.
-/// Default off until a napkin ring with sphere poles on its rims reads its
-/// STEP's volume with it on (it read 0.27 too large).
-fn sphere_pole_ends() -> bool {
-    switch!(live "BREP_PCURVE_SPHERE_POLE_ENDS", false)
-}
-
-/// [`sphere_pole_ends`]: the interpolant with each pole END held at its
-/// approach longitude and a linear C0 link (in (u, v), along the collapsed
-/// row, so one 3D point) over half the end span of the parameter to the station's
-/// own (u, v). `None` when no end needs it, or when the stations cannot
-/// carry a cubic or do not ascend (the caller then builds the plain
-/// interpolant).
-fn sphere_pole_end_links(
-    surface: &NurbsSurface,
-    points: &[Vec3],
-    parameters: &[f64],
-    joins: &[f64],
-    pole_rows: bool,
-) -> Result<Option<NurbsCurve>, String> {
-    if points.len() < 4 || points.len() != parameters.len() || !parameters.windows(2).all(|pair| pair[1] > pair[0]) {
-        return Ok(None);
-    }
-    let ([u0, u1], _) = surface_domains(surface)?;
-    let period = (u1 - u0).abs();
-    let last = points.len() - 1;
-    let held_longitude = |end: usize, near: usize, far: usize| -> Result<Option<f64>, String> {
-        if !row_collapsed(surface, points[end].y)? || row_collapsed(surface, points[near].y)? {
-            return Ok(None);
-        }
-        let longitude = pole_longitude(points, parameters, end, near, far);
-        // The same longitude a whole period away needs no link either.
-        let apart = (longitude - points[end].x).rem_euclid(period.max(f64::MIN_POSITIVE));
-        let apart = apart.min(period - apart);
-        Ok((longitude.is_finite() && apart > 1e-12 * period.max(1.0)).then_some(longitude))
-    };
-    let start = held_longitude(0, 1, 2)?;
-    let end = held_longitude(last, last - 1, last - 2)?;
-    if start.is_none() && end.is_none() {
-        return Ok(None);
-    }
-    // The link takes half the end span. Its 3D point is the pole throughout,
-    // so the width moves no geometry; a 1e-9 sliver (a link speed of ~1e8 in
-    // u) made the boolean drop the disk of a sphere about x cut by z = 0.
-    let (mut held, mut stations) = (points.to_vec(), parameters.to_vec());
-    if let Some(longitude) = start {
-        held[0].x = longitude;
-        stations[0] += 0.5 * (parameters[1] - parameters[0]);
-    }
-    if let Some(longitude) = end {
-        held[last].x = longitude;
-        stations[last] -= 0.5 * (parameters[last] - parameters[last - 1]);
-    }
-    let body = interpolate_stations(surface, held.clone(), &stations, joins, pole_rows)?;
-    if body.degree != 3 {
-        return Ok(None);
-    }
-    let link = |from: Vec3, to: Vec3, along: f64| Vec4::from_point(Vec3::new(from.x + (to.x - from.x) * along, from.y + (to.y - from.y) * along, 0.0), 1.0);
-    let mut knots: Vec<f64> = Vec::with_capacity(body.knots.len() + 6);
-    let mut control: Vec<Vec4> = Vec::with_capacity(body.control_points.len() + 6);
-    let body_knots = &body.knots[..];
-    let mut body_from = 0usize;
-    if start.is_some() {
-        knots.extend(std::iter::repeat(parameters[0]).take(4));
-        knots.extend(std::iter::repeat(stations[0]).take(3));
-        body_from = 4;
-        for along in [0.0, 1.0 / 3.0, 2.0 / 3.0] {
-            control.push(link(points[0], held[0], along));
-        }
-    }
-    let body_to = if end.is_some() { body_knots.len() - 1 } else { body_knots.len() };
-    knots.extend(body_knots[body_from..body_to].iter().copied());
-    control.extend(body.control_points.iter().copied());
-    if end.is_some() {
-        for along in [1.0 / 3.0, 2.0 / 3.0, 1.0] {
-            control.push(link(held[last], points[last], along));
-        }
-        knots.extend(std::iter::repeat(parameters[last]).take(4));
-    }
-    Ok(Some(NurbsCurve::new(3, knots, control)?))
 }
 
 /// [`invert_checked`] for a station inserted between two whose feet are known:
@@ -687,8 +594,7 @@ pub fn build_interpolant_joined(
     // longitude changes by at least half a period: a true through-pole branch
     // reset whose two meridian runs must be unwrapped independently.
     // Prefix/suffix pole samples on normal sphere caps retain the legacy
-    // interpolation byte-for-byte, except a trim's pole END under
-    // `BREP_PCURVE_SPHERE_POLE_ENDS` ([`sphere_pole_end_links`]). Include the exactly-half-period case so
+    // interpolation byte-for-byte. Include the exactly-half-period case so
     // floating-point noise cannot decide which entire run is lifted (ABC 5603).
     let has_interior_pole_crossing = sphere_u_singular
         .iter()
@@ -781,12 +687,6 @@ pub fn build_interpolant_joined(
     let pole_rows = closed_u && !matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. }));
     if pole_rows {
         hold_pole_row_ends(surface, &mut points, curve_parameters)?;
-    }
-    if sphere_pole_ends() && closed_u && !interior_pole_branch_reset && matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. })) {
-        // A link that cannot be built leaves the plain interpolant.
-        if let Ok(Some(curve)) = sphere_pole_end_links(surface, &points, curve_parameters, joins, pole_rows) {
-            return Ok((curve, excursion, distance));
-        }
     }
     let curve = interpolate_stations(surface, points, curve_parameters, joins, pole_rows)?;
     Ok((curve, excursion, distance))
@@ -1258,11 +1158,7 @@ thread_local! {
 /// fit that follows sees every one of them. Deferral changes no answer: a
 /// lookup that misses recomputes the same pure function.
 pub struct FootMemo {
-    precision: bool,
     surface: *const NurbsSurface,
-    /// Ordinary global feet are only starting points for precision Newton;
-    /// they never enter the precision answer map without refinement.
-    coarse_global: Option<rustc_hash::FxHashMap<[u64; 3], Option<crate::SurfaceProjection>>>,
     global: rustc_hash::FxHashMap<[u64; 3], Option<crate::SurfaceProjection>>,
     seeded: rustc_hash::FxHashMap<[u64; 5], Option<crate::SurfaceProjection>>,
     pending_global: Vec<([u64; 3], Option<crate::SurfaceProjection>)>,
@@ -1271,7 +1167,7 @@ pub struct FootMemo {
 
 impl FootMemo {
     fn new(surface: *const NurbsSurface) -> Self {
-        Self { precision: false, surface, coarse_global: None, global: Default::default(), seeded: Default::default(), pending_global: Vec::new(), pending_seeded: Vec::new() }
+        Self { surface, global: Default::default(), seeded: Default::default(), pending_global: Vec::new(), pending_seeded: Vec::new() }
     }
 
     /// Fold the deferred feet into the maps (a later insert of the same key
@@ -1315,24 +1211,6 @@ pub struct FootMemoScope<'a> {
 }
 
 impl<'a> FootMemoScope<'a> {
-    /// A fresh memo isolates precision construction feet from ordinary reads,
-    /// including an enclosing importer scope on the same surface.
-    fn precision(surface: &'a NurbsSurface) -> Self {
-        let mut next = FootMemo::new(surface);
-        next.precision = true;
-        if !crate::projection::global_site_filter_active() {
-            FOOT_MEMO.with(|memo| {
-                if let Some(parent) = memo.borrow().as_ref().filter(|m| !m.precision && std::ptr::eq(m.surface,surface)) {
-                    let mut coarse = parent.global.clone();
-                    coarse.extend(parent.pending_global.iter().copied());
-                    next.coarse_global = Some(coarse);
-                }
-            });
-        }
-        let previous = FOOT_MEMO.with(|memo| memo.replace(Some(next)));
-        Self { previous: Some(previous), _surface: std::marker::PhantomData, _thread_bound: std::marker::PhantomData }
-    }
-
     pub fn open(surface: &'a NurbsSurface) -> Self {
         let key = surface as *const NurbsSurface;
         let previous = FOOT_MEMO.with(|memo| {
@@ -1351,17 +1229,6 @@ impl<'a> FootMemoScope<'a> {
 impl Drop for FootMemoScope<'_> {
     fn drop(&mut self) {
         if let Some(previous) = self.previous.take() {
-            if crate::profile::profile_enabled() {
-                FOOT_MEMO.with(|memo| {
-                    let memo = memo.borrow();
-                    if let Some(open) = memo.as_ref().filter(|m| m.precision) {
-                        if let Some(coarse) = &open.coarse_global {
-                            let reused = open.global.keys().filter(|key|coarse.contains_key(*key)).count();
-                            eprintln!("pcurve.precision_memo coarse={} reused_global={reused}",coarse.len());
-                        }
-                    }
-                });
-            }
             FOOT_MEMO.with(|memo| *memo.borrow_mut() = previous);
         }
     }
@@ -1370,16 +1237,6 @@ impl Drop for FootMemoScope<'_> {
 /// Whether a [`FootMemo`] is open on this thread (for any surface).
 pub fn foot_memo_open() -> bool {
     FOOT_MEMO.with(|memo| memo.borrow().is_some())
-}
-
-fn precision_trim_feet(surface: &NurbsSurface) -> bool {
-    FOOT_MEMO.with(|memo| memo.borrow().as_ref().is_some_and(|m| m.precision && std::ptr::eq(m.surface, surface)))
-}
-
-fn refine_memo_foot(surface: &NurbsSurface, point: Vec3, foot: Option<crate::SurfaceProjection>) -> Option<crate::SurfaceProjection> {
-    if precision_trim_feet(surface) {
-        foot.and_then(|foot| crate::projection::refine_trim_foot(surface, point, foot).ok())
-    } else { foot }
 }
 
 fn point_bits(point: Vec3) -> [u64; 3] {
@@ -1394,33 +1251,27 @@ fn point_bits(point: Vec3) -> [u64; 3] {
 #[track_caller]
 fn memo_global_foot(surface: &NurbsSurface, point: Vec3) -> Option<crate::SurfaceProjection> {
     if crate::projection::global_site_filter_active() {
-        return refine_memo_foot(surface, point, project_point_to_surface(surface, point).ok());
+        return project_point_to_surface(surface, point).ok();
     }
     let key = point_bits(point);
     let deferring = DEFER_FOOT_INSERTS.with(|cell| cell.get());
-    let mut coarse = None;
     let hit = FOOT_MEMO.with(|memo| {
         let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::LOOKUP);
         memo.borrow_mut().as_mut().filter(|open| std::ptr::eq(open.surface, surface)).map(|open| {
-            let hit = match open.global.get(&key).copied() {
+            match open.global.get(&key).copied() {
                 Some(foot) => Some(foot),
                 None if !deferring && !open.pending_global.is_empty() => {
                     open.fold_pending();
                     open.global.get(&key).copied()
                 }
                 None => None,
-            };
-            if hit.is_none() {
-                coarse = open.coarse_global.as_ref().and_then(|memo|memo.get(&key).copied());
             }
-            hit
         })
     });
     match hit {
         Some(Some(foot)) => foot,
         Some(None) => {
-            let raw = coarse.unwrap_or_else(||project_point_to_surface(surface,point).ok());
-            let foot = refine_memo_foot(surface, point, raw);
+            let foot = project_point_to_surface(surface, point).ok();
             FOOT_MEMO.with(|memo| {
         let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::LOOKUP);
                 if let Some(open) = memo.borrow_mut().as_mut().filter(|open| std::ptr::eq(open.surface, surface)) {
@@ -1433,7 +1284,7 @@ fn memo_global_foot(surface: &NurbsSurface, point: Vec3) -> Option<crate::Surfac
             });
             foot
         }
-        None => refine_memo_foot(surface, point, project_point_to_surface(surface, point).ok()),
+        None => project_point_to_surface(surface, point).ok(),
     }
 }
 
@@ -1459,7 +1310,7 @@ fn memo_seeded_foot(surface: &NurbsSurface, point: Vec3, seed_u: f64, seed_v: f6
     match hit {
         Some(Some(foot)) => foot,
         Some(None) => {
-            let foot = refine_memo_foot(surface, point, project_point_to_surface_seeded(surface, point, seed_u, seed_v).ok());
+            let foot = project_point_to_surface_seeded(surface, point, seed_u, seed_v).ok();
             FOOT_MEMO.with(|memo| {
         let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::LOOKUP);
                 if let Some(open) = memo.borrow_mut().as_mut().filter(|open| std::ptr::eq(open.surface, surface)) {
@@ -1472,7 +1323,7 @@ fn memo_seeded_foot(surface: &NurbsSurface, point: Vec3, seed_u: f64, seed_v: f6
             });
             foot
         }
-        None => refine_memo_foot(surface, point, project_point_to_surface_seeded(surface, point, seed_u, seed_v).ok()),
+        None => project_point_to_surface_seeded(surface, point, seed_u, seed_v).ok(),
     }
 }
 
@@ -1663,8 +1514,6 @@ impl<'a> ProbeCurveReader<'a> {
     }
 }
 
-fn probe_batch_enabled() -> bool { switch!("BREP_PCURVE_PROBE_BATCH", false) }
-
 /// The same-parameter image-vs-edge distance of `pcurve` at `locals` (span
 /// fractions) inside every span of `parameters`: the largest, or an error if
 /// any is not finite.
@@ -1678,7 +1527,7 @@ pub fn probe_residual_at(
 ) -> Result<f64, String> {
     crate::work_counts::add(|c| { c.pcurve_probe_passes += 1; c.pcurve_probe_samples += (parameters.len().saturating_sub(1) * locals.len()) as u64; });
     let mut worst = 0.0_f64;
-    let mut reader = ProbeCurveReader::new(pcurve, probe_batch_enabled());
+    let mut reader = ProbeCurveReader::new(pcurve, false);
     for span in parameters.windows(2) {
         for &local in locals {
             let fraction = span[0] + (span[1] - span[0]) * local;
@@ -1772,7 +1621,7 @@ fn native_read_memo(
     mut memo: Option<&mut NativeReadMemo>,
 ) -> Result<NativeRead, String> {
     let mut read = NativeRead { tracking: 0.0, deviation: 0.0, standoff: 0.0 };
-    let mut reader = ProbeCurveReader::new(pcurve, probe_batch_enabled());
+    let mut reader = ProbeCurveReader::new(pcurve, false);
     let mut computed = 0u64;
     for &fraction in fractions {
         let probe = match memo.as_deref().and_then(|memo| memo.get(&fraction.to_bits())) {
@@ -2030,6 +1879,7 @@ pub fn refine_pcurve(
             (candidate, (refined_parameters, refined_raw, refined_curve))
         },
         |state: &RungState| tracking_acceptance_residual(surface, curve, &state.2, &state.0, domain),
+        || tracking_acceptance_residual(surface, curve, &baseline_curve, &baseline_parameters, domain),
         |state: &RungState| state.0.len(),
         |(refined_parameters, refined_raw, refined_curve): RungState| {
             *parameters = refined_parameters;
@@ -2048,7 +1898,10 @@ type RungState = (Vec<f64>, Vec<[f64; 2]>, NurbsCurve);
 /// inside the floor, otherwise run the candidate pass (`run_pass`), judge it
 /// (`judge_tracking_candidate`, reading `dense` only when needed), trace
 /// it, and either take it (`adopt` its state; it becomes the standing fit) or
-/// stop. `samples` is the candidate's station count, for the trace. Separated
+/// stop. `samples` is the candidate's station count, for the trace.
+/// `standing_reading` reads the fit standing at entry on the nineteen-point
+/// stencil; only `BREP_PCURVE_KEEP_BETTER_MISS` calls it ([`keep_better_miss`]).
+/// Separated
 /// so the accepted-budget state can be driven with scripted passes;
 /// `thread_dense` is `true` in production and `false` only to show, in a
 /// test, what dropping the nineteen-point standing flag would take.
@@ -2061,12 +1914,17 @@ pub fn tracking_rungs<S>(
     thread_dense: bool,
     mut run_pass: impl FnMut(f64) -> (Result<Refinement, String>, S),
     mut dense: impl FnMut(&S) -> Result<f64, String>,
+    mut standing_reading: impl FnMut() -> Result<f64, String>,
     samples: impl Fn(&S) -> usize,
     mut adopt: impl FnMut(S),
 ) -> Refinement {
     // Whether the standing reading is a nineteen-point one (a budget-exit
     // candidate was taken); every later candidate is then judged on it.
     let mut standing_dense = false;
+    // The standing fit's nineteen-point reading once a taken candidate has
+    // one; `None` with `taken` means it is unknown, and the fit at entry is
+    // read through `standing_reading` (KEEP_BETTER_MISS only).
+    let (mut standing_nineteen, mut taken): (Option<f64>, bool) = (None, false);
     let reject_bounds = PCURVE_REJECT_BOUNDS.with(|state| state.get());
     for fraction in [0.1, 0.01] {
         if best.residual <= floor * fraction {
@@ -2122,6 +1980,30 @@ pub fn tracking_rungs<S>(
                 if thread_dense {
                     standing_dense |= judged_dense;
                 }
+                standing_nineteen = if judged_dense { Some(candidate.residual) } else { None };
+                taken = true;
+                adopt(state);
+                best = candidate;
+            }
+            Ok(mut candidate) if best.residual > floor && keep_better_miss::enabled() => {
+                // A standing fit that misses the floor, against a candidate
+                // the judge declined: both on the nineteen-point stencil.
+                let standing = match (standing_nineteen, taken) {
+                    (Some(reading), _) => Ok(reading),
+                    (None, false) => standing_reading(),
+                    (None, true) => Err(String::new()),
+                };
+                let (Ok(standing), Ok(reading)) = (standing, dense(&state)) else { break };
+                if !keep_better_miss::better(standing, reading) {
+                    break;
+                }
+                keep_better_miss::report(call, fraction, standing, reading, floor);
+                candidate.residual = reading;
+                if thread_dense {
+                    standing_dense = true;
+                }
+                standing_nineteen = Some(reading);
+                taken = true;
                 adopt(state);
                 best = candidate;
             }
@@ -2261,25 +2143,12 @@ pub fn takes_raise(exit: PcurveFitExit, raised: bool, residual: f64, off_surface
     exit == PcurveFitExit::SampleCeiling && !raised && (residual > off_surface + floor || unmet_tracking)
 }
 
-/// `BREP_PCURVE_UNMET_LAZY` (default on since 0.37.0, `=0` restores the old path): see [`unmet_tracking_read`].
-fn unmet_lazy_enabled() -> bool {
-    switch!("BREP_PCURVE_UNMET_LAZY", true)
-}
-
-/// `BREP_PCURVE_UNMET_LAZY_CHECK=1`: [`unmet_tracking_read`] also takes the
-/// other reading and prints one `PCURVE_UNMET_LAZY` line per ceiling exit,
-/// with whether the raise decision differs; the answer is the one
-/// `BREP_PCURVE_UNMET_LAZY` selects.
-fn unmet_lazy_check() -> bool {
-    switch!("BREP_PCURVE_UNMET_LAZY_CHECK", false)
-}
-
 /// The unmet-tracking reading [`refine_pcurve_pass`] hands [`takes_raise`] at
 /// a ceiling exit not yet raised: whether the returned curve's native
 /// tracking (its own knot spans and endpoints) is over `tracking_floor`; an
 /// unreadable read does not raise.
 ///
-/// LAZY (`BREP_PCURVE_UNMET_LAZY`, default on since 0.37.0, `=0` restores the old path):
+/// The read is lazy:
 /// - When `residual_raises` (the original rule, `residual > off_surface +
 ///   floor`), [`takes_raise`] raises whatever this reading says, so it is not
 ///   taken.
@@ -2288,29 +2157,14 @@ fn unmet_lazy_check() -> bool {
 ///   at the first probe whose tracking is over the floor (the maximum over
 ///   finite readings is over the floor exactly when one of them is).
 ///
-/// The one decision that can differ: the full read fails, and so does not
-/// raise, on an unreadable probe AFTER the first one over the floor; the lazy
-/// read never reaches it and raises. On the off-carrier tracking rungs of
-/// l-block-rounded and windowed-plate this read was 208-218 ms of their
-/// 500-550 ms of tracking refinement.
+/// Unlike a full [`native_read`], an unreadable probe AFTER the first one over
+/// the floor is never reached, so the read raises there. On the off-carrier
+/// tracking rungs of l-block-rounded and windowed-plate the full read was
+/// 208-218 ms of their 500-550 ms of tracking refinement.
 fn unmet_tracking_read(surface: &NurbsSurface, curve: &NurbsCurve, pcurve: &NurbsCurve, domain: [f64; 2], tracking_floor: f64, residual_raises: bool) -> bool {
-    let full = || native_probe_fractions(&[pcurve])
-        .and_then(|probes| native_read(surface, curve, pcurve, domain, &probes))
-        .is_ok_and(|read| read.tracking > tracking_floor);
-    let lazy = || !residual_raises && native_probe_fractions(&[pcurve])
+    !residual_raises && native_probe_fractions(&[pcurve])
         .and_then(|probes| native_tracking_exceeds(surface, curve, pcurve, domain, &probes, tracking_floor))
-        .unwrap_or(false);
-    let enabled = unmet_lazy_enabled();
-    if !unmet_lazy_check() {
-        return if enabled { lazy() } else { full() };
-    }
-    let (full, lazy) = (full(), lazy());
-    // `takes_raise` here: a ceiling exit not yet raised.
-    let raise = |unmet: bool| residual_raises || unmet;
-    // One write per line: worker processes share the stream.
-    let line = format!("PCURVE_UNMET_LAZY skipped={residual_raises} full={full} lazy={lazy} disagree={} applied={enabled}\n", raise(full) != raise(lazy));
-    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    if enabled { lazy } else { full }
+        .unwrap_or(false)
 }
 
 
@@ -2318,7 +2172,7 @@ fn unmet_tracking_read(surface: &NurbsSurface, curve: &NurbsCurve, pcurve: &Nurb
 /// in order and stopped at the first probe over it ([`unmet_tracking_read`]).
 /// Every probe read is read and failed exactly as [`native_read_memo`] does.
 fn native_tracking_exceeds(surface: &NurbsSurface, curve: &NurbsCurve, pcurve: &NurbsCurve, [t0, t1]: [f64; 2], fractions: &[f64], floor: f64) -> Result<bool, String> {
-    let mut reader = ProbeCurveReader::new(pcurve, probe_batch_enabled());
+    let mut reader = ProbeCurveReader::new(pcurve, false);
     let mut computed = 0u64;
     let mut over = false;
     for &fraction in fractions {
@@ -2380,7 +2234,7 @@ pub fn refine_pcurve_pass(
             let mut round_max = 0.0_f64;
             let mut truncated = false;
             let mut skipped_narrow = false;
-            let mut reader = ProbeCurveReader::new(pcurve, probe_batch_enabled());
+            let mut reader = ProbeCurveReader::new(pcurve, false);
             for index in 0..parameters.len() - 1 {
                 if parameters.len() + inserts.len() >= max_samples {
                     truncated = true;
@@ -2567,7 +2421,9 @@ impl AffineInversion {
         let uv = du.dot(dv);
         let vv = dv.dot(dv);
         let determinant = uu * vv - uv * uv;
-        if determinant.abs() <= 1e-18 {
+        // (`BREP_PCURVE_AFFINE_RELATIVE_DET`, default on): the bar relative to the
+        // carrier's own tangents as well.
+        if pcurve_scale::affine_singular(pcurve_scale::affine_relative_det_on(), determinant, uu, vv) {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -2725,194 +2581,7 @@ pub fn fit_pcurve_on_surface(
     surface: &NurbsSurface,
     curve: &NurbsCurve,
 ) -> Result<PcurveFit, String> {
-    let fit = fit_pcurve_on_surface_whole(surface, curve)?;
-    Ok(sphere_off_bar_challenge(surface, curve, fit, |surface, curve| {
-        let [t0, t1] = curve.domain()?;
-        fit_pcurve_on_surface_range_dense(surface, curve, t0, t1, true, PCURVE_REFINEMENT_TOLERANCE, 64, 3, 513)
-    }))
-}
-
-/// `BREP_PCURVE_SPHERE_OFF_BAR_CHALLENGER` (default off, `=1` on): on the
-/// analytic sphere, a fit that stops off its bar is challenged, and the fit
-/// whose own residual is lower is returned. A whole-curve fit
-/// ([`fit_pcurve_on_surface`]) is challenged by the station fit over the
-/// curve's whole domain, forward, so the pcurve keeps the same fraction of
-/// the edge at each parameter; a marched fit
-/// ([`fit_pcurve_on_surface_marched`]) by the whole-curve fit. The sphere has
-/// one sheet, so the global inversion the challengers read cannot alias onto
-/// another preimage, which is what the march guards against on a folded
-/// carrier. Off, the off-bar fit is returned as it stands: a plane through a
-/// ball's pole (radius 10) left the section circle's sphere pcurve 1.1e-2 to
-/// 1.9e-2 off its edge in the one span beside the pole where the longitude
-/// turns over (the fits' own reports read 1.2e-2 and 2.4e-2 against a floor
-/// of 1e-7), where the challengers read 1e-7.
-fn sphere_off_bar_challenger() -> bool {
-    switch!(live "BREP_PCURVE_SPHERE_OFF_BAR_CHALLENGER", false)
-}
-
-/// [`sphere_off_bar_challenger`]: `fit`, or `challenger`'s fit of the same
-/// curve where `fit` is off its bar on the analytic sphere and the challenger
-/// reads a lower residual. A challenger that fails leaves `fit`.
-fn sphere_off_bar_challenge(
-    surface: &NurbsSurface,
-    curve: &NurbsCurve,
-    fit: PcurveFit,
-    challenger: impl FnOnce(&NurbsSurface, &NurbsCurve) -> Result<PcurveFit, String>,
-) -> PcurveFit {
-    if fit.report.on_bar() || !matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. })) || !sphere_off_bar_challenger() {
-        return fit;
-    }
-    match challenger(surface, curve) {
-        Ok(challenger) if challenger.report.residual < fit.report.residual => {
-            match sphere_ends_as_incumbent(surface, curve, &fit.curve, &challenger.curve) {
-                Ok(Some(curve)) => PcurveFit { curve, report: challenger.report },
-                _ => fit,
-            }
-        }
-        _ => fit,
-    }
-}
-
-/// [`sphere_off_bar_challenge`]: `challenger` with the (u, v) ends of
-/// `incumbent`, so the loop the incumbent was built into closes in parameter
-/// space exactly as before. The challenger is moved by the whole period that
-/// puts its ends on the incumbent's sheet of u; an end that then still differs
-/// only along a collapsed (pole) row is linked along that row, where the link
-/// is one 3D point, as [`sphere_pole_end_links`] does, over a width the edge
-/// crosses in 1e-5 of its chord (a half end span read the box corner's
-/// meridian 1.9e-2 off its edge at the same fraction). Without the link a
-/// meridian held to its longitude up to the pole closed its loop through a
-/// new degenerate edge.
-/// `None` when the domains differ or an end differs anywhere else.
-fn sphere_ends_as_incumbent(surface: &NurbsSurface, edge: &NurbsCurve, incumbent: &NurbsCurve, challenger: &NurbsCurve) -> Result<Option<NurbsCurve>, String> {
-    let [a, b] = incumbent.domain()?;
-    let [ca, cb] = challenger.domain()?;
-    let scale = (b - a).abs().max(1.0);
-    if (a - ca).abs() > 1e-12 * scale || (b - cb).abs() > 1e-12 * scale || challenger.degree < 1 {
-        return Ok(None);
-    }
-    if challenger.control_points.iter().any(|point| (point.w - 1.0).abs() > 1e-15) {
-        return Ok(None);
-    }
-    let ([u0, u1], _) = surface_domains(surface)?;
-    let period = (u1 - u0).abs();
-    let tolerance = 1e-9 * period.max(1.0);
-    let ends = [incumbent.evaluate(a)?, incumbent.evaluate(b)?];
-    let mut moved = challenger.clone();
-    let reached = [moved.evaluate(a)?, moved.evaluate(b)?];
-    // The sheet of u: from the end farther from a pole, where u is defined.
-    let pole_distance = |point: Vec3| -> Result<f64, String> {
-        let here = surface.evaluate_extended(point.x, point.y)?;
-        let across = surface.evaluate_extended(point.x + 0.5 * period, point.y)?;
-        Ok(here.sub(across).length())
-    };
-    let sheet = if pole_distance(ends[1])? > pole_distance(ends[0])? { 1 } else { 0 };
-    if period > 0.0 {
-        let shift = ((ends[sheet].x - reached[sheet].x) / period).round() * period;
-        for point in moved.control_points_mut() {
-            point.x += shift;
-        }
-    }
-    let reached = [moved.evaluate(a)?, moved.evaluate(b)?];
-    let mut link = [false; 2];
-    for end in 0..2 {
-        let (du, dv) = ((ends[end].x - reached[end].x).abs(), (ends[end].y - reached[end].y).abs());
-        if du <= tolerance && dv <= tolerance {
-            continue;
-        }
-        // Along the row at the pole, or a hair short of it, where the whole
-        // row is one point to the refinement floor (two ends a period apart
-        // on any other row are one point too, but the row between is not).
-        if dv > tolerance || pole_distance(ends[end])? > PCURVE_REFINEMENT_TOLERANCE {
-            return Ok(None);
-        }
-        // Under half a turn about the pole only: a whole turn more winds the
-        // loop once more about the pole in (u, v) (two balls united read two
-        // coedges of one sense), and half a turn is the other branch's
-        // longitude, either way round.
-        if (ends[end].x - reached[end].x).abs() >= (0.5 - 1e-9) * period {
-            return Ok(None);
-        }
-        link[end] = true;
-    }
-    let degree = moved.degree;
-    let along_row = |from: Vec3, to: Vec3| -> Vec<Vec4> {
-        (0..=degree).map(|k| {
-            let along = k as f64 / degree as f64;
-            Vec4::from_point(Vec3::new(from.x + (to.x - from.x) * along, from.y + (to.y - from.y) * along, 0.0), 1.0)
-        }).collect()
-    };
-    // Join two clamped pieces end to start, C0.
-    let join = |left: &NurbsCurve, right_knots: &[f64], right_points: &[Vec4]| -> Result<NurbsCurve, String> {
-        let mut knots = left.knots[..left.knots.len() - 1].to_vec();
-        knots.extend_from_slice(&right_knots[degree + 1..]);
-        let mut points = left.control_points.clone();
-        points.extend_from_slice(&right_points[1..]);
-        NurbsCurve::new(degree, knots, points)
-    };
-    let distinct: Vec<f64> = {
-        let mut knots: Vec<f64> = Vec::new();
-        for &knot in &moved.knots {
-            if knots.last().is_none_or(|last| knot - last > 1e-12 * scale) {
-                knots.push(knot);
-            }
-        }
-        knots
-    };
-    if distinct.len() < 2 {
-        return Ok(None);
-    }
-    // The link's width: the edge moves at most 1e-5 of its chord across it,
-    // so the pcurve keeps the edge's pace (read at the same fraction) to that,
-    // and at most half the end span.
-    let [e0, e1] = edge.domain()?;
-    let chord = edge.evaluate(e0)?.sub(edge.evaluate(e1)?).length().max(edge.evaluate(0.5 * (e0 + e1))?.sub(edge.evaluate(e0)?).length());
-    let width = |half_span: f64, at_end: bool| -> Result<f64, String> {
-        let (fixed, sign) = if at_end { (e1, -1.0) } else { (e0, 1.0) };
-        let scale_t = (e1 - e0) / (b - a);
-        let mut width = half_span;
-        for _ in 0..60 {
-            let moved = edge.evaluate(fixed + sign * width * scale_t)?.sub(edge.evaluate(fixed)?).length();
-            if moved <= 1e-5 * chord {
-                break;
-            }
-            width *= 0.5;
-        }
-        Ok(width)
-    };
-    if link[1] {
-        let span = 2.0 * width(0.5 * (b - distinct[distinct.len() - 2]), true)?;
-        let cut = b - 0.5 * span;
-        let (left, right) = moved.split(cut)?;
-        // The end piece's own shape over half its width, then the link.
-        let squeeze = cut + 0.5 * (b - cut);
-        let knots: Vec<f64> = right.knots.iter().map(|knot| cut + (knot - cut) * 0.5).collect();
-        let body = join(&left, &knots, &right.control_points)?;
-        let from = body.evaluate(squeeze)?;
-        let mut link_knots = vec![squeeze; degree + 1];
-        link_knots.extend(std::iter::repeat(b).take(degree + 1));
-        moved = join(&body, &link_knots, &along_row(from, ends[1]))?;
-    }
-    if link[0] {
-        let span = 2.0 * width(0.5 * (distinct[1] - a), false)?;
-        let cut = a + 0.5 * span;
-        let (left, right) = moved.split(cut)?;
-        let squeeze = cut - 0.5 * (cut - a);
-        let left_knots: Vec<f64> = left.knots.iter().map(|knot| cut - (cut - knot) * 0.5).collect();
-        let to = left.evaluate(a)?;
-        let mut link_knots = vec![a; degree + 1];
-        link_knots.extend(std::iter::repeat(squeeze).take(degree + 1));
-        let link = NurbsCurve::new(degree, link_knots, along_row(ends[0], to))?;
-        let left = join(&link, &left_knots, &left.control_points)?;
-        moved = join(&left, &right.knots, &right.control_points)?;
-    }
-    let reached = [moved.evaluate(a)?, moved.evaluate(b)?];
-    for end in 0..2 {
-        if (ends[end].x - reached[end].x).abs() > tolerance || (ends[end].y - reached[end].y).abs() > tolerance {
-            return Ok(None);
-        }
-    }
-    Ok(Some(moved))
+    fit_pcurve_on_surface_whole(surface, curve)
 }
 
 fn fit_pcurve_on_surface_whole(
@@ -2963,9 +2632,12 @@ pub fn fit_pcurve_on_surface_cached(surface: &NurbsSurface, curve: &NurbsCurve, 
     let _bounds = PcurveRejectScope::open(bounds && matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. })));
     let [t0, t1] = curve.domain()?;
     if surface.is_affine()? {
-        let Some(inversion) = AffineInversion::of(surface)? else {
+        let inversion = AffineInversion::of(surface)?;
+        // A carrier still singular under the relative bar takes the sampled lane below.
+        if inversion.is_none() && !pcurve_scale::affine_relative_det_on() {
             return Err("build_pcurve_on_surface: singular affine parameterization".into());
-        };
+        }
+        if let Some(inversion) = inversion {
         let pcurve = inversion.image_of(curve)?;
         crate::work_counts::constructed("affine", 0, pcurve.control_points.len());
         return Ok(PcurveFit {
@@ -2981,11 +2653,15 @@ pub fn fit_pcurve_on_surface_cached(surface: &NurbsSurface, curve: &NurbsCurve, 
             },
             curve: pcurve,
         });
+        }
     }
 
     let scale = 1.0 + curve.evaluate((t0 + t1) / 2.0)?.length();
     let drop_tolerance = 1e-4 * scale;
     let endpoint_tolerance = 1e-3 * scale;
+    // (`BREP_PCURVE_STATION_SCALE=check`): the edge's own extent bands, counted only.
+    let extent_bands =
+        pcurve_scale::extent_bands(pcurve_scale::station_scale_mode(), curve, t0, t1, drop_tolerance, endpoint_tolerance);
     let refinement_tolerance = PCURVE_REFINEMENT_TOLERANCE;
     let ([u0, u1], [v0, v1]) = surface_domains(surface)?;
     let invert =
@@ -3016,7 +2692,9 @@ pub fn fit_pcurve_on_surface_cached(surface: &NurbsSurface, curve: &NurbsCurve, 
     for (index, &fraction) in stations.iter().enumerate() {
         let (parameter, distance) = invert(fraction)?;
         off_surface = off_surface.max(distance);
-        if distance > drop_tolerance && index != 0 && index != stations.len() - 1 {
+        let end = index == 0 || index == stations.len() - 1;
+        pcurve_scale::note_station(extent_bands, end, distance, drop_tolerance, endpoint_tolerance);
+        if distance > drop_tolerance && !end {
             continue;
         }
         if distance > endpoint_tolerance {
@@ -3146,9 +2824,28 @@ pub fn fit_pcurve_on_surface_marched(
     surface: &NurbsSurface,
     curve: &NurbsCurve,
 ) -> Result<PcurveFit, String> {
+    fit_marched(surface, curve, None)
+}
+
+/// Boolean-only variant for the first reduced working frame. The source
+/// resolution has already been converted to the same units as both nets.
+#[doc(hidden)]
+pub fn fit_pcurve_on_surface_marched_in_frame(
+    surface: &NurbsSurface,
+    curve: &NurbsCurve,
+    working_resolution: f64,
+) -> Result<PcurveFit, String> {
+    fit_marched(surface, curve, Some(working_resolution))
+}
+
+fn fit_marched(
+    surface: &NurbsSurface,
+    curve: &NurbsCurve,
+    frame: Option<f64>,
+) -> Result<PcurveFit, String> {
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::FIT);
     crate::work_counts::add(|c| c.fit_calls += 1);
-    fn run(surface: &NurbsSurface, curve: &NurbsCurve, eager: bool) -> Result<PcurveFit, String> {
+    fn run(surface: &NurbsSurface, curve: &NurbsCurve, eager: bool, frame: Option<f64>) -> Result<PcurveFit, String> {
         // The global fallback owns a nested scope; it cannot populate or
         // invalidate the marched fit's immutable carrier/curve entries.
         let _samples = PcurveSampleScope::open(surface, curve, true);
@@ -3279,13 +2976,23 @@ pub fn fit_pcurve_on_surface_marched(
                 Ok((Some([seeded.u, seeded.v]), seeded.distance))
             },
         )?;
+        let mut refinement = refinement;
+        let mut floor = refinement_tolerance;
+        if let Some((better, stations, residual, target)) = frame.and_then(|r| {
+            midpoint::improve(surface, curve, &pcurve, &parameters, [t0, t1], r)
+        }) {
+            pcurve = better;
+            parameters = stations;
+            refinement.residual = residual;
+            floor = target;
+        }
         clock.seeded = true;
         crate::work_counts::constructed("projected_seeded", parameters.len(), pcurve.control_points.len());
         Ok(PcurveFit {
             curve: pcurve,
             report: PcurveFitReport {
                 residual: refinement.residual,
-                floor: refinement_tolerance,
+                floor,
                 samples: parameters.len(),
                 exit: refinement.exit,
                 off_surface: refinement.off_surface,
@@ -3302,15 +3009,15 @@ pub fn fit_pcurve_on_surface_marched(
         Err(std::env::VarError::NotUnicode(_)) => String::new(),
     };
     if mode != "check" {
-        let fit = run(surface, curve, !matches!(mode.as_str(), "1" | "on"))?;
-        return Ok(sphere_off_bar_challenge(surface, curve, fit, fit_pcurve_on_surface));
+        let fit = run(surface, curve, !matches!(mode.as_str(), "1" | "on"), frame)?;
+        return Ok(fit);
     }
     // Clone BEFORE eager evaluation: lazy must start with the same carrier
     // cache state, rather than benefiting from eager's recognition/projection.
     let lazy_surface = surface.clone();
     let lazy_curve = curve.clone();
-    let eager = run(surface, curve, true);
-    let lazy = run(&lazy_surface, &lazy_curve, false);
+    let eager = run(surface, curve, true, frame);
+    let lazy = run(&lazy_surface, &lazy_curve, false, frame);
     let identical = match (&eager, &lazy) {
         (Ok(a), Ok(b)) => {
             a.curve.degree == b.curve.degree
@@ -3379,45 +3086,6 @@ pub fn fit_pcurve_on_surface_range(
     fit_pcurve_on_surface_range_dense(
         surface, curve, edge_start, edge_end, forward, tolerance, 64, 3, 513,
     )
-}
-
-/// Refine a derived import trim against projected feet independently of normal
-/// standoff. The existing fit budgets and common-probe acceptance rule apply;
-/// a candidate that does not demonstrably improve the locus is discarded.
-pub fn refine_import_projected_range(
-    surface: &NurbsSurface,
-    curve: &NurbsCurve,
-    edge_start: f64,
-    edge_end: f64,
-    forward: bool,
-    legacy: PcurveFit,
-) -> PcurveFit {
-    let _feet = FootMemoScope::precision(surface);
-    let evaluate = |fraction: f64| {
-        let along = if forward { fraction } else { 1.0 - fraction };
-        curve.evaluate(edge_start + (edge_end - edge_start) * along)
-    };
-    let Ok(fixed) = range_use_probes(&[&legacy.curve], curve, edge_start, edge_end, forward) else { return legacy };
-    let Ok((old, _)) = common_station_read_with_excess(surface, &evaluate, &legacy.curve, &legacy.curve, &fixed) else { return legacy };
-    if old[0] <= PCURVE_REFINEMENT_TOLERANCE { return legacy; }
-    let breaks = range_breaks(curve, edge_start, edge_end, forward);
-    // A minimum parameter span protects the deviation fitter from chasing
-    // inherited standoff. Tracking does not chase that standoff. If that span
-    // alone blocks a verified candidate, retry once with finer construction
-    // resolution, retaining the same budgets and final physical acceptance bar.
-    for span_floor in [SPAN_FLOOR, SPAN_FLOOR * 0.01] {
-        let Ok(candidate) = fit_station_pcurve_mode(surface, &evaluate, &breaks, &breaks,
-            PCURVE_REFINEMENT_TOLERANCE * 0.1, 64, 3, 513, span_floor, true, Some(&legacy.curve), &fixed) else { return legacy };
-        let Ok(probes) = range_use_probes(&[&legacy.curve, &candidate.curve], curve, edge_start, edge_end, forward) else { return legacy };
-        let readings = common_station_read_with_excess(surface, &evaluate, &legacy.curve, &candidate.curve, &probes);
-        let accepted = matches!(&readings, Ok((old, new)) if floor_admits(*old, *new));
-        if station_fit_tracing() {
-            eprintln!("STATION-FIT import projected challenger: span_floor={span_floor:e} old={:?} candidate={:?} common={readings:?} accepted={accepted}", legacy.report, candidate.report);
-        }
-        if accepted { return candidate; }
-        if candidate.report.exit != PcurveFitExit::SpanFloor { break; }
-    }
-    legacy
 }
 
 /// [`fit_pcurve_on_surface_range`] for the callers that only need the curve:
@@ -4927,10 +4595,7 @@ pub fn fit_station_pcurve_mode(
     let mut raw = Vec::with_capacity(edge_points.len());
     let mut gaps = Vec::with_capacity(edge_points.len());
     for point in &edge_points {
-        let (parameter, gap) = if track_projection && precision_trim_feet(surface) {
-            let foot = memo_global_foot(surface, *point).ok_or("precision trim has no foot")?;
-            ([foot.u, foot.v], foot.distance)
-        } else { invert_checked(surface, *point)? };
+        let (parameter, gap) = invert_checked(surface, *point)?;
         off_surface = off_surface.max(gap);
         raw.push(parameter);
         gaps.push(gap);

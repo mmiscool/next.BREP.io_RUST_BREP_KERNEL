@@ -392,6 +392,44 @@ fn sample_geometry_uv<'a>(
             }
             Some(pts)
         }
+        "ellipseArc" if ids.len() >= 5 => {
+            // The kernel's reading: û toward the major end, the minor half-axis
+            // the projection of the minor end on v̂ ⟂ û; counter-clockwise in
+            // the ellipse's own parameter from start to end.
+            let [pc, pmaj, pmin, ps, pe] = [0, 1, 2, 3, 4].map(|k| get(&ids[k]));
+            let (pc, pmaj, pmin, ps, pe) = (pc?, pmaj?, pmin?, ps?, pe?);
+            let (ex, ey) = (pmaj.x - pc.x, pmaj.y - pc.y);
+            let a = ex.hypot(ey);
+            if !a.is_finite() || a < 1e-9 {
+                return None;
+            }
+            let (px, py) = (-ey / a, ex / a);
+            let b = ((pmin.x - pc.x) * px + (pmin.y - pc.y) * py).abs();
+            if !b.is_finite() || b < 1e-9 {
+                return None;
+            }
+            let (fx, fy) = (b * px, b * py);
+            let det = ex * fy - ey * fx;
+            let theta = |p: &SketchPoint| {
+                let (dx, dy) = (p.x - pc.x, p.y - pc.y);
+                ((ex * dy - ey * dx) / det).atan2((dx * fy - dy * fx) / det)
+            };
+            let t0 = theta(ps);
+            let sweep = (theta(pe) - t0).rem_euclid(2.0 * PI);
+            if sweep < 1e-9 {
+                return None;
+            }
+            let segs = (((CIRCLE_SEGMENTS as f64) * sweep / (2.0 * PI)).ceil() as usize).max(8);
+            Some(
+                (0..=segs)
+                    .map(|i| {
+                        let t = t0 + sweep * (i as f64 / segs as f64);
+                        let (c, s) = (t.cos(), t.sin());
+                        [pc.x + c * ex + s * fx, pc.y + c * ey + s * fy]
+                    })
+                    .collect(),
+            )
+        }
         "bezier" if ids.len() >= 4 => {
             let seg_count = (ids.len() - 1) / 3;
             if seg_count < 1 {

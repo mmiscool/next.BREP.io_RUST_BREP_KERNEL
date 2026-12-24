@@ -2,14 +2,15 @@
 //! kind (a change starts the kind's conventional axis layout), the post it is
 //! posted with, spindle and feed limits, optional travel limits, every rotary
 //! axis of the kind, a mill-turn's Y axis, and the collision solids' count
-//! (those are lane C10/C17's to edit). Every value is read back as the
+//! (those are the to edit). Every value is read back as the
 //! model's type and checked by `Machine::validate`; a refusal names its field
 //! with nothing applied.
 
-use brep_cam::model::{Kinematics, Machine, MachineKind, Point3, RotaryAxis, TravelLimits};
+use brep_cam::model::{Kinematics, Machine, MachineKind, Point3, RigidTransform, RotaryAxis, TravelLimits};
+use brep_cam::weld::machine::{ArmJoint, AxisLimits, Profile, WeldMachine, VERSION};
 
 /// The machine kinds a machine can be switched to, in the model's order.
-pub const MACHINE_KINDS: &[&str] = &["mill3", "mill4", "mill5", "lathe", "millTurn"];
+pub const MACHINE_KINDS: &[&str] = &["mill3", "mill4", "mill5", "lathe", "millTurn", "weldArm", "weldGantry"];
 
 /// A rotary axis named `name` about `direction` through the origin.
 fn rotary(name: &str, direction: Point3) -> RotaryAxis {
@@ -27,9 +28,27 @@ pub fn machine_kind_preset(kind: &str) -> Result<MachineKind, String> {
         "mill5" => MachineKind::Mill5 { kinematics: Kinematics::TableTable { primary: rotary("A", Point3::new(1.0, 0.0, 0.0)), secondary: rotary("C", Point3::new(0.0, 0.0, 1.0)) } },
         "lathe" => MachineKind::Lathe,
         "millTurn" => MachineKind::MillTurn { c_axis: rotary("C", Point3::new(0.0, 0.0, 1.0)), y_axis: false },
+        "weldArm" | "weldGantry" => MachineKind::Welding { model: Box::new(weld_template(kind)) },
         other => return Err(format!("kind: no machine kind `{other}` (one of: {})", MACHINE_KINDS.join(", "))),
     })
 }
+fn weld_template(kind: &str) -> WeldMachine {
+    let axis = |name: String, min, max| AxisLimits { name, min, max, speed: 100. };
+    let profile = if kind == "weldArm" {
+        let directions = [Point3::Z, Point3::Y, Point3::Y, Point3::Z, Point3::Y, Point3::Z];
+        let positions = [Point3::Z.scale(100.), Point3::Z.scale(50.), Point3::X.scale(240.),
+            Point3::X.scale(180.), Point3::ZERO, Point3::Z.scale(40.)];
+        Profile::Articulated { joints: Box::new(std::array::from_fn(|i| ArmJoint {
+            joint_in_parent: RigidTransform::translation(positions[i]),
+            direction: directions[i], limits: axis(format!("J{}", i + 1), -180., 180.),
+        })) }
+    } else {
+        Profile::Gantry { linear: ["X", "Y", "Z"].map(|name| axis(name.into(), 0., 500.)), head: None }
+    };
+    WeldMachine { version: VERSION, profile, tool_in_flange: RigidTransform::identity(),
+        positioner: None, positioner_speed_deg_sec: None, clearance_mm: 1.0 }
+}
+
 use brep_render::style::{FieldKind, FormField};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -47,6 +66,12 @@ fn scalar(path: &[&str], label: &str, group: &str) -> FormField {
 
 /// The kind's serde tag (`mill3`, `mill5`, ...).
 pub fn kind_tag(kind: &MachineKind) -> String {
+    if let MachineKind::Welding { model } = kind {
+        return match model.profile {
+            Profile::Articulated { .. } => "weldArm",
+            Profile::Gantry { .. } => "weldGantry",
+        }.into();
+    }
     serde_json::to_value(kind).ok().and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_string)).unwrap_or_default()
 }
 
@@ -88,6 +113,17 @@ pub fn post_choices() -> Vec<String> {
 
 /// The dialog's fields for `machine`, in dialog order.
 pub fn machine_form_fields(machine: &Machine) -> Vec<FormField> {
+    if matches!(machine.kind, MachineKind::Welding { .. }) {
+        return vec![
+            field(&["name"], "Name", "Welding machine", FieldKind::Text { read_only: false }),
+            field(&["kind"], "Kind", "Welding machine", FieldKind::Enum {
+                variants: MACHINE_KINDS.iter().map(|s| s.to_string()).collect(),
+                labels: vec!["Three-axis mill".into(), "Four-axis mill".into(), "Five-axis mill".into(),
+                    "Lathe".into(), "Mill-turn".into(), "Articulated welding arm".into(), "Welding gantry".into()],
+            }),
+            field(&["collision"], "Declared collision solids", "Welding machine", FieldKind::Text { read_only: true }),
+        ];
+    }
     let mut fields = vec![
         field(&["name"], "Name", "Machine", FieldKind::Text { read_only: false }),
         field(&["kind"], "Kind (a change starts its axis layout)", "Machine", FieldKind::Enum { variants: MACHINE_KINDS.iter().map(|s| s.to_string()).collect(), labels: Vec::new() }),
@@ -126,6 +162,9 @@ pub fn machine_form_fields(machine: &Machine) -> Vec<FormField> {
 /// The field paths the switches hide: acceleration without its limit,
 /// travel without its limits, an axis's angle range without Limit the angle.
 pub fn hidden_fields(params: &Value) -> HashSet<String> {
+    if matches!(params["kind"].as_str(), Some("weldArm" | "weldGantry")) {
+        return HashSet::new();
+    }
     let mut hidden = HashSet::new();
     if !params.get("accelerationSet").and_then(Value::as_bool).unwrap_or(false) {
         hidden.insert("feed.acceleration".to_string());
@@ -232,9 +271,32 @@ pub fn apply_machine_form(params: &Value, machine: &mut Machine) -> Result<(), S
     let mut kind_changed = false;
     if let Some(kind) = params.get("kind").and_then(Value::as_str) {
         if kind != kind_tag(&next.kind) {
+            let was_welding = matches!(next.kind, MachineKind::Welding { .. });
             next.kind = machine_kind_preset(kind)?;
+            if was_welding || matches!(next.kind, MachineKind::Welding { .. }) {
+                next.post = None;
+                next.collision = Default::default();
+            }
             kind_changed = true;
         }
+    }
+    if let MachineKind::Welding { model } = &mut next.kind {
+        if let Some(value) = params.get("weldModel") {
+            let observed: WeldMachine = serde_json::from_value(value.clone()).map_err(|e| format!("weldModel: {e}"))?;
+            if std::mem::discriminant(&observed.profile) != std::mem::discriminant(&model.profile) {
+                return Err("weldModel: profile does not match the selected machine kind".into());
+            }
+            **model = observed;
+        }
+        if let Some(value) = params.get("weldCollision") {
+            next.collision = serde_json::from_value(value.clone()).map_err(|e| format!("weldCollision: {e}"))?;
+        }
+        next.validate().map_err(|error| format!("machine: {error}"))?;
+        *machine = next;
+        return Ok(());
+    }
+    if params.get("weldModel").is_some() || params.get("weldCollision").is_some() {
+        return Err("choose an articulated welding arm or welding gantry for the calibration".into());
     }
     if let Some(post) = params.get("post").and_then(Value::as_str) {
         next.post = match post.trim() {

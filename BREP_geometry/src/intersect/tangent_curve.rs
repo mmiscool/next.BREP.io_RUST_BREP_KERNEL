@@ -11,12 +11,16 @@
 //! worse, an exact lane reports them "provably empty" and the contact is lost
 //! without a word.
 //!
+//! This module traces that contact as a curve:
+//!
 //! * **The direction.** Write both carriers as graphs over their common
 //!   tangent plane at a contact point. The height difference `g = f_a − f_b`
 //!   is stationary there and its Hessian is `H = II_a − II_b`, the difference
 //!   of the two second fundamental forms against ONE normal. Along a contact
 //!   curve the two surfaces agree to second order, so `H` is rank-deficient
-//!   and its null eigenvector IS the curve's tangent.
+//!   and its null eigenvector IS the curve's tangent. With one planar
+//!   carrier `H = ±II_other` and the null direction is the other carrier's
+//!   zero-curvature principal direction (a generatrix, a torus parallel).
 //! * **The corrector.** Every station solves the CONTACT system
 //!   `{S_a = S_b, n_a × n_b = 0}` (five residuals, the two cross components in
 //!   `n_a`'s tangent basis) plus the section-plane constraint
@@ -618,27 +622,20 @@ pub fn find_tangent_contact(
         let nu = grid_count(grid_surface, true);
         let nv = grid_count(grid_surface, false);
         let mut candidates: Vec<(f64, Station)> = Vec::new();
-        // SSI START SPAN CULL (`BREP_SSI_START_SPAN_CULL`, default off): a
+        // SSI START SPAN CULL (`find_start_points`): a
         // grid point the other carrier's span control boxes place past the
         // gate is dropped unprojected; its projection's distance cannot be
         // less than that bound. Only a projection that would refuse differs.
-        let (cull, check) = (crate::surface_surface_intersection::start_span_cull_enabled(), crate::surface_surface_intersection::start_span_cull_check());
-        let spans = if cull || check { other.span_boxes() } else { None };
+        let spans = other.span_boxes();
         for i in 0..=nu {
             for j in 0..=nv {
                 let u = domain_grid.u0 + (domain_grid.u1 - domain_grid.u0) * i as f64 / nu as f64;
                 let v = domain_grid.v0 + (domain_grid.v1 - domain_grid.v0) * j as f64 / nv as f64;
                 let point = grid_surface.evaluate(u, v)?;
-                let beyond = spans.is_some_and(|spans| spans.beyond(point, gate).is_some());
-                if beyond && cull && !check {
+                if spans.is_some_and(|spans| spans.beyond(point, gate).is_some()) {
                     continue;
                 }
                 let projection = project_point_to_surface(other, point)?;
-                if beyond {
-                    // One write per line: worker processes share the stream.
-                    let line = format!("SSI_START_SPAN_CULL tangent past_gate={} disagree={} applied={cull}\n", projection.distance > gate, !(projection.distance > gate));
-                    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-                }
                 if projection.distance > gate {
                     continue;
                 }
@@ -801,11 +798,35 @@ fn trace(
     maximum_step: f64,
     maximum_steps: usize,
 ) -> Result<Trace, String> {
+    crate::relative_floor::with_lifted_opening(initial_step, minimum_step, maximum_step, |initial_step| {
+        trace_steps(
+            first, second, domain_a, domain_b, start, start_direction, tolerance, initial_step, minimum_step,
+            maximum_step, maximum_steps,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_steps(
+    first: &NurbsSurface,
+    second: &NurbsSurface,
+    domain_a: Domain,
+    domain_b: Domain,
+    start: Station,
+    start_direction: Vec3,
+    tolerance: f64,
+    initial_step: f64,
+    minimum_step: f64,
+    maximum_step: f64,
+    maximum_steps: usize,
+) -> Result<Trace, String> {
     let mut stations = vec![start];
     let mut tangents = vec![start_direction];
     let mut current = start;
     let mut direction = start_direction;
     let mut step_size = initial_step.min(maximum_step);
+    // (`BREP_SSI_OPENING_STEP=check`): counts an opening below the minimum step.
+    crate::relative_floor::note_opening(crate::relative_floor::opening_mode(), step_size, minimum_step, maximum_step);
     // The open domain edges the start station sits on (within the grazing
     // band of their span): the segments a contact curve can run along. An
     // edge of a surface closed in the other direction is a ring, not a
@@ -855,6 +876,9 @@ fn trace(
             terminated = true;
             break;
         };
+        // The direction at the new station is re-read from the Hessian there,
+        // at every point of the trace; a station where the contact stops being extended
+        // ends the curve.
         let next = frame_at(first, second, candidate)
             .and_then(|frame| height_difference(first, second, candidate, frame));
         let next_direction = match next {
@@ -946,9 +970,7 @@ pub fn trace_tangent_curve(
     let domain_a = Domain::of(first)?;
     let domain_b = Domain::of(second)?;
     let diagonal = extent(first)?.min(extent(second)?);
-    let initial_step = diagonal / 100.0;
-    let minimum_step = (options.tolerance * 100.0).max(diagonal * 1e-6);
-    let maximum_step = (diagonal / 15.0).min(options.maximum_step.unwrap_or(f64::INFINITY));
+    let (initial_step, minimum_step, maximum_step) = crate::surface_surface_intersection::march_steps(diagonal, options)?;
     let needed = (MARCH_REACH_EXTENTS * diagonal / maximum_step).ceil();
     let maximum_steps = if needed.is_finite() && needed > options.maximum_steps as f64 {
         needed as usize

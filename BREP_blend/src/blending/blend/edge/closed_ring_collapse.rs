@@ -16,22 +16,28 @@
 //! the ring's vertex is merged. Pcurves stay: a coedge's pcurve runs in its
 //! own traversal direction, and that traversal does not move in 3D.
 //!
+//! A bore as long as a chamfer's setback is the same face with a seam: one
+//! loop of the two rings and the seam between them, twice. The seam goes with
+//! it ([`seamed_faces`]), where the rings are within the input's resolution.
+//!
 //! Anything else (the rings' vertices apart, a ring with more than one other
 //! user, the two other users not opposing) keeps the built body unchanged,
 //! and so does a snap that breaks the shell's closure.
-//! `BREP_FILLET_RING_COLLAPSE=0` turns it off.
 use super::*;
-
-/// On by default; `BREP_FILLET_RING_COLLAPSE=0` keeps the zero-width face.
-pub(super) fn ring_collapse_on() -> bool {
-    switch!("BREP_FILLET_RING_COLLAPSE", true)
-}
 
 /// Samples per ring for the coincidence read (fractions `k / SAMPLES`).
 const SAMPLES: usize = 64;
 
+/// `BREP_CHAMFER_CONSUMED_FACE`: whether a face with a seam is read too, for a
+/// chamfer by setbacks. Default OFF until promoted.
+pub(super) fn seamed_faces() -> bool {
+    crate::blend::setback::active().is_some() && crate::switch!("BREP_CHAMFER_CONSUMED_FACE", false)
+}
+
 struct RingCollapse {
     face_id: u64,
+    /// The face's own seam between the rings, dropped with it.
+    seam: Option<u64>,
     keep_edge: u64,
     drop_edge: u64,
     /// The dropped ring's other user: (face id, loop index, coedge index).
@@ -46,12 +52,12 @@ struct RingCollapse {
 /// Collapse every face in `face_ids` that the blend left as two coincident
 /// rings. `input` is the solid before the blend (its band and its closure).
 pub(super) fn collapse_coincident_rings(input: &BrepSolid, mut result: BrepSolid, face_ids: [u64; 2]) -> Result<BrepSolid, KernelRefusal> {
-    if !ring_collapse_on() {
-        return Ok(result);
-    }
-    let band = super::super::consumed_band(input);
+    let bands = Bands {
+        rings: super::super::consumed_band(input),
+        seamed: seamed_faces().then(|| crate::Resolution::of(&[input])).flatten().map_or(0.0, |resolution| resolution.r),
+    };
     for face_id in face_ids {
-        let Some(plan) = plan(&result, face_id, band)? else {
+        let Some(plan) = plan(&result, face_id, &bands)? else {
             continue;
         };
         let before = result.clone();
@@ -65,17 +71,40 @@ pub(super) fn collapse_coincident_rings(input: &BrepSolid, mut result: BrepSolid
     Ok(result)
 }
 
-fn plan(solid: &BrepSolid, face_id: u64, band: f64) -> Result<Option<RingCollapse>, KernelRefusal> {
+/// The face's two rings and the seam between them, if it has one.
+fn rings(face: &FaceRecord) -> Option<(u64, u64, Option<u64>)> {
+    match &face.loops[..] {
+        [a, b] if a.coedges.len() == 1 && b.coedges.len() == 1 => {
+            let (a, b) = (a.coedges[0].edge_id, b.coedges[0].edge_id);
+            (a != b).then_some((a, b, None))
+        }
+        [ring] if ring.coedges.len() == 4 && seamed_faces() => {
+            let ids: Vec<u64> = ring.coedges.iter().map(|coedge| coedge.edge_id).collect();
+            // Ring, seam, ring, seam, from either.
+            match ids[..] {
+                [a, seam, b, again] | [seam, a, again, b] if seam == again && a != b && a != seam && b != seam => Some((a, b, Some(seam))),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// How near two rings stand for the face between them to be none.
+struct Bands {
+    /// A face of two loops: the sliver tolerance, 4e-7 at least.
+    rings: f64,
+    /// A face with a seam: the input's resolution. The sliver tolerance's
+    /// floor is wider than that on a part under 4 across, where it would
+    /// take a face the part resolves.
+    seamed: f64,
+}
+
+fn plan(solid: &BrepSolid, face_id: u64, bands: &Bands) -> Result<Option<RingCollapse>, KernelRefusal> {
     let Some(face) = solid.shells.iter().flat_map(|shell| &shell.faces).find(|face| face.id == face_id) else {
         return Ok(None);
     };
-    if face.loops.len() != 2 || face.loops.iter().any(|loop_record| loop_record.coedges.len() != 1) {
-        return Ok(None);
-    }
-    let (first, second) = (face.loops[0].coedges[0].edge_id, face.loops[1].coedges[0].edge_id);
-    if first == second {
-        return Ok(None);
-    }
+    let Some((first, second, seam)) = rings(face) else { return Ok(None) };
     // Keep the older edge: the one an earlier feature already named.
     let (keep_id, drop_id) = (first.min(second), first.max(second));
     let edge = |id: u64| solid.edges.iter().find(|edge| edge.id == id);
@@ -124,7 +153,7 @@ fn plan(solid: &BrepSolid, face_id: u64, band: f64) -> Result<Option<RingCollaps
     }
     let reversed = opposite < same;
     let deviation = same.min(opposite);
-    if !(deviation <= band) {
+    if !(deviation <= if seam.is_some() { bands.seamed } else { bands.rings }) {
         return Ok(None);
     }
     // The sewn user must oppose the kept ring's own other user.
@@ -134,6 +163,7 @@ fn plan(solid: &BrepSolid, face_id: u64, band: f64) -> Result<Option<RingCollaps
     }
     Ok(Some(RingCollapse {
         face_id,
+        seam,
         keep_edge: keep_id,
         drop_edge: drop_id,
         user: (drop_user.0, drop_user.1, drop_user.2),
@@ -156,7 +186,7 @@ fn apply(solid: &mut BrepSolid, plan: &RingCollapse) {
             coedge.forward = plan.user_forward;
         }
     }
-    solid.edges.retain(|edge| edge.id != plan.drop_edge);
+    solid.edges.retain(|edge| edge.id != plan.drop_edge && Some(edge.id) != plan.seam);
     if plan.drop_vertex != plan.keep_vertex {
         for edge in &mut solid.edges {
             if edge.start_vertex_id == plan.drop_vertex {

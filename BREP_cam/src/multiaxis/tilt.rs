@@ -1,4 +1,4 @@
-//! Collision avoidance by tilting (lane C10, row 5; spec section 8).
+//! Collision avoidance by tilting (row 5; spec section 8).
 //!
 //! For each CL point whose shank or holder collides with the protected
 //! mesh ([`clearance_along`] over the chosen tool parts), the axis is tilted

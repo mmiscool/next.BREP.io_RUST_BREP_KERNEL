@@ -43,7 +43,7 @@ impl Clip<'_> {
 
 /// Use the carrier's normal even when the trim is a very narrow polygon.
 /// The trim's signed area determines which way the normal points.
-fn support_plane(face: &FaceRecord, polygon: &[Vec3], roundoff: f64) -> Option<Plane> {
+pub(super) fn support_plane(face: &FaceRecord, polygon: &[Vec3], roundoff: f64) -> Option<Plane> {
     let (origin, normal) = crate::feature_scale::plane_of(&face.surface).ok()??;
     if polygon.iter().any(|point| point.sub(origin).dot(normal).abs() > roundoff) {
         return None;
@@ -52,7 +52,7 @@ fn support_plane(face: &FaceRecord, polygon: &[Vec3], roundoff: f64) -> Option<P
     (signed_area.abs() > roundoff * roundoff).then_some((origin, normal.scale(signed_area.signum())))
 }
 
-fn straight(curve: &crate::NurbsCurve) -> bool {
+pub(super) fn straight(curve: &crate::NurbsCurve) -> bool {
     curve.degree == 1 && curve.control_points.len() == 2
         && curve.control_points.iter().all(|point| point.w.is_finite() && point.w > 0.0)
 }
@@ -192,9 +192,22 @@ fn assemble_clip(clip: &Clip<'_>, convex: &BrepSolid, boundary: &BrepSolid) -> O
     let cap = cap_polygon(clip)?;
     let rings = || clip.sides.iter().map(|(face, points)| (*face, points.as_slice(), 0))
         .chain(std::iter::once((clip.cap, cap.as_slice(), 1)));
-    let shortest = rings().flat_map(|(_, ring, _)| ring.iter().zip(ring.iter().cycle().skip(1)))
+    let body = assemble_rings(convex, boundary, origin, clip.position_band, rings())?;
+    clip.accepts(&body).then_some(body)
+}
+
+/// Assemble oriented polygons on their original carriers. Only the assembly
+/// frame is enlarged to keep short edge identities clear of the weld floor.
+pub(super) fn assemble_rings<'a>(
+    convex: &BrepSolid,
+    boundary: &BrepSolid,
+    origin: Vec3,
+    position_band: f64,
+    rings: impl Iterator<Item = (&'a FaceRecord, &'a [Vec3], u8)> + Clone,
+) -> Option<BrepSolid> {
+    let shortest = rings.clone().flat_map(|(_, ring, _)| ring.iter().zip(ring.iter().cycle().skip(1)))
         .map(|(a, b)| a.sub(*b).length())
-        .filter(|length| *length > clip.position_band / 8.0)
+        .filter(|length| *length > position_band / 8.0)
         .fold(f64::INFINITY, f64::min);
     let factor = (4.0 * crate::tolerance::COMMIT_WELD_FLOOR / shortest).max(1.0);
     if !factor.is_finite() || factor > 1e6 {
@@ -209,10 +222,10 @@ fn assemble_clip(clip: &Clip<'_>, convex: &BrepSolid, boundary: &BrepSolid) -> O
     let forward = map(factor, origin.scale(-factor))?;
     let backward = map(1.0 / factor, origin)?;
     let mut fragments = Vec::new();
-    for (source, ring, operand) in rings() {
+    for (source, ring, operand) in rings {
         let surface = crate::transform_topology::transform_surface(&source.surface, forward).ok()?;
         let mut vertices = ring.to_vec();
-        let close = |a: Vec3, b: Vec3| a.sub(b).length() <= clip.position_band / 8.0;
+        let close = |a: Vec3, b: Vec3| a.sub(b).length() <= position_band / 8.0;
         vertices.dedup_by(|a, b| close(*a, *b));
         if close(*vertices.first()?, *vertices.last()?) {
             vertices.pop();
@@ -225,7 +238,7 @@ fn assemble_clip(clip: &Clip<'_>, convex: &BrepSolid, boundary: &BrepSolid) -> O
         let points = vertices.iter().map(|&point| forward.point(point)).collect::<Vec<_>>();
         let uv = points.iter().map(|&point| {
             let foot = crate::project_point_to_surface(&surface, point).ok()?;
-            (foot.distance <= clip.position_band * factor).then_some(Vec2 { x: foot.u, y: foot.v })
+            (foot.distance <= position_band * factor).then_some(Vec2 { x: foot.u, y: foot.v })
         }).collect::<Option<Vec<_>>>()?;
         let mut coedges = Vec::new();
         for i in 0..points.len() {
@@ -257,8 +270,7 @@ fn assemble_clip(clip: &Clip<'_>, convex: &BrepSolid, boundary: &BrepSolid) -> O
     let solids = [(0, convex), (1, boundary)].into_iter().collect();
     let body = super::assemble_fragments(fragments, &solids, &ImprintResultRecord::default(), 1e-9).ok()?;
     let body = crate::transform_brep(&body, backward, false).ok()?;
-    let body = crate::accept_sound_against(&[convex, boundary], body, "planar sliver").ok()?;
-    clip.accepts(&body).then_some(body)
+    crate::accept_sound_against(&[convex, boundary], body, "planar sliver").ok()
 }
 
 pub(super) fn retry(

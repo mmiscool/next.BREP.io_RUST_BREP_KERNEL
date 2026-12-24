@@ -128,6 +128,10 @@ pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 #[path = "direct_edit/geom.rs"]
 mod geom;
+#[path = "direct_edit/incidence_span.rs"]
+mod incidence_span;
+#[path = "direct_edit/iso_trim.rs"]
+mod iso_trim;
 #[path = "direct_edit/delete_face.rs"]
 mod delete_face;
 #[path = "direct_edit/delete_faces.rs"]
@@ -195,9 +199,11 @@ mod prism_ring;
 pub mod fill_gap;
 #[path = "direct_edit/flat_on_round.rs"]
 mod flat_on_round;
+#[path = "direct_edit/whole_torus.rs"]
+mod whole_torus;
 #[path = "direct_edit/turned_heal.rs"]
 mod turned_heal;
-pub use turned_heal::offset_turned_faces;
+pub use turned_heal::{move_turned_shoulder, offset_turned_faces};
 #[path = "direct_edit/blend_network_heal.rs"]
 mod blend_network_heal;
 

@@ -26,9 +26,12 @@ use crate::sheets::frame::{today_iso, FrameContext};
 use crate::sheets::dimension::{SheetAnchor, SheetDimension, ALIGNED, ALIGNMENTS, KINDS};
 use crate::sheets::ordinate::{SheetOrdinate, AXES};
 use crate::sheets::{DetailCircle, SectionCut, DETAIL_SCALE_FACTOR};
-use crate::sheets::project::{project_sheet_staged, project_sheet_with, Deferred, LinesJob, LinesMode, Model, SheetDrawing};
+use crate::sheets::project::{
+    project_sheet_staged, project_sheet_with, Deferred, LinesJob, LinesMode, Model, SheetDrawing,
+    Stages, WeldTravelerDrawing, WeldTravelerLink,
+};
 use crate::sheets::{
-    PlacedView, Sheet, SheetState, DEFAULT_BORDER_INSET_MM, DEFAULT_SCALE, DEFAULT_SIZE,
+    BomTable, PlacedView, Sheet, SheetState, TableSource, DEFAULT_BORDER_INSET_MM, DEFAULT_SCALE, DEFAULT_SIZE,
     ORTHOGRAPHIC,
 };
 use serde_json::Value;
@@ -38,6 +41,7 @@ use serde_json::Value;
 /// revision, the title block's stamp)`.
 pub(crate) struct SheetCache {
     pub key: (String, u64, u64, u64, u64, u64, String),
+    traveler_stamp: Option<(u64, bool, bool, bool, Option<u64>)>,
     pub drawing: SheetDrawing,
     /// Every placement drew its exact lines: no pass was handed to the runner
     /// and left the placement on its mesh approximation. An EXPORT reads only
@@ -53,6 +57,8 @@ pub(crate) struct SheetCache {
     /// be exactly the O(document) per-frame publisher the registry forbids.
     pub drawing_json: String,
 }
+
+const SCHEDULE_ROW_HEIGHT_MM: f64 = 7.0;
 
 /// The exact passes a sheet handed to the RUNNER, so the UI thread never runs
 /// one (see [`LinesJob`]).
@@ -351,7 +357,11 @@ impl EngineState {
         // so the number replaces the blank once it lands.
         let mass_pending = self.measure_sheet_bom_parts(&sheet);
         let key = self.sheet_cache_key(id, &context);
-        if self.sheet_cache.as_ref().is_none_or(|cache| cache.key != key || cache.reproject) {
+        let traveler_stamp = sheet.bom_table.as_ref().filter(|table| table.source == TableSource::WeldTraveler)
+            .map(|table| self.weld_traveler_stamp(table.weld_inspection));
+        if self.sheet_cache.as_ref().is_none_or(|cache| {
+            cache.key != key || cache.traveler_stamp != traveler_stamp || cache.reproject
+        }) {
             let pmi = self.pmi_state();
             // Every exact pass the cache does not hold goes to the RUNNER; the
             // placement draws its mesh approximation until the answer lands
@@ -374,7 +384,7 @@ impl EngineState {
                 &context,
                 &mut LinesMode::Defer(&mut defer), &stages,
             );
-            self.draw_sheet_bom(&sheet, &mut drawing);
+            self.draw_sheet_fabrication(&sheet, &pmi.views, &stages, &mut drawing);
             let drawing_json = serde_json::to_string(&drawing).unwrap_or_else(|_| "null".into());
             // An answer that landed DURING the projection moved the key. The
             // drawing is stored under the key it ends on, so this frame's
@@ -384,7 +394,7 @@ impl EngineState {
             let landed = self.sheet_cache_key(id, &context);
             let reproject = (!complete && landed != key) || mass_pending;
             let key = landed;
-            self.sheet_cache = Some(SheetCache { key, drawing, drawing_json, complete, reproject });
+            self.sheet_cache = Some(SheetCache { key, traveler_stamp, drawing, drawing_json, complete, reproject });
         }
         true
     }
@@ -430,7 +440,18 @@ impl EngineState {
     /// What the title block prints beside the sheet's own fields: the document's
     /// name and today's date.
     fn sheet_frame_context(&self) -> FrameContext {
-        FrameContext { document: self.document_name.clone(), date: today_iso() }
+        FrameContext { document: self.document_name.clone(), date: today_iso(), preparation: self.preparation_drawing_data() }
+    }
+
+    pub fn set_preparation_owner_available(&mut self, available: bool) {
+        if self.preparation_owner_available != available {
+            self.preparation_owner_available = available;
+            self.sheet_cache = None;
+        }
+    }
+
+    pub fn preparation_drawing_data(&self) -> Option<Value> {
+        brep_kernel::feature_pipeline::links::preparations::drawing_data_for(self.history.features(), self.preparation_owner_available)
     }
 
     fn sheet_cache_key(
@@ -462,8 +483,23 @@ impl EngineState {
         let key = self.sheet_cache_key(id, &self.sheet_frame_context());
         self.sheet_cache
             .as_ref()
-            .filter(|cache| cache.key == key)
+            .filter(|cache| cache.key == key
+                && cache.traveler_stamp.is_none_or(|stamp| stamp == self.weld_traveler_stamp(stamp.3)))
             .map(|cache| &cache.drawing)
+    }
+
+    /// The application owns assembly weld job review. Use its read-only resolver
+    /// for this source in the same projection used by the viewport and exports.
+    pub fn set_weld_traveler_resolver(&mut self, resolve: fn(&Self, &str, &BomTable) -> WeldTravelerDrawing) {
+        self.weld_traveler = Some(resolve);
+        if self.sheet_cache.as_ref().is_some_and(|cache| cache.traveler_stamp.is_some()) {
+            self.sheet_cache = None;
+        }
+    }
+
+    fn weld_traveler_stamp(&self, inspection: bool) -> (u64, bool, bool, bool, Option<u64>) {
+        let clash = if inspection { self.current_weld_clash_report().map(|report| report.job) } else { None };
+        (brep_kernel::parts_library_revision(), self.run_pending(), self.expression_preview().is_some(), inspection, clash)
     }
 
     /// The projected sheet `id`, built on demand and cached until the model
@@ -487,6 +523,28 @@ impl EngineState {
         Ok(crate::sheets::svg::to_svg(drawing))
     }
 
+    /// The saved drawing table's scope, using the same row source as the sheet.
+    pub fn export_sheet_bend_schedule_csv(&self, id: &str) -> Result<(String, usize), String> {
+        self.plugin_export_ready()?;
+        let id = self.resolve_sheet(id)?;
+        let state = self.sheet_state();
+        let sheet = state.find_sheet(&id).ok_or_else(|| format!("no sheet '{id}'"))?;
+        let table = sheet.bend_schedule().ok_or_else(|| format!("Sheet '{id}' has no Bend schedule table"))?;
+        let Some(placed) = table.bend_view.as_deref() else {
+            return Ok(Self::bend_schedule_csv(self.member_bends()));
+        };
+        let pmi = self.pmi_state_shared();
+        let env = self.sheet_env();
+        let stages = self.sheet_stages(sheet);
+        let model = Model { scene: &self.scene, unposed: &self.pmi_explode_originals, env: &env };
+        let drawing = project_sheet_staged(
+            &model, sheet, &pmi.views, self.pmi_report.as_ref(), &self.sheet_frame_context(),
+            &mut LinesMode::Compute, &stages,
+        );
+        let bends = self.bend_schedule_view_bends(sheet, &pmi.views, &drawing, &stages, placed)?;
+        Ok(Self::bend_schedule_csv(bends))
+    }
+
     /// [`Self::sheet_drawing`] with every exact pass it lacks run HERE: a file
     /// is never written from a mesh approximation that only stood in while a
     /// pass was on the runner. The finished drawing replaces the cached one,
@@ -501,15 +559,16 @@ impl EngineState {
             let pmi = self.pmi_state();
             let env = self.sheet_env();
             let model = Model { scene: &self.scene, unposed: &self.pmi_explode_originals, env: &env };
+            let stages = self.sheet_stages(sheet);
             let mut drawing = project_sheet_staged(
                 &model,
                 sheet,
                 &pmi.views,
                 self.pmi_report.as_ref(),
                 &self.sheet_frame_context(),
-                &mut LinesMode::Compute, &self.sheet_stages(sheet),
+                &mut LinesMode::Compute, &stages,
             );
-            self.draw_sheet_bom(&sheet, &mut drawing);
+            self.draw_sheet_fabrication(sheet, &pmi.views, &stages, &mut drawing);
             let drawing_json = serde_json::to_string(&drawing).unwrap_or_else(|_| "null".into());
             if let Some(cache) = self.sheet_cache.as_mut() {
                 cache.drawing = drawing;
@@ -591,11 +650,12 @@ impl EngineState {
             let drawing = match self.sheet_drawing_cached(id).filter(|_| complete) {
                 Some(cached) => cached.clone(),
                 None => {
+                    let stages = self.sheet_stages(sheet);
                     let mut drawing = project_sheet_staged(
                         &Model { scene: &self.scene, unposed: &self.pmi_explode_originals, env: &self.sheet_env() },
-                        sheet, &pmi.views, self.pmi_report.as_ref(), &context, &mut LinesMode::Compute, &self.sheet_stages(sheet),
+                        sheet, &pmi.views, self.pmi_report.as_ref(), &context, &mut LinesMode::Compute, &stages,
                     );
-                    self.draw_sheet_bom(sheet, &mut drawing);
+                    self.draw_sheet_fabrication(sheet, &pmi.views, &stages, &mut drawing);
                     drawing
                 },
             };
@@ -719,6 +779,7 @@ impl EngineState {
                 flatten_text: true,
                 stage: None,
                 stage_table: false,
+                bend_labels: false,
                 three_d: false,
                 section: None,
                 detail: None,
@@ -871,7 +932,75 @@ impl EngineState {
         })
     }
 
-    fn draw_sheet_bom(&self, sheet: &Sheet, drawing: &mut SheetDrawing) {
+    fn draw_sheet_fabrication(
+        &self,
+        sheet: &Sheet,
+        views: &[brep_kernel::PmiView],
+        stages: &Stages,
+        drawing: &mut SheetDrawing,
+    ) {
+        for placed in sheet.views.iter().filter(|placed| placed.bend_labels) {
+            let Some(source) = sheet.bend_view_source(placed) else { continue };
+            let Some(view) = views.iter().find(|view| view.id == source.view) else { continue };
+            let Some(drawn) = drawing.views.iter_mut().find(|drawn| drawn.id == placed.id) else { continue };
+            let Some((report, bends)) = self.sheet_bend_context(source, stages) else { continue };
+            let report = report.and_then(|report| report.view(&drawn.view));
+            crate::sheets::project::draw_bend_labels(drawn, placed, view, report, bends);
+        }
+        self.draw_sheet_bom(sheet, views, drawing, stages);
+    }
+
+    fn sheet_bend_context<'a>(
+        &'a self,
+        placed: &PlacedView,
+        stages: &'a Stages,
+    ) -> Option<(Option<&'a brep_kernel::PmiReport>, &'a [brep_kernel::feature_pipeline::MemberBend])> {
+        if let Some(stage) = &placed.stage {
+            let snapshot = stages.get(stage)?.as_ref().ok()?;
+            Some((snapshot.report.as_ref(), &snapshot.member_bends))
+        } else {
+            Some((self.pmi_report.as_ref(), self.member_bends()))
+        }
+    }
+
+    fn bend_schedule_view_bends<'a>(
+        &'a self,
+        sheet: &'a Sheet,
+        views: &[brep_kernel::PmiView],
+        drawing: &'a SheetDrawing,
+        stages: &'a Stages,
+        id: &str,
+    ) -> Result<impl Iterator<Item = &'a brep_kernel::feature_pipeline::MemberBend> + 'a, String> {
+        let placed = sheet.views.iter().find(|placed| placed.id == id)
+            .ok_or_else(|| format!("placed view '{id}' is missing"))?;
+        let drawn = drawing.views.iter().find(|view| view.id == id)
+            .ok_or_else(|| format!("placed view '{id}' is unavailable"))?;
+        if !drawn.error.is_empty() {
+            return Err(format!("view '{id}': {}", drawn.error));
+        }
+        if placed.section.is_some() || drawn.section.is_some() {
+            return Err(format!("view '{id}' must be unsectioned"));
+        }
+        let source = sheet.bend_view_source(placed)
+            .ok_or_else(|| format!("view '{id}' has no detail source"))?;
+        if placed.detail.is_some() {
+            if drawn.detail.is_none() {
+                return Err(format!("detail view '{id}' is unavailable"));
+            }
+            if views.iter().any(|view| view.id == source.view && view.display.section.is_some()) {
+                return Err(format!("detail view '{id}' requires an unsectioned source"));
+            }
+        }
+        let (report, bends) = self.sheet_bend_context(source, stages)
+            .ok_or_else(|| format!("view '{id}' has no solved fabrication stage"))?;
+        let report = report.and_then(|report| report.view(&drawn.view));
+        Ok(bends.iter().filter(move |bend| {
+            drawn.solids.contains(&bend.id)
+                && drawn.detail.as_ref().is_none_or(|detail| detail.contains_bend(placed, report, bend))
+        }))
+    }
+
+    fn draw_sheet_bom(&self, sheet: &Sheet, views: &[brep_kernel::PmiView], drawing: &mut SheetDrawing, stages: &Stages) {
         super::sheet_stages::label_stages(sheet, drawing);
         if self.history.sheets_block().and_then(|block|block.get("shop")).is_some() {
             self.draw_shop_marks(sheet,drawing);
@@ -879,9 +1008,26 @@ impl EngineState {
         let Some(table) = &sheet.bom_table else {
             return;
         };
-        use crate::sheets::TableSource;
+        if table.source == TableSource::WeldTraveler {
+            self.draw_weld_traveler(table, drawing);
+            return;
+        }
         if table.source == TableSource::Bends {
-            Self::draw_schedule(table, drawing, &self.bend_schedule_table());
+            let Some(id) = table.bend_view.as_deref() else {
+                Self::draw_schedule(table, drawing, &Self::bend_schedule_table(self.member_bends()));
+                return;
+            };
+            match self.bend_schedule_view_bends(sheet, views, drawing, stages, id).map(Self::bend_schedule_table) {
+                Ok(rows) => Self::draw_schedule(table, drawing, &rows),
+                Err(reason) => {
+                    // A merged cell uses the width of the schedule it replaces.
+                    let notice = crate::sheets::BomTable {
+                        column_width_mm: table.column_width_mm * super::cut_list::BEND_SCHEDULE_COLUMNS.len() as f64,
+                        ..table.clone()
+                    };
+                    Self::draw_schedule(&notice, drawing, &[vec![format!("Bend schedule · {reason}")]]);
+                }
+            }
             return;
         }
         if table.source != TableSource::Parts {
@@ -904,6 +1050,9 @@ impl EngineState {
                 }).collect());
             }
             Self::draw_schedule(table,drawing,&all);
+            if table.source == TableSource::Cuts && table.stock_plan {
+                self.draw_stock_plan(sheet, table, drawing, all.len());
+            }
             return;
         }
         let mut rows: std::collections::BTreeMap<Vec<String>, usize> =
@@ -995,7 +1144,142 @@ impl EngineState {
         Self::draw_schedule(table,drawing,&all);
     }
 
-    fn draw_schedule(table:&crate::sheets::BomTable,drawing:&mut SheetDrawing,all:&[Vec<String>]) {
+    fn draw_weld_traveler(&self, table: &BomTable, drawing: &mut SheetDrawing) {
+        let mut traveler = match (table.weld_job.as_deref(), self.weld_traveler) {
+            (Some(setup), Some(resolve)) => resolve(self, setup, table),
+            (setup, _) => WeldTravelerDrawing {
+                title: "Weld traveler · UNAVAILABLE".into(),
+                notes: vec![setup.map_or_else(|| "Choose a saved assembly weld job".into(),
+                    |id| format!("{id}: assembly weld job review is unavailable"))],
+                rows: Vec::new(),
+                estimate_totals: Vec::new(),
+            },
+        };
+        let columns = if table.weld_estimate { 5 } else { 4 };
+        let width = columns as f64 * table.column_width_mm;
+        let mut title_row = BomTable { column_width_mm: width, ..table.clone() };
+        let mut body_row = table.clone();
+        Self::draw_schedule(&title_row, drawing, &[vec![traveler.title.clone()]]);
+        title_row.position[1] += SCHEDULE_ROW_HEIGHT_MM;
+        for note in &traveler.notes {
+            Self::draw_schedule(&title_row, drawing, &[vec![note.clone()]]);
+            title_row.position[1] += SCHEDULE_ROW_HEIGHT_MM;
+        }
+        body_row.position[1] = title_row.position[1];
+        if !traveler.rows.is_empty() {
+            let mut headers = vec!["Order".into(), "Weld".into(), "Pinned procedure".into(), "Review".into()];
+            if table.weld_estimate {
+                headers.push("Estimate".into());
+            }
+            Self::draw_schedule(&body_row, drawing, &[headers]);
+            body_row.position[1] += SCHEDULE_ROW_HEIGHT_MM;
+        }
+        let mut callouts = std::collections::BTreeMap::new();
+        for view in &drawing.views {
+            for (annotation, weld) in self.welds_on_projected_view(view) {
+                callouts.entry(weld).or_insert((view.id.clone(), annotation));
+            }
+        }
+        for (index, row) in traveler.rows.iter_mut().enumerate() {
+            let mut cells = vec![
+                (index + 1).to_string(), row.weld.clone(), row.procedure.clone(), row.status.into(),
+            ];
+            let mut estimate = row.estimate.iter();
+            if table.weld_estimate {
+                cells.push(estimate.next().cloned().unwrap_or_else(|| "Unavailable".into()));
+            }
+            Self::draw_schedule(&body_row, drawing, &[cells]);
+            let [x, top] = body_row.position;
+            let bottom = top + SCHEDULE_ROW_HEIGHT_MM;
+            if let Some((placement, annotation)) = callouts.get(&row.weld) {
+                row.link = Some(WeldTravelerLink {
+                    placement: placement.clone(), annotation: annotation.clone(),
+                    bounds: [x, top, x + width, bottom],
+                });
+            }
+            title_row.position[1] = bottom;
+            for finding in row.findings.iter().chain(estimate) {
+                Self::draw_schedule(&title_row, drawing, &[vec![finding.clone()]]);
+                title_row.position[1] += SCHEDULE_ROW_HEIGHT_MM;
+            }
+            body_row.position[1] = title_row.position[1];
+        }
+        if !traveler.estimate_totals.is_empty() {
+            Self::draw_schedule(&title_row, drawing, &[vec!["Job estimate totals".into()]]);
+            for line in &traveler.estimate_totals {
+                title_row.position[1] += SCHEDULE_ROW_HEIGHT_MM;
+                Self::draw_schedule(&title_row, drawing, &[vec![line.clone()]]);
+            }
+        }
+        drawing.weld_traveler = Some(traveler);
+    }
+
+    fn draw_stock_plan(&self, sheet: &Sheet, table: &BomTable, drawing: &mut SheetDrawing, cut_rows: usize) {
+        let mut table = table.clone();
+        table.position[1] += (cut_rows + 1) as f64 * SCHEDULE_ROW_HEIGHT_MM;
+        let right = sheet.width_mm - sheet.border_inset_mm;
+        let bottom = sheet.height_mm - sheet.border_inset_mm - if sheet.title_block { 30.0 } else { 0.0 };
+        let width = (9.0 * table.column_width_mm).min(right - table.position[0]).max(20.0);
+        let capacity = ((bottom - table.position[1]) / SCHEDULE_ROW_HEIGHT_MM).floor() as usize;
+        // A crowded cut list can use all the paper. Still carry the warning on the sheet.
+        if capacity < 2 {
+            table.position = [sheet.border_inset_mm + 2.0, sheet.border_inset_mm + 2.0];
+        }
+        table.column_width_mm = width;
+        let report = match self.stock_plan() {
+            Ok(report) => report,
+            Err(reason) => {
+                Self::draw_schedule(&table, drawing, &[vec![format!("Stock plan · UNAVAILABLE · {reason}")]]);
+                return;
+            }
+        };
+        let Some(plan) = report.plan else {
+            Self::draw_schedule(&table, drawing, &[vec!["Stock plan · UNPLANNED".into()]]);
+            return;
+        };
+        let mm = |n| crate::formatting::compact_decimal(n, 4);
+        let waste = plan.waste_percent.map_or_else(|| "—".into(), mm);
+        let details = plan.used_bars.iter().map(|bar| bar.cuts.len()).sum::<usize>() + plan.shortages.len();
+        let suffix = if capacity.saturating_sub(2) < details { " · more rows in CSV" } else { "" };
+        let title = format!("Stock plan · {} · Issue {} · Bars {} · Waste {}% · {} shortages{suffix}",
+            report.plan_status, plan.issue_revision, plan.used_bars.len(), waste, plan.shortages.len());
+        if capacity < 2 {
+            Self::draw_schedule(&table, drawing, &[vec![title]]);
+            return;
+        }
+        Self::draw_schedule(&table, drawing, &[vec![title]]);
+        table.position[1] += SCHEDULE_ROW_HEIGHT_MM;
+        let columns = ["Stock", "Blank / piece", "Ends / clock °", "Used mm", "Remnant mm", "Waste mm"];
+        let mut rows = vec![columns.map(str::to_owned).to_vec()];
+        let detail_capacity = (capacity - 2).saturating_sub(usize::from(details > capacity - 2));
+        for shortage in plan.shortages.iter().take(detail_capacity) {
+            rows.push(vec!["SHORTAGE".into(), format!("{} / {} · {}", shortage.cut.blank, shortage.cut.piece, shortage.cut.member),
+                String::new(), mm(shortage.cut.consumed_mm), String::new(), String::new()]);
+        }
+        let allocated = plan.used_bars.iter().flat_map(|bar| {
+            bar.cuts.iter().enumerate().map(move |(index, cut)| (bar, index, cut))
+        });
+        for (bar, index, cut) in allocated.take(detail_capacity.saturating_sub(plan.shortages.len())) {
+            let last = index + 1 == bar.cuts.len();
+            rows.push(vec![format!("{} #{} / {}", bar.entry, bar.number, index + 1),
+                format!("{} / {}", cut.blank, cut.piece),
+                format!("{} / {}, {} / {}", mm(cut.angle_deg[0]), mm(cut.clock_deg[0]),
+                    mm(cut.angle_deg[1]), mm(cut.clock_deg[1])),
+                mm(cut.consumed_mm),
+                if last { mm(bar.remnant_mm) } else { String::new() },
+                if last { mm(bar.waste_mm) } else { String::new() }]);
+        }
+        let hidden = details.saturating_sub(rows.len() - 1);
+        if hidden > 0 && capacity > 2 {
+            let mut notice = vec![String::new(); columns.len()];
+            notice[0] = format!("{hidden} more in CSV");
+            rows.push(notice);
+        }
+        table.column_width_mm = width / columns.len() as f64;
+        Self::draw_schedule(&table, drawing, &rows);
+    }
+
+    fn draw_schedule(table:&BomTable,drawing:&mut SheetDrawing,all:&[Vec<String>]) {
         let frame = drawing
             .frame
             .get_or_insert_with(|| crate::sheets::frame::FrameDrawing {
@@ -1005,7 +1289,7 @@ impl EngineState {
             });
         let [x, y] = table.position;
         let width = table.column_width_mm;
-        let height = 7.;
+        let height = SCHEDULE_ROW_HEIGHT_MM;
         let count = all.len();
         for row in 0..=count {
             frame.lines.push(vec![
@@ -1026,7 +1310,7 @@ impl EngineState {
             for (col, cell) in cells.iter().enumerate() {
                 let available = ((width - 2.) / (2.5 * 0.65)).floor() as usize;
                 let mut cap_height: f64 = 2.5;
-                let text = if table.source == crate::sheets::TableSource::Bends {
+                let text = if matches!(table.source, TableSource::Bends | TableSource::WeldTraveler) || table.stock_plan {
                     // Keep every digit. Some SVG renderers use wider sans-serif
                     // digits and spacing than the PDF's Helvetica metrics.
                     let ems = crate::sheets::pdf::text_width(cell).max(1.0);
@@ -1219,6 +1503,24 @@ impl EngineState {
             .as_ref()
             .ok_or_else(|| format!("PMI view '{view_id}' has no captured camera — capture one first"))?;
         refuse_perspective(view_id, camera)?;
+        self.place_sheet_view(sheet_id, view_id, position, scale)
+    }
+
+    /// Project a member's actual prepared shape at the middle of the chosen
+    /// groove, normal to its seam. The saved placement names the weld, so later
+    /// LINK refreshes move the plane and dimensions together.
+    pub fn sheet_add_preparation_section(
+        &mut self, sheet_id: Option<&str>, weld: &str, position: Option<[f64; 2]>, scale: Option<f64>,
+    ) -> Result<String, String> {
+        let data = self.preparation_drawing_data().ok_or("Open the prepared part to draw its groove section")?;
+        if !data["dimensions"].as_array().into_iter().flatten().any(|row| row["weld"] == weld) {
+            return Err(format!("No cached preparation for '{weld}'"));
+        }
+        if position.is_some_and(|p| !p.iter().all(|x| x.is_finite())) { return Err("Use a finite section position".into()); }
+        self.place_sheet_view(sheet_id, &format!("{}{weld}", PlacedView::PREPARATION_PREFIX), position, scale)
+    }
+
+    fn place_sheet_view(&mut self, sheet_id: Option<&str>, view_id: &str, position: Option<[f64; 2]>, scale: Option<f64>) -> Result<String, String> {
         let mut state = self.sheet_state();
         let sheet_id = match sheet_id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => id.to_string(),
@@ -1243,6 +1545,7 @@ impl EngineState {
             flatten_text: true,
             stage: None,
             stage_table: false,
+            bend_labels: false,
             three_d: false,
             section: None,
             detail: None,
@@ -1708,6 +2011,7 @@ impl EngineState {
             flatten_text: true,
             stage: None,
             stage_table: false,
+            bend_labels: false,
             three_d: false,
             section: Some(SectionCut {
                 source: source.to_string(),
@@ -1764,6 +2068,7 @@ impl EngineState {
             flatten_text: true,
             stage: None,
             stage_table: false,
+            bend_labels: false,
             three_d: false,
             section: section.then(|| SectionCut {
                 source: String::new(),
@@ -2063,6 +2368,7 @@ impl EngineState {
             flatten_text: true,
             stage: None,
             stage_table: false,
+            bend_labels: false,
             three_d: false,
             section: None,
             detail: Some(DetailCircle {

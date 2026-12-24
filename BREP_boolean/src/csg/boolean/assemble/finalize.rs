@@ -31,7 +31,7 @@ pub struct RepairTraceWork {
     pub exact: usize,
 }
 
-/// Lane O row 37's switch, default on since batch 17 (`0`/`off` restores the sampler): the repair reads an
+/// This switch is, default on since batch 17 (`0`/`off` restores the sampler): the repair reads an
 /// iso-line coedge in closed form.
 fn finalize_exact_iso_enabled() -> bool {
     switch!("BREP_FINALIZE_EXACT_ISO", true)
@@ -160,7 +160,7 @@ pub fn repair_edges_from_consistent_pcurves_mode(
         // pcurve); on an offset shell's fitted carriers that left every edge
         // on the eager path — 257 stations manufactured and thrown away per
         // edge, 0.65–0.77 ms of the 1.1 ms finalize on the outward box shells
-        // (lane O). The adaptive reading evaluates the same pcurve and carrier
+        //. The adaptive reading evaluates the same pcurve and carrier
         // the dense trace would, inside the same parameter window, and the
         // eager path takes that same reading right after its trace, on the
         // same bar, so every repair decision is unchanged. A reading that
@@ -187,7 +187,7 @@ pub fn repair_edges_from_consistent_pcurves_mode(
                 }
             }
         }
-        // EXACT ISO IMAGES (lane O row 37, `BREP_FINALIZE_EXACT_ISO`, default
+        // EXACT ISO IMAGES (`BREP_FINALIZE_EXACT_ISO`, default
         // off): an edge whose pcurve is an iso-line of the carrier run at the
         // edge's own parameter is bounded in closed form by the control
         // differences of the carrier's iso-curve and the edge curve
@@ -558,7 +558,7 @@ pub fn apply_assembly_heal_chain(
 
 /// Stage timing of the finalize path, one `assemble.finalize.profile` stderr
 /// line per call under `BREP_PROFILE` and no clock read without it. Added
-/// for lane O (2026-10-28): the filleted-box outward offset spent 7.3 of its
+/// 2026-10-28: the filleted-box outward offset spent 7.3 of its
 /// 17 ms in `finalize_assembled_solid` with no split to read.
 struct FinalizeClock {
     started: Option<web_time::Instant>,

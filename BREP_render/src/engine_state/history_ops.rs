@@ -348,6 +348,7 @@ impl EngineState {
         self.pump_queries();
         self.pump_topology();
         self.pump_sheet_lines();
+        self.pump_weld_clash();
         // The CAM generation queue: progress and replies, then the next job.
         self.cam_pump();
     }
@@ -630,6 +631,7 @@ impl EngineState {
     /// the next run rebuilds fully. Call BEFORE seeding a document so the seed builds
     /// through the installed runner.
     pub fn set_runner(&mut self, runner: Box<dyn crate::runner::HistoryRunner>) {
+        self.invalidate_weld_clash();
         self.runner = runner;
         self.plugin_runner_replaced();
         self.runner.reset();
@@ -664,6 +666,7 @@ impl EngineState {
     /// that the parse-error branch in [`rerun_history`](Self::rerun_history) also
     /// calls, so both paths share the continuation verbatim.
     pub(super) fn apply_run_output(&mut self, output: crate::pipeline::RunOutput) {
+        self.clear_bend_face_selection();
         let crate::pipeline::RunOutput {
             snapshot,
             mut report,
@@ -883,13 +886,23 @@ impl EngineState {
         self.member_cuts = report.member_cuts.clone();
         self.identify_drilled_feet();
         self.member_bends = report.member_bends.clone();
+        self.member_bend_faces = std::mem::take(&mut report.member_bend_faces);
         self.weld_records = report.weld_records.clone();
         self.weld_path_limits = report.weld_path_limits.clone();
         self.groove_fills = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
             report.groove_fills.clone()
         } else { Vec::new() };
+        self.double_groove_fills = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
+            report.double_groove_fills.clone()
+        } else { Vec::new() };
+        self.circumferential_grooves = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
+            std::mem::take(&mut report.circumferential_grooves)
+        } else { Vec::new() };
         self.fillet_runs = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
             report.fillet_runs.clone()
+        } else { Vec::new() };
+        self.tack_runs = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
+            std::mem::take(&mut report.tack_runs)
         } else { Vec::new() };
         self.fillet_joints = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
             report.fillet_joints.clone()
@@ -1915,7 +1928,7 @@ impl EngineState {
     /// the block is dropped. An unchanged block is therefore a no-op, which is
     /// the overwhelmingly common undo.
     pub(super) fn reinstall_rewound_parts_library(&mut self) {
-        let library = serde_json::from_value(self.history.parts_library().clone())
+        let library = serde_json::from_value(self.history.resident_parts_library())
             .unwrap_or_default();
         brep_kernel::install_parts_library(&library);
         // Every time-travel path comes through here: a rename crossed moves

@@ -186,6 +186,55 @@ pub(super) fn metric_interior_mode() -> crate::env_read::Mode {
     crate::mode_switch!("BREP_SPHERE_ATLAS_METRIC_INTERIOR", true)
 }
 
+/// Default off. A chart crossing found on a boundary chord within
+/// [`ON_EDGE_TOLERANCE`] times the radius of the chord's end is that end, when
+/// the end itself lies on the chart square's side: see
+/// [`absorb_crossings_at_samples`].
+pub(super) fn crossing_at_sample() -> bool {
+    crate::switch!("BREP_SPHERE_CHART_CROSSING_AT_SAMPLE", true)
+}
+
+/// Drop a piece of a split boundary chord that only joins a shared edge sample
+/// to a chart crossing beside it, and let the next piece start at the sample.
+///
+/// `sample_all_edges` puts a sample where the edge CURVE crosses a cube edge;
+/// [`SphereAtlas::split_segment`] then solves the crossing again on the CHORD
+/// from that sample to the next. The two roots differ by rounding (1e-11 to
+/// 3e-9 on the conformance suite's rounded prisms and two-sphere overlap, and
+/// further when a second sphere's crossing was merged into the first), and
+/// when the gap is over the splitter's endpoint fraction the sphere gains a
+/// boundary vertex the neighbouring face does not hold: three open edges at
+/// each such sample. The sample is kept only when [`chart_sides`] files it on
+/// a side of both charts the dropped crossing joined, so step 3 pins it to the
+/// cube edge as it pins a sample that lies exactly on it; otherwise the pieces
+/// are left as they were.
+fn absorb_crossings_at_samples(atlas: &SphereAtlas, pieces: &mut Vec<crate::sphere_chart::ChartSegment>, a: Vec3, b: Vec3) {
+    let reach = ON_EDGE_TOLERANCE * atlas.radius;
+    // On the side of BOTH charts: whichever of them names the point first in
+    // step 3 then files it against the cube edge.
+    let on_both_sides = |near: usize, far: usize, point: Vec3| {
+        !chart_sides(atlas, near, point).is_empty() && !chart_sides(atlas, far, point).is_empty()
+    };
+    let same = |p: Vec3, q: Vec3| p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits() && p.z.to_bits() == q.z.to_bits();
+    if pieces.len() >= 2
+        && same(pieces[0].start, a)
+        && pieces[0].end.sub(a).length() <= reach
+        && on_both_sides(pieces[0].chart, pieces[1].chart, a)
+    {
+        pieces.remove(0);
+        pieces[0].start = a;
+    }
+    let last = pieces.len().wrapping_sub(1);
+    if pieces.len() >= 2
+        && same(pieces[last].end, b)
+        && pieces[last].start.sub(b).length() <= reach
+        && on_both_sides(pieces[last].chart, pieces[last - 1].chart, b)
+    {
+        pieces.pop();
+        pieces[last - 1].end = b;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum InteriorGrid {
     EqualAngle,
@@ -324,8 +373,13 @@ fn tessellate_spherical_face(
     //    the segment alone, so the two charts sharing it agree exactly.
     let mut vertices = AtlasVertices::new();
     let mut segments = Vec::new();
+    let absorb = crossing_at_sample();
     for &(a, b) in &boundary {
-        segments.extend(atlas.split_segment(a, b)?);
+        let mut pieces = atlas.split_segment(a, b)?;
+        if absorb {
+            absorb_crossings_at_samples(&atlas, &mut pieces, a, b);
+        }
+        segments.extend(pieces);
     }
     if let Some(certificate) = certificate {
         if segments.iter().any(|piece| certificate.triangle([piece.start, piece.end, piece.end]) > chord_tolerance) {
@@ -756,6 +810,7 @@ impl FaceCharts<'_> {
                 ring_only[chart],
                 certified,
                 grid,
+                sphere_lattice::enabled(),
             )?
             else {
                 return decline(face_id, &format!("chart {chart} could not be triangulated"));
@@ -992,7 +1047,7 @@ fn chart_uv(atlas: &SphereAtlas, chart: usize, point: Vec3) -> Option<[f64; 2]> 
     Some([s.clamp(-1.0, 1.0), t.clamp(-1.0, 1.0)])
 }
 
-fn stereographic_stations(divisions: usize, seed: &mut impl FnMut([f64; 2])) {
+pub(super) fn stereographic_stations(divisions: usize, seed: &mut impl FnMut([f64; 2])) {
     use std::f64::consts::{FRAC_PI_2, SQRT_2};
 
     let sqrt_3 = 3.0_f64.sqrt();
@@ -1037,8 +1092,15 @@ fn mesh_chart(
     ring_only: bool,
     certified: Option<(sphere_certificate::Certificate, usize)>,
     interior_grid: InteriorGrid,
+    lattice: bool,
 ) -> Result<Option<Vec<[usize; 3]>>, String> {
     use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
+    let first_vertex = vertices.positions.len();
+    // The chart again, triangulated whole.
+    let whole = |vertices: &mut AtlasVertices| {
+        vertices.positions.truncate(first_vertex);
+        mesh_chart(face_id, atlas, chart, edge_points, chains, vertices, chord_tolerance, material_cap, ring_only, certified, interior_grid, false)
+    };
     let refuse = |why: &str, points: &[([f64; 2], usize)], ring: usize| -> Option<Vec<[usize; 3]>> {
         if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
             eprintln!("[sphere-atlas] face {face_id} chart {chart}: {why}");
@@ -1158,6 +1220,9 @@ fn mesh_chart(
             ));
         }
     }
+    // The lattice cells emitted as they stand, and their rim between slots.
+    let mut deep_triangles: Vec<[usize; 3]> = Vec::new();
+    let mut rim: rustc_hash::FxHashSet<(usize, usize)> = rustc_hash::FxHashSet::default();
     if !ring_only {
         // Both interior layouts use the chord-derived chart spacing and leave
         // clearance around the shared constraints.
@@ -1186,18 +1251,26 @@ fn mesh_chart(
             }
         };
         let mut interior: Vec<[f64; 2]> = Vec::new();
-        let mut seed = |uv: [f64; 2]| {
-            if certified.is_some() && material_cap.is_some_and(|(axis, cosine, _)| {
+        let outside_cap = |uv: [f64; 2]| {
+            certified.is_some() && material_cap.is_some_and(|(axis, cosine, _)| {
                 let direction = atlas.direction(chart, uv[0], uv[1]);
                 direction.dot(axis) < cosine * direction.length()
-            }) {
+            })
+        };
+        let deep = (lattice && certified.is_some() && matches!(interior_grid, InteriorGrid::Metric))
+            .then(|| sphere_lattice::deep(divisions, &segments, |uv| !outside_cap(uv)))
+            .flatten();
+        let mut seed = |uv: [f64; 2]| {
+            if outside_cap(uv) {
                 return;
             }
             if !near_constraint(uv, clearance) {
                 interior.push(uv);
             }
         };
-        if matches!(interior_grid, InteriorGrid::Metric) {
+        if let Some(deep) = &deep {
+            deep.others.iter().copied().for_each(&mut seed);
+        } else if matches!(interior_grid, InteriorGrid::Metric) {
             stereographic_stations(divisions, &mut seed);
         } else {
             for &s in &grid {
@@ -1207,11 +1280,50 @@ fn mesh_chart(
             }
         }
 
-        if certified.is_some() && vertices.positions.len() + interior.len() > CERTIFIED_FACE_POINTS {
+        if certified.is_some() && vertices.positions.len() + interior.len() + deep.as_ref().map_or(0, |deep| deep.nodes.len()) > CERTIFIED_FACE_POINTS {
             return Ok(refuse("certified sphere grid point budget", &[], 0));
         }
         for uv in interior {
             insert_free_point(&mut triangulation, atlas, chart, uv, &mut points, vertices)?;
+        }
+        if let (Some(deep), Some((certificate, _))) = (&deep, certified) {
+            let mut ids = Vec::with_capacity(deep.nodes.len());
+            for uv in &deep.nodes {
+                ids.push(vertices.push(atlas.point(chart, uv[0], uv[1])?));
+            }
+            deep_triangles.extend(deep.triangles.iter().map(|corners| corners.map(|node| ids[node as usize])));
+            if deep_triangles.iter().any(|corners| certificate.triangle(corners.map(|id| vertices.positions[id])) > chord_tolerance) {
+                return whole(vertices);
+            }
+            if debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("sphere lattice: face {face_id} chart {chart} cells={} collar points={}", deep.triangles.len(), points.len());
+            }
+            let mut placed: rustc_hash::FxHashMap<u32, _> = rustc_hash::FxHashMap::default();
+            for &edge in &deep.rim {
+                let mut ends = Vec::with_capacity(2);
+                for node in edge {
+                    if let Some(&end) = placed.get(&node) {
+                        ends.push(end);
+                        continue;
+                    }
+                    let (uv, slot, before) = (deep.nodes[node as usize], points.len(), triangulation.num_vertices());
+                    let handle = triangulation.insert(AtlasPoint { position: spade::mitigate_underflow(Point2::new(uv[0], uv[1])), authored: slot });
+                    let (Ok(handle), true) = (handle, triangulation.num_vertices() == before + 1) else {
+                        return whole(vertices);
+                    };
+                    points.push((uv, ids[node as usize]));
+                    placed.insert(node, (slot, handle));
+                    ends.push((slot, handle));
+                }
+                let [(a, from), (b, to)] = [ends[0], ends[1]];
+                if !triangulation.can_add_constraint(from, to)
+                    || triangulation.try_add_constraint(from, to).len() > 1
+                    || !triangulation.exists_constraint(from, to)
+                {
+                    return whole(vertices);
+                }
+                rim.insert((a, b));
+            }
         }
 
         // Refine until the chord sag of every triangle is under tolerance, or the
@@ -1232,14 +1344,20 @@ fn mesh_chart(
             MAX_REFINE_PASSES
         };
         let protected: rustc_hash::FxHashSet<_> = if certified.is_some() {
-            constraints.iter().map(|&(a, b)| ordered(a, b)).collect()
+            constraints.iter().chain(&rim).map(|&(a, b)| ordered(a, b)).collect()
         } else {
             rustc_hash::FxHashSet::default()
         };
         let mut refined = 0usize;
         for _ in 0..passes {
             let mut additions: Vec<[f64; 2]> = Vec::new();
+            let Some(covered) = sphere_lattice::covered(&triangulation, &rim, |point| point.authored) else {
+                return whole(vertices);
+            };
             for face in triangulation.inner_faces() {
+                if covered.contains(&face.fix().index()) {
+                    continue;
+                }
                 let slots = face.vertices().map(|vertex| vertex.data().authored);
                 let uv = slots.map(|slot| points[slot].0);
                 let corners: [Vec3; 3] = [
@@ -1316,8 +1434,14 @@ fn mesh_chart(
         }
     }
 
-    let mut triangles = Vec::new();
+    let Some(covered) = sphere_lattice::covered(&triangulation, &rim, |point| point.authored) else {
+        return whole(vertices);
+    };
+    let mut triangles = deep_triangles;
     for face in triangulation.inner_faces() {
+        if covered.contains(&face.fix().index()) {
+            continue;
+        }
         let slots = face.vertices().map(|vertex| vertex.data().authored);
         let uv = slots.map(|slot| points[slot].0);
         let mut corners = [

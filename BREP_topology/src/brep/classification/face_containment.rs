@@ -41,79 +41,35 @@ pub fn trim_station(start: f64, end: f64, index: usize, count: usize) -> f64 {
     start + (end - start) * index as f64 / count as f64
 }
 
-/// `BREP_SEAM_BAND_MERGED`: set to `"0"` (the only value compared), the
-/// doubly-periodic seam-band lane stops unwrapping a single merged seam-carrying
-/// loop, and that face goes on to the two-loop analyses or the generic scan.
-/// Read when a face is prepared; part of the prepared-face cache key.
-const SEAM_BAND_MERGED: &str = "BREP_SEAM_BAND_MERGED";
-/// The name of the switch above. Deprecated: the switch is on by default and
-/// will no longer be read from 0.41.0, which removes this name.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub const SEAM_BAND_MERGED_SWITCH: &str = SEAM_BAND_MERGED;
-
-/// `BREP_HORIZON_CONTAINMENT`: set to `"0"`, the wrapped-horizon lane declines
-/// every face. Read when a face is prepared; part of the cache key.
-const HORIZON_CONTAINMENT: &str = "BREP_HORIZON_CONTAINMENT";
-/// The name of the switch above. Deprecated: the switch is on by default and
-/// will no longer be read from 0.41.0, which removes this name.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub const HORIZON_CONTAINMENT_SWITCH: &str = HORIZON_CONTAINMENT;
-
-/// `BREP_HORIZON_SINGLE_LOOP`: set to `"0"`, the wrapped-horizon lane declines a
-/// face of one or two loops (compared: `face.loops.len() <= 2`). Read when a
-/// face is prepared; part of the cache key.
-const HORIZON_SINGLE_LOOP: &str = "BREP_HORIZON_SINGLE_LOOP";
-/// The name of the switch above. Deprecated: the switch is on by default and
-/// will no longer be read from 0.41.0, which removes this name.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub const HORIZON_SINGLE_LOOP_SWITCH: &str = HORIZON_SINGLE_LOOP;
-
-/// `BREP_HORIZON_CROSS_FRAME`: set to `"0"`, the wrapped-horizon lane combines
-/// its period images per image (Inside when any image counts odd) instead of
-/// summing each loop's parity over the images. Read per QUERY, not when the
-/// face is prepared; see [`horizon_cross_frame`].
-const HORIZON_CROSS_FRAME: &str = "BREP_HORIZON_CROSS_FRAME";
-/// The name of the switch above. Deprecated: the switch is on by default and
-/// will no longer be read from 0.41.0, which removes this name.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub const HORIZON_CROSS_FRAME_SWITCH: &str = HORIZON_CROSS_FRAME;
-
-/// `BREP_COVERING_RIM_STRIP`: set to `"0"`, the covering-rim-strip lane declines
-/// every face. Read when a face is prepared; part of the cache key.
-const COVERING_RIM_STRIP: &str = "BREP_COVERING_RIM_STRIP";
-/// The name of the switch above. Deprecated: the switch is on by default and
-/// will no longer be read from 0.41.0, which removes this name.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub const COVERING_RIM_STRIP_SWITCH: &str = COVERING_RIM_STRIP;
-
 /// `BREP_NO_SPHERE_CHART_TRIM`: SET to any value (compared: present in the
 /// environment), the sphere-chart lane stops substituting for the generic scan's
 /// parity count. `BREP_NO_SPHERE_CHARTS`, which turns every sphere-chart path
 /// off, does the same here. Read per query.
 pub const NO_SPHERE_CHART_TRIM_SWITCH: &str = "BREP_NO_SPHERE_CHART_TRIM";
 
-// The lane switches below are `"0"`-style: each is off when its environment
-// value is exactly `"0"` (`switch!(.., true)`), read through its call
-// site's once-cell while `BREP_ENV_READ_ONCE` is on. They were read once
-// under `BREP_CONTAINMENT_SWITCHES_ONCE` (lane O row 18) until S1 folded that
-// table into `switch!`; only variables set before a process starts go
-// through it, so `NO_SPHERE_CHART_TRIM_SWITCH` and the debug flags stay live.
-
 
 /// Whether the wrapped-horizon lane sums each loop's parity over the query's
-/// period images (`true`, the default) or keeps the per-image combining
-/// (`false`, [`HORIZON_CROSS_FRAME_SWITCH`] = `"0"`). Read from the environment
-/// on every call, as the lane reads it on every query.
+/// period images: always `true`.
 pub fn horizon_cross_frame() -> bool {
-    switch!(HORIZON_CROSS_FRAME, true)
+    true
 }
 
 /// Whether the sphere-chart lane may substitute for the generic scan's parity
 /// count: neither `BREP_NO_SPHERE_CHARTS` nor [`NO_SPHERE_CHART_TRIM_SWITCH`]
 /// is set. Read on every call.
 fn sphere_chart_trim_enabled() -> bool {
-    env_read!("BREP_NO_SPHERE_CHARTS").is_none()
-        && brep_geometry::env_read::var(NO_SPHERE_CHART_TRIM_SWITCH).is_err()
+    env_read!("BREP_NO_SPHERE_CHARTS").is_none() && !no_sphere_chart_trim_set()
+}
+
+/// Whether [`NO_SPHERE_CHART_TRIM_SWITCH`] is set: read on every call (a probe sets it at run
+/// time), or once per process under `BREP_SPHERE_CHART_TRIM_READ_ONCE` (default on; `=0` off).
+/// The per-call read was 9% of the trim test on the conformance board's typical Boolean cases.
+fn no_sphere_chart_trim_set() -> bool {
+    if switch!("BREP_SPHERE_CHART_TRIM_READ_ONCE", true) {
+        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        return *SET.get_or_init(|| brep_geometry::env_read::var(NO_SPHERE_CHART_TRIM_SWITCH).is_ok());
+    }
+    brep_geometry::env_read::var(NO_SPHERE_CHART_TRIM_SWITCH).is_ok()
 }
 
 fn point_segment_distance(point: Vec2, start: Vec2, end: Vec2) -> f64 {
@@ -142,26 +98,6 @@ struct SegmentPrep {
     coedge_index: usize,
     parameter_start: f64,
     parameter_end: f64,
-}
-
-/// Which of the environment switches the lanes read were set when a face was
-/// prepared; part of the cache signature so a test that flips one between two
-/// queries on one thread never answers from data prepared under the other.
-pub fn lane_switches() -> f64 {
-    let mut bits = 0u32;
-    if !switch!(SEAM_BAND_MERGED, true) {
-        bits |= 1;
-    }
-    if !switch!(HORIZON_CONTAINMENT, true) {
-        bits |= 2;
-    }
-    if !switch!(HORIZON_SINGLE_LOOP, true) {
-        bits |= 4;
-    }
-    if !switch!(COVERING_RIM_STRIP, true) {
-        bits |= 8;
-    }
-    bits as f64
 }
 
 /// Doubly-periodic seam-band lane, prepared.
@@ -745,15 +681,6 @@ fn loop_samples(prepared: &PreparedFace, face: &FaceRecord, loop_index: usize) -
     sampled
 }
 
-/// `BREP_LOOP_SAMPLE_MEMO`: set to `"0"`, [`loop_samples`] samples every loop
-/// of a newly prepared face again instead of serving a loop this thread
-/// sampled before from [`LOOP_SAMPLE_MEMO`].
-const LOOP_SAMPLE_MEMO_NAME: &str = "BREP_LOOP_SAMPLE_MEMO";
-/// The name of the switch above. Deprecated: the switch is on by default and
-/// will no longer be read from 0.41.0, which removes this name.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub const LOOP_SAMPLE_MEMO_SWITCH: &str = LOOP_SAMPLE_MEMO_NAME;
-
 /// Loops this thread sampled most recently, keyed by everything sampling
 /// reads: per coedge, in order, the pcurve's degree, knots and control points
 /// (each value by its bits, never a NaN). The prepared-face cache is keyed by
@@ -837,9 +764,6 @@ fn sample_loop(record: &LoopRecord) -> Result<Vec<Vec2>, String> {
 /// thread sampled a loop with the same signature to the bit. An error is
 /// returned and not kept.
 fn shared_loop_samples(record: &LoopRecord) -> Result<std::rc::Rc<Vec<Vec2>>, String> {
-    if !switch!(LOOP_SAMPLE_MEMO_NAME, true) {
-        return sample_loop(record).map(std::rc::Rc::new);
-    }
     use std::hash::Hasher;
     let mut hasher = rustc_hash::FxHasher::default();
     walk_loop_signature(record, &mut |value: f64| {
@@ -1023,7 +947,7 @@ fn lane<'a, T>(
 }
 
 /// The prepared faces this thread queried most recently, keyed by the EXACT
-/// data the lanes read: the environment switches, the face sense, the surface's
+/// data the lanes read: the face sense, the surface's
 /// degrees, knots and control points, and per loop each coedge's edge id,
 /// direction, pcurve degree, knots and control points. A hit compares the whole
 /// signature, value by value to the bit (and never a NaN); the hash only
@@ -1081,19 +1005,17 @@ fn face_signature_len(face: &FaceRecord) -> usize {
     let trims = face.loops.iter()
         .map(|record| loop_signature_len(record) + 2 * record.coedges.len())
         .sum::<usize>();
-    8 + surface.knots_u.len() + surface.knots_v.len() + net + trims
+    7 + surface.knots_u.len() + surface.knots_v.len() + net + trims
 }
 
-/// Walks a face's signature — `switches` ([`lane_switches`], read once by the
-/// caller), then the face's data in a fixed order, every count before the
-/// values it counts — handing each value to `visit` until it returns false.
-/// Returns whether every value was visited.
-fn walk_face_signature<F: FnMut(f64) -> bool>(face: &FaceRecord, switches: f64, visit: &mut F) -> bool {
+/// Walks a face's signature — the face's data in a fixed order, every count
+/// before the values it counts — handing each value to `visit` until it
+/// returns false. Returns whether every value was visited.
+fn walk_face_signature<F: FnMut(f64) -> bool>(face: &FaceRecord, visit: &mut F) -> bool {
     let mut flat = 0usize;
     let surface = &face.surface;
     let point = |visit: &mut F, p: &crate::Vec4| visit(p.x) && visit(p.y) && visit(p.z) && visit(p.w);
-    if !(visit(switches)
-        && visit(if face.same_sense { 1.0 } else { 0.0 })
+    if !(visit(if face.same_sense { 1.0 } else { 0.0 })
         && visit(surface.degree_u as f64)
         && visit(surface.degree_v as f64)
         && visit(surface.knots_u.len() as f64))
@@ -1140,17 +1062,16 @@ fn walk_face_signature<F: FnMut(f64) -> bool>(face: &FaceRecord, switches: f64, 
     true
 }
 
-/// The cache's hash of a face: its signature's every count, the switches and
+/// The cache's hash of a face: its signature's every count, the face's
 /// sense, the surface's first and last control point, and each pcurve's
 /// first and last knot and control point, each value by its bits. Two faces
 /// whose signatures agree to the bit hash the same.
-fn face_key_hash(face: &FaceRecord, switches: f64) -> u64 {
+fn face_key_hash(face: &FaceRecord) -> u64 {
     use std::hash::Hasher;
     let mut flat = 0usize;
     let mut hasher = rustc_hash::FxHasher::default();
     let mut write = |value: f64| hasher.write_u64(value.to_bits());
     let surface = &face.surface;
-    write(switches);
     write(if face.same_sense { 1.0 } else { 0.0 });
     write(surface.degree_u as f64);
     write(surface.degree_v as f64);
@@ -1187,7 +1108,6 @@ fn face_key_hash(face: &FaceRecord, switches: f64) -> u64 {
 fn cached_entry(
     entries: &[(u64, Vec<f64>, std::rc::Rc<PreparedFace>)],
     face: &FaceRecord,
-    switches: f64,
     hash: u64,
 ) -> Option<usize> {
     entries.iter().position(|(entry_hash, signature, _)| {
@@ -1195,7 +1115,7 @@ fn cached_entry(
             return false;
         }
         let mut at = 0;
-        let walked = walk_face_signature(face, switches, &mut |value: f64| {
+        let walked = walk_face_signature(face, &mut |value: f64| {
             let same = signature
                 .get(at)
                 .is_some_and(|stored| stored.to_bits() == value.to_bits() && !value.is_nan());
@@ -1225,18 +1145,16 @@ pub fn forget_prepared_faces() {
 fn cached_prepared_face(face: &FaceRecord) -> Option<std::rc::Rc<PreparedFace>> {
     PREPARED_FACES.with(|cache| {
         let PreparedFaceCache { entries } = &*cache.borrow();
-        let switches = lane_switches();
-        let hash = face_key_hash(face, switches);
-        cached_entry(entries, face, switches, hash).map(|index| entries[index].2.clone())
+        let hash = face_key_hash(face);
+        cached_entry(entries, face, hash).map(|index| entries[index].2.clone())
     })
 }
 
 pub fn prepared_face(face: &FaceRecord) -> std::rc::Rc<PreparedFace> {
     PREPARED_FACES.with(|cache| {
         let PreparedFaceCache { entries } = &mut *cache.borrow_mut();
-        let switches = lane_switches();
-        let hash = face_key_hash(face, switches);
-        if let Some(index) = cached_entry(entries, face, switches, hash) {
+        let hash = face_key_hash(face);
+        if let Some(index) = cached_entry(entries, face, hash) {
             if index != 0 {
                 let entry = entries.remove(index);
                 entries.insert(0, entry);
@@ -1245,7 +1163,7 @@ pub fn prepared_face(face: &FaceRecord) -> std::rc::Rc<PreparedFace> {
         }
         let signature_len = face_signature_len(face);
         let mut signature = Vec::with_capacity(signature_len);
-        walk_face_signature(face, switches, &mut |value: f64| {
+        walk_face_signature(face, &mut |value: f64| {
             signature.push(value);
             true
         });
@@ -1319,7 +1237,7 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
         // Measured on `anotherBooleanFail`'s imported body: face 280 read its
         // material band as v ∈ [0.125, 0.875] where its puncture-free twin face
         // 166 reads v ∈ [0.875, 1] ∪ [0, 0.125], and a ray crossing there was
-        // silently lost, so points OpenCASCADE calls interior classified `Out`.
+        // silently lost, so interior points classified `Out`.
         // A zero-area point removes no material from any face, so drop it
         // wherever it appears; the all-collapsed case (an untrimmed torus written
         // as a sole VERTEX_LOOP) is already answered above, so at least one real
@@ -1339,8 +1257,8 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
     // fold mass integration and tessellation use), where it IS a simple
     // polygon, and even-odd the query's period images against it. Gated on a
     // genuinely seam-crossing single loop on a doubly-periodic surface; every
-    // other face falls through unchanged. Hatch: BREP_SEAM_BAND_MERGED=0.
-    if loops_uv.len() == 1 && switch!(SEAM_BAND_MERGED, true) {
+    // other face falls through unchanged.
+    if loops_uv.len() == 1 {
         let coedges = &face.loops[retained[0]].coedges;
         let offsets = crate::topology::loop_seam_offsets(coedges, true, true, u_span, v_span)?;
         if offsets.iter().any(|o| o[0] != 0.0 || o[1] != 0.0) {
@@ -1512,12 +1430,8 @@ fn seam_band_point_in_face(
 /// the seam (≥1 fold jump); every other face returns None and keeps the plain
 /// classifier bit-identically. Loops that WIND the period (net winding ≠ 0)
 /// do not close under unwrapping — bail to the plain path rather than guess.
-/// Escape hatch `BREP_HORIZON_CONTAINMENT=0`.
 fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result<Option<HorizonPrep>, String> {
     if face.surface.closed_directions()? != (true, false) || face.loops.is_empty() {
-        return Ok(None);
-    }
-    if !switch!(HORIZON_CONTAINMENT, true) {
         return Ok(None);
     }
     // SINGLE/DOUBLE-LOOP straddlers (t91's face 675: ONE loop drawn in-domain
@@ -1528,11 +1442,7 @@ fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result
     // far-azimuth section pieces and discarding the real ones. The unwrap +
     // period-image even-odd below is loop-count-agnostic, so the gate now
     // only requires a non-empty loop set; non-straddling loops still bail to
-    // the plain path unchanged. Escape hatch: BREP_HORIZON_SINGLE_LOOP=0
-    // restores the old minimum.
-    if face.loops.len() <= 2 && !switch!(HORIZON_SINGLE_LOOP, true) {
-        return Ok(None);
-    }
+    // the plain path unchanged.
     let [u0, u1] = face.surface.domain_u()?;
     let u_period = u1 - u0;
     if u_period <= 0.0 {
@@ -1613,39 +1523,7 @@ fn wrapped_horizon_point_in_face(
     // single image. Fragment selection then kept a PHANTOM half-hole region
     // whose boundary (half the hole loop + a derived chord) minted same-sense
     // coedges at assembly. Summing per-loop parities across images restores
-    // the covering-space even-odd. Escape hatch: BREP_HORIZON_CROSS_FRAME=0
-    // restores the old per-image combining.
-    if !horizon_cross_frame() {
-        let mut best: Option<PolygonClass> = None;
-        for shift in [-u_period, 0.0, u_period] {
-            let image = Vec2 {
-                x: point.x + shift,
-                y: point.y,
-            };
-            let mut crossings = 0usize;
-            for polygon in loops {
-                match point_in_polygon(image, polygon, tolerance) {
-                    PolygonClass::Boundary => return Some(PolygonClass::Boundary),
-                    PolygonClass::Inside => crossings += 1,
-                    PolygonClass::Outside => {}
-                }
-            }
-            if crossings % 2 == 1 {
-                best = Some(PolygonClass::Inside);
-            } else if best.is_none() {
-                best = Some(PolygonClass::Outside);
-            }
-        }
-        if debug {
-            eprintln!(
-                "horizon: face {} loops={} straddling (legacy per-image) -> {:?}",
-                face.id,
-                loops.len(),
-                best
-            );
-        }
-        return best;
-    }
+    // the covering-space even-odd.
     let images = [-u_period, 0.0, u_period].map(|shift| Vec2 {
         x: point.x + shift,
         y: point.y,
@@ -1855,12 +1733,8 @@ fn winding_sphere_cap_point_in_face(
 ///   - opposite travel directions, disjoint v-hulls, and the material-left
 ///     winding rule confirming the BETWEEN strip (a complement verdict cannot
 ///     be represented on an open-v surface — decline, never guess).
-/// Escape hatch: BREP_COVERING_RIM_STRIP=0.
 fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>, String> {
     if face.surface.closed_directions()? != (true, false) || face.loops.len() != 2 {
-        return Ok(None);
-    }
-    if !switch!(COVERING_RIM_STRIP, true) {
         return Ok(None);
     }
     let [u0, u1] = face.surface.domain_u()?;
@@ -2512,7 +2386,7 @@ fn lane_from<'a>(
 /// 1. [`SeamBand`](ContainmentLane::SeamBand): `closed_directions() == (true, true)`, and
 ///    the seam-band preparation reads the face — every loop a collapsed
 ///    puncture (its trace within `1e-3` of the domain span in u and in v), one
-///    seam-crossing loop unwrapped (unless [`SEAM_BAND_MERGED_SWITCH`]), two
+///    seam-crossing loop unwrapped, two
 ///    loops the seam-band analysis reassembles, or two clean full-wrap rims (a
 ///    periodic extent of at least `0.6` period and a cross extent of at most
 ///    `0.05` of the cross span each).
@@ -2521,13 +2395,12 @@ fn lane_from<'a>(
 ///    two opposite, one flat (a v extent within `1e-6` of the v span) at a pole
 ///    (within `1e-6` of the v span of a v end).
 /// 3. [`WrappedHorizon`](ContainmentLane::WrappedHorizon): closed in exactly u, at least
-///    one loop, neither [`HORIZON_CONTAINMENT_SWITCH`] nor (for one or two
-///    loops) [`HORIZON_SINGLE_LOOP_SWITCH`], some loop of three or more samples
+///    one loop, some loop of three or more samples
 ///    stepping over the seam (a sample-to-sample u step more than a quarter
 ///    period from its period-folded value), and no loop winding the period (its
 ///    unwrapped first and last samples more than a quarter period apart).
 /// 4. [`CoveringRimStrip`](ContainmentLane::CoveringRimStrip): closed in exactly u, two
-///    loops, not [`COVERING_RIM_STRIP_SWITCH`], a sample beyond the u domain by
+///    loops, a sample beyond the u domain by
 ///    more than `1e-3` period, each loop travelling one period to within `2e-2`
 ///    period and closing in v to within `1e-3` of the v span, opposite
 ///    directions, v hulls apart by more than `1e-6` of the v span, and the lower
@@ -2570,10 +2443,9 @@ pub enum ContainmentLane {
     SphereCap,
     /// The wrapped-horizon lane: answers every point. Within the query's
     /// tolerance of a chord of `loops` at `u − u_period`, `u` or `u + u_period`
-    /// it is `Boundary`; otherwise, with `cross_frame`, each loop's even-odd
-    /// count (crossings of +u, half-open in v) at the three images summed mod
-    /// 2, odd being `Inside`; without it ([`HORIZON_CROSS_FRAME_SWITCH`] = `"0"`
-    /// when this was called), `Inside` when some image counts an odd total.
+    /// it is `Boundary`; otherwise each loop's even-odd count (crossings of +u,
+    /// half-open in v) at the three images summed mod 2, odd being `Inside`.
+    /// `cross_frame` is always `true`.
     WrappedHorizon {
         /// Each loop's samples, unwrapped sample to sample across the seam:
         /// the lane's own polygons, closed from last sample to first.
@@ -2747,16 +2619,8 @@ fn point_in_prepared_face(
                 / (segment_length * segment_length))
                 .clamp(0.0, 1.0);
     let [domain_start, domain_end] = curve.domain()?;
-    #[allow(deprecated)]
-    let small = crate::curve::small_curve_derivatives_enabled();
     let read = |parameter: f64, count: usize| -> Result<[Vec3; 3], String> {
-        if small {
-            return curve.derivatives_small(parameter, count);
-        }
-        let heap = curve.derivatives(parameter, count)?;
-        let mut grid = [Vec3::default(); 3];
-        grid[..heap.len()].copy_from_slice(&heap);
-        Ok(grid)
+        curve.derivatives_small(parameter, count)
     };
     use crate::projection::{curve_foot_newton, CurveFootPolicy, FootDomain, FootMode};
     let (parameter, _) = curve_foot_newton(curve, Vec3::new(point.x, point.y, 0.0),

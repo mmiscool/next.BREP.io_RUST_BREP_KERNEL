@@ -10,11 +10,6 @@ pub struct ReducedProfile {
     held: crate::projection::HeldCurve,
 }
 
-/// `BREP_EXTRUSION_HELD_PROFILE_CHECK=1`: project both ways and stop on any difference.
-fn held_profile_check() -> bool {
-    switch!("BREP_EXTRUSION_HELD_PROFILE_CHECK", false)
-}
-
 impl ExtrusionStructure {
     /// The profile reduced into the plane perpendicular to the sweep direction, through the
     /// profile's first control point; with `hold`, with its seed samples for repeated projection.
@@ -41,17 +36,8 @@ impl ExtrusionStructure {
     /// whose free foot is inside. The general surface solver handles that
     /// constrained problem, including its boundary curves.
     pub fn project(&self, surface: &NurbsSurface, point: Vec3) -> Option<SurfaceProjection> {
-        let check = held_profile_check();
         if let Some(held) = surface.held_extrusion_profile(self) {
-            let answer = held.and_then(|reduced| self.project_reduced(surface, point, reduced));
-            if check {
-                let fresh = self.reduce(false).and_then(|reduced| self.project_reduced(surface, point, &reduced));
-                let bits = |a: &Option<SurfaceProjection>| a.as_ref().map(|p| [p.u, p.v, p.point.x, p.point.y, p.point.z, p.distance].map(f64::to_bits));
-                if bits(&answer) != bits(&fresh) {
-                    panic!("extrusion held profile check: held {answer:?} differs from rebuilt {fresh:?} at {point:?}");
-                }
-            }
-            return answer;
+            return held.and_then(|reduced| self.project_reduced(surface, point, reduced));
         }
         let reduced = self.reduce(false)?;
         self.project_reduced(surface, point, &reduced)

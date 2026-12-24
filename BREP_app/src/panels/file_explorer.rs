@@ -149,14 +149,8 @@ pub struct FileExplorer {
     /// The visible rows (identity, is-folder) in display order — the
     /// keyboard-nav target set, refreshed every frame by [`Self::show_list`].
     nav_rows: Vec<(String, bool)>,
-    /// When (egui input time) a finger's tap last changed the folder. A row tap
-    /// PRESSED within egui's double-click delay after it is ignored: the second
-    /// tap of a double tap on a folder lands on whatever row the folder it
-    /// opened draws under the finger, and must not select or open that.
-    touch_nav_at: Option<f64>,
-    /// When the pointer was last pressed. egui forgets a press's start by the
-    /// release frame that reports the click, so it is kept here.
-    last_press_at: Option<f64>,
+    /// The second tap of a double tap on a folder, which no row may take.
+    folder_taps: crate::viewport::touch::FolderTaps,
     /// Which column the file table sorts by, and its direction (`false` = asc).
     sort_key: SortKey,
     sort_desc: bool,
@@ -235,9 +229,7 @@ impl FileExplorer {
         let mut out = FileExplorerOutput::default();
 
         let selected_before = (self.selected.clone(), self.selected_dir.clone());
-        if let Some(now) = ui.input(|i| i.pointer.any_pressed().then_some(i.time)) {
-            self.last_press_at = Some(now);
-        }
+        self.folder_taps.note(ui.ctx());
         let compact = crate::viewport::touch::compact(ui.ctx());
         if compact {
             ui.horizontal_wrapped(|ui| {
@@ -555,7 +547,7 @@ impl FileExplorer {
     /// list row behind it.
     fn after_touch_place(&mut self, ui: &egui::Ui) {
         if crate::viewport::touch::enabled(ui.ctx()) {
-            self.touch_nav_at = Some(ui.input(|i| i.time));
+            self.folder_taps.entered(ui.ctx());
             if crate::viewport::touch::compact(ui.ctx()) {
                 ui.close();
             }
@@ -812,19 +804,18 @@ impl FileExplorer {
     /// travel limits), so one tap on a folder enters it, and one tap on a file
     /// selects it for the footer's Open; a double tap opens a file only once it
     /// is the selected one. Row taps within a double tap's span of a tap that
-    /// changed the folder are ignored ([`Self::touch_nav_at`]).
+    /// changed the folder are ignored ([`Self::folder_taps`]).
     fn row_clicked(&mut self, response: &egui::Response, entry: &BrowserEntry, out: &mut FileExplorerOutput) {
         if crate::viewport::touch::enabled(&response.ctx) {
             if !response.clicked() {
                 return;
             }
-            let now = response.ctx.input(|i| i.time);
-            if double_tap_twin(&response.ctx, self.touch_nav_at, self.last_press_at) {
+            if self.folder_taps.is_second_of_double_tap(&response.ctx) {
                 return;
             }
             if entry.is_dir {
                 self.activate(&entry.identity, true, out);
-                self.touch_nav_at = Some(now);
+                self.folder_taps.entered(&response.ctx);
             } else if response.double_clicked() && self.selected.as_deref() == Some(entry.identity.as_str()) {
                 self.activate(&entry.identity, false, out);
             } else {
@@ -1144,25 +1135,13 @@ fn unc_share(s: &str) -> (String, usize) {
     }
 }
 
-/// Whether the tap being reported is the second half of a double tap whose
-/// first tap changed the folder at `nav_at`: it was pressed (`pressed_at`)
-/// after that change and within egui's double-click delay of it, exactly what
-/// egui would have counted as a double click. A later, deliberate tap is a tap.
-pub(crate) fn double_tap_twin(ctx: &egui::Context, nav_at: Option<f64>, pressed_at: Option<f64>) -> bool {
-    let delay = ctx.options(|o| o.input_options.max_double_click_delay);
-    match (nav_at, pressed_at) {
-        (Some(nav), Some(press)) => press >= nav && press - nav <= delay,
-        _ => false,
-    }
-}
-
 /// The glyph a pinned folder's row draws: the Open command's folder artwork.
 const PIN_GLYPH: &str = "\u{E011}";
 
 /// The glyph a sidebar place draws for its category — catalogued artwork
 /// (`icons.rs`), drawn by [`sidebar_row`]. The plain characters these used to
 /// be were partly missing from the UI font (🗀 and 📌 drew as empty boxes), and
-/// Root drew "/" beside its label "/" (lane U audit item 12).
+/// Root drew "/" beside its label "/".
 fn place_glyph(kind: PlaceKind) -> &'static str {
     match kind {
         PlaceKind::Home => "\u{2302}",      // ⌂ — the OS fallback font draws it (native)

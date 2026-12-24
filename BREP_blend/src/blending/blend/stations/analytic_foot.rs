@@ -1,10 +1,6 @@
-//! Optional analytic rail projection on affine planes and closed ring tori. Every accepted reading remains
+//! Analytic rail projection on affine planes and closed ring tori. Every accepted reading remains
 //! a distance to an evaluated point of the stored carrier.
 use super::*;
-
-pub(super) fn enabled() -> bool {
-    switch!("BREP_BLEND_ANALYTIC_RAIL_FOOT", true)
-}
 
 pub(super) fn distance(carrier: &NurbsSurface, point: Vec3, seed: [f64; 2]) -> Option<Result<f64, KernelRefusal>> {
     let analytic = carrier.analytic()?;

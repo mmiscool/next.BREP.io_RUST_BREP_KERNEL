@@ -370,8 +370,8 @@ const SHEET_MAX_SHARE: f32 = 0.85;
 const SHEET_PEEK_REQUEST: &str = "brep-mobile-sheet-peek";
 
 /// Ask the phone's sheet to drop to its one-line peek next frame (a handle
-/// drag on the model shows the feature it edits without covering it; Lane B
-/// item B4). No effect off a phone or with no form open.
+/// drag on the model shows the feature it edits without covering it).
+/// No effect off a phone or with no form open.
 pub(crate) fn request_sheet_peek(ctx: &egui::Context) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHEET_PEEK_REQUEST), pass));
@@ -706,6 +706,7 @@ pub struct DockOutcome {
     /// A document-level component flow a pane's row menu asked for (the BOM's;
     /// the engine-mutating half already ran in the shared dispatcher).
     pub component_request: Option<ComponentActionRequest>,
+    pub save_file: Option<super::file::SaveRequest>,
     /// What the DOCUMENT TAB STRIP inside the viewport tile was clicked for —
     /// acted on by the shell, which owns the unsaved-changes prompt (close) and
     /// the shared-panel reset (activate).
@@ -914,6 +915,7 @@ impl DockState {
             insert_component_requested: behavior.insert_component_requested,
             feature_focus: behavior.feature_focus.take(),
             component_request: behavior.component_request.take(),
+            save_file: behavior.save_file.take(),
             document_tabs: std::mem::take(&mut behavior.document_tabs),
         };
         if behavior.layout_changed && !compact {
@@ -1627,7 +1629,7 @@ impl DockState {
 
 /// The side column's floor, in points of WINDOW width: the default 30 % share
 /// left 384 pt at 1280x800, where five or more pane titles elide ("Hist…",
-/// "Qual…") and pane toolbars clip (lane U, integrator ruling P1). 420 is the
+/// "Qual…") and pane toolbars clip. 420 is the
 /// 30 % of the 1400-wide window every test-mcp script runs in, so the gate's
 /// layout does not move.
 pub const SIDE_FLOOR: f32 = 420.0;
@@ -1796,6 +1798,7 @@ struct DockBehavior<'a> {
     insert_component_requested: bool,
     feature_focus: Option<String>,
     component_request: Option<ComponentActionRequest>,
+    save_file: Option<super::file::SaveRequest>,
     document_tabs: TabsOutcome,
     /// The tab bar's own title spacing, captured at construction from the live
     /// visuals. `on_tab_button` gets no `Ui`, and it needs this to reproduce
@@ -1847,6 +1850,7 @@ impl<'a> DockBehavior<'a> {
             insert_component_requested: false,
             feature_focus: None,
             component_request: None,
+            save_file: None,
             document_tabs: TabsOutcome::default(),
             tab_title_spacing: 0.0,
             tab_fit: std::collections::HashMap::new(),
@@ -2056,6 +2060,9 @@ impl<'a> Behavior<PaneKind> for DockBehavior<'a> {
                         }
                         if outcome.component.is_some() {
                             self.component_request = outcome.component;
+                        }
+                        if outcome.save_file.is_some() {
+                            self.save_file = outcome.save_file;
                         }
                         if let Some((key, value)) = outcome.work_part_attribute {
                             if let Err(error) = self.docs.engine_mut().set_document_part_attribute(&key, value) {

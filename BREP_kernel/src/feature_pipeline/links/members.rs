@@ -4,6 +4,8 @@ use super::*;
 use super::super::{Frame, frame_corner::{self, CornerKind, MemberEnd}};
 
 mod nodes;
+mod compound;
+pub use compound::CompoundReview;
 
 fn parameters(p:&Value,line:&str) -> Result<Value,String> {
     let mut section = p.get("sections").and_then(|m|m.get(line)).unwrap_or(&p["section"]).clone();
@@ -22,6 +24,7 @@ struct Member {
     section:Value,
     ends: [MemberEnd;2],
     limits: [Frame;2],
+    compound: Option<compound::Cope>,
 }
 
 fn plane(layout: &str, index: usize, end: usize) -> String {
@@ -59,7 +62,7 @@ fn solve(scene: &SceneMap, p: &Value) -> Result<Vec<Member>,String> {
         let section=parameters(p,name)?;
         let ends = frame_corner::member_ends([curve.evaluate(a)?,curve.evaluate(b)?],&section)?;
         let [start,end] = ends.each_ref().map(|e| Frame::from_origin_normal(e.node,e.inward));
-        members.push(Member { section, ends, limits:[start?,end?] });
+        members.push(Member { section, ends, limits:[start?,end?], compound:None });
     }
     if p["corner"]=="PRIORITY" || p.get("corners").is_some() {
         nodes::apply(&mut members,lines,p,gap)?;
@@ -115,7 +118,7 @@ pub fn lines(doc: &Value) -> Result<Vec<String>,String> {
 }
 
 /// `ids[0]` is the layout feature. Each subsequent id is an occurrence.
-pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Value) -> Result<(),String> {
+pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Value) -> Result<Option<CompoundReview>,String> {
     let paths = params["lines"].as_array().filter(|a|!a.is_empty()).ok_or("Select sketch lines")?;
     if ids.len()!=paths.len()+1 || ids.iter().collect::<BTreeSet<_>>().len()!=ids.len()
         || ids.iter().any(|id|id.is_empty() || id.contains(':') || features(doc).iter().any(|f|extract_id(&f["inputParams"])==*id)) {
@@ -140,7 +143,7 @@ pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Valu
         let line = path.as_str().filter(|s| available.iter().any(|name|name==s)).ok_or("Choose an assembly sketch line")?;
         let name = format!("{prefix}-{}",i+1);
         let blank = solved[i].blank()?;
-        if let Some((leader,part)) = leaders.iter().find(|(other,_)| equal(other,&blank)) {
+        if let Some((leader,part)) = leaders.iter().find(|(other,_)| solved[i].compound.is_none() && equal(other,&blank)) {
             let pose = blank.pose.compose(&leader.pose.rigid_inverse()?)?;
             staged["features"].as_array_mut().unwrap().push(json!({"type":"ACOMP",
                 "inputParams":{"id":ids[i+1],"partName":part,"isFixed":true,"frameLayout":id,"frameIndex":i,
@@ -148,7 +151,7 @@ pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Valu
                 "persistentData":{"linkContext":context}}));
             continue;
         }
-        leaders.push((blank,name.clone()));
+        if solved[i].compound.is_none() { leaders.push((blank,name.clone())); }
         let keys = [line.to_owned(),plane(id,i,0),plane(id,i,1)].map(|key|format!("@assembly:{key}"));
         let inputs:Vec<_> = keys.iter().enumerate().map(|(k,key)|Input {
             source:key,selection:Selection {kind:if k==0 {"CURVE"} else {"DATUM"},..Default::default()}
@@ -164,8 +167,16 @@ pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Valu
         rebuild(&mut entry)?;
         staged["partsLibrary"][&name] = serde_json::to_value(entry).map_err(|e|e.to_string())?;
     }
+    let review = if let Some((i,cope)) = solved.iter().enumerate().find_map(|(i,m)| m.compound.as_ref().map(|cope|(i,cope))) {
+        let blanks = solved.iter().map(|member| {
+            let blank = member.blank()?;
+            Ok(json!([blank.section,blank.pose.elements,blank.shape]))
+        }).collect::<Result<Vec<_>,String>>()?;
+        let layout_key = library::stable_json_hash(&json!([params,blanks]));
+        Some(compound::attach(&mut staged, context, ids, paths, i, cope, layout_key)?)
+    } else { None };
     *doc = staged;
-    Ok(())
+    Ok(review)
 }
 
 /// Coordinates in the directed stock frame remove the world pose. Two

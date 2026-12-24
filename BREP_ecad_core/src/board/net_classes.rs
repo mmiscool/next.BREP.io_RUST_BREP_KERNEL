@@ -179,7 +179,8 @@ impl DesignRules {
     }
     /// The largest clearance any class asks for.
     pub fn max_clearance(&self) -> i32 {
-        self.net_classes.iter().map(|c| c.clearance).fold(self.clearance, i32::max).max(0)
+        let classes = self.net_classes.iter().map(|c| c.clearance).fold(self.clearance, i32::max);
+        self.custom_clearance_range().map_or(classes, |(_, most)| classes.max(most)).max(0)
     }
     /// The smallest clearance any class asks for.
     pub fn min_clearance(&self) -> i32 {

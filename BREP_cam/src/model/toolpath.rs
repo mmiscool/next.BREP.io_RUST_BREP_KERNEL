@@ -70,7 +70,7 @@ pub enum ArcPlane {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 #[non_exhaustive]
 pub enum MotionKind {
-    /// An expanded probe trigger move (lane C14); never ordinary cutting.
+    /// An expanded probe trigger move; never ordinary cutting.
     Probe { cycle: super::ProbeCycle },
     /// Rapid traverse clear of material.
     Rapid { to: Point3 },
@@ -154,10 +154,10 @@ pub enum MotionKind {
     /// Synchronized linear and rotary feed move: the linear axes to `to` while
     /// the rotary axes reach `axes` (lane C11b).
     LinearRotary { to: Point3, axes: Vec<RotaryWord> },
-    /// Program stop (M0) or optional stop (M1) (lane C15).
+    /// Program stop (M0) or optional stop (M1).
     Stop { optional: bool },
     /// Explicit user text passed to the post byte for byte, in order; never
-    /// interpolated or generated (lane C15).
+    /// interpolated or generated.
     PassThrough { text: String },
 }
 

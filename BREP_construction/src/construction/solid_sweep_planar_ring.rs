@@ -1,5 +1,5 @@
 //! A RING (a torus about any axis) carried by a frame along a planar cubic,
-//! read slice by slice: `BREP_SWEEP_PLANAR_RING` (on by default; `=0` restores the general route).
+//! read slice by slice.
 //!
 //! The frame turns only about `up`, square to the curve's plane, so the motion
 //! is a motion of each plane square to `up` in itself: every slice of the sweep
@@ -21,17 +21,6 @@
 use std::cell::Cell;
 
 use crate::{interpolate_curve, loft_profile_brep, BrepSolid, FrameCurve, KernelRefusal, KernelStage, OutlinePiece, SolidTool, Vec3};
-
-/// `BREP_SWEEP_PLANAR_RING`: on by default (`=0` off); on, [`crate::sweep_solid_along`]
-/// builds a ring on a planar curve from its slices.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn planar_ring_on() -> bool {
-    planar_ring_on_switch()
-}
-
-pub(crate) fn planar_ring_on_switch() -> bool {
-    crate::switch!("BREP_SWEEP_PLANAR_RING", true)
-}
 
 /// Rays along each side, rays round each end, slices each side of the
 /// ring's middle height, and the extreme slices' distance in from the

@@ -13,14 +13,6 @@
 //! refinement of the thin triangles between them is what never finished.
 use super::*;
 
-/// `BREP_TESS_RULED_BAND` (default off; `=1` meshes these walls as bands). Off by default
-/// while it leaves a pinch open: on the body a marched Viviani section builds (a ball bored
-/// by a cylinder tangent inside it), the band takes both cylinder walls and two edges at the
-/// tangent point stay unmatched, where the general road's walls close.
-pub fn ruled_band_enabled() -> bool {
-    crate::switch!("BREP_TESS_RULED_BAND", false)
-}
-
 /// Triangulate a polygon monotone in u (counter-clockwise in the chart, vertices ordered
 /// lexicographically by (u, v) along each chain) by the stack sweep. Returns counter-clockwise
 /// triangles of indices into `polygon`, or `None` when the polygon is not monotone in u.
@@ -279,7 +271,7 @@ pub(super) fn tessellate_ruled_band(
     mesh: &mut Mesh,
 ) -> Result<bool, String> {
     let _ = closed_u; // a partial wall (cut short by a boolean) is as monotone as a whole one
-    if !(ruled_band_enabled() || ruled_band_forced())
+    if !ruled_band_forced()
         || (ruled_band_mode() != BandMode::PartialCylinder
             && !matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. })))
         || polygon.len() < 4

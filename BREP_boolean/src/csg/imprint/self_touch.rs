@@ -279,8 +279,7 @@ fn face_self_touches_ref<'edge, 'curve>(
         .collect::<Result<Vec<_>, KernelRefusal>>()?;
     let mut splits = Vec::new();
     let mut found: Vec<(usize, f64)> = Vec::new();
-    // SPAN CULL (`BREP_SELF_TOUCH_SPAN_CULL`, default on, =0 restores;
-    // 2026-11-03): a pair is kept only when `closest_approach` reads it within
+    // SPAN CULL (2026-11-03): a pair is kept only when `closest_approach` reads it within
     // `band`, and that reading is ATTAINED (a probe point's distance to its
     // projection on the target), so never below the curves' true distance.
     // When every knot-span box of one edge is apart from every span box of the
@@ -288,7 +287,6 @@ fn face_self_touches_ref<'edge, 'curve>(
     // band and the pair cannot be kept: it is skipped unread. The whole-curve
     // boxes above admit pairs whose spans never come near (the orca's 8 pairs
     // at 8.4 ms each, citrus's 178 of 492; none of either within the band).
-    let span_cull = switch!(live "BREP_SELF_TOUCH_SPAN_CULL", true);
     let mut spans: Vec<Option<Option<Vec<crate::spatial::Aabb>>>> = vec![None; scans.len()];
     // A repeated edge pair's closest approach is served from `PAIR_MEMO`,
     // off with the face memo's hatches.
@@ -299,7 +297,7 @@ fn face_self_touches_ref<'edge, 'curve>(
             if shares_a_vertex(first.edge, second.edge) || !boxes_overlap(first, second, band) {
                 continue;
             }
-            if span_cull {
+            {
                 for at in [index, other] {
                     if spans[at].is_none() {
                         spans[at] = Some(crate::curve_curve_intersection::span_boxes(&scans[at].curve).ok().flatten());

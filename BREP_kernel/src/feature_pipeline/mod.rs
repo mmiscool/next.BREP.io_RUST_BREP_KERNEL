@@ -27,7 +27,8 @@ pub fn validate_literal_feature_params(feature_type: &str, params: &serde_json::
 
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
 use crate::{KernelRefusal, NurbsCurve, Vec3};
@@ -69,6 +70,10 @@ pub mod frame_corner;
 pub mod frame_section;
 // Rename a feature and every name built from its id, in one document edit.
 pub mod rename;
+// The OpenSCAD import: a program's CSG tree written as a feature history.
+pub mod openscad_history;
+mod openscad_section;
+mod openscad_polyhedron;
 pub mod pmi;
 pub mod ports;
 pub use features::import3d::imported_solid_names;
@@ -77,12 +82,9 @@ mod expression;
 pub(crate) mod loop_nesting;
 #[path = "features/mod.rs"]
 pub(crate) mod features;
-// Observation only: the shadow early cutoff and the resolver read trace.
-pub(crate) mod early_cutoff;
-pub use early_cutoff::{take_observation_report, ObservationReport};
 pub use features::common::{first_reference_name, reference_names};
-pub use features::weld::{FilletJoint, FilletRun, FilletSide, JointRun};
-pub use features::weld::groove::{GrooveBand, GrooveFill};
+pub use features::weld::{FaceSeam, FilletJoint, FilletRun, FilletSide, JointRun, discover_face_seams, has_controlled_fillet_stations};
+pub use features::weld::groove::{CircumferentialGroove, DoubleGrooveFill, GrooveBand, GrooveFill};
 pub use features::member::MemberCut;
 pub use features::member_bend::{
     CompanyBendFrame, CompanyBendSection, CompanyFrameRule, MemberBend, MemberBendEndTrim,
@@ -90,6 +92,7 @@ pub use features::member_bend::{
 };
 pub use features::weld::is_weld_type;
 pub use features::gear::is_gear_type;
+pub use features::hole::{standard_hole_size, StandardHoleSize};
 /// The NURBS Solid's cage resolver, which the engine's cage editor reads its
 /// handles through (`resolve_cage`, `primitive_cage`, `has_persisted_cage`).
 pub use features::nurbs_solid;
@@ -118,7 +121,7 @@ pub fn pattern_parse_suppressed(value: Option<&serde_json::Value>) -> Vec<i64> {
 // `inputParams.nativeBrep` part document. Lives WITH the feature that reads it
 // back (one naming convention, one implementation); exported for the import
 // lanes that build part documents.
-pub use features::import3d::{native_import_payload, native_import_payload_with_appearance};
+pub use features::import3d::{native_import_payload, native_import_payload_named, native_import_payload_with_appearance};
 pub(crate) mod scene_metadata;
 // The Colour field every body-making feature carries; resolved at the run's
 // tail into a side map of its own, never into the metadata store.
@@ -145,7 +148,7 @@ pub use context_offer::{feature_context_applicable, SelectionProbe};
 mod sheet_metal;
 // Flat-pattern (unfold) → 2D vector export, for the native engine's export lane.
 // Keyed by resident handle so `SheetTree` stays private to the pipeline.
-pub use sheet_metal::{flat_pattern_dxf, flat_pattern_svg, is_sheet_metal_handle};
+pub use sheet_metal::{flat_pattern_dxf, flat_pattern_svg, is_sheet_metal_handle, sheet_metal_thickness};
 
 pub use expression::{format_expressions, Env};
 // The sketch loop-id write-back (the editor calls it on commit) — the
@@ -438,6 +441,10 @@ pub struct FeatureResult {
     /// is nearly all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The subset of notes about failed nested rebuilds that must follow
+    /// the recovered geometry into an enclosing part snapshot.
+    #[serde(skip)]
+    pub(crate) snapshot_warnings: Vec<String>,
     /// MEASURED approximations a SUCCESSFUL result carries
     /// ([`crate::Approximation`]): the result stands, and each entry says by
     /// how much and why it is not exact — today, an imported body whose shell
@@ -505,6 +512,9 @@ pub struct FeatureResult {
     pub member_bend: Option<MemberBend>,
     #[serde(skip)]
     pub member_bend_rows: Vec<MemberBend>,
+    /// Solved display face names for each directed bend path in this feature.
+    #[serde(skip)]
+    pub member_bend_faces: std::collections::BTreeMap<String, Vec<String>>,
     /// Sum of authored root stretches that actually produced bead solids.
     #[serde(skip)]
     pub deposited_length: Option<f64>,
@@ -513,9 +523,24 @@ pub struct FeatureResult {
     /// Complete verified run set in side and interval order. Empty on any fallback.
     #[serde(skip)]
     pub fillet_runs: Vec<FilletRun>,
+    /// Verified tack stretches for a tack-first assembly job.
+    #[serde(skip)]
+    pub tack_runs: Vec<FilletRun>,
     /// Accepted cross section from a groove fill. Never reconstructed from its box.
     #[serde(skip)]
     pub groove_fill: Option<GrooveFill>,
+    /// A verified pair of deposits approached from opposite sides.
+    #[serde(skip)]
+    pub double_groove_fill: Option<DoubleGrooveFill>,
+    /// Verified circular root and start section from an active pipe bead.
+    #[serde(skip)]
+    pub circumferential_groove: Option<CircumferentialGroove>,
+    /// Each replaced pipe and prior ring weld whose opposite bevel stays intact.
+    #[serde(skip)]
+    pub preserved_circumferential_supports: Vec<(String, String)>,
+    /// Assembly-local backing witnesses from a groove eligible for a second preparation.
+    #[serde(skip)]
+    groove_preparations: Vec<(String, Arc<features::weld::groove::Backing>)>,
     /// Unsupported CAM geometry does not invalidate an otherwise sound bead.
     #[serde(skip)]
     pub weld_path_limit: Option<String>,
@@ -588,6 +613,7 @@ impl FeatureResult {
             suppressed_by: None,
             unresolved: Vec::new(),
             notes: Vec::new(),
+            snapshot_warnings: Vec::new(),
             approximations: Vec::new(),
             reused: false,
             profiles: Vec::new(),
@@ -601,10 +627,16 @@ impl FeatureResult {
             member_cut: None,
             member_bend: None,
             member_bend_rows: Vec::new(),
+            member_bend_faces: Default::default(),
             deposited_length: None,
             fillet_joint: None,
             fillet_runs: Vec::new(),
+            tack_runs: Vec::new(),
             groove_fill: None,
+            double_groove_fill: None,
+            circumferential_groove: None,
+            preserved_circumferential_supports: Vec::new(),
+            groove_preparations: Vec::new(),
             weld_path_limit: None,
             weld_custom_filler: None,
             weld_joint_solids: Vec::new(),
@@ -1036,6 +1068,13 @@ impl PortRecord {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SceneMap {
     pub solids: HashMap<String, u32>,
+    /// Each solid name a feature removed while adding no solid (a Boolean
+    /// that left nothing) -> that feature. A later reference to such a name
+    /// is refused by name (`emptied_reference`), unless the referencing
+    /// feature takes an emptied operand as the empty set
+    /// (`features::common::empty_operands_as_empty_set`).
+    #[serde(default)]
+    pub emptied: HashMap<String, String>,
     pub faces: HashMap<String, FaceRef>,
     pub edges: HashMap<String, EdgeRef>,
     /// CONTAINER name -> the faces it stands for. A profile-swept feature names
@@ -1182,9 +1221,21 @@ pub struct Preparation {
     /// The handle the name held before this weld: for a component member's
     /// first preparation, the component's own body (owned by its ACOMP entry).
     pub prior: u32,
+    #[serde(skip)]
+    groove: Option<Arc<features::weld::groove::Backing>>,
 }
 
 impl SceneMap {
+    /// A shallow view of the nominal stock before in-context welds and cuts.
+    /// The scene and its history cache continue to own the geometry handles.
+    fn nominal_weld_stock(&self) -> Self {
+        let mut nominal = self.clone();
+        while let Some(weld) = nominal.weld_prepared.values().find_map(|chain| chain.last().map(|step| step.weld.clone())) {
+            nominal.restore_prepared(&weld);
+        }
+        nominal
+    }
+
     /// The weld that prepared a component member in context and the
     /// component's own (unprepared) handle; `None` for any other name.
     pub fn context_member(&self, name: &str) -> Option<&Preparation> {
@@ -1246,7 +1297,6 @@ impl SceneMap {
     }
 
     pub fn resolve_solid(&self, name: &str) -> Option<u32> {
-        early_cutoff::note_read(name);
         self.solids.get(name).copied().or_else(|| {
             self.solid_aliases
                 .get(name)
@@ -1257,7 +1307,6 @@ impl SceneMap {
 
     /// Resolve a face name to its `(handle, face_id)` (exact match).
     pub fn resolve_face(&self, name: &str) -> Option<FaceRef> {
-        early_cutoff::note_read(name);
         if let Some(face) = self.faces.get(name) {
             return Some(*face);
         }
@@ -1280,7 +1329,6 @@ impl SceneMap {
     /// selection-list consumers use — [`Self::resolve_face`] is its single-face
     /// sibling.
     pub fn resolve_face_group(&self, name: &str) -> Vec<FaceRef> {
-        early_cutoff::note_read(name);
         if let Some(face) = self.faces.get(name) {
             return vec![*face];
         }
@@ -1299,7 +1347,6 @@ impl SceneMap {
 
     /// Every edge a name stands for — [`Self::resolve_face_group`] for edges.
     pub fn resolve_edge_group(&self, name: &str) -> Vec<EdgeRef> {
-        early_cutoff::note_read(name);
         if let Some(edge) = self.edges.get(name) {
             return vec![*edge];
         }
@@ -1346,7 +1393,6 @@ impl SceneMap {
     /// implemented feature consumes it yet.
     #[allow(dead_code)]
     pub fn resolve_edge(&self, name: &str) -> Option<EdgeRef> {
-        early_cutoff::note_read(name);
         if let Some(edge) = self.edges.get(name) {
             return Some(*edge);
         }
@@ -1373,19 +1419,16 @@ impl SceneMap {
     /// resolution and the canonical name can never disagree.
     pub fn resolve_profile_named<'a>(&'a self, name: &str) -> Option<(&'a str, &'a SketchProfile)> {
         let found = sketch_alias_lookup(&self.profiles, name);
-        early_cutoff::note_read(found.map_or(name, |(canonical, _)| canonical));
         found
     }
 
     /// Resolve a named plane frame (exact match), for sketch/plane resolution.
     pub fn resolve_frame(&self, name: &str) -> Option<Frame> {
-        early_cutoff::note_read(name);
         self.frames.get(name).copied()
     }
 
     /// Resolve a named axis line (exact match), for revolve/sweep.
     pub fn resolve_axis(&self, name: &str) -> Option<Axis> {
-        early_cutoff::note_read(name);
         self.axes.get(name).copied()
     }
 
@@ -1393,7 +1436,6 @@ impl SceneMap {
     /// for sweep/path_sweep/rib trajectories.
     pub fn resolve_path(&self, name: &str) -> Option<&Vec<NurbsCurve>> {
         let found = sketch_alias_lookup(&self.paths, name);
-        early_cutoff::note_read(found.map_or(name, |(canonical, _)| canonical));
         found.map(|(_, value)| value)
     }
 
@@ -1419,10 +1461,6 @@ impl SceneMap {
             let id = |key: &str| key[prefix.len()..].parse::<u64>().ok();
             id(a.0).cmp(&id(b.0)).then_with(|| a.0.cmp(b.0))
         });
-        early_cutoff::note_read(canonical);
-        for (key, _) in &found {
-            early_cutoff::note_read(key);
-        }
         Some(found)
     }
 
@@ -1447,13 +1485,11 @@ impl SceneMap {
     /// yet (mirrors `resolve_edge`).
     #[allow(dead_code)]
     pub fn resolve_point(&self, name: &str) -> Option<Vec3> {
-        early_cutoff::note_read(name);
         self.points.get(name).map(|point| point.position)
     }
 
     /// Resolve a connection point by its address (exact match).
     pub fn resolve_port(&self, name: &str) -> Option<&PortRecord> {
-        early_cutoff::note_read(name);
         self.ports.get(name)
     }
 
@@ -1479,6 +1515,7 @@ impl SceneMap {
     /// invalidated; freeing here would kill a clean upstream feature's cached
     /// solid the moment a downstream boolean consumed it.
     fn apply(&mut self, result: &FeatureResult) {
+        note_emptied(result, &mut self.emptied);
         // A weld that removes a solid and adds it back under the same name
         // prepared it: remember the body it was cut from (once per weld, so a
         // re-applied posed result keeps it). Any other consumer of the name
@@ -1492,6 +1529,8 @@ impl SceneMap {
                     if chain.last().is_none_or(|last| last.weld != result.id) {
                         chain.push(Preparation {
                             weld: result.id.clone(), prior, machined: result.feature_type=="WELDMENT.CUT",
+                            groove: result.groove_preparations.iter().find(|(body, _)| body == name)
+                                .map(|(_, backing)| Arc::clone(backing)),
                         });
                     }
                 }
@@ -1710,7 +1749,7 @@ pub struct FeatureContext<'a> {
     pub scene: &'a SceneMap,
     /// `Some` when the history walk knows nothing that follows this feature
     /// references the solids it consumes, by face name or by persistent data
-    /// (lane X row 11b): the boolean feature may then re-seat an operand's
+    ///: the boolean feature may then re-seat an operand's
     /// cylinder seam before imprint. `None` (the walk cannot tell, or a later
     /// feature might reference them, or a direct `execute_feature` call)
     /// never re-seats.
@@ -1720,7 +1759,7 @@ pub struct FeatureContext<'a> {
     /// carries persistent data): each later reference string that spells this
     /// feature's id or a face name of a solid it consumes. A feature's
     /// boolean may then join a cylinder wall split only along its seam
-    /// (`BREP_FACE_MERGE_RESEAM`) unless one of them would read the joined
+    /// unless one of them would read the joined
     /// body differently. `None` (a direct `execute_feature` call, an internal
     /// sub-feature) never joins.
     pub rejoin_references: Option<&'a [String]>,
@@ -1976,6 +2015,9 @@ pub(crate) fn execute_feature_with_later(
         "P.CO" | "CONE" => features::cone::execute(&ctx),
         "P.T" | "TORUS" => features::torus::execute(&ctx),
         "P.PY" | "PYRAMID" => features::pyramid::execute(&ctx),
+        "P.PH" => features::polyhedron::execute(&ctx),
+        "HULL" => features::hull::execute(&ctx),
+        "MINKOWSKI" => features::minkowski::execute(&ctx),
         "NS" | "NURBS SOLID" | "NURBSSOLID" => features::nurbs_solid::execute(&ctx),
         // --- Add-material ---
         "E" | "EXTRUDE" => features::extrude::execute(&ctx),
@@ -2134,9 +2176,6 @@ struct CachedFeature {
     /// wavefront (below) only sees dirtiness WITHIN one run; this sees it across
     /// runs by comparing the input content directly. See `feature_output_version`.
     output_version: u64,
-    /// The shadow early cutoff's stamps for this entry (only while
-    /// `BREP_HISTORY_EARLY_CUTOFF_SHADOW` is on; `None` otherwise).
-    shadow: Option<early_cutoff::ShadowEntry>,
 }
 
 thread_local! {
@@ -2190,7 +2229,6 @@ pub fn clear_history_cache() {
     parts_library::clear_rebuilt_memo();
     // The per-coedge reading memo the boolean's operand preparation keeps.
     crate::clear_reading_memos();
-    crate::mass_properties::clear_cell_memo();
     // The per-face mesh fragments the soundness scan and the display share.
     crate::watertight_tessellation::clear_face_memo();
     crate::soundness::pair_memo::clear();
@@ -2238,6 +2276,22 @@ fn descriptor_fingerprint(descriptor: &FeatureDescriptor, env: &Env) -> u64 {
             hash_evaluated(&serde_json::Value::Object(params), env, &mut hasher);
         }
         _ => hash_evaluated(&descriptor.input_params, env, &mut hasher),
+    }
+    // A window's endpoints are expressions inside a single form field.
+    // They must refit when a driving expression changes, even though the
+    // whole field is not itself an expression.
+    if descriptor.feature_type == "WELD" && has_controlled_fillet_stations(&descriptor.input_params) {
+        if let Some(source) = descriptor.input_params.get("noWeldWindows") {
+            match features::weld::stations::parse_windows(Some(source), env) {
+                Ok(windows) => {
+                    for (start, stop) in windows {
+                        start.to_bits().hash(&mut hasher);
+                        stop.to_bits().hash(&mut hasher);
+                    }
+                }
+                Err(reason) => reason.hash(&mut hasher),
+            }
+        }
     }
     hash_evaluated(&descriptor.persistent_data, env, &mut hasher);
     hasher.finish()
@@ -2363,7 +2417,7 @@ fn has_persistent_data(value: &serde_json::Value) -> bool {
     }
 }
 
-/// The boolean's seam re-seat gate (lane X row 11b): `None` when a feature
+/// The boolean's seam re-seat gate: `None` when a feature
 /// after it carries persistent data (an id-based reference this walk cannot
 /// read) or it consumes no resident solid; otherwise every face and edge name
 /// of the solids it consumes that a later feature's inputParams text spells
@@ -2687,6 +2741,42 @@ fn pass_through_suppressed(
     }
 }
 
+/// Records the solid names a feature removed while adding no solid, and
+/// forgets any name it made again.
+fn note_emptied(result: &FeatureResult, emptied: &mut HashMap<String, String>) {
+    for added in &result.added {
+        emptied.remove(&added.name);
+    }
+    if result.error.is_none() && result.added.is_empty() {
+        for name in &result.removed {
+            emptied.insert(name.clone(), result.id.clone());
+        }
+    }
+}
+
+/// A feature that missed a name an earlier feature emptied is refused by
+/// name: the solid it asks for is not there because a Boolean left nothing,
+/// which no repair of the reference can fix.
+fn refuse_emptied_references(result: &mut FeatureResult, emptied: &HashMap<String, String>) {
+    if result.error.is_some() {
+        return;
+    }
+    let missed: Vec<(&String, &String)> =
+        result.unresolved.iter().filter_map(|name| emptied.get(name).map(|by| (name, by))).collect();
+    if missed.is_empty() {
+        return;
+    }
+    let listed = missed.iter().map(|(name, by)| format!("`{name}` (emptied by `{by}`)")).collect::<Vec<_>>().join(", ");
+    let message = format!(
+        "feature {} ({}) refers to a solid an earlier feature left empty: {listed}",
+        result.id, result.feature_type
+    );
+    let refusal = crate::KernelRefusal::input(crate::KernelStage::Collect, "emptied_reference", message);
+    let unresolved = std::mem::take(&mut result.unresolved);
+    *result = FeatureResult::refuse(result.id.clone(), result.feature_type.clone(), refusal);
+    result.unresolved = unresolved;
+}
+
 fn produced_names(result: &FeatureResult) -> Vec<String> {
     let mut names = Vec::new();
     for added in &result.added {
@@ -2787,6 +2877,7 @@ fn history_pass(
     observe: &mut dyn FnMut(HistoryProgress<'_>) -> bool,
     solved: Option<links::Report>,
 ) -> HistoryResult {
+    let fabrication_end = request.weldment.as_ref().is_none_or(|state| state.view == weldment::View::AsMachined);
     let projection = weldment::project(request);
     let request = projection.as_ref().ok().and_then(Option::as_ref).unwrap_or(request);
     let _plugin_scope = extension::enter(&request.plugins);
@@ -2855,14 +2946,6 @@ fn history_pass(
     // `feature_output_version` so cross-run reuse is decided by input CONTENT.
     let mut name_version: HashMap<String, u64> = HashMap::new();
     let mut seen_ids: HashMap<String, ()> = HashMap::new();
-    // Observation only (`early_cutoff`): a content-keyed shadow of `changed`
-    // and `name_version`, and which feature last produced each name. They
-    // never feed a decision.
-    let shadow = early_cutoff::shadow_on();
-    let trace = early_cutoff::trace_on();
-    let mut shadow_changed: HashMap<String, ()> = HashMap::new();
-    let mut shadow_version: HashMap<String, u128> = HashMap::new();
-    let mut producer: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
 
     // The declared connection points whose placement nothing the walk builds
     // can move, published BEFORE it so a SPLINE in the same document can
@@ -2872,12 +2955,6 @@ fn history_pass(
     // invalidated when the point moves.
     for (name, version) in ports::seed_history_run(request, &mut scene, &env) {
         available.insert(name.clone(), ());
-        if shadow {
-            shadow_version.insert(name.clone(), u128::from(version));
-        }
-        if trace {
-            producer.insert(name.clone(), "(ports)".into());
-        }
         name_version.insert(name, version);
     }
 
@@ -2890,7 +2967,7 @@ fn history_pass(
     let mut suppressed_names: HashMap<String, String> = HashMap::new();
 
     let total = request.features.len();
-    // Lane X row 11b: each feature's inputParams text, and whether any feature
+    // Each feature's inputParams text, and whether any feature
     // AFTER index i carries persistent data (an id-based reference this walk
     // cannot read), for the boolean feature's seam re-seat gate.
     let input_texts: Vec<String> = request.features.iter().map(|descriptor| descriptor.input_params.to_string()).collect();
@@ -3040,23 +3117,6 @@ fn history_pass(
         // Computed for EVERY feature (cacheable or not) so its produced names can
         // publish a version for downstream consumers.
         let output_version = feature_output_version(fingerprint, &consumed, &name_version);
-        // The shadow's own decision: the same clauses, with the consumed names'
-        // CONTENT stamps in place of their producers' versions.
-        let shadow_input = shadow.then(|| early_cutoff::input_version(fingerprint, &consumed, &shadow_version));
-        let shadow_clean = shadow
-            && cacheable
-            && !library_dirty
-            && !request.force_rebuild.iter().any(|forced| forced == &id)
-            && HISTORY_CACHE.with(|cache| {
-                cache.borrow().get(&id).is_some_and(|entry| {
-                    !entry.posed_externally
-                        && entry.fingerprint == fingerprint
-                        && entry.consumed == consumed
-                        && consumed.iter().all(|name| !shadow_changed.contains_key(name))
-                        && entry.shadow.as_ref().is_some_and(|stamps| Some(stamps.input_version) == shadow_input)
-                })
-            });
-
         let clean = cacheable
             && !library_dirty
             && !request.force_rebuild.iter().any(|forced| forced == &id)
@@ -3083,22 +3143,8 @@ fn history_pass(
             if let Some(cause) = &result.suppressed_by {
                 suppressed.insert(id.clone(), cause.clone());
             }
-            if shadow {
-                if !shadow_clean {
-                    early_cutoff::record(|report| report.shadow_stricter.push(id.clone()));
-                }
-                let stamps = HISTORY_CACHE.with(|cache| {
-                    cache.borrow().get(&id).and_then(|entry| entry.shadow.as_ref().map(|shadow| shadow.stamps.clone()))
-                });
-                for name in produced_names(&result) {
-                    shadow_version.insert(name.clone(), stamps.as_ref().and_then(|stamps| stamps.get(&name).copied()).unwrap_or_default());
-                }
-            }
             for name in produced_names(&result) {
                 available.insert(name.clone(), ());
-                if trace {
-                    producer.insert(name.clone(), id.clone());
-                }
                 // A clean feature's current version equals its cached one; publish
                 // it so downstream consumers hash the SAME value they cached against.
                 name_version.insert(name, output_version);
@@ -3113,11 +3159,9 @@ fn history_pass(
         }
 
         // Dirty: the old entry (if any) dies — its blast radius joins `changed`.
-        let mut old_shadow: Option<early_cutoff::ShadowEntry> = None;
         let mut old_produced: Vec<String> = Vec::new();
         if cacheable {
             if let Some(old) = HISTORY_CACHE.with(|cache| cache.borrow_mut().remove(&id)) {
-                old_shadow = old.shadow.clone();
                 if !suppressed_refs.is_empty() {
                     old_produced = produced_names(&old.result);
                 }
@@ -3146,9 +3190,6 @@ fn history_pass(
         // makes: none of them drops another's reports before the consume below.
         let blend_operation = crate::blend::BlendOperation::enter();
         let feature_profile = crate::boolean::profile::Feature::begin();
-        if trace {
-            early_cutoff::begin_trace();
-        }
         let feat_start = web_time::Instant::now();
         // A finishing cutter lives in solved assembly coordinates. Reserve its
         // normal cache slot here and populate it after every posed weld.
@@ -3171,9 +3212,7 @@ fn history_pass(
                 }
             }
         }
-        if trace {
-            early_cutoff::end_trace(&id, &consumed, &producer);
-        }
+        refuse_emptied_references(&mut result, &scene.emptied);
         feature_profile.finish(&id, feature_ms);
         timings.push((id.clone(), feature_ms));
         // A result the soundness acceptance REPAIRED rather than returned as
@@ -3253,40 +3292,8 @@ fn history_pass(
         }
 
         let produced = produced_names(&result);
-        // The shadow: a name joins its `changed` only when its stamp moved, and
-        // a re-run the shadow would have kept is judged by the truth digest.
-        let shadow_entry = shadow.then(|| {
-            let stamps = early_cutoff::stamps(&result);
-            let truth = early_cutoff::truth(&result);
-            for name in &produced {
-                let stamp = stamps.get(name).copied().unwrap_or_default();
-                if old_shadow.as_ref().and_then(|old| old.stamps.get(name)) != Some(&stamp) {
-                    shadow_changed.insert(name.clone(), ());
-                }
-                shadow_version.insert(name.clone(), stamp);
-            }
-            for name in &result.removed {
-                shadow_changed.insert(name.clone(), ());
-            }
-            if shadow_clean && !halt {
-                let agrees = old_shadow.as_ref().is_some_and(|old| old.truth == truth);
-                early_cutoff::record(|report| {
-                    report.comparisons += 1;
-                    if agrees {
-                        report.agreements += 1;
-                        report.saved_ms += feature_ms;
-                    } else {
-                        report.disagreements.push(format!("{id} ({})", descriptor.feature_type));
-                    }
-                });
-            }
-            early_cutoff::ShadowEntry { stamps, truth, input_version: shadow_input.unwrap_or_default() }
-        });
         for name in &produced {
             available.insert(name.clone(), ());
-            if trace {
-                producer.insert(name.clone(), id.clone());
-            }
             changed.insert(name.clone(), ());
             // Publish this run's version for the name. Runs for cacheable AND
             // non-cacheable (empty/duplicate id) features alike — a non-cacheable
@@ -3304,18 +3311,6 @@ fn history_pass(
             touched.extend(result.removed.iter().map(|name| (name.clone(), ())));
             HISTORY_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                // The cutoff keeps a consumer's entry while its producer's dies:
-                // that is only sound if no two live entries own one handle.
-                if shadow {
-                    for added in &result.added {
-                        if let Some((other, _)) = cache.iter().find(|(other, entry)| {
-                            **other != id && entry.result.added.iter().any(|theirs| theirs.handle == added.handle)
-                        }) {
-                            let shared = format!("{id}:{} also owned by {other}", added.name);
-                            early_cutoff::record(|report| report.shared_handles.push(shared));
-                        }
-                    }
-                }
                 cache.insert(
                     id.clone(),
                     CachedFeature {
@@ -3326,7 +3321,6 @@ fn history_pass(
                         consumed,
                         touched,
                         output_version,
-                        shadow: shadow_entry,
                     },
                 );
             });
@@ -3391,6 +3385,7 @@ fn history_pass(
     if results.iter().any(|result| result.feature_type=="WELDMENT.CUT" || features::weld::is_weld_type(&result.feature_type)) {
         assembly::publish_weld_scene(&scene, &moved_welds);
     }
+    if fabrication_end { links::preparations::settle(request, &env, &scene); }
     // Wire-harness tail: route the block's connections over the ports and
     // spline segments the run published, and build the bundle solids. Its
     // solids ride an extra result so the display pipeline shows them through
@@ -3589,28 +3584,48 @@ fn pose_weld_outputs(request: &HistoryRequest, env: &Env, results: &mut [Feature
         // (a groove with no root face); it is back once the member is
         // restored for the rebuild.
         let prepared = scene.weld_prepared.values().any(|chain| chain.iter().any(|link| link.weld == result.id));
-        (seam || prepared) && result.weld_joint_solids.iter().all(|solid| scene.solids.contains_key(solid))
+        let resident = result.added.iter().all(|added| {
+            scene.solids.get(&added.name) == Some(&added.handle) ||
+                scene.weld_prepared.get(&added.name).is_some_and(|chain| chain.iter().any(|link| link.prior == added.handle))
+        });
+        resident && (seam || prepared) && result.weld_joint_solids.iter().all(|solid| scene.solids.contains_key(solid))
     }).collect();
-    // Rebuilds run after every other weld is posed and every rebuilt weld is
-    // withdrawn, so a rebuilt bead is checked against the solved scene only.
-    let mut rebuilds = Vec::new();
-    for ((index, owner, joints), rebuildable) in weld_poses.into_iter().zip(rebuildable) {
-        let seam_delta = owner_delta(scene, owner.as_ref());
-        // A fitted weld (its entry lists every owner) is rebuilt and re-checked
-        // when the solve moved anything at all: its corner, an obstacle or the
-        // bead itself.
-        let identity = crate::AffineTransform::new(IDENTITY_POSE).ok();
-        let moved = |delta: Option<crate::AffineTransform>| match (delta, &identity) {
-            (Some(delta), Some(identity)) => !same_motion(&delta, identity),
-            _ => false,
-        };
-        let apart = !joints.is_empty()
-            && (moved(seam_delta) || joints.iter().any(|joint| moved(owner_delta(scene, joint.as_ref()))));
-        // A consumed bead stays consumed: only a resident bead is rebuilt.
-        let resident = results[index].added.iter().all(|added| scene.solids.get(&added.name) == Some(&added.handle));
-        if apart && resident && rebuildable {
-            withdraw_weld(results, scene, index);
-            rebuilds.push(index);
+    let rebuilds = {
+        let eligible: HashMap<_, _> = weld_poses.iter().zip(&rebuildable)
+            .filter(|(_, eligible)| **eligible)
+            .map(|((index, _, _), _)| (results[*index].id.as_str(), *index)).collect();
+        let mut later_cuts = HashMap::<&str, Vec<&str>>::new();
+        for chain in scene.weld_prepared.values() {
+            for pair in chain.windows(2) {
+                later_cuts.entry(&pair[0].weld).or_default().push(&pair[1].weld);
+            }
+        }
+        let identity = crate::AffineTransform { elements: IDENTITY_POSE };
+        let moved = |owner| owner_delta(scene, owner).is_some_and(|delta| !same_motion(&delta, &identity));
+        let mut rebuilds = BTreeSet::new();
+        for (index, owner, joints) in &weld_poses {
+            let id = results[*index].id.as_str();
+            if !eligible.contains_key(id) || joints.is_empty() ||
+                !(moved(owner.as_ref()) || joints.iter().any(|joint| moved(joint.as_ref()))) {
+                continue;
+            }
+            let mut pending = vec![id];
+            let mut chain = BTreeSet::new();
+            while let Some(weld) = pending.pop() {
+                let Some(&index) = eligible.get(weld) else {
+                    chain.clear();
+                    break;
+                };
+                if chain.insert(index) {
+                    pending.extend(later_cuts.get(weld).into_iter().flatten().copied());
+                }
+            }
+            rebuilds.extend(chain);
+        }
+        rebuilds
+    };
+    for (index, owner, _) in weld_poses {
+        if rebuilds.contains(&index) {
             continue;
         }
         let Some((owner, before)) = owner else { continue; };
@@ -3665,9 +3680,14 @@ fn pose_weld_outputs(request: &HistoryRequest, env: &Env, results: &mut [Feature
             });
         }
     }
+    // Withdraw later cuts first so no live chain refers to a freed body.
+    for &index in rebuilds.iter().rev() {
+        withdraw_weld(results, scene, index);
+    }
     for index in rebuilds {
         moved_welds.extend(rebuild_weld(request, env, results, scene, index));
     }
+    moved_welds.retain(|(name, handle)| scene.solids.get(name) == Some(handle));
     moved_welds
 }
 

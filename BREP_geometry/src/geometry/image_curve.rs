@@ -2,15 +2,12 @@
 //!
 //! Four offset/push sites used to refuse any boundary whose pcurve was not an
 //! iso-parameter line, because an iso-curve extraction was the only way they
-//! knew to rematerialize a boundary in 3D.  OCCT has no such restriction: the
-//! iso extraction is an *optimisation with a verified fallback*, and the
-//! general case is a sampled approximation of the composed curve-on-surface
-//! (`GeomLib::BuildCurve3d`, `GeomLib.cxx:960-1071`; the self-verifying iso
-//! shortcut is `GeomLib::buildC3dOnIsoLine`, `:2878-3018`).  This module is
-//! that ladder, written for our representation and gated on our own measured
+//! knew to rematerialize a boundary in 3D.  Here the iso extraction is an
+//! *optimisation with a verified fallback*, and the general case is a sampled
+//! approximation of the composed curve-on-surface, gated on the measured
 //! deviation.  All four refusals were the same missing capability — the 3D
 //! image of a general pcurve on a NURBS surface — and not a restriction
-//! inherent to offsetting: OCCT installs the original pcurve on the offset face
+//! inherent to offsetting: the original pcurve can stand on the offset face
 //! verbatim, leaving only the 3D curve to be approximated.
 //!
 //! # The parametrisation contract
@@ -88,8 +85,7 @@ pub struct ImageCurve {
     pub deviation: f64,
 }
 
-/// Number of off-node samples used to verify an exact/iso tier, matching
-/// OCCT's `THE_ISOLINE_CHECK_SEGMENTS` (`GeomLib.cxx:131`) density floor.
+/// Number of off-node samples used to verify an exact/iso tier.
 const VERIFY_SAMPLES: usize = 24;
 
 /// Off-node probes per interval in the approximation loop.  Five interior
@@ -243,8 +239,7 @@ fn iso_epsilons(surface: &NurbsSurface) -> Result<(f64, f64), String> {
 }
 
 /// Seed parameters for the approximation tier: the pcurve's ends, its distinct
-/// interior knots (where the composed curve's smoothness breaks — the cheap
-/// analogue of OCCT's C2/C3 discontinuity split at `GeomLib.cxx:1035-1042`) and
+/// interior knots (where the composed curve's smoothness breaks) and
 /// a uniform floor so a single-span pcurve still starts with real structure.
 fn seed_parameters(pcurve: &NurbsCurve) -> Result<Vec<f64>, String> {
     let [q0, q1] = pcurve.domain()?;

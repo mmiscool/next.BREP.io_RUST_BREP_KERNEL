@@ -8,9 +8,14 @@ fn finite(p: Vec3) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
 }
 
-fn close(a: Vec3, b: Vec3, band: f64) -> bool {
+fn nearby_difference(a: Vec3, b: Vec3, band: f64) -> Option<Vec3> {
     let d = a.sub(b);
-    finite(d) && d.x.abs().max(d.y.abs()).max(d.z.abs()) <= band
+    let abs = Vec3::new(d.x.abs(), d.y.abs(), d.z.abs());
+    (finite(abs) && abs.x.max(abs.y).max(abs.z) <= band).then_some(abs)
+}
+
+fn close(a: Vec3, b: Vec3, band: f64) -> bool {
+    nearby_difference(a, b, band).is_some()
 }
 
 fn linear_domain(curve: &NurbsCurve) -> Option<[f64; 2]> {
@@ -108,11 +113,13 @@ impl Plane {
         finite(p).then_some(p)
     }
 
-    fn matches_trim(&self, coedge: &CoedgeRecord, a: Vec3, b: Vec3, band: f64) -> Option<()> {
+    fn trim_displacement(&self, coedge: &CoedgeRecord, a: Vec3, b: Vec3, band: f64) -> Option<f64> {
         linear_domain(&coedge.pcurve)?;
         let p = self.eval(coedge.pcurve.control_points[0].point().ok()?, band)?;
         let q = self.eval(coedge.pcurve.control_points[1].point().ok()?, band)?;
-        (close(p, a, band) && close(q, b, band)).then_some(())
+        let p = nearby_difference(p, a, band)?;
+        let q = nearby_difference(q, b, band)?;
+        Some((p.x + p.y + p.z).max(q.x + q.y + q.z))
     }
 }
 
@@ -148,6 +155,7 @@ impl Sum {
 struct Integrals {
     area: Sum,
     volume: Sum,
+    trim_volume_scale: Sum,
     first: [Sum; 3],
     second: [Sum; 3],
     mixed: [Sum; 3],
@@ -248,6 +256,7 @@ pub(super) fn read(solid: &BrepSolid) -> Option<(MassProperties, MomentSums, Vec
         for face in &shell.faces {
             let plane = Plane::from_patch(&face.surface, band)?;
             let mut vector_area = Vec3::default();
+            let mut trim_displacement: f64 = 0.0;
             if face.loops.is_empty() {
                 return None;
             }
@@ -270,7 +279,8 @@ pub(super) fn read(solid: &BrepSolid) -> Option<(MassProperties, MomentSums, Vec
                     let b = edge.vertices[1 - direction];
                     let p = *vertices.get(&a)?;
                     let q = *vertices.get(&b)?;
-                    plane.matches_trim(coedge, p, q, band)?;
+                    trim_displacement =
+                        trim_displacement.max(plane.trim_displacement(coedge, p, q, band)?);
                     if let Some(expected) = previous {
                         if a != expected {
                             return None;
@@ -294,6 +304,7 @@ pub(super) fn read(solid: &BrepSolid) -> Option<(MassProperties, MomentSums, Vec
                 return None;
             }
             sums.area.add(area);
+            sums.trim_volume_scale.add(area * trim_displacement);
         }
     }
     if edges.values().any(|edge| edge.uses != [true; 2]) {
@@ -301,6 +312,11 @@ pub(super) fn read(solid: &BrepSolid) -> Option<(MassProperties, MomentSums, Vec
     }
     let area = sums.area.get();
     let volume = sums.volume.get();
+    // The topology and the planar pcurves can agree to roundoff in position
+    // while disagreeing materially relative to a thin solid's volume. Use
+    // area times boundary displacement as the volume sensitivity scale. The
+    // 1e-12 relative budget leaves those readings to trimmed integration.
+    let trim_volume_scale = sums.trim_volume_scale.get();
     let (moments, seconds, products) = (
         sums.first.map(|s| s.get()),
         sums.second.map(|s| s.get()),
@@ -309,6 +325,8 @@ pub(super) fn read(solid: &BrepSolid) -> Option<(MassProperties, MomentSums, Vec
     if !area.is_finite()
         || !volume.is_finite()
         || volume <= 1e-30
+        || !trim_volume_scale.is_finite()
+        || trim_volume_scale > volume * 1e-12
         || moments
             .iter()
             .chain(&seconds)

@@ -1,5 +1,5 @@
 'use strict';
-// BREP CAM post-processor host (lane C4). Evaluated before a post script on
+// BREP CAM post-processor host. Evaluated before a post script on
 // the shared Boa interpreter. A post calls post.define({...}) once; the host
 // drives the program stream through the definition's callbacks and collects
 // the text. Everything a post can reach is this object: no clock, no
@@ -273,7 +273,7 @@ const post = (() => {
   const cycle = (block, feedRate) => {
     const m = block.motion;
     if (workPlaneActive) {
-      // Lane C10's convention (multiaxis::indexed): inside an indexed section
+      // The convention (multiaxis::indexed): inside an indexed section
       // the cycle's depths run along the plane's Z and are plane-frame values;
       // the resolver gives `at` in plane-local coordinates. So the cycle posts
       // as an ordinary cycle in the rotated plane (G68.2 + G81.., PLANE + CYCL
@@ -414,7 +414,7 @@ const post = (() => {
           case 'spindleOrient': call('onSpindleOrient', { angleDeg: m.angleDeg }); break;
           case 'spindleSync': call('onSpindleSync', { enabled: m.enabled, rpm: spindleRpm, direction: spindleDirection }); break;
           case 'coolant': call('onCoolant', { mode: m.mode }); break;
-          // ---- manual NC entries (lane C15) ----
+          // ---- manual NC entries ----
           case 'stop': call('onStop', { optional: !!m.optional }); break;
           // The text reaches the post byte for byte; the post writes it as a
           // line of its own (no word formatting, no sequence number).
@@ -425,7 +425,7 @@ const post = (() => {
             if (typeof definition.onComment === 'function') call('onComment', { text: m.text, isSectionHeader: header }); else comment(m.text);
             break;
           }
-          // ---- multi-axis (lane C10's resolver supplies the words) ----
+          // ---- multi-axis (the resolver supplies the words) ----
           case 'workPlane': {
             if (!multiAxisCaps().workPlane) fail('post "' + definition.id + '" has no tilted work plane output (capabilities.multiAxis.workPlane); run the operation without a work plane or choose another post');
             workPlaneActive = true;
@@ -452,7 +452,7 @@ const post = (() => {
             call('onTcpMode', { enabled: m.enabled, ...rotaryOf(block) });
             break;
           }
-          // ---- turning (lane C11's typed motions) ----
+          // ---- turning (the typed motions) ----
           case 'latheMode': {
             lathe = { active: true, diameterMode: !!m.diameterMode };
             call('onLatheMode', { diameterMode: lathe.diameterMode });
@@ -465,7 +465,7 @@ const post = (() => {
           }
           case 'threadCut': threadCut(block, feedRate); break;
           case 'turnThreadCycle': turnThread(block, feedRate); break;
-          // ---- live tooling (lane C11b) and probing (lane C14) ----
+          // ---- live tooling (lane C11b) and probing ----
           case 'linearRotary': {
             // The motion carries its own rotary words; they override the resolver's.
             linear({ ...block, rotary: m.axes, inverseTime: null, rotaryFeed: null }, 'linearRotary', feedRate);
@@ -482,11 +482,11 @@ const post = (() => {
             break;
           }
           case 'probe': {
-            // Lane C14's contract: a post that does not define onProbe refuses
+            // The contract: a post that does not define onProbe refuses
             // probe motions by name; one that does gets each point with the
             // cycle so far, and the complete cycle at its last point (the only
             // place a work offset may change).
-            if (typeof definition.onProbe !== 'function') fail('post "' + definition.id + '" does not post probe motions: the probing contract (lane C14) refuses them unless the post implements controller probing (the Fanuc, Haas, LinuxCNC, Mazak, Okuma and Siemens 840D posts do); a probe-specific post must define onProbe');
+            if (typeof definition.onProbe !== 'function') fail('post "' + definition.id + '" does not post probe motions: the probing contract refuses them unless the post implements controller probing (the Fanuc, Haas, LinuxCNC, Mazak, Okuma and Siemens 840D posts do); a probe-specific post must define onProbe');
             const c = m.cycle;
             const approach = point(c.approach), target = point(c.target);
             const d = { x: target.x - approach.x, y: target.y - approach.y, z: target.z - approach.z };
@@ -566,7 +566,7 @@ const post = (() => {
     return Object.freeze(out);
   };
 
-  // ---- controller probing (lane C14's arithmetic, probe::results::evaluate) ----
+  // ---- controller probing (the arithmetic, probe::results::evaluate) ----
   // Macro text for one probe point and, at the cycle's last point, the work
   // offset update, in one of these dialects:
   //   fanuc     Fanuc / Haas / Mazak EIA macro B: #n, [ ], IF [..] THEN #3000,

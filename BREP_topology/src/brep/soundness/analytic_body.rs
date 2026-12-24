@@ -1,4 +1,4 @@
-//! Whole-body analytic certificate (lane K2 row 1a, `BREP_SOUNDNESS_ANALYTIC_BODY`,
+//! Whole-body analytic certificate (`BREP_SOUNDNESS_ANALYTIC_BODY`,
 //! on by default, `=0` to disable): a body, or the scoped subset an acceptance hands the scan,
 //! made only of PLANE and CYLINDER faces whose every face pair is proved apart
 //! or proved to meet only on its shared edges, holds no crossing and no fold
@@ -596,35 +596,9 @@ fn cells_apart(a: &Item, box_a: (Vec3, Vec3), b: &Item, box_b: (Vec3, Vec3), tau
     }
 }
 
-/// `BREP_SOUNDNESS_CARRIERS_APART` (on by default, `=0` restores the decline): two native faces that share
-/// no edge and whose boxes overlap are apart when their CARRIERS are
-/// ([`carriers_apart`]): a bore beside a bore, a bore inside the bar it
-/// drills, a bore beside a flat it runs along.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn carriers_apart_enabled() -> bool {
-    carriers_apart_switch()
-}
-
-pub(crate) fn carriers_apart_switch() -> bool {
-    crate::switch!("BREP_SOUNDNESS_CARRIERS_APART", true)
-}
-
-/// `BREP_SOUNDNESS_CARRIERS_APART_CHECK=1`: a body this proof passed with at
-/// least one pair proved by [`carriers_apart`] is given to the full scan too,
-/// which prints whether it agrees and whose report is returned.
-fn carriers_apart_check() -> bool {
-    crate::switch!("BREP_SOUNDNESS_CARRIERS_APART_CHECK", false)
-}
-
 thread_local! {
     /// Whether the last verdict on this thread used [`carriers_apart`].
     static USED_CARRIERS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether the body just certified is owed the full scan beside it
-/// ([`carriers_apart_check`]); reads and clears the last verdict's mark.
-pub(super) fn carriers_apart_check_due() -> bool {
-    USED_CARRIERS_APART.with(|used| used.replace(false)) && carriers_apart_check()
 }
 
 /// Two carriers with no point of one within the band of the other, in closed
@@ -735,8 +709,8 @@ fn verdict_with(solid: &BrepSolid, options: SelfIntersectionOptions, patches: bo
             }
         }
     }
-    let curved = patches && super::blend_curved::enabled();
-    // A patch on a recognised torus (blend_curved.rs), when that is on.
+    let curved = patches;
+    // A patch on a recognised torus (blend_curved.rs).
     let tori: Vec<Option<super::blend_curved::Torus>> = records
         .iter()
         .zip(&carriers)
@@ -825,7 +799,7 @@ fn verdict_with(solid: &BrepSolid, options: SelfIntersectionOptions, patches: bo
                     continue;
                 }
                 if let (Item::Native(a), Item::Native(b)) = (&faces[i], &faces[j]) {
-                    if carriers_apart_switch() && carriers_apart(a, b, tau) {
+                    if carriers_apart(a, b, tau) {
                         USED_CARRIERS_APART.with(|used| used.set(true));
                         continue;
                     }

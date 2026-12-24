@@ -5,6 +5,7 @@ use crate::sheets::{SheetState,Sheet,PlacedView,ORTHOGRAPHIC,DEFAULT_BORDER_INSE
 use brep_kernel::{PmiCamera,PmiDisplay,PmiProjection,PmiState,PmiView};
 use serde_json::{Value,json};
 use std::collections::{BTreeMap,BTreeSet};
+use super::stock_plan::{IssuedStock, StockDemand, StockGroup};
 
 #[derive(Clone,Default,Debug,PartialEq,serde::Serialize,serde::Deserialize)]
 pub struct Ledger {
@@ -15,8 +16,10 @@ pub struct Ledger {
     issued:Vec<Value>,
     // Track the generated placement independently of manual placements.
     views:BTreeMap<String,(String,[f64;3])>,
-    model:String,
+    pub(super) model:String,
     needs_refresh:bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stock: Option<IssuedStock>,
 }
 
 fn assign(keys:&mut BTreeMap<String,u64>,key:String,prefix:char) -> Result<String,String> {
@@ -34,7 +37,7 @@ fn assign(keys:&mut BTreeMap<String,u64>,key:String,prefix:char) -> Result<Strin
 impl EngineState {
     // A quick stale check for already-open drawing pages. Only a reissue
     // can change a mark. Save paths, sheet notes and PMI are immaterial.
-    fn shop_revision(&self) -> String {
+    pub(super) fn shop_revision(&self) -> String {
         let mut digest=0xcbf29ce484222325u64;
         let mut hash=|text:String| {
             for b in text.bytes() { digest=(digest^u64::from(b)).wrapping_mul(0x100000001b3); }
@@ -62,7 +65,10 @@ impl EngineState {
     pub fn issue_members(&mut self,draw:bool,separate:&[String],reuse:&[String]) -> Result<Value,String> {
         if let Some(reason)=self.history.locked() { return Err(reason.into()); }
         if self.run_pending() { return Err("Finish rebuilding before issuing marks".into()); }
-        if self.member_cuts.is_empty() { return Err("Build a structural member first".into()); }
+        let compound_layouts:BTreeSet<_> = self.history.features().iter().filter(|feature|feature["type"]=="FRAME_LAYOUT"
+            && feature["inputParams"]["corners"].as_array().into_iter().flatten().any(|rule|rule["corner"]=="COMPOUND COPE"))
+            .filter_map(|feature|feature["inputParams"]["id"].as_str()).collect();
+        if self.member_cuts.is_empty() && compound_layouts.is_empty() { return Err("Build a structural member first".into()); }
         let mut sheets=self.sheet_state();
         let mut ledger=sheets.shop.take().unwrap_or_default();
         let mut seen=BTreeSet::new();
@@ -81,8 +87,24 @@ impl EngineState {
             for name in &feature.removed { bodies.remove(name); }
             for body in &feature.added { bodies.insert(body.name.clone(),(body.handle,&feature.id)); }
         }
+        if self.member_cuts.is_empty() { return Err("Build a structural member first".into()); }
+        if !compound_layouts.is_empty() {
+            let parts:BTreeSet<_> = request.features.iter()
+                .filter(|feature|feature.input_params["frameLayout"].as_str().is_some_and(|id|compound_layouts.contains(id)))
+                .filter_map(|feature|feature.input_params["partName"].as_str()).collect();
+            for row in self.link_rows()? {
+                if row["part"].as_str().is_some_and(|part|parts.contains(part)) && row["status"]!="UP TO DATE" {
+                    return Err(format!("Update compound cope links before issuing marks. {} / {} is {}",
+                        row["part"].as_str().unwrap_or_default(),row["id"].as_str().unwrap_or_default(),
+                        row["status"].as_str().unwrap_or_default()));
+                }
+            }
+        }
         let list=self.cut_list();
         let mut pieces=BTreeMap::<String,Value>::new();
+        let mut demand = Vec::new();
+        let mut groups = BTreeMap::new();
+        let mut excluded: BTreeSet<_> = self.member_bends().iter().map(|bend| bend.id.clone()).collect();
         for row in list["cuts"].as_array().into_iter().flatten() {
             for member in row["members"].as_array().into_iter().flatten() {
                 let id=member.as_str().ok_or("Missing cut identity")?;
@@ -104,6 +126,9 @@ impl EngineState {
                     (id,frame,false)
                 };
                 let cope=frame["inputParams"]["cope"].as_str().unwrap_or("NONE");
+                let cope_label=if frame["inputParams"]["compoundSources"].is_array() {
+                    format!("{cope} · COMPOUND")
+                } else { cope.to_owned() };
                 // Only unchanged FRAME prisms are equivalent by construction.
                 // A changed body needs its own exact shape and producer. Use
                 // full geometry in the identity, never rounded mass or bounds.
@@ -112,6 +137,23 @@ impl EngineState {
                 } else { None };
                 let split=ledger.separate.contains(id).then_some(id);
                 let piece=assign(&mut ledger.pieces,json!([blank,detail,split]).to_string(),'P')?;
+                if frame["type"] == "FRAME" {
+                    let material = row["material"].as_str().unwrap_or_default();
+                    let identity = json!([cut.section, shape, material, density]);
+                    let key = format!("{:016x}", brep_kernel::feature_pipeline::stable_json_hash(&identity));
+                    if let Some(previous) = groups.insert(key.clone(), identity.clone()) {
+                        if previous != identity {
+                            return Err("Stock group identity collision".into());
+                        }
+                    }
+                    demand.push(StockDemand {
+                        group: StockGroup { key, profile: cut.section.clone(), material: material.into() },
+                        blank: blank.clone(), piece: piece.clone(), member: id.into(),
+                        long_point_mm: cut.length, slopes: cut.slopes,
+                    });
+                } else {
+                    excluded.insert(id.into());
+                }
                 let entry=pieces.entry(piece.clone()).or_insert_with(||{
                     let mut data=row.clone();
                     let fields=data.as_object_mut().unwrap();
@@ -119,7 +161,7 @@ impl EngineState {
                     data["blank"]=json!(blank);
                     data["piece"]=json!(piece);
                     data["members"]=json!([]);
-                    data["cope"]=json!(cope);
+                    data["cope"]=json!(cope_label);
                     data["separate"]=json!(split.is_some());
                     data
                 });
@@ -147,6 +189,16 @@ impl EngineState {
             csv.push_str("\r\n");
         }
         let model=self.shop_revision();
+        let mut stock = IssuedStock {
+            revision: ledger.stock.as_ref().map_or(0, |old| old.revision),
+            demand,
+            excluded: excluded.into_iter().collect(),
+        };
+        stock.demand.sort_by(|a, b| a.member.cmp(&b.member));
+        if model != ledger.model || issued != ledger.issued || ledger.stock.as_ref() != Some(&stock) {
+            stock.revision = stock.revision.checked_add(1).ok_or("No stock issue numbers left")?;
+        }
+        ledger.stock = Some(stock);
         ledger.needs_refresh=!draw && (ledger.needs_refresh || model!=ledger.model || issued!=ledger.issued);
         ledger.model=model;
         ledger.issued=issued.clone();
@@ -213,7 +265,7 @@ impl EngineState {
             let id=sheets.next_id("SHEET");
             let position=if row.is_some(){[210.,111.]}else{[135.,121.]};
             let placement=PlacedView {id:sheets.next_id("SV"),view,position,scale:155./extent,
-                projection:ORTHOGRAPHIC.into(),flatten_text:true,stage:None,stage_table:false,three_d:false,section:None,detail:None};
+                projection:ORTHOGRAPHIC.into(),flatten_text:true,stage:None,stage_table:false,bend_labels:false,three_d:false,section:None,detail:None};
             sheets.sheets.push(Sheet {
                 id:id.clone(),name,size:"A3".into(),width_mm:420.,height_mm:297.,
                 border:true,border_inset_mm:DEFAULT_BORDER_INSET_MM,title_block:true,notes:String::new(),

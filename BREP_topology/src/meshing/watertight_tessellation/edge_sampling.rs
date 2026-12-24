@@ -30,9 +30,8 @@ pub(super) fn export_chord_for_radius(chord: f64, radius: f64) -> f64 {
     export_angle().map_or(chord, |angle| chord.min(radius * 2.0 * (angle / 4.0).sin().powi(2)))
 }
 
-/// Curvature-adaptive (angular) interior refinement threshold, in radians —
-/// the surface-normal-deviation analog of OpenCASCADE's 0.5-rad angular
-/// deflection in `BRepMesh_IncrementalMesh(shape, linDefl, false, 0.5, false)`.
+/// Curvature-adaptive (angular) interior refinement threshold, in radians,
+/// on the surface normal's deviation.
 ///
 /// The chord criterion alone refines by 3D sag, so at a fine (small-relative)
 /// chord tolerance a curved face is already dense while at a coarse one it
@@ -48,45 +47,20 @@ pub(super) fn export_chord_for_radius(chord: f64, radius: f64) -> f64 {
 /// halves an edge's normal swing, so it converges in a few passes).
 pub(super) const ANGULAR_TOL_LEGACY: f64 = 0.35;
 
-/// `BREP_TESS_ANGULAR_CAP` (default off): the
-/// display angular caps fall from 0.35 rad (20 deg) to 10 deg per segment on curved edges
-/// ([`edge_angular_tol`]) and face interiors ([`angular_tol`]), and the interior sag floor
-/// from 1/4 to 1/16 of the chord, IN ADDITION to the chord. The chord comes from the
-/// solid's distance from the origin, so a small bend far from it (a lead at 5 units with a
-/// 0.1 bend) got a chord near its own sagitta and showed 17 deg facets. Floors: the edge
-/// spans stay under [`MAX_EDGE_SPANS`] and face refinement under `MAX_REFINE_PASSES`;
-/// the sag floor stops angular splitting once a segment sags under chord/16.
-pub(super) const ANGULAR_CAP_DEFAULT: bool = false;
+/// The angular cap per segment where a path asks for one: [`ANGULAR_CAP_DEGREES`] (the
+/// display cylinder and rectangle paths and the edge step), or the export angle while an
+/// export quality is set, when it also replaces the 0.35 rad (20 deg) thresholds on curved
+/// edges ([`edge_angular_tol`]) and face interiors ([`angular_tol`]).
 pub(super) const ANGULAR_CAP_DEGREES: f64 = 10.0;
 
-/// The cap in radians: [`ANGULAR_CAP_DEGREES`], or `BREP_TESS_ANGULAR_CAP_DEG`
-/// (a measurement knob for the cost of other caps; frozen builds take the const).
+/// The cap in radians: the export angle when one is set, else [`ANGULAR_CAP_DEGREES`].
 pub(super) fn angular_cap_radians() -> f64 {
-    if let Some(angle) = export_angle() {
-        return angle;
-    }
-    static CELL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *CELL.get_or_init(|| {
-        let degrees = if brep_geometry::env_read::FROZEN {
-            ANGULAR_CAP_DEGREES
-        } else {
-            brep_geometry::env_read::var("BREP_TESS_ANGULAR_CAP_DEG")
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .filter(|degrees| *degrees >= 1.0 && *degrees <= 30.0)
-                .unwrap_or(ANGULAR_CAP_DEGREES)
-        };
-        degrees.to_radians()
-    })
-}
-
-pub(super) fn angular_cap_enabled() -> bool {
-    export_angle().is_some() || crate::switch!("BREP_TESS_ANGULAR_CAP", ANGULAR_CAP_DEFAULT)
+    export_angle().unwrap_or(ANGULAR_CAP_DEGREES.to_radians())
 }
 
 /// The face-interior angular threshold (radians): see [`ANGULAR_TOL_LEGACY`].
 pub(super) fn angular_tol() -> f64 {
-    if angular_cap_enabled() { angular_cap_radians() } else { ANGULAR_TOL_LEGACY }
+    export_angle().unwrap_or(ANGULAR_TOL_LEGACY)
 }
 
 /// Lower bound, as a fraction of the chord tolerance, on the 3D chord sag an
@@ -102,17 +76,11 @@ pub(super) const ANGULAR_SAG_FLOOR_LEGACY: f64 = 0.25;
 
 /// The interior sag floor (fraction of the chord): see [`ANGULAR_SAG_FLOOR_LEGACY`].
 pub(super) fn angular_sag_floor() -> f64 {
-    if export_angle().is_some() {
-        0.0
-    } else if angular_cap_enabled() {
-        0.0625
-    } else {
-        ANGULAR_SAG_FLOOR_LEGACY
-    }
+    if export_angle().is_some() { 0.0 } else { ANGULAR_SAG_FLOOR_LEGACY }
 }
 
-/// Curvature-adaptive (angular) EDGE-sampling threshold, in radians — the edge
-/// analog of OpenCASCADE's scale-independent angular deflection.
+/// Curvature-adaptive (angular) EDGE-sampling threshold, in radians:
+/// scale-independent.
 ///
 /// The chord criterion in [`edge_fractions`] samples an edge purely by 3D chord
 /// SAG, and the caller's chord tolerance is relative to the whole SOLID's scale
@@ -121,8 +89,7 @@ pub(super) fn angular_sag_floor() -> f64 {
 /// circle renders as a polygon (the octagonal shaft / hexagonal head of a long
 /// bolt). This adds an ANGULAR floor: an edge interval is also split when the
 /// edge's own 3D-CURVE unit TANGENT rotates more than `EDGE_ANGULAR_TOL` across
-/// it, so a circle gets ~`2π / EDGE_ANGULAR_TOL` segments at ANY radius, exactly
-/// as OCC does.
+/// it, so a circle gets ~`2π / EDGE_ANGULAR_TOL` segments at ANY radius.
 ///
 /// WATERTIGHT-SAFE: the criterion is a pure function of the SHARED edge's 3D
 /// curve (its tangent/curvature), evaluated at parameter values that depend only
@@ -138,7 +105,7 @@ pub(super) const EDGE_ANGULAR_TOL_LEGACY: f64 = 0.35;
 
 /// The edge angular threshold (radians): see [`EDGE_ANGULAR_TOL_LEGACY`].
 pub(super) fn edge_angular_tol() -> f64 {
-    if angular_cap_enabled() { angular_cap_radians() } else { EDGE_ANGULAR_TOL_LEGACY }
+    export_angle().unwrap_or(EDGE_ANGULAR_TOL_LEGACY)
 }
 
 /// Perpendicular distance from `point` to the segment [a, b] — the true
@@ -261,7 +228,7 @@ fn edge_fractions_with_guard(
             fractions = thinned;
         }
     }
-    // HOOK (`BREP_TESS_PINCH_CUSP`): a span whose chord is shorter than a
+    // HOOK: a span whose chord is shorter than a
     // micron-relative floor is not split. An edge cut at a tangent touch can carry
     // a hook a few 1e-8 long at its end (brep-bench midsphere-common: the curve
     // runs 2.3e-8 back from its vertex and turns): its tangent flips there, the
@@ -270,7 +237,6 @@ fn edge_fractions_with_guard(
     // every sphere chart refuse its constraints. Both the chord and the midpoint
     // must be under the floor, so a span is left whole only where the curve under
     // it is that small.
-    let hook_floor = pinch_cusp_switch();
     loop {
         let mut refined = Vec::with_capacity(fractions.len() * 2);
         let mut split_any = false;
@@ -283,10 +249,7 @@ fn edge_fractions_with_guard(
                 let b = evaluate(pair[1])?;
                 // The midpoint is measured too: a closed edge's first span has a
                 // zero chord and a whole curve under it.
-                if hook_floor
-                    && b.sub(a).length().max(curve_mid.sub(a).length())
-                        < 1e-6 * (1.0 + a.length().max(b.length()))
-                {
+                if b.sub(a).length().max(curve_mid.sub(a).length()) < 1e-6 * (1.0 + a.length().max(b.length())) {
                     continue;
                 }
                 let mut chord_sags = deflection_to_chord(curve_mid, a, b) > chord_tolerance;
@@ -421,7 +384,7 @@ fn chart_crossing_fractions(
                 if low_value.abs().max(high_value.abs()) <= significant {
                     continue;
                 }
-                // TOUCH (`BREP_TESS_PINCH_CUSP`): a bracket whose end sample already
+                // TOUCH: a bracket whose end sample already
                 // lies on the plane is not a crossing beside it. A curve TANGENT to
                 // the plane there (a cube face's inscribed circle at the edge
                 // midpoint the ball touches: |x| - |y| ~ -s^2) reads rounding noise
@@ -429,7 +392,7 @@ fn chart_crossing_fractions(
                 // "crossing" 1e-8 along the curve, 1e-7 from the vertex: a sliver
                 // span every sphere chart refused. The sample itself is the
                 // boundary point, as `arc_chart_crossings` reads it.
-                if pinch_cusp_switch() && low_value.abs().min(high_value.abs()) <= significant {
+                if low_value.abs().min(high_value.abs()) <= significant {
                     continue;
                 }
                 // 60 bisections exhaust the f64 mantissa over any bracket.
@@ -480,9 +443,7 @@ pub(super) fn sample_display_edges(
     circular_edges: Option<&HashSet<u64>>,
     ordinary: Option<&HashMap<u64, EdgeSamples>>,
 ) -> Result<HashMap<u64, EdgeSamples>, String> {
-    let strict = chord_budget::enabled();
-    let band = if strict { solid.vertex_match_band() } else { 0.0 };
-    sample_all_edges_banded(solid, chord_tolerance, strict, band, chords, circular_edges, ordinary)
+    sample_all_edges_banded(solid, chord_tolerance, true, solid.vertex_match_band(), chords, circular_edges, ordinary)
         .map_err(|e| e.to_string())
 }
 

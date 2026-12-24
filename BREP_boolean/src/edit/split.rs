@@ -15,10 +15,12 @@ use crate::{
 };
 use serde::Deserialize;
 
+#[path = "split/cap_chart.rs"]
+mod cap_chart;
 #[path = "split/section_seams.rs"]
 mod section_seams;
 #[doc(hidden)]
-pub use section_seams::{complete_section_lens, repair_section_area_cap, CompleteSectionLens, SectionAreaCapRepair, SectionLensCylinder, SectionPierces};
+pub use section_seams::{complete_section_lens, repair_section_area_cap, source_section_lens, CompleteSectionLens, SectionAreaCapRepair, SectionLensCylinder, SectionPierces};
 
 /// Axis-aligned bounding box of a solid: its vertices, and the control points
 /// of every face's surface and every edge's curve.
@@ -80,13 +82,26 @@ pub fn split_solid_by_plane(
     if plane_misses_box(solid, plane_point, plane_normal) {
         return Err("split_solid_by_plane: plane does not intersect the solid".into());
     }
+    // Measure the stock before adding the oversized plane tools. Both halves
+    // and every cover retry inherit this reading or the active outer scope.
+    let _stock = if crate::imprint::registry_resolution::enabled() {
+        crate::imprint::loopback::enter([solid])
+    } else {
+        None
+    };
     let options = BooleanOptions::default();
     let cut = |cover: f64| -> Result<_, String> {
         let (tool_below, tool_above) = plane_tools(solid, plane_point, plane_normal, cover)?;
-        Ok((
-            boolean_operation(solid, &tool_below, BooleanOperation::Intersect, &options),
-            boolean_operation(solid, &tool_above, BooleanOperation::Intersect, &options),
-        ))
+        let mut below = boolean_operation(solid, &tool_below, BooleanOperation::Intersect, &options);
+        let mut above = boolean_operation(solid, &tool_above, BooleanOperation::Intersect, &options);
+        if crate::switch!("BREP_SPLIT_CAP_CHART", true) {
+            if let (Ok(a), Ok(b)) = (&mut below, &mut above) {
+                cap_chart::localize(
+                    solid, plane_point, plane_normal, (&tool_below, a), (&tool_above, b),
+                );
+            }
+        }
+        Ok((below, above))
     };
     // Three diagonals first, as every caller has read the pieces' cap
     // carriers. Where that cut fails, a box 1.2 diagonals across, which still

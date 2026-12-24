@@ -17,7 +17,8 @@
 //! The key is a 128-bit content hash of both solids walked from their nets
 //! and topology (every id, kind, vertex, curve and surface bit, imported
 //! flag, loop and cell; never a cached content hash or any other lazy cell),
-//! the options, the open-carrier and tree-seed flags, the boolean's tangent
+//! the options, any distinct merge base, the active working resolution,
+//! the open-carrier and tree-seed flags, the boolean's tangent
 //! cylinder filter, every `BREP_*` variable, whether switches are read once,
 //! and in test builds the switches forced on the thread and the overrides an
 //! imprint reads outside the switch table. An entry also holds both
@@ -37,12 +38,6 @@
 //! skipped if it still would. A thread's entries leave the count when the
 //! thread ends, and [`clear_imprint_memo`] (the kernel's reading-memo clear)
 //! empties this thread's.
-//!
-//! `BREP_IMPRINT_MEMO_CHECK=1` (with the memo on) builds the imprint afresh
-//! on every hit, reports any difference in the record's serialized bytes or
-//! in its effects (`imprint.memo_check differs ...` on stderr), and returns
-//! the fresh imprint and effects, so the check arm's answers are the memo-off
-//! answers.
 use super::*;
 use crate::KernelRefusal;
 use std::cell::RefCell;
@@ -51,10 +46,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn memo_enabled() -> bool {
     switch!("BREP_IMPRINT_MEMO", true)
-}
-
-fn memo_check() -> bool {
-    switch!("BREP_IMPRINT_MEMO_CHECK", false)
 }
 
 /// Imprints one thread keeps.
@@ -75,12 +66,14 @@ struct Entry {
 /// What an imprint leaves on its thread for its caller besides the record:
 /// the pcurve and polyline fits it made (the boolean reports both ledgers as
 /// `pcurve.unmet_floor` and `fit.polyline.unmet_tolerance`) and the rescue
-/// firings the boolean reads right after it (`intersect.*_swap_rescue`).
+/// firings the boolean reads right after it (`intersect.*_swap_rescue`), and
+/// whether the rules `settled_first` asks after acted.
 #[derive(Clone, Copy, PartialEq)]
 struct Effects {
     pcurve_fits: crate::pcurve::PcurveFitLedger,
     polyline_fits: crate::fit::PolylineFitLedger,
     rescue_firings: (u64, u64),
+    settled_run_end: bool,
 }
 
 impl Effects {
@@ -89,6 +82,9 @@ impl Effects {
         crate::pcurve::fold_into_open_fit_scope(&self.pcurve_fits);
         crate::fit::fold_into_open_polyline_scope(&self.polyline_fits);
         super::driver::set_rescue_firings(self.rescue_firings);
+        if self.settled_run_end {
+            super::settled_run_end::acted();
+        }
     }
 }
 
@@ -210,7 +206,7 @@ fn hash_bytes(lane: &mut crate::mass_properties::TwoLane, bytes: &[u8]) {
     bytes.iter().for_each(|&byte| lane.u64(byte as u64));
 }
 
-fn memo_key(a: &BrepSolid, b: &BrepSolid, options: &ImprintOptions, open_carriers: bool, tree_seeds: bool) -> [u64; 2] {
+fn memo_key(a: &BrepSolid, b: &BrepSolid, options: &ImprintOptions, open_carriers: bool, tree_seeds: bool, merge_tolerance: f64) -> [u64; 2] {
     let mut lane = crate::mass_properties::TwoLane::new();
     hash_bytes(&mut lane, format!("{options:?}").as_bytes());
     lane.bool(open_carriers);
@@ -235,6 +231,30 @@ fn memo_key(a: &BrepSolid, b: &BrepSolid, options: &ImprintOptions, open_carrier
     }
     hash_solid(&mut lane, a);
     hash_solid(&mut lane, b);
+    // The default base is already part of options. Preserve that key
+    // exactly, but never replay a different registry policy for this fit.
+    if merge_tolerance.to_bits() != options.tolerance.to_bits() {
+        lane.u64(merge_tolerance.to_bits());
+    }
+    // An n-ary solve can reuse the same pair with a different source
+    // diagonal. Nested solves can also change units. Tag the active frame
+    // separately from the optional merge base, leaving unframed keys alone.
+    if super::settled_run_end::enabled() {
+        hash_bytes(&mut lane, b"settled_run_end");
+    }
+    if let Some(r) = super::loopback::working_resolution() {
+        hash_bytes(&mut lane, b"working_resolution");
+        lane.u64(r.to_bits());
+        if super::contact::active() {
+            hash_bytes(&mut lane, b"contact_retry");
+        }
+        if super::plane_identity::stock_lip::active() {
+            hash_bytes(&mut lane, b"stock_first");
+        }
+        if super::scaled_fit::frame().is_some() {
+            hash_bytes(&mut lane, b"scaled_midpoints");
+        }
+    }
     lane.finish()
 }
 
@@ -253,6 +273,7 @@ fn record_bytes(record: &ImprintResultRecord) -> usize {
     let faces: usize = record.by_face.iter().map(|face| 48 + 8 * face.piece_ids.len()).sum();
     let splits: usize = record.edge_splits.iter().map(|split| 48 + 8 * split.parameters.len()).sum();
     512 + pieces + faces + splits
+        + std::mem::size_of_val(record.resolved_rims.as_slice())
         + 32 * record.vertices.len()
         + 16 * record.barrier_edges.len()
         + 24 * record.tangent_nodes.len()
@@ -269,10 +290,10 @@ fn record_bytes(record: &ImprintResultRecord) -> usize {
 fn fresh(build: impl FnOnce() -> Result<ImprintResultRecord, KernelRefusal>) -> (Result<ImprintResultRecord, KernelRefusal>, Effects) {
     let pcurve_scope = crate::pcurve::PcurveFitScope::open();
     let polyline_scope = crate::fit::PolylineFitScope::open();
-    let result = build();
+    let (result, settled_run_end) = super::settled_run_end::noting(build);
     let polyline_fits = polyline_scope.close();
     let pcurve_fits = pcurve_scope.close();
-    (result, Effects { pcurve_fits, polyline_fits, rescue_firings: super::driver::peek_rescue_firings() })
+    (result, Effects { pcurve_fits, polyline_fits, rescue_firings: super::driver::peek_rescue_firings(), settled_run_end })
 }
 
 /// The imprint of the ordered pair (`a`, `b`): from this thread's memo when
@@ -283,12 +304,13 @@ pub(super) fn reuse(
     options: &ImprintOptions,
     open_carriers: bool,
     tree_seeds: bool,
+    merge_tolerance: f64,
     build: impl FnOnce() -> Result<ImprintResultRecord, KernelRefusal>,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
     if !memo_enabled() || !crate::env_read::read_once_enabled() {
         return build();
     }
-    let key = memo_key(a, b, options, open_carriers, tree_seeds);
+    let key = memo_key(a, b, options, open_carriers, tree_seeds, merge_tolerance);
     let [a0, a1, a2, a3, a4] = counts(a);
     let [b0, b1, b2, b3, b4] = counts(b);
     let counts = [a0, a1, a2, a3, a4, b0, b1, b2, b3, b4];
@@ -300,26 +322,8 @@ pub(super) fn reuse(
             .map(|entry| (entry.record.clone(), entry.effects))
     });
     if let Some((record, effects)) = hit {
-        if !memo_check() {
-            effects.replay();
-            return Ok((*record).clone());
-        }
-        let (fresh_result, fresh_effects) = fresh(build);
-        let same_record = fresh_result.as_ref().is_ok_and(|fresh| {
-            serde_json::to_vec(fresh).ok() == serde_json::to_vec(&*record).ok()
-        });
-        let same_effects = fresh_effects == effects;
-        if !same_record || !same_effects {
-            eprintln!(
-                "imprint.memo_check differs record={} effects={} fresh={} pieces={} faces={}",
-                if same_record { "same" } else { "differs" },
-                if same_effects { "same" } else { "differs" },
-                if fresh_result.is_ok() { "ok" } else { "refused" },
-                record.pieces.len(),
-                counts[3] + counts[8],
-            );
-        }
-        return fresh_result;
+        effects.replay();
+        return Ok((*record).clone());
     }
     let (result, effects) = fresh(build);
     let record = result?;

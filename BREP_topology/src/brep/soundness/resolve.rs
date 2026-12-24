@@ -1,5 +1,5 @@
-//! Resolving the scan's UNDECIDED candidates on the exact carriers (lane K2
-//! row scan-undecided, 2026-10-16). A candidate the mesh confirmation cannot
+//! Resolving the scan's UNDECIDED candidates on the exact carriers (since
+//! 2026-10-16). A candidate the mesh confirmation cannot
 //! decide (its witness is not a point both trims own, or the pierce lane could
 //! not evaluate a projection or a normal) is asked again of the carriers
 //! themselves: points of the two carriers' common curve near the mesh
@@ -12,18 +12,6 @@
 //! Newton steps per point, `MAX_RESOLVED` candidates per scan.
 pub use super::*;
 use crate::projection::project_point_to_curve;
-
-/// On by default (2026-10-16); `BREP_SOUNDNESS_RESOLVE=0` (any value but
-/// 1/on) restores the scan without resolution, for an on/off census, and
-/// keeps the acceptance from refusing on an undecided scan.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn enabled() -> bool {
-    resolve_switch()
-}
-
-pub(crate) fn resolve_switch() -> bool {
-    switch!("BREP_SOUNDNESS_RESOLVE", true)
-}
 
 /// Off by default (2026-10-16): `BREP_SOUNDNESS_REFUSE_UNDECIDED=1|on` makes
 /// the acceptance refuse a result whose scan stays undecided after resolution

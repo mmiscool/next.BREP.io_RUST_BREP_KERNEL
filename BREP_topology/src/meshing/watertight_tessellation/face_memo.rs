@@ -21,8 +21,8 @@
 //! The memo is per thread, bounded by stored triangles and entries (cleared
 //! whole, never evicted piecemeal: a cleared memo re-meshes, bit for bit) and
 //! cleared with the history cache. The ruling-seed rule is part of the key
-//! because a test may toggle it on its own thread. `BREP_TESS_MEMO=0` turns
-//! the memo off (a diagnostic hatch, read once).
+//! because a test may toggle it on its own thread. A test may also run with
+//! the memo off (`with_memo_for_test`).
 
 use super::{EdgeSamples, FaceRecord, HashMap};
 use crate::mass_properties::{hash_face, TwoLane};
@@ -42,29 +42,10 @@ thread_local! {
     static STORED_TRIANGLES: Cell<usize> = const { Cell::new(0) };
     static HITS: Cell<u64> = const { Cell::new(0) };
     static MISSES: Cell<u64> = const { Cell::new(0) };
-    static ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn enabled_from_env() -> bool {
-    switch!(live "BREP_TESS_MEMO", true)
-}
-
-/// No env vars in the browser: the shipped wasm path keeps the memo on.
-#[cfg(target_arch = "wasm32")]
-fn enabled_from_env() -> bool {
-    true
 }
 
 pub(in crate::watertight_tessellation) fn enabled() -> bool {
-    ENABLED.with(|cell| match cell.get() {
-        Some(enabled) => enabled,
-        None => {
-            let enabled = enabled_from_env();
-            cell.set(Some(enabled));
-            enabled
-        }
-    })
+    true
 }
 
 
@@ -134,11 +115,20 @@ pub(in crate::watertight_tessellation) fn key(
     {
         lane.u64(0x7370_6172_7365_7265);
     }
+    if super::periodic::pole_loop_split() {
+        lane.u64(0x706f_6c65_6c6f_6f70);
+    }
+    if super::sphere_atlas::crossing_at_sample() && crate::SphereAtlas::of_surface(&face.surface).is_some() {
+        lane.u64(0x6372_6f73_7361_7473);
+    }
     if super::sphere_atlas::metric_interior_mode() == crate::env_read::Mode::On
         && super::sphere_certificate::mode() == crate::env_read::Mode::On
         && crate::SphereAtlas::of_surface(&face.surface).is_some()
     {
         lane.u64(0x7370_685f_6d65_7472);
+        if super::sphere_lattice::enabled() {
+            lane.bool(true);
+        }
     }
     lane.finish()
 }

@@ -78,18 +78,31 @@ pub(super) fn extrude_profile_brep_in(
     direction: Vec3,
     distance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
+    crate::profile_bands::repair::profile(input_curves, true, |input_curves| {
+        extrude_profile_brep_in_original(mode, input_curves, direction, distance)
+    })
+}
+
+fn extrude_profile_brep_in_original(
+    mode: crate::env_read::Mode,
+    input_curves: &[NurbsCurve],
+    direction: Vec3,
+    distance: f64,
+) -> Result<BrepSolid, KernelRefusal> {
+    let mut checked = None;
     if mode != crate::env_read::Mode::Off && input_curves.len() >= 2 && distance.abs() > 1e-12 {
         if let Some(joined) = one_conic_loop(input_curves) {
-            if crate::profile_crossing::crossing_refusal("extrudeSolid", input_curves).is_none() {
+            let refusal = crate::profile_crossing::crossing_refusal("extrudeSolid", input_curves);
+            let clear = refusal.is_none();
+            if crate::profile_crossing::fast_enabled() {
+                checked = Some(refusal);
+            }
+            if clear {
                 if let Ok(Some(prism)) = crate::closed_curves::extrude_closed_curve(&joined, direction, distance) {
-                    if crate::switch!("BREP_DEBUG_ONE_CONIC_WALL_FIRES", false) {
-                        let thread = std::thread::current();
-                        eprintln!("extrude.one_conic_wall FIRE {} curves on {}", input_curves.len(), thread.name().unwrap_or("?"));
-                    }
                     if mode == crate::env_read::Mode::On {
                         return Ok(prism);
                     }
-                    let split = extrude_profile_brep_curves(input_curves, direction, distance)?;
+                    let split = extrude_profile_brep_curves(input_curves, direction, distance, checked)?;
                     let read = |body: &BrepSolid| crate::solid_mass_properties(body).ok().map(|props| (props.volume, props.surface_area));
                     match (read(&prism), read(&split)) {
                         (Some((v1, a1)), Some((v0, a0))) if (v1 - v0).abs() <= 1e-9 * v0.abs().max(1.0) && (a1 - a0).abs() <= 1e-9 * a0.abs().max(1.0) => {}
@@ -100,7 +113,7 @@ pub(super) fn extrude_profile_brep_in(
             }
         }
     }
-    extrude_profile_brep_curves(input_curves, direction, distance)
+    extrude_profile_brep_curves(input_curves, direction, distance, checked)
 }
 
 /// The loop `curves` as one closed curve ([`one_conic_wall_mode`]) when each is
@@ -257,8 +270,9 @@ fn extrude_profile_brep_curves(
     input_curves: &[NurbsCurve],
     direction: Vec3,
     distance: f64,
+    checked: Option<Option<String>>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    if let Some(message) = crate::profile_crossing::crossing_refusal("extrudeSolid", input_curves) {
+    if let Some(message) = checked.unwrap_or_else(|| crate::profile_crossing::crossing_refusal("extrudeSolid", input_curves)) {
         return Err(KernelRefusal::input(KernelStage::Collect, "profile_crossing", message));
     }
     // one closed curve (an ellipse, a periodic spline) is a profile by itself: its prism's side

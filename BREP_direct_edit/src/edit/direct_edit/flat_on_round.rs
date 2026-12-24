@@ -1,5 +1,4 @@
-//! Deleting FLATS from a ROUND: `BREP_DELETE_FLAT_ON_ROUND` (default on; `=0`
-//! restores the gap fill; `check` builds both and compares them).
+//! Deleting FLATS from a ROUND (promoted 2026-11-22).
 //!
 //! A shaft with flats milled along it, a cone frustum with a flat on its side,
 //! a ball with its top cut flat: each is a primitive P (a cylinder or cone
@@ -31,13 +30,6 @@
 use crate::analytic_surface::AnalyticSurface;
 use crate::{make_cone_brep, make_cylinder_brep, make_sphere_brep, parameter_point_in_face, BrepSolid, FaceRecord, PolygonClass, Vec2, Vec3};
 use std::collections::HashSet;
-
-/// `BREP_DELETE_FLAT_ON_ROUND`: on by default (promoted 2026-11-22); `=0`
-/// answers from the gap fill; `check` answers from the gap fill and reports
-/// where the two disagree.
-pub(crate) fn flat_on_round_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_DELETE_FLAT_ON_ROUND", true)
-}
 
 /// `BREP_DELETE_FLAT_ON_CONIC_PRISM`: a round no carrier names is read as an
 /// elliptic or circular cylinder fitted to its faces' points (default on;
@@ -482,7 +474,14 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
     if used.len() != healed.shells[0].faces.len() {
         return None;
     }
-    // Everything else numbered past the body's own.
+    number_past(&mut healed, solid);
+    (healed.validate().is_empty()).then_some(healed)
+}
+
+/// Every edge, vertex, loop and coedge of `healed` numbered past `solid`'s own,
+/// the body and its shell under `solid`'s ids: `healed` stands in for `solid`.
+/// Face ids are the caller's.
+pub(super) fn number_past(healed: &mut BrepSolid, solid: &BrepSolid) {
     let next = solid
         .edges
         .iter()
@@ -511,5 +510,4 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
     }
     healed.id = solid.id;
     healed.shells[0].id = solid.shells[0].id;
-    (healed.validate().is_empty()).then_some(healed)
 }

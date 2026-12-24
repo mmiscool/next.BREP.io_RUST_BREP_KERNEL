@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_prepared_parts" brep:unicode="E12F">
+  <g stroke-width="1.3" stroke-linejoin="round">
+    <path d="M8 2H17L22 7V18H8Z" fill="#d5c2f0" stroke="#573b7d"/>
+    <path d="M17 2L22 7H17Z" fill="#8b6fd4" stroke="#573b7d"/>
+    <path d="M2 8H11L17 14V22H2Z" fill="#f2c05a" stroke="#755013"/>
+    <path d="M11 8L17 14H11Z" fill="#fff0b1" stroke="#755013"/>
+  </g>
+</svg>

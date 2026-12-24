@@ -1,6 +1,6 @@
 [package]
 name = "BREP_ecad_core"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.92"
 license-file = "LICENSE.md"
@@ -31,9 +31,13 @@ include = [
 name = "brep_ecad_core"
 
 [dependencies]
+base64 = "0.22.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "bmp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
+# KiCad keeps a footprint's embedded 3D model zstd-compressed (MIT; std only).
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [profile.dev.package.BREP_ecad_core]
 opt-level = 2

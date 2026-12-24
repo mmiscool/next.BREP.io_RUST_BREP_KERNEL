@@ -502,8 +502,10 @@ impl RenderCore {
         let context_selected = StyleBuf::new(&device, &style_layout, "work part context selected");
         let context_hovered = StyleBuf::new(&device, &style_layout, "work part context hovered");
 
+        let transparency = transparency::Transparency::new(&device, &shader, &solid_layout, format);
         Self {
             context_pipeline,
+            transparency,
             context_style,
             context_selected,
             context_hovered,

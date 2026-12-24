@@ -1,4 +1,4 @@
-//! CAM simulation player rendering (lane C17, row 2): the viewport overlay
+//! CAM simulation player rendering (row 2): the viewport overlay
 //! groups of the simulated stock (with an optional deviation colour map and
 //! its legend), the tool with shank and holder at a scrub pose along any
 //! tool axis, and collision / gouge markers. Pure functions over the

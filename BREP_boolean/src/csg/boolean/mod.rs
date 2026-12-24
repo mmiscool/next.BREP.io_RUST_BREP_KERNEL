@@ -69,17 +69,26 @@ pub struct BooleanOptions {
     /// segment boundary).
     #[serde(default)]
     pub keep_unmerged_name_substrs: Vec<String>,
-    /// On by default since the 2026-10-10 census read the 94-case manifest
-    /// unchanged with it; `BREP_UNTOUCHED_PASSTHROUGH` overrides either way
-    /// (`0` off, anything else on).
-    #[serde(default = "default_true")]
-    pub untouched_passthrough: bool,
-    /// On by default since the 2026-10-10 census;
-    /// `BREP_DISJOINT_FAST_PATH` overrides either way (`0` off, anything
+    /// A face the imprint minted no piece on, split no edge of and paired with no cosurface is
+    /// carried through assembly and the face merge unchanged, and the
+    /// acceptance passes (the assembler's validation, the merge, the
+    /// pipeline's validation, the soundness scan, the volume sign) read the
+    /// faces the operation touched and their neighbours only. On by default
+    /// since the 2026-10-10 census read the 94-case manifest unchanged with it;
+    /// `BREP_UNTOUCHED_PASSTHROUGH` overrides either way (`0` off, anything
     /// else on).
     #[serde(default = "default_true")]
+    pub untouched_passthrough: bool,
+    /// When the operands' bounds are disjoint by more than the search band (a box test: a tool inside the other
+    /// operand overlaps it and stays on the pipeline), a union is the two
+    /// operands' shells side by side, a subtract is the first operand and
+    /// an intersect is the legitimate-empty result the pipeline defines,
+    /// without preparing, imprinting or scanning anything. On by default
+    /// since the 2026-10-10 census; `BREP_DISJOINT_FAST_PATH` overrides
+    /// either way (`0` off, anything else on).
+    #[serde(default = "default_true")]
     pub disjoint_fast_path: bool,
-    /// Lane X row 12: when, in at least two axes, one operand's control-net
+    /// When, in at least two axes, one operand's control-net
     /// box ends at or before the other's begins (exactly, no band), the
     /// operands can share no interior and touch on a line or at a point: the
     /// disjoint path's answers hold. Every control weight must be positive
@@ -90,18 +99,29 @@ pub struct BooleanOptions {
     /// anything else on).
     #[serde(default = "default_true")]
     pub contact_fast_path: bool,
-    /// OFF by default: the 94-case census read unchanged with it, but the
-    /// kernel battery's `offset_subtract_fixture` pins a result whose
-    /// untouched planar face carries an open trim joint of 8.7e-4 from its
-    /// coarse polyline operand, which the whole-solid joints pass closes and
-    /// the scoped pass leaves as the operand had it; and the row buys no
+    /// Effective with `untouched_passthrough`:
+    /// the assembler welds an untouched face's coedge to its mate by operand
+    /// edge key instead of the geometric scan, and settles vertices,
+    /// reconstructs edges, closes trim joints, challenges inherited trims,
+    /// polishes junctions and merges continuation edges on the faces the
+    /// operation touched (and their neighbours, where a pass reaches across
+    /// an edge) only. OFF by default: the 94-case census read unchanged with
+    /// it, but the kernel battery's `offset_subtract_fixture` pins a result
+    /// whose untouched planar face carries an open trim joint of 8.7e-4 from
+    /// its coarse polyline operand, which the whole-solid joints pass closes
+    /// and the scoped pass leaves as the operand had it; and the row buys no
     /// measurable time (the record of 2026-10-10). `BREP_TOUCHED_ASSEMBLY`
     /// overrides either way (`0` off, anything else on).
     #[serde(default)]
     pub touched_assembly: bool,
-    /// On by default since the 2026-10-11 census (the whole kernel battery,
-    /// the 94-case manifest and `hlr_tests` green with it on, every manifest
-    /// fragment the sector decides agreeing with the ray cast);
+    /// A fragment bordering a section is classified by the radial sector at the section (its
+    /// in-material binormal against the other operand's face there, with a
+    /// step-off ladder where the carriers are tangent) instead of a ray cast
+    /// from its test point; fragments the sector declines (cosurface faces,
+    /// sections riding an existing edge, coincident carriers) keep the ray
+    /// cast. On by default since the 2026-10-11 census (the whole kernel
+    /// battery, the 94-case manifest and `hlr_tests` green with it on, every
+    /// manifest fragment the sector decides agreeing with the ray cast);
     /// `BREP_SECTOR_CLASS` overrides either way (`0`/`off` the escape hatch,
     /// `check` for the differential run that logs disagreements to
     /// `BREP_SECTOR_CENSUS`, anything else on). Appended at the end of the
@@ -120,13 +140,13 @@ pub struct BooleanOptions {
     pub keep_cells: bool,
     /// The references later features hold (their `inputParams` text), when
     /// the caller knows them: `Some` admits the operand seam re-seat
-    /// (lane X row 11b) for every cylinder wall none of
+    /// for every cylinder wall none of
     /// them names; `None` (the caller cannot tell) never re-seats.
     #[serde(default)]
     pub seam_reseat_later_references: Option<Vec<String>>,
     /// The references later features hold, as for
-    /// [`Self::seam_reseat_later_references`]: `Some` admits the seam rejoin
-    /// (`BREP_FACE_MERGE_RESEAM`), which joins two pieces of one cylinder or
+    /// [`Self::seam_reseat_later_references`]: `Some` admits the seam rejoin,
+    /// which joins two pieces of one cylinder or
     /// frustum split only along the carrier's seam, unless a reference that
     /// names something on the body as merged would name something else, or
     /// nothing, on the joined one; `None` never rejoins.
@@ -222,6 +242,7 @@ impl Default for BooleanOptions {
 }
 
 mod select;
+mod shells_apart;
 mod sheet;
 mod cellular;
 pub mod sector;
@@ -234,12 +255,20 @@ pub(crate) mod reseat;
 mod ball_align;
 mod rejoin;
 mod window_retry;
+mod perturb_budget;
+mod perturb_in_place;
+mod contact_retry;
+mod settled_first;
 mod isotropic_chart;
 mod planar_sliver;
+mod shallow_clip;
+mod working_scale_first;
+mod feature_frame;
 mod dedicated;
+mod nary_triple;
+mod nary_crossed;
 pub mod closed_form;
 pub use dedicated::{register_dedicated_boolean, DedicatedBoolean};
-
 pub use rim::*;
 use select::*;
 use coincident::*;
@@ -254,10 +283,11 @@ use assemble::{assemble_fragments_scoped, AssemblyScope};
 pub use assemble::apply_assembly_heal_chain;
 
 
-/// A boolean's operands at the working scale (`brep/rescale.rs`): unless `BREP_WORKING_SCALE=0`, operands whose combined box diagonal
+/// A boolean's operands at the working scale (`brep/rescale.rs`): operands whose combined box diagonal
 /// is below 1/16 are scaled up by a power of two, and the result is scaled back.
 /// A refused large operation also tries a
-/// smaller working scale. Its successful original result always takes precedence.
+/// smaller working scale. The original result takes precedence unless
+/// the optional large-model working-scale pass succeeds first.
 struct WorkingScale {
     factor: f64,
     solids: Vec<BrepSolid>,
@@ -282,6 +312,10 @@ impl WorkingScale {
             return Ok(None);
         };
         crate::rescale::profile_fired("boolean", factor, bounds);
+        Self::at_factor(operands, options, factor).map(Some)
+    }
+
+    fn at_factor(operands: &[&BrepSolid], options: &BooleanOptions, factor: f64) -> Result<Self, KernelRefusal> {
         let solids = operands
             .iter()
             .map(|solid| crate::rescale::scale_operand(solid, factor, "boolean"))
@@ -290,7 +324,7 @@ impl WorkingScale {
         let mut options = options.clone();
         options.imprint.maximum_ssi_step = options.imprint.maximum_ssi_step.map(|step| step * factor);
         options.imprint.section_area_pierces = options.imprint.section_area_pierces.map(|proof| proof.scaled(factor));
-        Ok(Some(Self { factor, solids, options }))
+        Ok(Self { factor, solids, options })
     }
 
     /// Retain the original successful result bit for bit. A failed fallback
@@ -334,15 +368,38 @@ pub fn boolean_operation(
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("boolean");
+    let _source = crate::imprint::loopback::enter([first, second]);
+    settled_first::run(&[first, second], operation, || boolean_operation_entered(first, second, operation, options))
+}
+
+/// [`boolean_operation`] past its entry.
+fn boolean_operation_entered(
+    first: &BrepSolid,
+    second: &BrepSolid,
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+) -> Result<BrepSolid, KernelRefusal> {
     // A dedicated route that recognises both operands answers for them; where
     // it refuses, the general boolean below still runs.
     if let Some(Ok(solid)) = dedicated::dedicated(first, second, operation) {
         return Ok(solid);
     }
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
-        let at_working_scale = || boolean_operation(&scaled.solids[0], &scaled.solids[1], operation, &scaled.options)
+        let at_working_scale = || {
+            let _units = crate::imprint::loopback::scaled(scaled.factor);
+            boolean_operation(&scaled.solids[0], &scaled.solids[1], operation, &scaled.options)
             .map_err(|error| scaled.refusal(error))
-            .and_then(|solid| scaled.back(&solid));
+            .and_then(|solid| scaled.back(&solid))
+        };
+        if crate::switch!("BREP_BOOLEAN_WORKING_SCALE_FIRST", true)
+            && crate::imprint::scaled_fit::enabled()
+        {
+            if let Some(answer) = working_scale_first::try_exact(&scaled, first, second, operation, || {
+                crate::imprint::scaled_fit::first(at_working_scale)
+            }) {
+                return Ok(answer);
+            }
+        }
         // On a large model the exact lane is asked at both scales before any
         // operand is nudged.
         // The model-scale attempt runs first without its perturbation ladder;
@@ -358,7 +415,10 @@ pub fn boolean_operation(
             && !WITHOUT_PERTURBATION.with(|cell| cell.get())
         {
             let exact = without_perturbation(|| {
-                scaled.at_model_scale(|| boolean_operation(first, second, operation, options)).or_else(|_| at_working_scale())
+                let at_model_scale = || scaled.at_model_scale(|| boolean_operation(first, second, operation, options));
+                at_model_scale()
+                    .or_else(|refused| contact_retry::retry(first, second, operation, refused, at_model_scale))
+                    .or_else(|_| at_working_scale())
             });
             if let Ok(solid) = exact {
                 return Ok(solid);
@@ -392,6 +452,11 @@ fn boolean_operation_unscaled(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
+    if shallow_clip::enabled() {
+        if let Some(body) = shallow_clip::try_exact(first, second, operation, options) {
+            return Ok(body);
+        }
+    }
     let result = boolean_operation_with_diagnostics(first, second, operation, options);
     if matches!(operation, BooleanOperation::Intersect)
         && crate::switch!("BREP_BOOLEAN_PLANAR_SLIVER_RESCALE", true)
@@ -408,15 +473,11 @@ fn boolean_operation_unscaled(
         Ok(outcome) => {
             // An empty difference or common part of two solids whose faces only
             // nearly coincide is the near pair read as one, not the answer.
-            if below_tolerance_refusal_enabled()
-                && outcome.value.shells.iter().all(|shell| shell.faces.is_empty())
+            if outcome.value.shells.iter().all(|shell| shell.faces.is_empty())
                 && !matches!(operation, BooleanOperation::Union)
             {
                 if let Some(refusal) = below_tolerance_refusal(first, second, None) {
                     if let Some(answer) = below_tolerance_answer(first, second, operation) {
-                        return Ok(answer);
-                    }
-                    if let Some(answer) = below_tolerance_rescaled(first, second, operation, options) {
                         return Ok(answer);
                     }
                     return Err(refusal);
@@ -429,8 +490,7 @@ fn boolean_operation_unscaled(
             }
             // A union or common part the exact lane did write over a near pair
             // welds the slivers between the pair partly; the inclusion is exact.
-            if below_tolerance_slivers_switch()
-                && !matches!(operation, BooleanOperation::Subtract)
+            if !matches!(operation, BooleanOperation::Subtract)
                 && [first, second].iter().all(|solid| face_count(solid) <= SLIVER_ANSWER_FACES)
                 && near_coincident_planar_faces(first, second).is_some()
             {
@@ -441,18 +501,13 @@ fn boolean_operation_unscaled(
             Ok(outcome.value)
         }
         Err(error) => {
-            if below_tolerance_refusal_enabled() {
-                if let Some(refusal) = below_tolerance_refusal(first, second, Some(&error)) {
-                    if let Some(answer) = below_tolerance_answer(first, second, operation) {
-                        return Ok(answer);
-                    }
-                    if let Some(answer) = below_tolerance_rescaled(first, second, operation, options) {
-                        return Ok(answer);
-                    }
-                    return Err(refusal);
+            if let Some(refusal) = below_tolerance_refusal(first, second, Some(&error)) {
+                if let Some(answer) = below_tolerance_answer(first, second, operation) {
+                    return Ok(answer);
                 }
+                return Err(refusal);
             }
-            // `BREP_BOOLEAN_ISOTROPIC_CHART` (default on since 2026-11-28; `=0` off): a refusal on operands
+            // A refusal on operands
             // whose face charts are far from isotropic is retried FIRST with those
             // charts rescaled (an exact reparametrisation, `isotropic_chart.rs`),
             // ahead of the perturbation and window ladders, which on the benchy's
@@ -460,7 +515,7 @@ fn boolean_operation_unscaled(
             // never re-run; a rescaled attempt that refuses (it runs without the
             // perturbation and window retries) leaves this refusal to the
             // ladders below exactly as before.
-            if isotropic_chart::isotropic_chart_on() && !isotropic_chart::active() && !isotropic_chart::is_suppressed() {
+            if !isotropic_chart::active() && !isotropic_chart::is_suppressed() {
                 let (a, b) = (isotropic_chart::isotropic(first), isotropic_chart::isotropic(second));
                 if a.is_some() || b.is_some() {
                     let (a, b) = (a.as_ref().unwrap_or(first), b.as_ref().unwrap_or(second));
@@ -561,8 +616,10 @@ fn boolean_operation_unscaled(
             // Escape hatch for tamper-verification: BREP_PINCH_GATE=0.
             if matches!(operation, BooleanOperation::Subtract)
                 && brep_geometry::env_read::var("BREP_PINCH_GATE").as_deref() != Ok("0")
-                && subtract_pinches_at_internal_tangency(first, second, options.tolerance)
+                && (subtract_pinches_at_internal_tangency(first, second, options.tolerance)
                     .unwrap_or(false)
+                    || (crate::switch!("BREP_PINCH_CYLINDER_WITNESS", true)
+                        && closed_form::pinch_cylinder::witnessed(first, second, options.tolerance)))
             {
                 // The exact answer exists where the contact only touches: see
                 // `subtract_through_the_common_part`. Not a perturbation.
@@ -1095,6 +1152,9 @@ fn perturbation_retry(
                 Err(_) => continue,
             };
             let rung = format!("dir={dir:?} fraction={fraction:.1e} offset {magnitude:.3e}");
+            if perturb_budget::stop_before_trial(DIRECTIONS.len()) {
+                return Err(Vec::new());
+            }
             let rung_start = web_time::Instant::now();
             let candidate =
                 match boolean_operation_with_diagnostics(first, &moved, operation, options) {
@@ -1274,6 +1334,23 @@ fn perturbation_retry(
                 first, second, operation, &candidate, 400,
             ) {
                 Ok(report) if report.considered >= 30 && !report.is_flagged() => {
+                    if perturb_in_place::enabled() {
+                        let expected = identity.as_ref().and_then(Option::as_ref).map(|identity| identity.expected);
+                        if let Some(why) = perturb_in_place::off_place(first, second, operation, &candidate, expected) {
+                            let sentence = format!(
+                                "perturbation rung dir={dir:?} fraction={fraction:.1e} (offset {magnitude:.3e}) refused: \
+                                 its body does not stand on the operands as given: {why}"
+                            );
+                            if debug || crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                eprintln!("[perturb] {sentence}");
+                            }
+                            if ladder {
+                                eprintln!("[ladder] {rung}: refused off place ({why})");
+                            }
+                            refused.push(sentence);
+                            continue;
+                        }
+                    }
                     if ladder {
                         eprintln!(
                             "[ladder] {rung}: accepted (oracle {} considered, rate {:.4}), {}",
@@ -1288,6 +1365,7 @@ fn perturbation_retry(
                             report.considered, report.disagreement_rate
                         );
                     }
+                    perturb_budget::accepted();
                     return Ok(candidate);
                 }
                 report => {
@@ -1365,47 +1443,34 @@ impl MirrorTrend {
 }
 
 /// Non-degenerate edges a solid's faces use exactly once.
-/// BELOW-TOLERANCE REFUSAL (`BREP_BELOW_TOLERANCE_REFUSAL`, default on, `=0` off). Two
-/// planar faces, one of each operand, that are nearly parallel and stand no
-/// farther apart over their shared extent than [`BELOW_TOLERANCE_BAND`] but not
-/// exactly on one another are a configuration the kernel cannot resolve: its
-/// weld floor is 1e-5 and its face arrangements resolve a few 1e-5, so the
-/// slivers between such faces fall under the modelling tolerance. A cube
-/// against a copy turned 1e-4 deg moves its corners 1.2e-5 to 2.5e-5: the exact
-/// arrangement failed, and the perturbation ladder then answered a nudged pair
-/// 8.5e-5 out in volume; at 1e-6 deg the face pairs read as coincident and the
-/// difference came back empty. Consulted only where the exact lane failed or
-/// returned an empty difference or common part, so nothing that answers today
-/// changes; the refusal names the pair and the modelling tolerance instead of
-/// shipping a nudged or empty solid.
-pub fn below_tolerance_refusal_enabled() -> bool {
-    crate::switch!("BREP_BELOW_TOLERANCE_REFUSAL", true)
-}
+// BELOW-TOLERANCE REFUSAL. Two
+// planar faces, one of each operand, that are nearly parallel and stand no
+// farther apart over their shared extent than [`BELOW_TOLERANCE_BAND`] but not
+// exactly on one another are a configuration the kernel cannot resolve: its
+// weld floor is 1e-5 and its face arrangements resolve a few 1e-5, so the
+// slivers between such faces fall under the modelling tolerance. A cube
+// against a copy turned 1e-4 deg moves its corners 1.2e-5 to 2.5e-5: the exact
+// arrangement failed, and the perturbation ladder then answered a nudged pair
+// 8.5e-5 out in volume; at 1e-6 deg the face pairs read as coincident and the
+// difference came back empty. Consulted only where the exact lane failed or
+// returned an empty difference or common part, so nothing that answers today
+// changes; the refusal names the pair and the modelling tolerance instead of
+// shipping a nudged or empty solid.
 
-/// `BREP_BELOW_TOLERANCE_SLIVERS` (default on; `=0` refuses or keeps the exact
-/// lane's answer as before): where the below-tolerance
-/// refusal would name a pair, an operand whose difference from the other is
-/// all sliver ([`difference_all_sliver`]) is read as lying inside it, and the
-/// boolean answers by that inclusion: `first - second` is empty when it is all
-/// sliver; `first ∪ second` is the operand the other lies inside; `first ∩
-/// second` is the operand lying inside the other. A box less a copy of itself
-/// moved 5.4e-6 and turned 8e-7 rad holds 1.1e-4 against a bar of 1.6e-4 and
-/// was refused (the exact lane had no boundary face left to write); a box
-/// united with a copy whose top stands 1e-5 under its own and whose other
-/// faces stand within 2e-7 of its own came back with open loops where the
-/// 1e-5 strips of the side faces welded shut. A union or common part the
-/// exact lane did write over such a pair takes the inclusion's answer too: the
-/// common part of that box and copy read 8e-5 apart in the two orders, both
-/// above the copy's own volume. Anything else still refuses by name, or keeps
-/// the exact lane's answer.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn below_tolerance_slivers_enabled() -> bool {
-    below_tolerance_slivers_switch()
-}
-
-fn below_tolerance_slivers_switch() -> bool {
-    crate::switch!("BREP_BELOW_TOLERANCE_SLIVERS", true)
-}
+// Where the below-tolerance refusal would name a pair, an operand whose difference from the other is
+// all sliver ([`difference_all_sliver`]) is read as lying inside it, and the
+// boolean answers by that inclusion: `first - second` is empty when it is all
+// sliver; `first ∪ second` is the operand the other lies inside; `first ∩
+// second` is the operand lying inside the other. A box less a copy of itself
+// moved 5.4e-6 and turned 8e-7 rad holds 1.1e-4 against a bar of 1.6e-4 and
+// was refused (the exact lane had no boundary face left to write); a box
+// united with a copy whose top stands 1e-5 under its own and whose other
+// faces stand within 2e-7 of its own came back with open loops where the
+// 1e-5 strips of the side faces welded shut. A union or common part the
+// exact lane did write over such a pair takes the inclusion's answer too: the
+// common part of that box and copy read 8e-5 apart in the two orders, both
+// above the copy's own volume. Anything else still refuses by name, or keeps
+// the exact lane's answer.
 
 /// The most faces an operand of [`below_tolerance_answer`] may have: the
 /// polyhedral reads are quadratic in the faces.
@@ -1415,9 +1480,9 @@ fn face_count(solid: &BrepSolid) -> usize {
     solid.shells.iter().map(|shell| shell.faces.len()).sum()
 }
 
-/// The answer [`below_tolerance_slivers_enabled`] gives `operation`, if any.
+/// The answer the sliver inclusion gives `operation`, if any.
 fn below_tolerance_answer(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> Option<BrepSolid> {
-    if !below_tolerance_slivers_switch() || [first, second].iter().any(|solid| face_count(solid) > SLIVER_ANSWER_FACES) {
+    if [first, second].iter().any(|solid| face_count(solid) > SLIVER_ANSWER_FACES) {
         return None;
     }
     if ![first, second].iter().all(|solid| closed_single_shell(solid)) {
@@ -1479,6 +1544,9 @@ fn difference_all_sliver(first: &BrepSolid, second: &BrepSolid) -> bool {
     bounds.out <= BELOW_TOLERANCE_BAND
         && bounds.upper.is_finite()
         && bounds.upper <= crate::tolerance::COINCIDENCE_DISTANCE_FLOOR * properties.surface_area
+        // Rule C. Even a small average cannot erase a resolved tip. The
+        // width test only vetoes an empty result, never creates a new one.
+        && !(shallow_clip::enabled() && shallow_clip::resolved_width(bounds.out))
 }
 
 /// Bounds on V(first - second) for a polyhedral `first` and a convex
@@ -1516,55 +1584,6 @@ fn difference_bounds(first: &BrepSolid, second: &BrepSolid) -> Option<Difference
         bounds.upper += part;
     }
     Some(bounds)
-}
-
-/// `BREP_BELOW_TOLERANCE_RESCALE` (default off): a
-/// boolean the below-tolerance refusal would name, over two closed convex
-/// polyhedra, is run again on both operands scaled up 100 (then 1000) times, so that faces a
-/// weld floor apart (1e-5) stand clear of it, and the answer scaled back is
-/// kept when its volume and area are the exact ones of the two convex
-/// polyhedra ([`convex_pair_measures`]) to a part in 1e9: a cube less a copy
-/// turned 1e-4 degrees came back right in volume but 1e-3 over in area (a
-/// sliver's face too many), and refuses. A box less a copy whose top stands 1e-5 under its own
-/// leaves a slab 1e-5 thick, a valid body: refused, it came back exact.
-pub fn below_tolerance_rescale_enabled() -> bool {
-    crate::switch!("BREP_BELOW_TOLERANCE_RESCALE", false)
-}
-
-fn below_tolerance_rescaled(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation, options: &BooleanOptions) -> Option<BrepSolid> {
-    if !below_tolerance_rescale_enabled()
-        || options.tolerances.is_some()
-        || [first, second].iter().any(|solid| face_count(solid) > SLIVER_ANSWER_FACES || !closed_single_shell(solid))
-    {
-        return None;
-    }
-    let (volume_exact, area_exact) = convex_pair_measures(first, second, operation)?;
-    let volume_slack = 1e-9 * body_volume(first)?.max(body_volume(second)?);
-    let area_slack = 1e-9 * area_exact.max(1.0);
-    for factor in [100.0, 1000.0] {
-        let scaled = |solid: &BrepSolid| crate::rescale::scale_operand(solid, factor, "boolean").ok();
-        let (Some(a), Some(b)) = (scaled(first), scaled(second)) else {
-            continue;
-        };
-        let mut scaled_options = options.clone();
-        scaled_options.imprint.maximum_ssi_step = scaled_options.imprint.maximum_ssi_step.map(|step| step * factor);
-        let Ok(outcome) = boolean_operation_with_diagnostics(&a, &b, operation, &scaled_options) else {
-            continue;
-        };
-        let Ok(answer) = crate::rescale::scale_operand(&outcome.value, 1.0 / factor, "boolean") else {
-            continue;
-        };
-        let Ok(properties) = crate::solid_mass_properties(&answer) else {
-            continue;
-        };
-        if (properties.volume.abs() - volume_exact).abs() <= volume_slack
-            && (properties.surface_area - area_exact).abs() <= area_slack
-            && !answer.validate().iter().any(|issue| issue.severity == "error")
-        {
-            return Some(answer);
-        }
-    }
-    None
 }
 
 /// The exact volume and area of `operation` on two convex polyhedra: each
@@ -1725,100 +1744,57 @@ pub fn unresolved_merge_refusal_enabled() -> bool {
     crate::switch!("BREP_UNRESOLVED_MERGE_REFUSAL", false)
 }
 
-/// SLIVER SHELLS (`BREP_SLIVER_SHELL_DROP`, default on, `=0` off). A solid
-/// result of several shells, one of which is closed and encloses no material
-/// (its volume over its area, the thickness of the slab it would be, under
-/// [`SLIVER_SHELL_THICKNESS`] of the body's size: round-off), carries a sheet the arrangement could not
-/// resolve, left closed on itself: a measure-zero set, not a void. A cylinder
-/// of radius 5 with a coaxial one of radius 4.99999 between the same end
-/// planes gave their common part the inner cylinder plus 64 closed sheets
-/// over the 1e-5 rings at its ends, 6e-4 over in area and refused by STEP
-/// export ("a void shell lies inside no outward shell"). Such shells are
-/// dropped, with the edges and vertices only they used; the point set is
-/// unchanged. Sheet and other non-solid bodies, open shells, and a body whose
-/// every shell would go are left as they are.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn sliver_shell_drop_enabled() -> bool {
-    sliver_shell_drop_switch()
-}
-
-fn sliver_shell_drop_switch() -> bool {
-    crate::switch!("BREP_SLIVER_SHELL_DROP", true)
-}
+// SLIVER SHELLS. A solid
+// result of several shells, one of which is closed and encloses no material
+// (its volume over its area, the thickness of the slab it would be, under
+// [`SLIVER_SHELL_THICKNESS`] of the body's size: round-off), carries a sheet the arrangement could not
+// resolve, left closed on itself: a measure-zero set, not a void. A cylinder
+// of radius 5 with a coaxial one of radius 4.99999 between the same end
+// planes gave their common part the inner cylinder plus 64 closed sheets
+// over the 1e-5 rings at its ends, 6e-4 over in area and refused by STEP
+// export ("a void shell lies inside no outward shell"). Such shells are
+// dropped, with the edges and vertices only they used; the point set is
+// unchanged. Sheet and other non-solid bodies, open shells, and a body whose
+// every shell would go are left as they are.
 
 /// The thickness, as a fraction of the body's size, under which a closed shell
 /// encloses nothing: round-off. The sheets read 0 and 7e-17 thick; a real
 /// slab 1e-7 thick beside a unit cube is material and stays.
 const SLIVER_SHELL_THICKNESS: f64 = 1e-12;
 
-/// `BREP_SLIVER_SHELL_FAST` (on by default; `=0` reads every shell in full):
-/// a shell is kept without its full
-/// mass properties when its volume, read for its sign against the floor
-/// times an upper bound on its area ([`face_area_upper_bound`]), proves it
-/// thicker than the floor (only where every face's trim lies within its
-/// carrier's knot domain). The reading's verdict is the exact check's, and
-/// an area above the shell's makes the bar higher than the exact one, so a
-/// shell kept this way is one the exact reading keeps. Everything else (a void,
-/// whose volume is negative, a real sliver, a face without a bound) is read
-/// in full as before. The reading reuses the face terms the assembly's sign
-/// check retained: on a screw wall crossed by a box, the check of four shells
-/// fell from about 300 ms to a few. `BREP_SLIVER_SHELL_FAST_CHECK` reads both
-/// and counts the shells whose verdicts differ
-/// ([`sliver_shell_fast_check_take`]), keeping the full reading's.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn sliver_shell_fast_on() -> bool {
-    sliver_shell_fast_switch()
-}
-
-fn sliver_shell_fast_switch() -> bool {
-    crate::switch!("BREP_SLIVER_SHELL_FAST", true)
-}
+// A shell is kept without its full
+// mass properties when its volume, read for its sign against the floor
+// times an upper bound on its area ([`face_area_upper_bound`]), proves it
+// thicker than the floor (only where every face's trim lies within its
+// carrier's knot domain). The reading's verdict is the exact check's, and
+// an area above the shell's makes the bar higher than the exact one, so a
+// shell kept this way is one the exact reading keeps. Everything else (a void,
+// whose volume is negative, a real sliver, a face without a bound) is read
+// in full as before. The reading reuses the face terms the assembly's sign
+// check retained: on a screw wall crossed by a box, the check of four shells
+// fell from about 300 ms to a few. The test key `test:sliver_shell_fast_check`
+// reads both and counts the shells whose verdicts differ
+// (`sliver_shell_fast_check_take`), keeping the full reading's.
 
 fn sliver_shell_fast_check_on() -> bool {
-    crate::switch!("BREP_SLIVER_SHELL_FAST_CHECK", false)
+    false
 }
 
-/// `BREP_SLIVER_SHELL_FAST_WIDE` (on by default; `=0` restores the narrower
-/// fast path): the fast path's sign reading reaches two kinds of shell it
-/// sent to the full mass properties.
-/// - A void. Its volume is negative, so the reading against the bar cannot
-///   keep it; read again against the negated bar, a volume below it is
-///   thicker than the floor as surely as one above the bar is, and the
-///   verdict against that bar is again the exact integral's.
-/// - A planar face trimmed past its carrier's knot domain (a disc whose
-///   circle's corner control points stand outside the unit square it was
-///   cut from): an affine carrier's extension is the same plane, so the box
-///   of its pcurves' control points times the carrier's constant area scale
-///   bounds the face ([`affine_trimmed_face_area_upper_bound`]).
-///
-/// The reading reuses the face terms the assembly's own sign check retained:
-/// on the bench's drum leaning across a turn, a void capped by two such discs
-/// was read in full, 344 of its 830 ms.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn sliver_shell_fast_wide_on() -> bool {
-    sliver_shell_fast_wide_switch()
-}
+// The fast path's sign reading also reaches two kinds of shell:
+// - A void. Its volume is negative, so the reading against the bar cannot
+//   keep it; read again against the negated bar, a volume below it is
+//   thicker than the floor as surely as one above the bar is, and the
+//   verdict against that bar is again the exact integral's.
+// - A planar face trimmed past its carrier's knot domain (a disc whose
+//   circle's corner control points stand outside the unit square it was
+//   cut from): an affine carrier's extension is the same plane, so the box
+//   of its pcurves' control points times the carrier's constant area scale
+//   bounds the face ([`affine_trimmed_face_area_upper_bound`]).
+//
+// The reading reuses the face terms the assembly's own sign check retained:
+// on the bench's drum leaning across a turn, a void capped by two such discs
+// was read in full, 344 of its 830 ms.
 
-fn sliver_shell_fast_wide_switch() -> bool {
-    crate::switch!("BREP_SLIVER_SHELL_FAST_WIDE", true)
-}
-
-thread_local! {
-    static SLIVER_FAST_CHECK: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
-}
-
-/// (shells read both ways, verdicts that differed, shells the fast reading
-/// kept) on this thread since the last call.
-pub fn sliver_shell_fast_check_take() -> (u64, u64, u64) {
-    SLIVER_FAST_CHECK.with(|cell| cell.replace((0, 0, 0)))
-}
-
-fn sliver_fast_record(compared: u64, differed: u64, kept: u64) {
-    SLIVER_FAST_CHECK.with(|cell| {
-        let (a, b, c) = cell.get();
-        cell.set((a + compared, b + differed, c + kept));
-    });
-}
 
 /// An upper bound on the area of `surface` over its whole parameter domain
 /// (so on any face trimmed from it). `|S_u × S_v| ≤ |S_u| |S_v|`, and with
@@ -1888,10 +1864,8 @@ fn face_area_upper_bound(surface: &crate::NurbsSurface) -> Option<f64> {
 /// bound: `None`. The bound is doubled to cover that rounding's sliver of
 /// extension (the carrier's own polynomial continued).
 pub fn trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) -> Option<f64> {
-    if sliver_shell_fast_wide_switch() {
-        if let Some(bound) = affine_trimmed_face_area_upper_bound(face) {
-            return Some(bound);
-        }
+    if let Some(bound) = affine_trimmed_face_area_upper_bound(face) {
+        return Some(bound);
     }
     let s = &face.surface;
     let (u0, u1) = (*s.knots_u.first()?, *s.knots_u.last()?);
@@ -1942,37 +1916,29 @@ pub fn affine_trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) 
     (bound.is_finite() && bound >= 0.0).then_some(bound)
 }
 
-/// SLIT SHELLS (`BREP_SLIT_SHELL_DROP`, default on, `=0` off). A shell every
-/// proper edge of which is used out and back inside ONE face is a slit: its
-/// face's boundary runs along one curve and returns along the same curve, so
-/// the point set it bounds is that curve and nothing else. Such a shell arises
-/// where an operand's face is cut along two curves closer than the weld (the
-/// nist-ctc-02 tub's 3 mm prisms, ending at the reflex corner's fillet within
-/// 1e-4 of where the round starts): the strip between them has its two rims
-/// welded into one edge, the neighbours on either side close up with each
-/// other, and the strip is left as a closed shell of its own. Its measures
-/// are those of its pcurves' disagreement, not material (one face of 1.3e-4 to 1.6e-4
-/// mm² along a 23 to 24 mm rim, 1e-8 mm³: 6e-6 mm wide, under the weld), and a STEP
-/// written from it carried the strip as a void and read back wrong. It is
-/// dropped when that width is under [`SLIT_SHELL_WIDTH`] of the body's size.
-/// A closed carrier's seam is also used out and back in one face (a sphere,
-/// a full turn), but there the width is the body's own (a sphere's is twice
-/// its diameter), so the bound keeps it.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn slit_shell_drop_enabled() -> bool {
-    slit_shell_drop_switch()
-}
-
-fn slit_shell_drop_switch() -> bool {
-    crate::switch!("BREP_SLIT_SHELL_DROP", true)
-}
+// SLIT SHELLS. A shell every
+// proper edge of which is used out and back inside ONE face is a slit: its
+// face's boundary runs along one curve and returns along the same curve, so
+// the point set it bounds is that curve and nothing else. Such a shell arises
+// where an operand's face is cut along two curves closer than the weld (the
+// nist-ctc-02 tub's 3 mm prisms, ending at the reflex corner's fillet within
+// 1e-4 of where the round starts): the strip between them has its two rims
+// welded into one edge, the neighbours on either side close up with each
+// other, and the strip is left as a closed shell of its own. Its measures
+// are those of its pcurves' disagreement, not material (one face of 1.3e-4 to 1.6e-4
+// mm² along a 23 to 24 mm rim, 1e-8 mm³: 6e-6 mm wide, under the weld), and a STEP
+// written from it carried the strip as a void and read back wrong. It is
+// dropped when that width is under [`SLIT_SHELL_WIDTH`] of the body's size.
+// A closed carrier's seam is also used out and back in one face (a sphere,
+// a full turn), but there the width is the body's own (a sphere's is twice
+// its diameter), so the bound keeps it.
 
 /// The width, as a fraction of the body's size, under which a slit shell
 /// bounds no material: 1e-7 (8e-5 mm on the 800 mm tub, whose slits read
 /// 5.7e-6 to 6.6e-6 mm wide, under 1e-8 of its size).
 const SLIT_SHELL_WIDTH: f64 = 1e-7;
 
-/// Whether `shell` is a slit (see [`slit_shell_drop_enabled`]) under `width`:
+/// Whether `shell` is a slit (see [`SLIT_SHELL_WIDTH`]) under `width`:
 /// every proper edge used exactly twice, both uses in one face with opposite
 /// senses, and its faces' area over the length of those edges under `width`.
 fn slit_shell(solid: &BrepSolid, shell: &crate::topology::ShellRecord, degenerate: &std::collections::HashSet<u64>, width: f64) -> bool {
@@ -2016,56 +1982,37 @@ fn slit_shell(solid: &BrepSolid, shell: &crate::topology::ShellRecord, degenerat
     length > 0.0 && mass.surface_area < width * length
 }
 
-/// `BREP_ZERO_AREA_FACE_FOLD` (default on, `=0` off): a face of a boolean's
-/// result whose only loop is two edges on one curve (every sample of one
-/// within the weld of the other, the same two vertices) has no area: it is
-/// removed and its two edges become one, which the two neighbours then share.
-/// nist-ctc-02's stopped-end fillets (2026-12-03) left caps bounded by the
-/// fillet's section circle and the neighbouring round's, radii 25 +- 6e-10
-/// with equal centres; outer minus cavity carried five of them through as
-/// faces of no area, which validation and the STEP export guard both let pass
-/// and the bench's mass reader refused. The fold is kept only when validation
-/// reports no more issues after it than before; otherwise the face stays.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn zero_area_face_fold_enabled() -> bool {
-    zero_area_face_fold_switch()
-}
+// A face of a boolean's result whose only loop is two edges on one curve
+// (every sample of one within the weld of the other, the same two vertices)
+// has no area: it is removed and its two edges become one, which the two
+// neighbours then share. nist-ctc-02's stopped-end fillets (2026-12-03) left
+// caps bounded by the fillet's section circle and the neighbouring round's,
+// radii 25 +- 6e-10 with equal centres; outer minus cavity carried five of
+// them through as faces of no area, which validation and the STEP export
+// guard both let pass and the bench's mass reader refused. The fold is kept
+// only when validation reports no more issues after it than before;
+// otherwise the face stays.
+//
+// The fold also takes a face whose only loop is two edges on one curve and the point
+// edges of a pole used by that face alone ([`crate::zero_area_faces_through_poles`]),
+// and the point edges go with the face. A ball whose seam meridian runs a
+// micrometre beside a cutting plane through its pole left the strip between
+// the seam and the cut arc as a face about 2e-6 wide; the solid validated with
+// it, and its STEP file, which drops the point edge, read back with a face of
+// no area.
 
-fn zero_area_face_fold_switch() -> bool {
-    crate::switch!("BREP_ZERO_AREA_FACE_FOLD", true)
-}
-
-/// `BREP_ZERO_AREA_FACE_FOLD_AT_POLES` (default on; `=0` off): the fold
-/// also takes a face whose only loop is two edges on one curve and the point
-/// edges of a pole used by that face alone ([`crate::zero_area_faces_through_poles`]),
-/// and the point edges go with the face. A ball whose seam meridian runs a
-/// micrometre beside a cutting plane through its pole left the strip between
-/// the seam and the cut arc as a face about 2e-6 wide; the solid validated with
-/// it, and its STEP file, which drops the point edge, read back with a face of
-/// no area.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn zero_area_face_fold_at_poles_enabled() -> bool {
-    zero_area_face_fold_at_poles_switch()
-}
-
-fn zero_area_face_fold_at_poles_switch() -> bool {
-    crate::switch!("BREP_ZERO_AREA_FACE_FOLD_AT_POLES", true)
-}
-
-/// The faces [`fold_zero_area_faces`] folds: [`crate::zero_area_faces`], and
-/// with [`zero_area_face_fold_at_poles_enabled`] those through a pole as well.
+/// The faces [`fold_zero_area_faces`] folds: [`crate::zero_area_faces`] and
+/// those through a pole.
 fn zero_area_faces_to_fold(solid: &BrepSolid, weld: f64) -> Vec<crate::ZeroAreaFace> {
     let mut found = crate::zero_area_faces(solid, weld);
-    if zero_area_face_fold_at_poles_switch() {
-        found.extend(crate::zero_area_faces_through_poles(solid, weld));
-    }
+    found.extend(crate::zero_area_faces_through_poles(solid, weld));
     found
 }
 
-/// Folds the zero-area faces of `solid` (see [`zero_area_face_fold_enabled`])
+/// Folds the zero-area faces of `solid` (see [`zero_area_faces_to_fold`])
 /// and returns how many went.
 pub fn fold_zero_area_faces(solid: &mut BrepSolid) -> usize {
-    if !zero_area_face_fold_switch() || !solid.kind.is_solid() {
+    if !solid.kind.is_solid() {
         return 0;
     }
     let weld = crate::tolerance::COINCIDENCE_DISTANCE_FLOOR;
@@ -2151,7 +2098,7 @@ fn fold_one_zero_area_face(solid: &mut BrepSolid, face: &crate::ZeroAreaFace) {
 }
 
 /// The validation issues a fold is judged by: every issue but the faces of no
-/// area themselves (read under `BREP_VALIDATE_ZERO_AREA_FACE`), or a fold that
+/// area themselves (`IssueKind::ZeroAreaFace`), or a fold that
 /// trades two of those for one new defect would read as no worse.
 fn issues_besides_zero_area(solid: &BrepSolid) -> usize {
     solid.validate().iter().filter(|issue| issue.kind != crate::IssueKind::ZeroAreaFace).count()
@@ -2194,15 +2141,19 @@ fn fold_zero_area_faces_one_by_one(solid: &mut BrepSolid, weld: f64) -> usize {
     folded
 }
 
-/// Drops the sliver shells of `solid` (see [`sliver_shell_drop_enabled`] and
-/// [`slit_shell_drop_enabled`]) and returns how many went.
+/// Drops the sliver shells of `solid` (see [`SLIVER_SHELL_THICKNESS`] and
+/// [`SLIT_SHELL_WIDTH`]) and returns how many went.
 fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
-    if !sliver_shell_drop_switch() || !solid.kind.is_solid() || solid.shells.len() < 2 {
+    if !solid.kind.is_solid() || solid.shells.len() < 2 {
         return 0;
     }
-    let floor = SLIVER_SHELL_THICKNESS * crate::solid_tolerance::solid_scale(solid).max(1.0);
+    let scale = crate::solid_tolerance::solid_scale(solid);
+    let floor = SLIVER_SHELL_THICKNESS * scale.max(1.0);
     let degenerate: std::collections::HashSet<u64> = solid.edges.iter().filter(|edge| edge.degenerate).map(|edge| edge.id).collect();
     let mut drop = vec![false; solid.shells.len()];
+    // The body with one shell at a time, every vertex and edge kept: made at
+    // the first shell read by its volume.
+    let mut alone: Option<BrepSolid> = None;
     for (index, shell) in solid.shells.iter().enumerate() {
         if shell.faces.is_empty() {
             continue;
@@ -2217,25 +2168,39 @@ fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
         if uses.is_empty() || uses.values().any(|&count| count != 2) {
             continue;
         }
-        if slit_shell_drop_switch() && slit_shell(solid, shell, &degenerate, SLIT_SHELL_WIDTH * crate::solid_tolerance::solid_scale(solid)) {
+        if slit_shell(solid, shell, &degenerate, SLIT_SHELL_WIDTH * scale) {
             drop[index] = true;
             continue;
         }
-        let alone = BrepSolid { shells: vec![shell.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
-        let (fast, check) = (sliver_shell_fast_switch(), sliver_shell_fast_check_on());
-        let bar = (fast || check)
-            .then(|| shell.faces.iter().map(trimmed_face_area_upper_bound).sum::<Option<f64>>().map(|area| floor * area))
-            .flatten()
+        let alone = alone.get_or_insert_with(|| BrepSolid {
+            mass_properties_cache: Default::default(),
+            cells: solid.cells.clone(),
+            id: solid.id,
+            vertices: solid.vertices.clone(),
+            edges: solid.edges.clone(),
+            shells: Vec::new(),
+            genus: solid.genus,
+            kind: solid.kind,
+        });
+        alone.shells = vec![shell.clone()];
+        alone.mass_properties_cache = Default::default();
+        let check = sliver_shell_fast_check_on();
+        let bar = shell
+            .faces
+            .iter()
+            .map(trimmed_face_area_upper_bound)
+            .sum::<Option<f64>>()
+            .map(|area| floor * area)
             .filter(|bar| bar.is_finite() && *bar > 0.0);
         let kept_fast = bar
             .and_then(|bar| {
-                let volume = crate::solid_signed_volume_for_sign(&alone, bar).ok()?;
+                let volume = crate::solid_signed_volume_for_sign(alone, bar).ok()?;
                 if volume > bar {
                     return Some(true);
                 }
-                // A void: read against the negated bar (see `sliver_shell_fast_wide_on`).
-                (volume < -bar && sliver_shell_fast_wide_switch())
-                    .then(|| crate::solid_signed_volume_for_sign(&alone, -bar).ok().map(|volume| volume < -bar))
+                // A void: read against the negated bar.
+                (volume < -bar)
+                    .then(|| crate::solid_signed_volume_for_sign(alone, -bar).ok().map(|volume| volume < -bar))
                     .flatten()
             })
             .unwrap_or(false);
@@ -2243,10 +2208,9 @@ fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
             eprintln!("sliver-fast: shell {index} of {}: bar {bar:?} kept {kept_fast}", solid.shells.len());
         }
         if kept_fast && !check {
-            sliver_fast_record(0, 0, 1);
             continue;
         }
-        let Ok(mass) = crate::solid_mass_properties(&alone) else {
+        let Ok(mass) = crate::solid_mass_properties(alone) else {
             continue;
         };
         let thickness = mass.volume.abs() / mass.surface_area.max(f64::MIN_POSITIVE);
@@ -2259,9 +2223,6 @@ fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
             );
         }
         drop[index] = thickness < floor;
-        if check {
-            sliver_fast_record(1, u64::from(kept_fast && drop[index]), u64::from(kept_fast));
-        }
     }
     let dropped = drop.iter().filter(|&&d| d).count();
     if dropped == 0 || dropped == solid.shells.len() {
@@ -2668,14 +2629,6 @@ fn reverse_fragment(fragment: &mut FaceFragmentRecord) -> Result<(), KernelRefus
     Ok(())
 }
 
-/// `BREP_NARY_PAIR_BOX_CULL_CHECK=1`: every pair the cull skips is
-/// imprinted anyway and one `NARY_PAIR_BOX_CULL` line compares its whole record
-/// (serialised) with the empty record, and says whether it refused; the answer
-/// is still the empty record.
-fn nary_pair_box_cull_check() -> bool {
-    crate::switch!("BREP_NARY_PAIR_BOX_CULL_CHECK", false)
-}
-
 /// The record the imprint returns for two operands no face pair of which
 /// meets in box: nothing imprinted, and its plain pair loop's list of faces in
 /// unproved pairs empty (`faces_in_unproved_pairs` is `None` only where that
@@ -2742,8 +2695,10 @@ fn hulls_apart(a: Option<brep_geometry::Aabb>, b: Option<brep_geometry::Aabb>, m
 fn build_nary_imprint(
     operands: &[BrepSolid],
     options: &ImprintOptions,
+    stock_first: bool,
 ) -> Result<(ImprintResultRecord, Vec<(FaceKey, FaceKey)>), KernelRefusal> {
     let mut section_evidence = false;
+    let mut resolved_rims = Vec::new();
     let mut cosurface: Vec<(FaceKey, FaceKey)> = Vec::new();
     let mut vertices: Vec<ImprintVertex> = Vec::new();
     let mut pieces: Vec<ImprintPieceRecord> = Vec::new();
@@ -2755,30 +2710,18 @@ fn build_nary_imprint(
     // Profile only: the pairs whose imprint came back empty, and their cost.
     let profile = crate::profile::profile_enabled();
     let (mut empty_pairs, mut empty_ms, mut full_pairs, mut full_ms) = (0usize, 0.0f64, 0usize, 0.0f64);
-    let cull_check = nary_pair_box_cull_check();
     let hulls: Vec<Option<brep_geometry::Aabb>> = operands.iter().map(operand_hull_box).collect();
     let cull_margin = NARY_PAIR_CULL_BANDS * options.tolerance;
     for i in 0..operands.len() {
         for j in (i + 1)..operands.len() {
             let pair_started = profile.then(web_time::Instant::now);
             let apart = hulls_apart(hulls[i], hulls[j], cull_margin);
-            let pair = if apart && !cull_check {
+            let pair = if apart {
                 culled_pair_record()
-            } else if apart {
-                let read = build_imprints(&operands[i], &operands[j], options);
-                let empty = serde_json::to_string(&culled_pair_record()).ok();
-                let read_json = read.as_ref().ok().and_then(|pair| serde_json::to_string(pair).ok());
-                let same = read_json.is_some() && read_json == empty;
-                // One write per line: worker processes share the stream. A
-                // disagreement carries the imprint's record.
-                let line = format!(
-                    "NARY_PAIR_BOX_CULL pair={i},{j} refused={} disagree={} applied=true{}\n",
-                    read.is_err(),
-                    !same,
-                    if same { String::new() } else { format!(" read={}", read_json.as_deref().unwrap_or("-")) }
-                );
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-                culled_pair_record()
+            } else if stock_first && i == 0 {
+                crate::imprint::plane_identity::stock_lip::with_stock_first(|| {
+                    build_imprints(&operands[i], &operands[j], options)
+                })?
             } else {
                 build_imprints(&operands[i], &operands[j], options)?
             };
@@ -2801,6 +2744,8 @@ fn build_nary_imprint(
             };
 
             section_evidence = section_evidence || pair.section_evidence;
+            // Each pair is in the same working frame. Only IDs are rebased.
+            resolved_rims.extend_from_slice(&pair.resolved_rims);
             for (first, second) in &pair.cosurface_pairs {
                 let global = |key: &FaceKey| FaceKey { operand: remap(key.operand), face_id: key.face_id };
                 cosurface.push((global(first), global(second)));
@@ -2868,8 +2813,14 @@ fn build_nary_imprint(
     if profile {
         profile_line!("boolean.nary.imprint_pairs empty={empty_pairs} empty_ms={empty_ms:.2} full={full_pairs} full_ms={full_ms:.2}");
     }
+    if let Some((split_vertices, split_pieces, split_faces)) =
+        nary_triple::split_at_triple_points(operands, &vertices, &pieces, &by_face, next_vertex_id, next_piece_id)
+    {
+        (vertices, pieces, by_face) = (split_vertices, split_pieces, split_faces);
+    }
 
     Ok((ImprintResultRecord {
+        resolved_rims,
         faces_in_unproved_pairs: None,
         vertices,
         pieces,
@@ -2926,6 +2877,24 @@ pub fn boolean_operation_nary_with_options(
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("boolean");
+    let _source = crate::imprint::loopback::enter(operands.iter());
+    let all: Vec<&BrepSolid> = operands.iter().collect();
+    settled_first::run(&all, operation, || boolean_operation_nary_entered(operands, operation, options))
+}
+
+/// [`boolean_operation_nary_with_options`] past its entry.
+fn boolean_operation_nary_entered(
+    operands: &[BrepSolid],
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+) -> Result<BrepSolid, KernelRefusal> {
+    if crate::switch!("BREP_BOOLEAN_PARALLEL_DRILLS", true)
+        && matches!(operation, BooleanOperation::Subtract) && operands.len() > 2
+    {
+        if let Some(solid) = closed_form::parallel_drills(operands, options) {
+            return Ok(solid);
+        }
+    }
     // More operands than one arrangement takes (255): folded a chunk at a
     // time, the result so far the next chunk's first operand. Union and
     // intersection are associative, and a difference takes the first operand
@@ -2949,6 +2918,15 @@ pub fn boolean_operation_nary_with_options(
     }
     let arranged = boolean_operation_nary_arranged(operands, operation, options);
     match arranged {
+        // `BREP_NARY_PAIR_RETRIED` (default off): two operands are tried as a pair where they
+        // stand. The perturbation ladder moves one by hundreds of resolutions, so it is not asked.
+        Err(error)
+            if operands.len() == 2
+                && error.message.contains("boolean assembly")
+                && crate::switch!("BREP_NARY_PAIR_RETRIED", false) =>
+        {
+            without_perturbation(|| boolean_operation(&operands[0], &operands[1], operation, options)).map_err(|_| error)
+        }
         Err(error) if operands.len() > 2 && error.message.contains("boolean assembly") => {
             // A single arrangement that fails to assemble is answered by the
             // binary path, operand by operand (each step the pairwise boolean
@@ -2957,23 +2935,21 @@ pub fn boolean_operation_nary_with_options(
             // whose tops lie on the counterbore's floor (three faces on one
             // plane, the countersink's rim crossing the counterbore wall's
             // foot) left an open loop as one arrangement and builds cut by cut.
-            let mut whole = operands[0].clone();
-            for operand in &operands[1..] {
-                whole = match boolean_operation(&whole, operand, operation, options) {
-                    Ok(solid) => solid,
-                    Err(_) => return Err(error),
-                };
-            }
-            Ok(whole)
+            let mode = crate::mode_switch!("BREP_PERTURB_RETRY_BUDGET", true);
+            perturb_budget::recover(mode, error, || {
+                let mut whole = operands[0].clone();
+                for operand in &operands[1..] {
+                    whole = boolean_operation(&whole, operand, operation, options).ok()?;
+                }
+                Some(whole)
+            })
         }
         // The arrangement's answer gets the binary path's sliver pass: the
         // slits a subtract of several thin cuts leaves are dropped here too.
-        Ok(mut solid) if slit_shell_drop_switch() || zero_area_face_fold_switch() => {
-            if slit_shell_drop_switch() {
-                drop_sliver_shells(&mut solid);
-            }
+        Ok(mut solid) => {
+            drop_sliver_shells(&mut solid);
             fold_zero_area_faces(&mut solid);
-            Ok(solid)
+            Ok(nary_crossed::pairwise(&solid, operands, operation, options).unwrap_or(solid))
         }
         other => other,
     }
@@ -2996,11 +2972,19 @@ fn boolean_operation_nary_arranged(
 ) -> Result<BrepSolid, KernelRefusal> {
     if operands.len() > 1 {
         if let Some(scaled) = WorkingScale::of(&operands.iter().collect::<Vec<_>>(), options)? {
+            if crate::switch!("BREP_NARY_UNION_WORKING_FIRST", true) {
+                if let Some(answer) = working_scale_first::try_union(&scaled, operands, operation) {
+                    return Ok(answer);
+                }
+            }
             return scaled.run(
                 || boolean_operation_nary_with_options(operands, operation, options),
-                || boolean_operation_nary_with_options(&scaled.solids, operation, &scaled.options)
+                || {
+                    let _units = crate::imprint::loopback::scaled(scaled.factor);
+                    boolean_operation_nary_with_options(&scaled.solids, operation, &scaled.options)
                     .map_err(|error| scaled.refusal(error))
-                    .and_then(|solid| scaled.back(&solid)),
+                    .and_then(|solid| scaled.back(&solid))
+                },
             );
         }
     }
@@ -3079,7 +3063,12 @@ fn boolean_operation_nary_arranged(
     // 1. Imprint every pair into one global imprint.
     let mut imprint_options = options.imprint.clone();
     imprint_options.tolerance = tolerance;
-    let (imprint, cosurface) = build_nary_imprint(&healed, &imprint_options)?;
+    let (imprint, cosurface) = build_nary_imprint(
+        &healed, &imprint_options,
+        crate::pair_classification::hull_separation_enabled()
+            && matches!(operation, BooleanOperation::Subtract)
+            && crate::imprint::loopback::working_resolution().is_some(),
+    )?;
     nary_clock.lap("nary.imprint_ms");
 
     // 2. Split every operand's edges, then fragment its faces, by that imprint.
@@ -3089,12 +3078,20 @@ fn boolean_operation_nary_arranged(
     }
     let mut fragments = Vec::with_capacity(split.len());
     for (index, solid) in split.iter().enumerate() {
-        fragments.push(fragment_solid(solid, index as u8, &imprint)?);
+        let records = if crate::fragment::snap_resolution::enabled() {
+            crate::fragment::face_split::fragment_against(
+                solid, index as u8, &imprint, None, None, &split,
+            )?
+        } else {
+            fragment_solid(solid, index as u8, &imprint)?
+        };
+        fragments.push(records);
     }
     nary_clock.lap("nary.split_fragment_ms");
 
     // 3. Select fragments in one pass against the set of other operands.
-    let selected = select_fragments_nary(&fragments, &healed, operation, tolerance, debug)?;
+    let pair = select::pair_sector::Pair::new(&healed, &imprint, !cosurface.is_empty(), options, tolerance);
+    let selected = select_fragments_nary(&fragments, &healed, operation, tolerance, debug, pair.as_ref())?;
     nary_clock.lap("nary.select_ms");
 
     // 4. Assemble + normalize + validate, mirroring the binary tail.
@@ -3230,14 +3227,14 @@ fn attribute_to_tangent_node(error: KernelRefusal, nodes: &[Vec3]) -> KernelRefu
     )
 }
 
-/// The tangent-curve lane's attribution: an ASSEMBLY refusal whose faces the
-/// imprint found touching along a CURVE is reported against that contact, by
-/// its faces and its ends, in the tangent-node class — the arrangement's own
-/// message (an open loop, a one-use edge) is the symptom, the contact is the
-/// cause, and the class keeps the refusal out of the perturbation ladder
-/// exactly as an admitted node's tear is kept out
-/// (`attribute_to_tangent_node`). The original message is carried along so
-/// nothing the stage said is hidden.
+/// The tangent-curve lane's attribution: an
+/// ASSEMBLY refusal whose faces the imprint found touching along a CURVE is
+/// reported against that contact, by its faces and its ends, in the
+/// tangent-node class — the arrangement's own message (an open loop, a
+/// one-use edge) is the symptom, the contact is the cause, and the class
+/// keeps the refusal out of the perturbation ladder exactly as an admitted
+/// node's tear is kept out (`attribute_to_tangent_node`). The original message
+/// is carried along so nothing the stage said is hidden.
 ///
 /// REACH: the faces the refusal names, and only those. `origins` maps the
 /// assembled result's face ids (minted one per selected fragment, from 1, in
@@ -3389,10 +3386,12 @@ pub fn boolean_operation_with_diagnostics(
     options: &BooleanOptions,
 ) -> Result<KernelOutcome<BrepSolid>, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("boolean");
+    let _source = crate::imprint::loopback::enter([first, second]);
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
         return scaled.run(
             || boolean_operation_with_diagnostics(first, second, operation, options),
             || {
+                let _units = crate::imprint::loopback::scaled(scaled.factor);
                 let mut outcome = boolean_operation_with_diagnostics(&scaled.solids[0], &scaled.solids[1], operation, &scaled.options)
                     .map_err(|error| scaled.refusal(error))?;
                 outcome.value = scaled.back(&outcome.value)?;
@@ -3401,6 +3400,11 @@ pub fn boolean_operation_with_diagnostics(
                 Ok(outcome)
             },
         );
+    }
+    if crate::switch!("BREP_BOOLEAN_FEATURE_FRAME", true) {
+        if let Some(answer) = feature_frame::try_exact(first, second, operation, options) {
+            return Ok(answer);
+        }
     }
     let _account = profile::Scope::new("boolean.other");
     // A whole ball turned onto the line the other operand cuts it about
@@ -3414,48 +3418,32 @@ pub fn boolean_operation_with_diagnostics(
         profile_stage("seam_prepare_ms", started.elapsed().as_secs_f64() * 1000.0);
         return boolean_operation_with_diagnostics_impl(&first, &second, operation, options, closed_inputs).map(without_sliver_shells);
     }
-    // CYLINDER CONTACTS (`reseat::seam_reseat_cylinders_mode`): with no later
+    // CYLINDER CONTACTS (`reseat`): with no later
     // references stated, only the cylinder-against-cylinder re-seat runs.
-    let cylinders = reseat::seam_reseat_cylinders_mode();
-    if cylinders != crate::env_read::Mode::Off {
-        let kinds = reseat::ContactKinds { planes: false, cylinders: true };
-        let volume = |result: &Result<KernelOutcome<BrepSolid>, KernelRefusal>| {
-            result.as_ref().ok().and_then(|outcome| crate::solid_mass_properties(&outcome.value).ok()).map(|mass| mass.volume)
-        };
-        // RETRY: the operands as given first; the re-seated ones (with the
-        // tangent-cylinder cosurface exchange) only when that refuses, so a
-        // body built without a re-seat stays the operand of the next cut as
-        // it would be without the re-seat. `check` reports what the retry
-        // would give and returns the first attempt.
-        let plain = boolean_operation_with_diagnostics_impl(first, second, operation, options, closed_inputs).map(without_sliver_shells);
-        if plain.is_ok() {
-            return plain;
-        }
-        let (reseated_first, reseated_second) = reseat::reseat_tangent_seams_of(first, second, &[], options.tolerance, kinds);
-        let moved = matches!(reseated_first, std::borrow::Cow::Owned(_)) || matches!(reseated_second, std::borrow::Cow::Owned(_));
-        if !moved {
-            return plain;
-        }
-        let reseated = crate::imprint::driver::with_tangent_cylinder_filter(|| {
-            boolean_operation_with_diagnostics_impl(&reseated_first, &reseated_second, operation, options, closed_inputs).map(without_sliver_shells)
-        });
-        if cylinders == crate::env_read::Mode::Check {
-            eprintln!(
-                "boolean.seam_reseat_cylinders check: plain refused, reseated retry {} volume {:?}",
-                if reseated.is_ok() { "built" } else { "refused" },
-                volume(&reseated)
-            );
-            return plain;
-        }
-        return match reseated {
-            Ok(mut outcome) => {
-                outcome.diagnostics.count_n("seam_reseat_cylinders.retry_built", 1);
-                Ok(outcome)
-            }
-            Err(_) => plain,
-        };
+    let kinds = reseat::ContactKinds { planes: false, cylinders: true };
+    // RETRY: the operands as given first; the re-seated ones (with the
+    // tangent-cylinder cosurface exchange) only when that refuses, so a
+    // body built without a re-seat stays the operand of the next cut as
+    // it would be without the re-seat.
+    let plain = boolean_operation_with_diagnostics_impl(first, second, operation, options, closed_inputs).map(without_sliver_shells);
+    if plain.is_ok() {
+        return plain;
     }
-    boolean_operation_with_diagnostics_impl(first, second, operation, options, closed_inputs).map(without_sliver_shells)
+    let (reseated_first, reseated_second) = reseat::reseat_tangent_seams_of(first, second, &[], options.tolerance, kinds);
+    let moved = matches!(reseated_first, std::borrow::Cow::Owned(_)) || matches!(reseated_second, std::borrow::Cow::Owned(_));
+    if !moved {
+        return plain;
+    }
+    let reseated = crate::imprint::driver::with_tangent_cylinder_filter(|| {
+        boolean_operation_with_diagnostics_impl(&reseated_first, &reseated_second, operation, options, closed_inputs).map(without_sliver_shells)
+    });
+    match reseated {
+        Ok(mut outcome) => {
+            outcome.diagnostics.count_n("seam_reseat_cylinders.retry_built", 1);
+            Ok(outcome)
+        }
+        Err(_) => plain,
+    }
 }
 
 /// [`drop_sliver_shells`] on a boolean's outcome, counted in its diagnostics.
@@ -3571,12 +3559,13 @@ fn boolean_operation_with_diagnostics_core(
     // not report as success. A crossing the OPERANDS already had is theirs and
     // passes through — the defect came in with the input and refusing it here
     // would blame the wrong operation — so the operands are only scanned when
-    // the result is flagged, and the common case pays for one scan. The
-    // acceptance's refusal is typed at its origin (an `UnsoundResult` naming
-    // the defect and the faces); it was classed `Internal` here while
-    // `accept_sound_against` still returned text. Timed as its own stage: the
-    // record's phase split read only the pipeline's `timing.*` measures, and
-    // on a 108-face disjoint union this scan was 185 of 226 ms end to end.
+    // the result is flagged, and the common case pays for one scan.
+    // The acceptance's refusal is typed at its origin (an `UnsoundResult`
+    // naming the defect and the faces); it was classed `Internal` here while
+    // `accept_sound_against` still returned text.
+    // Timed as its own stage: the record's phase split read only the
+    // pipeline's `timing.*` measures, and on a 108-face disjoint union this
+    // scan was 185 of 226 ms end to end.
     let stage_started = Instant::now();
     let accepted = match &soundness_candidates {
         // Pass-through: the faces the operation touched, their
@@ -3592,8 +3581,9 @@ fn boolean_operation_with_diagnostics_core(
 }
 
 /// [`boolean_operation_with_diagnostics`] with both operands translated by
-/// `offset` for the operation and the result translated back. Refusal
-/// messages name the translated coordinates.
+/// `offset` for the operation and the result translated back: the
+/// translation control, reached through `BREP_TRANSLATION_CONTROL` at the outermost entry and directly by
+/// its test. Refusal messages name the translated coordinates.
 pub fn boolean_operation_with_diagnostics_at_offset(
     first: &BrepSolid,
     second: &BrepSolid,
@@ -3792,8 +3782,8 @@ fn prepared_operands(
         profile_line!("boolean.reading_memo hits={hits} misses={misses}");
         let (served, stored) = crate::heal::refit_memo_counts_served_stored();
         profile_line!("boolean.refit_memo served={served} stored={stored}");
-        let (served, stored, mismatches) = crate::heal::claim_record_memo_counts();
-        profile_line!("boolean.claim_record_memo served={served} stored={stored} check_mismatches={mismatches}");
+        let (served, stored) = crate::heal::claim_record_memo_counts();
+        profile_line!("boolean.claim_record_memo served={served} stored={stored}");
     }
     profile_stage("heal_ms", stage_started.elapsed().as_secs_f64() * 1_000.0);
     // Seamless full-period band faces (STEP import) break the seam-aware
@@ -3825,10 +3815,19 @@ pub fn boolean_split_operands(
     second: &BrepSolid,
     options: &BooleanOptions,
 ) -> Result<(BrepSolid, BrepSolid), KernelRefusal> {
+    // Use the same source band for a standalone split as for the imprint
+    // inside the Boolean. Nested frames inherit this reading.
+    let registry = crate::imprint::registry_resolution_enabled();
+    let _source = if registry {
+        crate::imprint::loopback::enter([first, second])
+    } else {
+        None
+    };
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
         return scaled.run(
             || boolean_split_operands(first, second, options),
             || {
+                let _units = if registry { crate::imprint::loopback::scaled(scaled.factor) } else { None };
                 let (split_first, split_second) = boolean_split_operands(&scaled.solids[0], &scaled.solids[1], &scaled.options)
                     .map_err(|error| scaled.refusal(error))?;
                 Ok((scaled.back(&split_first)?, scaled.back(&split_second)?))
@@ -3899,19 +3898,12 @@ fn plain_hull_solid(solid: &BrepSolid) -> bool {
         })
 }
 
-/// `BREP_SCOPE_PROVED_APART` (default on since the 2026-11-19 promotion;
-/// `=0` scans every face whose box reaches the other operand): see
-/// [`soundness_candidates`].
-fn scope_proved_apart_on() -> bool {
-    switch!(live "BREP_SCOPE_PROVED_APART", true)
-}
-
 /// The result faces the soundness scan reads under pass-through: the
 /// examined faces (touched and their neighbours) and every other face whose
 /// control-net box reaches the OTHER operand's bounds within `band`. A face
 /// outside both is an operand's own, clear of everything the operation added.
 ///
-/// PROVED APART (`BREP_SCOPE_PROVED_APART`): with `unproved` (the imprint's
+/// PROVED APART: with `unproved` (the imprint's
 /// [`crate::ImprintResultRecord::faces_in_unproved_pairs`]) and both operands
 /// plain hull solids, a face whose box reaches the other operand is still
 /// left out when the imprint PROVED it clear of every face of the other
@@ -4270,7 +4262,8 @@ fn boolean_pipeline(
     // CONTACT FAST PATH (row 12): boxes that only meet along a line or at a
     // point, read exactly; see `line_or_point_contact`.
     let bounds = [operand_bounds(first), operand_bounds(second)];
-    let disjoint = disjoint_fast_path(options) && !bounds[0].intersects(bounds[1], policy.sew_search);
+    let disjoint = disjoint_fast_path(options)
+        && (!bounds[0].intersects(bounds[1], policy.sew_search) || shells_apart::shells_apart(first, second, policy.sew_search));
     let contact = !disjoint
         && contact_fast_path(options)
         && options.seam_reseat_later_references.is_some()
@@ -4842,7 +4835,7 @@ fn boolean_pipeline(
         }
     }
     let candidates = scope.as_ref().map(|scope| {
-        let unproved = (scope_proved_apart_on() && plain_hull_solid(first) && plain_hull_solid(second))
+        let unproved = (plain_hull_solid(first) && plain_hull_solid(second))
             .then(|| imprint.faces_in_unproved_pairs.as_ref())
             .flatten()
             .map(|faces| faces.iter().copied().collect::<HashSet<_>>());

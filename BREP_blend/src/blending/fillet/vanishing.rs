@@ -5,12 +5,6 @@ use super::*;
 use super::edges::{per_edge_name, refuse_invalid_result, resolve_edge_by_point};
 use crate::{NurbsSurface, Vec4};
 
-/// `BREP_FILLET_VANISHING_CONE` (default on, `=0` refuses as before): the
-/// cone cutter of [`vanishing_round`].
-fn vanishing_cone_on() -> bool {
-    switch!("BREP_FILLET_VANISHING_CONE", true)
-}
-
 /// The round of ONE straight edge between two planes under `law` when the law
 /// is linear along the edge and nought at exactly one end, or `None` where it
 /// is not that (the law's other paths then answer).
@@ -32,7 +26,7 @@ pub(super) fn vanishing_round(
     name: Option<&str>,
     entry: &str,
 ) -> Option<Result<BrepSolid, KernelRefusal>> {
-    if !vanishing_cone_on() || edge_points.len() != 1 {
+    if edge_points.len() != 1 {
         return None;
     }
     // One straight ramp over the whole edge (read on the law's pieces, not

@@ -110,11 +110,11 @@ post.define({
     w.push(fOut(a.feed));
     post.writeBlock(w);
   },
-  // Manual NC entries (lane C15): program stop / optional stop, and user text
+  // Manual NC entries: program stop / optional stop, and user text
   // written as a line of its own, byte for byte.
   onStop(s) { post.writeBlock(s.optional ? 'M1' : 'M0'); },
   onPassThrough(t) { post.writeln(t.text); },
-  // Controller probing (lane C14's cycles): G31 skip move; a move that reaches its end did not trigger and raises a user alarm (VUACM/VDOUT[992]); the trigger is read from VSKPX/VSKPY/VSKPZ and the update adds the displacement to VZOFX/Y/Z[n], re-selected with G15 Hn. The arithmetic is
+  // Controller probing (the cycles): G31 skip move; a move that reaches its end did not trigger and raises a user alarm (VUACM/VDOUT[992]); the trigger is read from VSKPX/VSKPY/VSKPZ and the update adds the displacement to VZOFX/Y/Z[n], re-selected with G15 Hn. The arithmetic is
   // probe::results::evaluate's (post.probeMacro). The probe tool's length
   // offset must hold its calibrated sphere-bottom length. Angle and
   // inspection cycles refuse.

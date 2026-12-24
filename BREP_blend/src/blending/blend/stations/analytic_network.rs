@@ -1,12 +1,7 @@
 //! Certified straight convex plane–plane network strips; other geometry marches.
-//! `BREP_ANALYTIC_NETWORK_CYLINDER` is ON by default since lane N's promotion
-//! (2026-10-28.
+//! The default since its promotion (2026-10-28), after a representation
+//! review of the census bodies it moved.
 use super::*;
-
-
-fn enabled() -> bool {
-    switch!("BREP_ANALYTIC_NETWORK_CYLINDER", true)
-}
 
 fn finite(point: Vec3) -> bool { point.x.is_finite() && point.y.is_finite() && point.z.is_finite() }
 
@@ -103,19 +98,13 @@ pub(in crate::blend) fn construct(
     edge: &EdgeRecord, first: &BlendMate, second: &BlendMate,
     constant: Option<f64>, overshoot: f64, ends: [f64;2],
 ) -> Option<CertifiedCylinder> {
-    if !enabled() { return None; }
     construct_impl(edge, first, second, constant, overshoot, ends, false)
-}
-
-pub(in crate::blend) fn chamfer_enabled() -> bool {
-    switch!("BREP_ANALYTIC_NETWORK_CHAMFER", true)
 }
 
 pub(in crate::blend) fn construct_chamfer(
     edge: &EdgeRecord, first: &BlendMate, second: &BlendMate,
     constant: Option<f64>, overshoot: f64, ends: [f64; 2],
 ) -> Option<CertifiedCylinder> {
-    if !chamfer_enabled() { return None; }
     construct_impl(edge, first, second, constant, overshoot, ends, true)
 }
 

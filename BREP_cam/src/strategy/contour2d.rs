@@ -1,4 +1,4 @@
-//! 2D contour (lane C5 row 5): the cutter follows closed or open chains on
+//! 2D contour: the cutter follows closed or open chains on
 //! the outside or inside, with radial roughing passes, repeated finishing
 //! passes, stock to leave, holding tabs and depth levels. Corners are rolled
 //! (the exact offset's round joins). Leads and ramps come from the linker.

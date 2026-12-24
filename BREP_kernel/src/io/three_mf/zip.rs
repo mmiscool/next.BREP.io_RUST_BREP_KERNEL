@@ -124,7 +124,7 @@ fn add(a: usize, b: usize) -> Result<usize, ZipError> {
 }
 
 /// CRC-32 (IEEE 802.3), computed bitwise so no static table is needed.
-pub(super) fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -139,6 +139,11 @@ pub(super) fn crc32(data: &[u8]) -> u32 {
 impl<'a> ZipArchive<'a> {
     /// Parse the central directory of `data`. Nothing is decompressed here.
     pub fn open(data: &'a [u8]) -> Result<Self, ZipError> {
+        Self::open_up_to(data, MAX_ENTRIES)
+    }
+
+    /// [`Self::open`] for a package of up to `most` entries.
+    pub fn open_up_to(data: &'a [u8], most: usize) -> Result<Self, ZipError> {
         let end = find_end_record(data)?;
         if u16_at(data, end + 4)? != 0 || u16_at(data, end + 6)? != 0 {
             return Err(ZipError::unsupported(None, "the package spans several disks"));
@@ -153,9 +158,9 @@ impl<'a> ZipArchive<'a> {
             return Err(ZipError::unsupported(None, "the package is ZIP64"));
         }
         let entry_count = entry_count as usize;
-        if entry_count > MAX_ENTRIES {
+        if entry_count > most {
             return Err(ZipError::container(format!(
-                "the package declares {entry_count} entries; at most {MAX_ENTRIES} are read"
+                "the package declares {entry_count} entries; at most {most} are read"
             )));
         }
         let directory_offset = directory_offset as usize;

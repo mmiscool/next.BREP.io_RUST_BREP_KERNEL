@@ -86,7 +86,7 @@ pub struct Document {
     /// Which untitled document this is while it has no `name`: 1 is plain
     /// "untitled", 2 and up read "untitled 2", … — assigned by
     /// [`Documents::open_document`], the lowest number no other open untitled
-    /// tab holds, so two new tabs never share a label (lane U, ruling P2).
+    /// tab holds, so two new tabs never share a label.
     untitled: u32,
     /// The tab label an agent gave an untitled document (`cad.documents.create`'s
     /// title): display only, never a file name, so nothing is saved under it.
@@ -195,7 +195,7 @@ pub struct Document {
 /// The workbench is saved, so a file reopens where it was left, but it is view state
 /// and not work. Counting it made Close ask to discard documents nobody had edited:
 /// open a board saved in PCB, look at its Diagram, and the saved document differed
-/// from the file in exactly `/workbench` (the eCAD re-audit's B5, measured in lane X).
+/// from the file in exactly `/workbench` (measured).
 /// The tab's dot never counted it ([`Document::edit_key`] does not move for it), so
 /// the prompt came with no dot. Now the two agree, and Save still writes the field.
 ///
@@ -323,8 +323,11 @@ fn nearly_equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 /// baseline of a copy saved WITHOUT that block (a family member saved as a new
 /// part drops `familySource` on the copy), in the same canonical form.
 fn signature_without(engine: &EngineState, without: Option<&str>) -> String {
-    let mut document: serde_json::Value =
-        serde_json::from_str(&engine.history.request_json()).unwrap_or_else(|_| serde_json::json!({}));
+    // The request document as a value, not printed and read back: the same
+    // value (the app's serde_json reads every float back exactly, with
+    // `float_roundtrip`), and on a 740-part board the round trip was most of
+    // a 0.6 s signature, taken at every Save and every dirty check.
+    let mut document: serde_json::Value = engine.history.request_value();
     if let Some(object) = document.as_object_mut() {
         if let Some(key) = without {
             // In order, as the document drops it (`set_document_block_no_undo`):
@@ -414,7 +417,8 @@ impl Document {
     /// Wrap `engine` as a document, taking its CURRENT model as the clean
     /// baseline — so a freshly loaded (or freshly emptied) document is clean and
     /// the first edit marks it dirty.
-    pub fn new(engine: EngineState) -> Self {
+    pub fn new(mut engine: EngineState) -> Self {
+        engine.set_weld_traveler_resolver(crate::panels::cam::drawing_traveler);
         let saved_signature = Some(signature(&engine));
         let baseline_content = Some(content_key(&engine));
         let saved_sources = Some(sources_of(engine.history.parts_library()));
@@ -457,7 +461,8 @@ impl Document {
     /// an untitled one) and NO clean baseline, so it is dirty from its first
     /// frame — the work it holds is exactly what was never saved, and the close
     /// guard and the tab dot must say so until a Save writes it somewhere.
-    pub fn recovered(engine: EngineState, name: Option<String>) -> Self {
+    pub fn recovered(mut engine: EngineState, name: Option<String>) -> Self {
+        engine.set_weld_traveler_resolver(crate::panels::cam::drawing_traveler);
         Self {
             engine,
             name,
@@ -788,6 +793,12 @@ impl Document {
         }
     }
 
+    /// Whether the sheet-and-board editor has been handed this document's
+    /// sheet: its `pcb` block pulled once (`viewport::ecad`). Before that the
+    /// editor holds an empty stand-in.
+    pub fn ecad_sheet_pulled(&self) -> bool {
+        self.ecad_blocks.iter().any(|sync| sync.block() == ecad::Block::Pcb && sync.pulled())
+    }
     /// What moves when the saved document can have changed: the APPLIED RUN
     /// generation and the history's revision.
     ///
@@ -1428,9 +1439,9 @@ impl Documents {
 }
 
 /// Put `doc`'s own parts library — the block in its history, the library it
-/// last ran with — into the kernel's store (`Documents::install_active_library`).
+/// last ran with, and the parts no component places — into the kernel's store (`Documents::install_active_library`).
 fn install_library_of(doc: &Document) {
-    let library = serde_json::from_value(doc.engine.history.parts_library().clone()).unwrap_or_default();
+    let library = serde_json::from_value(doc.engine.history.resident_parts_library()).unwrap_or_default();
     brep_render::brep_kernel::install_parts_library(&library);
 }
 

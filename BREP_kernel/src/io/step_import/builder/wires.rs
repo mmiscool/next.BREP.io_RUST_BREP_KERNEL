@@ -29,7 +29,7 @@ pub(in crate::step_import) fn build_wire(resolver: &Resolver, model_ref: usize) 
         readings: None,
         face_refs: HashMap::default(),
         reconciled_edges: HashSet::default(),
-        body_faces: 0,
+        two_face: Default::default(),
         open_shell: true,
     };
     for set in sets {

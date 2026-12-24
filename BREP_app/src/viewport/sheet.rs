@@ -103,6 +103,8 @@ enum SheetIntent {
     /// Select a sheet annotation — a dimension or an ordinate set — without
     /// opening its form: a single click on its value box.
     SelectObject(String),
+    /// Open a saved traveler row's existing weld callout on this sheet.
+    ShowTravelerCallout { weld: String, placement: String, annotation: String },
     /// Drag a dimension's value box: its new offset in paper millimetres,
     /// coalesced into one undo step per drag.
     MoveDimension(String, [f64; 2]),
@@ -491,6 +493,20 @@ impl Viewport {
             self.sheet.fit(rect, drawing.width_mm, drawing.height_mm);
             self.sheet.fitted = Some(open.to_string());
         }
+        if pick.is_none() {
+            if let Some(traveler) = &drawing.weld_traveler {
+                for row in &traveler.rows {
+                    if let Some(link) = &row.link {
+                        let [left, top, right, bottom] = link.bounds;
+                        let row_rect = egui::Rect::from_min_max(
+                            self.sheet.to_screen(rect, [left, top]),
+                            self.sheet.to_screen(rect, [right, bottom]),
+                        );
+                        self.sheet.hits.insert(format!("weld-traveler:{}", row.weld), row_rect);
+                    }
+                }
+            }
+        }
 
         // --- input ----------------------------------------------------------------
         self.handle_sheet_input(ui, rect, response, drawing, pick.is_some(), intents);
@@ -614,6 +630,13 @@ impl Viewport {
                 }
                 SheetIntent::SelectObject(id) => {
                     state.sheet_select_object(Some(&id));
+                }
+                SheetIntent::ShowTravelerCallout { weld, placement, annotation } => {
+                    if let Some(sheet) = state.sheet_open().map(str::to_owned) {
+                        if let Err(error) = state.show_weld_on_sheet(&weld, &sheet, &placement, &annotation) {
+                            state.push_notice(format!("Sheets: {error}"));
+                        }
+                    }
                 }
                 SheetIntent::MoveDimension(id, at) => {
                     let _ = state.sheet_drag_dimension(&id, at, true);
@@ -1114,6 +1137,20 @@ impl Viewport {
                     SheetIntent::SelectObject(id)
                 });
                 return;
+            }
+            if let Some(traveler) = &drawing.weld_traveler {
+                for row in &traveler.rows {
+                    if let Some(link) = row.link.as_ref().filter(|_| {
+                        self.sheet.hits.get(&format!("weld-traveler:{}", row.weld))
+                            .is_some_and(|hit| hit.contains(start))
+                    }) {
+                        intents.push(SheetIntent::ShowTravelerCallout {
+                            weld: row.weld.clone(), placement: link.placement.clone(),
+                            annotation: link.annotation.clone(),
+                        });
+                        return;
+                    }
+                }
             }
             // Then a placement, whose click opens its form; then empty paper,
             // which closes whatever was open.

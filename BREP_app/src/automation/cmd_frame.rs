@@ -34,8 +34,9 @@ pub struct PendingWork {
     /// with no PLM.
     pub plm_requests: bool,
     /// The viewed document's PCB board is running a job a step a frame: an
-    /// autoroute or a design rule check. Its findings or copper land when it
-    /// ends.
+    /// autoroute, a design rule check, or the check of whether a board just
+    /// opened was saved with a stale fill. Its copper, findings or notice land
+    /// when it ends.
     pub board_jobs: bool,
 }
 
@@ -92,7 +93,7 @@ fn frame_info_except(ctx: &Ctx<'_>, others: &[&str]) -> FrameInfo {
             // returning mid-save reads `saving: true` (plm-member-edit).
             || ctx.app.plm_save_as_pending()
             || ctx.app.plm.busy() || ctx.app.toolbar.inbox().busy(),
-        board_jobs: ctx.app.docs.view().ecad.pcb.routing(),
+        board_jobs: ctx.app.docs.view().ecad.pcb.board_jobs(),
     };
     let idle = !(pending.run
         || pending.queries

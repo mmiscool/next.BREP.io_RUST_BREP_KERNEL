@@ -1,6 +1,5 @@
 //! Deleting faces whose gap closes by FILLING: the last lane, after every
-//! other has refused (`BREP_DELETE_FILL_GAP`, default on; `=0` leaves the
-//! refusal).
+//! other has refused.
 //!
 //! The heals before this one re-solve edges: a strip between two walls, a
 //! patch capped where its rim lies whole in a face, a band, a corner blend, a
@@ -163,10 +162,6 @@ fn exit_along(held: &dyn Fn(Vec3) -> bool, start: Vec3, direction: Vec3, span: f
     None
 }
 
-fn fill_gap_enabled() -> bool {
-    switch!("BREP_DELETE_FILL_GAP", true)
-}
-
 /// `solid` with `face_ids` deleted by filling the gap they bound, or `None`
 /// where that is not provably the heal (see the module docs).
 fn declined(step: u32) -> Option<BrepSolid> {
@@ -177,7 +172,7 @@ fn declined(step: u32) -> Option<BrepSolid> {
 }
 
 pub fn heal_by_filling_the_gap(solid: &BrepSolid, face_ids: &[u64]) -> Option<BrepSolid> {
-    if !fill_gap_enabled() || face_ids.is_empty() {
+    if face_ids.is_empty() {
         return declined(1);
     }
     let scale = solid_model_scale(solid);

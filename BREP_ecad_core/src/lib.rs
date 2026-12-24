@@ -33,6 +33,7 @@ pub mod hierarchy;
 pub mod kicad;
 pub mod kicad_git;
 pub mod netlist;
+pub mod note;
 pub mod sheet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -158,7 +159,7 @@ pub struct Symbol {
     #[serde(default, skip_serializing_if = "is_false")]
     pub hide_pin_numbers: bool,
 }
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 impl Symbol {
@@ -322,6 +323,14 @@ pub struct Component {
     pub symbol: Symbol,
     pub at: Point,
     pub rotation: u8,
+    /// Mirrored left to right in the symbol's own frame (x becomes -x), before
+    /// the turn: with the four turns this gives all eight orientations, and a
+    /// turn of a mirrored part still turns it a quarter counter-clockwise.
+    /// KiCad's `(mirror x)` and `(mirror y)` are each this with a turn. A
+    /// document holding one is version [`MIRROR_DOCUMENT_VERSION`]. Omitted when
+    /// off, so every other document reads and writes as it did.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mirror: bool,
     /// The part this was placed from, absent for a component drawn without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<PartSource>,
@@ -348,7 +357,43 @@ pub struct Component {
     /// which a part refresh replaces. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_functions: BTreeMap<String, String>,
+    /// Whether the part is bought and fitted ([`Fitting`]). Omitted when it is
+    /// both, as every part was before.
+    #[serde(default, skip_serializing_if = "Fitting::is_fitted")]
+    pub fitting: Fitting,
 }
+/// What the outputs do with a part that stays on the board, as KiCad's
+/// symbol and footprint attributes say it: left out of the bill of materials
+/// (`in_bom no`), left unfitted (`dnp yes`, listed in the bill of materials as
+/// DNP), or left out of the position file (`exclude_from_pos_files`). The part
+/// keeps its place, pads and copper either way. A document holding one is
+/// version [`FITTING_DOCUMENT_VERSION`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fitting {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exclude_from_bom: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub do_not_populate: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exclude_from_position_files: bool,
+}
+impl Fitting {
+    /// Bought, fitted and placed: what a part is unless told otherwise.
+    pub fn is_fitted(&self) -> bool {
+        *self == Self::default()
+    }
+    /// What every placement of one symbol on a shared sheet has alike, as
+    /// KiCad keeps it on the symbol: the bill of materials and fitting. The
+    /// position file follows each placement's own footprint.
+    pub fn shared(self) -> Self {
+        Self { exclude_from_position_files: false, ..self }
+    }
+}
+/// Format version of any document holding a part that is not fitted as usual
+/// ([`Fitting`]): newer than every other, so earlier builds refuse it instead
+/// of putting the part in a bill of materials.
+pub const FITTING_DOCUMENT_VERSION: u32 = 13;
 /// One gate of a component on the sheet: the gate's geometry, taken about
 /// `pivot` in symbol coordinates, turned by `rotation` quarter turns and put
 /// at `at`.
@@ -359,6 +404,9 @@ pub struct GatePlacement {
     pub at: Point,
     #[serde(default)]
     pub rotation: u8,
+    /// This gate has the opposite reflection to the component's default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reverse_mirror: bool,
 }
 impl Component {
     /// Whether this is a part with a value of its own: not a power symbol or flag
@@ -368,16 +416,26 @@ impl Component {
         self.symbol.power_net.is_none() && !self.reference.starts_with('#') && !self.symbol.pins.is_empty()
     }
     pub fn transform(&self, p: Point) -> Point {
-        p.rotate(self.rotation).offset(self.at)
+        self.mirrored(p).rotate(self.rotation).offset(self.at)
+    }
+    /// A symbol-frame vector as this component's mirror leaves it.
+    fn mirrored(&self, p: Point) -> Point {
+        if self.mirror { Point::new(-p.x, p.y) } else { p }
     }
     /// Where a symbol point drawn with gate `gate` lands on the sheet: through
     /// that gate's own placement when the component has one, else through the
     /// component's.
     pub fn gate_transform(&self, gate: u32, p: Point) -> Point {
         match self.gate(gate) {
-            Some(g) => Point::new(p.x - g.pivot.x, p.y - g.pivot.y)
-                .rotate(g.rotation)
-                .offset(g.at),
+            Some(g) => {
+                let offset = Point::new(p.x - g.pivot.x, p.y - g.pivot.y);
+                let offset = if self.mirror ^ g.reverse_mirror {
+                    Point::new(-offset.x, offset.y)
+                } else {
+                    offset
+                };
+                offset.rotate(g.rotation).offset(g.at)
+            }
             None => self.transform(p),
         }
     }
@@ -458,6 +516,7 @@ impl Component {
                 pivot,
                 at: self.transform(pivot),
                 rotation: self.rotation,
+                reverse_mirror: false,
             });
         }
         self.gates.sort_by_key(|g| g.gate);
@@ -728,12 +787,38 @@ pub struct Document {
     pub hierarchy: Option<hierarchy::Hierarchy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_hierarchy: Option<hierarchy::repeated::RepeatedHierarchy>,
+    /// Free text and lines on the (root) page ([`note`]). A child sheet keeps
+    /// its own. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<note::Note>,
+    /// The sheet is one BREP drew from a KiCad board opened without its
+    /// schematic: a box symbol per part and a net label on every connected
+    /// pin. Its title says so, and a KiCad export writes no schematic for it,
+    /// which KiCad and the user would take for a real one. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub generated_sheet: bool,
 }
+/// The format version of a document whose sheet BREP drew from a board
+/// ([`Document::generated_sheet`]), so an earlier build, which would export
+/// the drawn sheet as a KiCad schematic, refuses it.
+pub const GENERATED_SHEET_DOCUMENT_VERSION: u32 = 22;
 /// Current document format version.
 pub const DOCUMENT_VERSION: u32 = 4;
 /// Format version of wiring diagrams. It is newer than a schematic's so that earlier
 /// builds refuse a wiring diagram instead of opening it as a schematic.
 pub const WIRING_DOCUMENT_VERSION: u32 = 5;
+/// Format version of any document holding a mirrored component
+/// ([`Component::mirror`]): newer than every other, so earlier builds refuse it
+/// instead of drawing its mirrored parts unmirrored.
+pub const MIRROR_DOCUMENT_VERSION: u32 = 11;
+/// Boards with explicit pour priority, manufacturing minimums, or rule areas.
+pub const BOARD_CONSTRAINTS_DOCUMENT_VERSION: u32 = 14;
+/// A document whose footprints keep files inside the board file (KiCad's
+/// embedded 3D models): [`board::Footprint::embedded`] and
+/// [`board::Board::embedded_files`].
+pub const EMBEDDED_FILES_DOCUMENT_VERSION: u32 = 15;
+/// A gate can reflect independently of the other drawings of its part.
+pub const GATE_MIRROR_DOCUMENT_VERSION: u32 = 16;
 impl Default for Document {
     fn default() -> Self {
         Self {
@@ -751,6 +836,8 @@ impl Default for Document {
             zones: vec![],
             hierarchy: None,
             repeated_hierarchy: None,
+            notes: vec![],
+            generated_sheet: false,
         }
     }
 }
@@ -813,6 +900,8 @@ impl Document {
             symbol,
             at,
             rotation: rotation % 4,
+            mirror: false,
+            fitting: Default::default(),
             part: None,
             pads: None,
             gates: vec![],
@@ -906,6 +995,9 @@ impl Document {
         let c = self.components.iter_mut().find(|c| c.id == id).unwrap();
         c.part = Some(part);
         c.pads = pads;
+        // The pads may carry what a newer version holds (paste openings,
+        // embedded files).
+        self.refresh_version();
         Ok(id)
     }
     /// Give a placed part the label a host keeps for it, such as its reference
@@ -1073,6 +1165,7 @@ impl Document {
         if pads.is_none() {
             self.board.placements.retain(|placement| placement.component != id);
         }
+        self.refresh_version();
         Ok(())
     }
     /// Bind a placed component to a DIFFERENT device — the resolving half of
@@ -1645,6 +1738,40 @@ impl Document {
             rotated
         });
     }
+    /// Mirror a component left to right on the sheet, about where it sits: its
+    /// gates mirror with it, each about the component's place, and its wires
+    /// and flags follow as they follow a turn. Mirroring twice gives it back.
+    pub fn mirror_component(&mut self, id: Uuid) {
+        self.reposition(id, |c| {
+            for g in &mut c.gates {
+                g.at = Point::new(2 * c.at.x - g.at.x, g.at.y);
+                g.rotation = (4 - g.rotation % 4) % 4;
+            }
+            c.mirror = !c.mirror;
+            c.rotation = (4 - c.rotation % 4) % 4;
+            true
+        });
+        self.version = self.expected_version();
+    }
+    /// Set whether a part is in the bill of materials, fitted and in the
+    /// position file ([`Fitting`]); the document takes the fitting's version
+    /// while any part is not fitted as usual. Power symbols are no parts and
+    /// are left as they are. Returns whether anything changed.
+    pub fn set_fitting(&mut self, id: Uuid, fitting: Fitting) -> bool {
+        let Some(c) = self
+            .components
+            .iter_mut()
+            .find(|c| c.id == id && c.symbol.power_net.is_none())
+        else {
+            return false;
+        };
+        if c.fitting == fitting {
+            return false;
+        }
+        c.fitting = fitting;
+        self.version = self.expected_version();
+        true
+    }
     /// Move and turn ONE gate of a component whose gates are placed apart
     /// ([`Component::gates`]); its wires and flags follow as they follow a
     /// component. Nothing happens for a gate the component does not place.
@@ -1847,8 +1974,68 @@ impl Document {
         Self::migrated(serde_json::from_str(text).map_err(|e| e.to_string())?)
     }
     pub fn to_json(&self) -> Result<String, String> {
+        if self.feature_gone() {
+            return self.at_expected_version().to_json();
+        }
         self.validate()?;
         serde_json::to_string_pretty(self).map_err(|e| e.to_string())
+    }
+    /// A copy at the version its content needs: one whose last mirrored part
+    /// or note went is written at the version it had before, as if it never
+    /// had one.
+    fn at_expected_version(&self) -> Self {
+        let mut copy = self.clone();
+        copy.version = copy.expected_version();
+        copy
+    }
+    /// At the mirror's, the notes' or the fitting's version with what needed
+    /// it gone: the last mirrored part was deleted or mirrored back, the last
+    /// note deleted, or the last part fitted as usual again.
+    fn feature_gone(&self) -> bool {
+        [
+            MIRROR_DOCUMENT_VERSION,
+            note::NOTES_DOCUMENT_VERSION,
+            FITTING_DOCUMENT_VERSION,
+            BOARD_CONSTRAINTS_DOCUMENT_VERSION,
+            EMBEDDED_FILES_DOCUMENT_VERSION,
+            GATE_MIRROR_DOCUMENT_VERSION,
+            board::stackup::SETTINGS_DOCUMENT_VERSION,
+            note::IMAGES_DOCUMENT_VERSION,
+            board::zones::ZONE_SETTINGS_DOCUMENT_VERSION,
+            board::DECLARED_NETS_DOCUMENT_VERSION,
+            board::KEPT_RULES_DOCUMENT_VERSION,
+            GENERATED_SHEET_DOCUMENT_VERSION,
+            board::PASTE_APERTURES_DOCUMENT_VERSION,
+            board::PAD_ZONE_CONNECTION_DOCUMENT_VERSION,
+            board::RULE_CONDITIONS_DOCUMENT_VERSION,
+            board::CLEARANCE_RULES_DOCUMENT_VERSION,
+            board::reference::REFERENCE_TEXT_DOCUMENT_VERSION,
+        ]
+        .contains(&self.version)
+            && self.version > self.expected_version()
+    }
+    /// Whether a footprint here keeps files inside the board file, on the
+    /// board, in a part's own pads or in the board's store.
+    pub fn has_embedded_files(&self) -> bool {
+        !self.board.embedded_files.is_empty()
+            || self.board.placements.iter().any(|p| !p.footprint.embedded.is_empty())
+            || self.components.iter().any(|c| c.pads.as_ref().is_some_and(|f| !f.embedded.is_empty()))
+    }
+    /// Whether a footprint here, on the board or in a part's own pads, has a
+    /// paste opening with no copper ([`board::PasteAperture`]).
+    pub fn has_paste_apertures(&self) -> bool {
+        self.board.placements.iter().any(|p| !p.footprint.apertures.is_empty())
+            || self.components.iter().any(|c| c.pads.as_ref().is_some_and(|f| !f.apertures.is_empty()))
+    }
+    /// Whether a pad here, on the board or in a part's own pads, sets its own
+    /// zone connection ([`board::Pad::zone_connection`]).
+    pub fn has_pad_zone_connections(&self) -> bool {
+        let own = |f: &board::Footprint| f.pads.iter().any(|pad| pad.zone_connection.is_some());
+        self.board.placements.iter().any(|p| own(&p.footprint)) || self.components.iter().any(|c| c.pads.as_ref().is_some_and(own))
+    }
+    /// Set the version to the one this document's content needs.
+    pub fn refresh_version(&mut self) {
+        self.version = self.expected_version();
     }
     /// Read a document kept inside a host's own JSON file, with the same migration and
     /// checks as [`Document::from_json`].
@@ -1858,6 +2045,9 @@ impl Document {
     /// The document as a JSON value for a host's own file, checked as
     /// [`Document::to_json`] checks it.
     pub fn to_value(&self) -> Result<serde_json::Value, String> {
+        if self.feature_gone() {
+            return self.at_expected_version().to_value();
+        }
         self.validate()?;
         serde_json::to_value(self).map_err(|e| e.to_string())
     }
@@ -1865,10 +2055,69 @@ impl Document {
         if (1..DOCUMENT_VERSION).contains(&doc.version) {
             doc.version = DOCUMENT_VERSION;
         }
+        // A rule an earlier build kept is enforced once this one reads it, and
+        // the document takes the version that rule needs.
+        if doc.kind != DocumentKind::Wiring
+            && doc.version == doc.expected_version()
+            && kicad::project::custom_rules::enforce_kept(&mut doc.board)
+        {
+            doc.version = doc.expected_version();
+        }
         doc.validate()?;
         Ok(doc)
     }
     fn expected_version(&self) -> u32 {
+        if self.kind != DocumentKind::Wiring && self.board.placements.iter().any(|p| p.reference_text.is_some()) {
+            return board::reference::REFERENCE_TEXT_DOCUMENT_VERSION;
+        }
+        if self.kind != DocumentKind::Wiring && self.board.rules.custom.iter().any(board::CustomRule::is_clearance) {
+            return board::CLEARANCE_RULES_DOCUMENT_VERSION;
+        }
+        if self.kind != DocumentKind::Wiring && self.board.rules.custom.iter().any(board::CustomRule::has_conditions) {
+            return board::RULE_CONDITIONS_DOCUMENT_VERSION;
+        }
+        if self.has_pad_zone_connections() {
+            return board::PAD_ZONE_CONNECTION_DOCUMENT_VERSION;
+        }
+        if self.has_paste_apertures() {
+            return board::PASTE_APERTURES_DOCUMENT_VERSION;
+        }
+        if self.generated_sheet {
+            return GENERATED_SHEET_DOCUMENT_VERSION;
+        }
+        if self.kind != DocumentKind::Wiring && !self.board.rules.unenforced.is_empty() {
+            return board::KEPT_RULES_DOCUMENT_VERSION;
+        }
+        if self.kind != DocumentKind::Wiring && self.board.has_declared_nets() {
+            return board::DECLARED_NETS_DOCUMENT_VERSION;
+        }
+        if self.kind != DocumentKind::Wiring && self.board.zones.iter().any(board::zones::Zone::has_own_settings) {
+            return board::zones::ZONE_SETTINGS_DOCUMENT_VERSION;
+        }
+        if self.all_notes().any(|note| matches!(note, note::Note::Image(_))) {
+            return note::IMAGES_DOCUMENT_VERSION;
+        }
+        if !self.board.stackup_settings.is_default() && self.kind != DocumentKind::Wiring {
+            return board::stackup::SETTINGS_DOCUMENT_VERSION;
+        }
+        if self.components.iter().any(|component| component.gates.iter().any(|gate| gate.reverse_mirror)) {
+            return GATE_MIRROR_DOCUMENT_VERSION;
+        }
+        if self.has_embedded_files() {
+            return EMBEDDED_FILES_DOCUMENT_VERSION;
+        }
+        if self.board.has_extended_constraints() && self.kind != DocumentKind::Wiring {
+            return BOARD_CONSTRAINTS_DOCUMENT_VERSION;
+        }
+        if self.has_fitting() {
+            return FITTING_DOCUMENT_VERSION;
+        }
+        if self.has_notes() {
+            return note::NOTES_DOCUMENT_VERSION;
+        }
+        if self.has_mirror() {
+            return MIRROR_DOCUMENT_VERSION;
+        }
         if let Some(repeated) = &self.repeated_hierarchy
             && self.kind != DocumentKind::Wiring
         {
@@ -1891,6 +2140,33 @@ impl Document {
         }
     }
 
+    /// Whether a component, or a shared sheet's symbol slot, is not fitted as
+    /// usual ([`Fitting`]).
+    pub fn has_fitting(&self) -> bool {
+        self.components.iter().any(|c| !c.fitting.is_fitted())
+            || self.repeated_hierarchy.as_ref().is_some_and(|h| h.has_fitting())
+    }
+
+    /// Every note on every page: the root's, a child sheet's, each shared
+    /// sheet's once.
+    pub fn all_notes(&self) -> impl Iterator<Item = &note::Note> {
+        self.notes
+            .iter()
+            .chain(self.hierarchy.iter().flat_map(|h| &h.child.notes))
+            .chain(self.repeated_hierarchy.iter().flat_map(|h| h.files()).flat_map(|(f, _)| &f.notes))
+    }
+
+    /// Whether any page holds a note.
+    pub fn has_notes(&self) -> bool {
+        self.all_notes().next().is_some()
+    }
+
+    /// Whether a component, or a shared sheet's symbol slot, is mirrored.
+    pub fn has_mirror(&self) -> bool {
+        self.components.iter().any(|c| c.mirror)
+            || self.repeated_hierarchy.as_ref().is_some_and(|h| h.has_mirror())
+    }
+
     pub(crate) fn replace_board(&mut self, board: board::Board) {
         self.board = board;
         self.version = self.expected_version();
@@ -1911,7 +2187,12 @@ impl Document {
         if self.kind == DocumentKind::Wiring && self.board.stackup.is_some() {
             return Err("A wiring diagram cannot carry a physical stack".into());
         }
-        if self.version != self.expected_version() {
+        if self.kind == DocumentKind::Wiring && !self.board.stackup_settings.is_default() {
+            return Err("A wiring diagram cannot carry stackup settings".into());
+        }
+        // A mirror or a note needs its version; a document at that version
+        // without one (its last one deleted, not yet written) reads as well.
+        if self.version != self.expected_version() && !self.feature_gone() {
             return Err(format!("Unsupported document version {}", self.version));
         }
         let mut ids = BTreeSet::new();
@@ -1932,6 +2213,15 @@ impl Document {
             }
         }
         let valid = |p: Point| p.x.abs_diff(0) <= 100_000_000 && p.y.abs_diff(0) <= 100_000_000;
+        if self.kind == DocumentKind::Wiring && self.has_notes() {
+            return Err("A wiring diagram does not hold notes yet; notes go on a schematic".into());
+        }
+        for note in self.all_notes() {
+            if !ids.insert(note.id()) {
+                return Err("Duplicate object ID".into());
+            }
+            note.check(valid)?;
+        }
         for c in &self.components {
             if c.reference.trim().is_empty() || !refs.insert(&c.reference) {
                 return Err("Component references must be nonempty and unique".into());
@@ -2177,6 +2467,7 @@ impl Document {
             version: 1,
             nets,
             diagnostics,
+            references: self.components.iter().map(|c| (c.id, c.reference.clone())).collect(),
         }
     }
 }
@@ -2247,6 +2538,10 @@ pub struct Netlist {
     pub version: u32,
     pub nets: Vec<Net>,
     pub diagnostics: Vec<String>,
+    /// Every part's reference, on a net or not, so a check can name a part
+    /// none of whose pins is wired.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub references: BTreeMap<Uuid, String>,
 }
 
 /// Snapshot history: one transaction per gesture; no filesystem or UI dependency.

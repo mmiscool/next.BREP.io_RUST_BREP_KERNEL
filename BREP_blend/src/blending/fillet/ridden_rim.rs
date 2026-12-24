@@ -6,16 +6,15 @@
 //! rim, its centre `r` from the wall and `r` from the rim, and the fill is the
 //! section the wall, the floor up to the rim and that ball bound.
 //!
-//! Today such an edge takes the outline clip
-//! (`analyze::concave_clip_outline`): the ball rolled on the floor's
-//! extension, its fill cut at the rim's wall. That section is the ridden one
-//! raised `r − h` up the wall (`h = √(r² − (r − g)²)` with the faces square),
-//! so it lifts a band of the rim face into air no ball touching the solid
-//! reaches. Which answer a fillet gets is its own choice: [`with_ridden_rims`]
-//! or [`with_clipped_rims`] (the fillet feature's `rim` option,
-//! `FilletOptions::rim`); a fillet that makes neither choice rides.
-//! `BREP_FILLET_RIDE=0` clips every fillet (the behaviour before the ride was
-//! the default).
+//! Today such an edge takes the outline clip (`analyze::concave_clip_outline`):
+//! the ball rolled on the floor's extension, its fill cut at
+//! the rim's wall. That section is the ridden one raised `r − h` up the wall
+//! (`h = √(r² − (r − g)²)` with the faces square), so it lifts a band of the
+//! rim face into air no ball touching the solid reaches. Which answer a fillet
+//! gets is its own choice: [`with_ridden_rims`] or [`with_clipped_rims`] (the
+//! fillet feature's `rim` option, `FilletOptions::rim`); a fillet that makes
+//! neither choice rides. `BREP_FILLET_RIDE=0` clips every fillet (the
+//! behaviour before the ride was the default).
 //!
 //! Built here only where it is exact: every station's contact leaves the floor
 //! across one outline edge at the same distance `g` (a line parallel to a
@@ -77,7 +76,11 @@ fn convex_site(solid: &BrepSolid, edge_id: u64, radius: f64) -> Option<u64> {
         return None;
     };
     let cross = super::analyze::analyze_edge(solid, edge_id, radius).ok()?;
-    let middle = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).ok()?;
+    // The section's directions are read at the start of a turned edge: from
+    // anywhere else round it they point off to the side, and from the far side
+    // of a closed rim straight out of the face.
+    let turned = matches!(cross.path, EdgePath::Circular { .. }) && crate::switch!("BREP_FILLET_CONVEX_RIDE_TURNED_SITE", false);
+    let middle = if turned { cross.start } else { edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).ok()? };
     let theta = cross.into_first.dot(cross.into_second).clamp(-1.0, 1.0).acos();
     let reach = radius / (theta * 0.5).tan();
     let tol = 10.0 * crate::KernelTolerances::for_solid(solid, 1e-7).model;

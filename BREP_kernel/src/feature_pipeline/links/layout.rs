@@ -52,7 +52,7 @@ pub(super) fn add(req: &HistoryRequest, map: &mut PartsLibraryMap, occ: &mut Occ
     entry.source_key = "@assembly".into();
     entry.doc_hash = library::stable_json_hash(&entry.document);
     map.insert(ROOT.into(),entry);
-    occ.insert(String::new(), Occurrence { frame_layout:None, part:ROOT.into(), pose:crate::pose_params_to_transform(&Value::Null)?, context:Value::Null });
+    occ.insert(String::new(), Occurrence { frame_layout:None, frame_index:None, part:ROOT.into(), pose:crate::pose_params_to_transform(&Value::Null)?, context:Value::Null });
     Ok(())
 }
 
@@ -69,14 +69,19 @@ pub struct Input<'a> {
     pub selection: Selection<'a>,
 }
 
-pub fn create_part(doc: &mut Value, context: &str, name: &str, occurrence: &str, inputs: &[Input]) -> Result<Vec<String>,String> {
+pub(super) fn check_part_name(doc: &Value, name: &str) -> Result<(), String> {
     if name.trim().is_empty() || name != name.trim() || name.chars().any(|c| c.is_control() || "/\\:".contains(c)) {
         return Err("Choose a part name without path separators".into());
     }
-    if inputs.is_empty() { return Err("Select geometry for the linked part".into()); }
     if doc["partsLibrary"].as_object().is_some_and(|entries| entries.keys().any(|key| key.eq_ignore_ascii_case(name))) {
         return Err(format!("Part '{name}' already exists"));
     }
+    Ok(())
+}
+
+pub fn create_part(doc: &mut Value, context: &str, name: &str, occurrence: &str, inputs: &[Input]) -> Result<Vec<String>,String> {
+    check_part_name(doc, name)?;
+    if inputs.is_empty() { return Err("Select geometry for the linked part".into()); }
     if occurrence.is_empty() || occurrence.contains(':') || features(doc).iter().any(|f| extract_id(&f["inputParams"]) == occurrence) {
         return Err("Choose a unique component id".into());
     }

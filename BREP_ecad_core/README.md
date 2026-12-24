@@ -7,8 +7,8 @@ application's electronics workbenches: schematic, wiring diagram and board
 documents, KiCad 9 symbol and footprint import, connectivity and netlisting, a
 board autorouter, design-rule checks, and fabrication output.
 
-It has no UI, no GPU and no CAD-kernel dependency — only `serde`, `serde_json`
-and `uuid` — so it suits a command-line tool, a server, or a host with its own
+It has no UI, no GPU and no geometry-kernel dependency. Its only dependencies are
+`serde`, `serde_json`, `uuid`, `base64`, `image` (PNG and BMP) and `ruzstd`, so it suits a command-line tool, a server, or a host with its own
 editor. The egui editors over these documents are
 [`BREP_ecad_egui`](https://crates.io/crates/BREP_ecad_egui).
 

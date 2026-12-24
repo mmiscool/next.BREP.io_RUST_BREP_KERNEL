@@ -1,4 +1,4 @@
-//! 2D adaptive clearing (lane C6 row 2): constant-engagement roughing of
+//! 2D adaptive clearing: constant-engagement roughing of
 //! planar regions with islands, in depth levels. Each region's material is
 //! the region itself (or what the simulated stock still holds in it); the
 //! tool-centre feasible set is the region eroded by the radius and the

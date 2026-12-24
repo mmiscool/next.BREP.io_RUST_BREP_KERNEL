@@ -469,6 +469,16 @@ pub struct GpuScene {
     models: Option<ModelArena>,
 }
 
+impl GpuSolid {
+    fn all_translucent(&self) -> bool {
+        self.base_translucent && !self.mixed_translucency
+    }
+
+    fn any_translucent(&self) -> bool {
+        self.base_translucent || self.mixed_translucency
+    }
+}
+
 impl GpuScene {
     /// Total solid buffer uploads since creation (test/telemetry hook for the
     /// reused-buffer fast path).
@@ -594,6 +604,7 @@ pub struct RenderCore {
     /// The Line art outline pass (`vs_hull`/`fs_hull`).
     hull_pipeline: wgpu::RenderPipeline,
     context_pipeline: wgpu::RenderPipeline,
+    transparency: Option<transparency::Transparency>,
     context_style: StyleBuf,
     /// A selected / hovered context face: the selection colours, still
     /// translucent (the context pass blends without depth writes).
@@ -628,4 +639,5 @@ fn encode_png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
 
 mod pipelines;
 mod scene_sync;
+mod transparency;
 mod frame;

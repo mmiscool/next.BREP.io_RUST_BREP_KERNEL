@@ -498,27 +498,23 @@ fn fill_at(
                 // side and its field alike, so the curve and the plane it
                 // reads at every point are unchanged and every half reads
                 // the side at 0.5 as before; the cut is then that knot.
-                // `BREP_N_SIDED_SLIVER_KNOTS`: a second knot beside the one
-                // nearest the midpoint (a fitted rib carries one within 6e-9
-                // of it) would leave a sliver span beside the cut whatever
-                // the cut; it is removed where the curve is unchanged without
+                // A second knot beside the one nearest the midpoint (a fitted
+                // rib carries one within 6e-9 of it) would leave a sliver span
+                // beside the cut whatever the cut; it is removed where the curve is unchanged without
                 // it (within SLIVER_KNOT_TOLERANCE of its size), side and
                 // field alike (a field with a zero pole keeps its knots).
-                #[allow(deprecated)]
-                if sliver_knots_on() {
-                    let size = polyline_extent(&oriented[index])?.max(f64::MIN_POSITIVE);
-                    oriented[index] = without_sliver_knots(&oriented[index], SLIVER_KNOT_TOLERANCE * size);
-                    if let Some(field) = &fields[index] {
-                        // relative to the field's smallest pole: the field's
-                        // size is arbitrary, its directions are what counts
-                        let least = field
-                            .control_points
-                            .iter()
-                            .map(|pole| (pole.x * pole.x + pole.y * pole.y + pole.z * pole.z).sqrt())
-                            .fold(f64::INFINITY, f64::min);
-                        if least.is_finite() && least > 0.0 {
-                            fields[index] = Some(without_sliver_knots(field, SLIVER_KNOT_TOLERANCE * least));
-                        }
+                let size = polyline_extent(&oriented[index])?.max(f64::MIN_POSITIVE);
+                oriented[index] = without_sliver_knots(&oriented[index], SLIVER_KNOT_TOLERANCE * size);
+                if let Some(field) = &fields[index] {
+                    // relative to the field's smallest pole: the field's
+                    // size is arbitrary, its directions are what counts
+                    let least = field
+                        .control_points
+                        .iter()
+                        .map(|pole| (pole.x * pole.x + pole.y * pole.y + pole.z * pole.z).sqrt())
+                        .fold(f64::INFINITY, f64::min);
+                    if least.is_finite() && least > 0.0 {
+                        fields[index] = Some(without_sliver_knots(field, SLIVER_KNOT_TOLERANCE * least));
                     }
                 }
                 let near = oriented[index]
@@ -1732,13 +1728,6 @@ fn interior_knots(curve: &NurbsCurve, mirrored: bool) -> Vec<f64> {
     knots.iter().map(|knot| if mirrored { 1.0 - knot } else { *knot }).collect()
 }
 
-/// `BREP_N_SIDED_SLIVER_KNOTS` (on by default; `=0` keeps every knot): see
-/// `without_sliver_knots`.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn sliver_knots_on() -> bool {
-    crate::switch!(live "BREP_N_SIDED_SLIVER_KNOTS", true)
-}
-
 /// How near (in a side's [0, 1]) two knots by its midpoint leave a sliver
 /// span between them, and how far (relative to a side's size, or to a
 /// field's smallest pole) the curve may move when one of them is removed.
@@ -1765,64 +1754,11 @@ fn without_sliver_knots(curve: &NurbsCurve, tolerance: f64) -> NurbsCurve {
             return current;
         }
         let Some(&r) = band.iter().find(|&&r| !kept.contains(&knots[r])) else { return current };
-        match remove_simple_knot(&current, r, tolerance) {
+        match current.remove_knot(r, tolerance) {
             Some(removed) => current = removed,
             None => kept.push(current.knots[r]),
         }
     }
-}
-
-/// `curve` without its simple knot `knots[r]`, if that moves it by at most
-/// `tolerance` (A5.8 with one removal; the check is on the homogeneous poles).
-fn remove_simple_knot(curve: &NurbsCurve, r: usize, tolerance: f64) -> Option<NurbsCurve> {
-    let p = curve.degree;
-    let knots = &curve.knots;
-    let poles = &curve.control_points;
-    let u = knots[r];
-    let (first, last) = (r - p, r - 1);
-    let off = first - 1;
-    let lerp = |a: Vec4, b: Vec4, ta: f64, tb: f64| Vec4 { x: a.x * ta + b.x * tb, y: a.y * ta + b.y * tb, z: a.z * ta + b.z * tb, w: a.w * ta + b.w * tb };
-    let mut temp = vec![Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }; 2 * p + 1];
-    temp[0] = poles[off];
-    temp[last + 1 - off] = poles[last + 1];
-    let (mut i, mut j) = (first, last);
-    let (mut ii, mut jj) = (1usize, last - off);
-    while j > i {
-        let alfi = (u - knots[i]) / (knots[i + p + 1] - knots[i]);
-        let alfj = (u - knots[j]) / (knots[j + p + 1] - knots[j]);
-        if !(alfi.abs() > 0.0) || !((1.0 - alfj).abs() > 0.0) {
-            return None;
-        }
-        temp[ii] = lerp(poles[i], temp[ii - 1], 1.0 / alfi, -(1.0 - alfi) / alfi);
-        temp[jj] = lerp(poles[j], temp[jj + 1], 1.0 / (1.0 - alfj), -alfj / (1.0 - alfj));
-        i += 1;
-        ii += 1;
-        j -= 1;
-        jj -= 1;
-    }
-    let distance = |a: Vec4, b: Vec4| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2) + (a.w - b.w).powi(2)).sqrt();
-    let off_by = if j < i {
-        distance(temp[ii - 1], temp[jj + 1])
-    } else {
-        let alfi = (u - knots[i]) / (knots[i + p + 1] - knots[i]);
-        distance(poles[i], lerp(temp[ii + 1], temp[ii - 1], alfi, 1.0 - alfi))
-    };
-    if !(off_by <= tolerance) {
-        return None;
-    }
-    let mut new_poles = poles.clone();
-    let (mut i, mut j) = (first, last);
-    while j > i {
-        new_poles[i] = temp[i - off];
-        new_poles[j] = temp[j - off];
-        i += 1;
-        j -= 1;
-    }
-    let fout = (2 * r - 1 - p) / 2;
-    new_poles.remove(fout);
-    let mut new_knots = knots.clone();
-    new_knots.remove(r);
-    NurbsCurve::new(p, new_knots, new_poles).ok()
 }
 
 /// `curve` over [0, 1] with its knot `knot` carried onto 0.5: the knot

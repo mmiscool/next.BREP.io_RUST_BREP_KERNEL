@@ -56,14 +56,10 @@ pub use brep_boolean::*;
 #[path = "construction/solid_sweep.rs"]
 #[doc(hidden)]
 pub mod solid_sweep;
-// `clip_less_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
 pub use solid_sweep::{
-    clip_less_on, screw_profile_brep, sweep_clip_less, sweep_solid_within, OutlinePiece, ScrewStep, SolidMotion, SweepClip, SweptTool, SOLID_SWEEP_REFUSAL,
+    screw_profile_brep, sweep_clip_less, sweep_solid_within, OutlinePiece, ScrewStep, SolidMotion, SweepClip, SweptTool, SOLID_SWEEP_REFUSAL,
 };
-// `region_cut_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use planar_region::{cut_planar_sweep_from_prism, region_cut_on, swept_region_holds, target_outline_holds};
+pub use planar_region::{cut_planar_sweep_from_prism, swept_region_holds, target_outline_holds};
 #[path = "construction/turn_window.rs"]
 mod turn_window;
 #[path = "construction/turned_disc.rs"]
@@ -107,9 +103,7 @@ pub use solid_sweep_upright::sweep_upright_along;
 #[path = "construction/solid_sweep_notch.rs"]
 #[doc(hidden)]
 pub mod solid_sweep_notch;
-// `notch_less_on` is deprecated (always on) and still re-exported until 0.41.0.
-#[allow(deprecated)]
-pub use solid_sweep_notch::{notch_less, notch_less_on};
+pub use solid_sweep_notch::notch_less;
 #[path = "construction/planar_region.rs"]
 #[doc(hidden)]
 pub mod planar_region;
@@ -121,6 +115,9 @@ pub use mill_program::{flat_mill_region_prisms, MillMove, MILL_REGION_REFUSAL};
 #[doc(hidden)]
 pub mod closed_curves;
 pub use closed_curves::{make_ellipse, make_ellipse_arc, make_ellipsoid_brep, make_periodic_bspline, make_periodic_bspline_on_knots};
+#[path = "construction/oloid.rs"]
+mod oloid;
+pub use oloid::{make_oloid_brep, Oloid};
 #[path = "construction/surface_faces.rs"]
 #[doc(hidden)]
 pub mod surface_faces;
@@ -131,6 +128,9 @@ pub use slab::{make_slab_brep, SLAB_REFUSAL};
 #[path = "construction/polyhedron.rs"]
 pub mod polyhedron;
 pub use polyhedron::{make_polyhedron_brep, POLYHEDRON_REFUSAL};
+#[path = "construction/convex_hull.rs"]
+pub mod convex_hull;
+pub use convex_hull::{convex_hull_brep, convex_hull_polyhedron, CONVEX_HULL_REFUSAL};
 #[path = "construction/polygon_solids.rs"]
 #[doc(hidden)]
 pub mod polygon_solids;
@@ -146,7 +146,7 @@ pub use loft_guides::{loft_profile_brep_on_guide_chains, loft_profile_brep_on_gu
 #[path = "construction/extrude_up_to.rs"]
 #[doc(hidden)]
 pub mod extrude_up_to;
-pub use extrude_up_to::{extrude_profile_up_to_face, solid_pieces, EXTRUDE_UP_TO_REFUSAL};
+pub use extrude_up_to::{extrude_profile_up_to_face, extrude_profile_up_to_faces, solid_pieces, EXTRUDE_UP_TO_REFUSAL};
 #[path = "construction/sweep_round_corners.rs"]
 #[doc(hidden)]
 pub mod sweep_round_corners;
@@ -180,6 +180,8 @@ pub use sweep_topology::{
 };
 #[path = "construction/gears.rs"]
 pub mod gears;
+#[path = "construction/profile_bands.rs"]
+mod profile_bands;
 #[path = "construction/profile_holes.rs"]
 pub mod profile_holes;
 #[path = "construction/profile_crossing.rs"]
@@ -190,6 +192,10 @@ pub use gears::{spur_sector_solid, lobed_section, lobed_sizes, lobed_solid, beve
 #[doc(hidden)]
 pub mod revolve_topology;
 pub use revolve_topology::{revolve_profile_brep, revolve_profile_brep_named, revolve_profile_brep_named_seamed, revolve_profile_brep_seamed};
+#[path = "construction/screw_volume.rs"]
+mod screw_volume;
+#[path = "construction/star_stack.rs"]
+mod star_stack;
 #[path = "construction/loft_topology.rs"]
 #[doc(hidden)]
 pub mod loft_topology;

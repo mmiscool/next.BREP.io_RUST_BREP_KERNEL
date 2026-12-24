@@ -1,4 +1,4 @@
-//! Bore (lane C5 row 7): helical milling of a hole or boss wall. The tool
+//! Bore: helical milling of a hole or boss wall. The tool
 //! centre runs on a circle of radius `hole - cutter - radial stock` (hole)
 //! or `boss + cutter + radial stock` (boss), descending `pitch` per turn as
 //! exact helical arcs, with a full circle at the bottom when a finish pass

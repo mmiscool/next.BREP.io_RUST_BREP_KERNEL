@@ -935,10 +935,10 @@ fn thicken_one_region(
         }
 
         // ---- Poles: a boundary pcurve whose image on the sheet is ONE point
-        // (an exact sphere octant's pole, lane N `BREP_BLEND_EXACT_OCTANT`) is
+        // (an exact sphere octant's pole) is
         // a degenerate edge, not a rim: its two ends are one junction, it gets
         // no wall, and on each cap it stays as a degenerate coedge so the
-        // parameter loop still closes. Lane O 2026-10-28; before this the two
+        // parameter loop still closes. Since 2026-10-28; before this the two
         // ends read as coincident junctions and the sheet was refused. ----
         // A seamed cap closes only where both neighbors of the pole are
         // seam meridians. Other coincident junctions use the ordinary seam

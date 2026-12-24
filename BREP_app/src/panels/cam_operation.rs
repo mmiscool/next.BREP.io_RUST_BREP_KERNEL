@@ -1,14 +1,14 @@
 //! The OPERATION dialog of the CAM pane: one generic form over an operation
 //! of the shared model, driven by its strategy's parameter struct rather
-//! than written per strategy — the dialog Fusion 360 draws with its Tool /
-//! Geometry / Heights / Passes / Linking tabs, here as the form's groups.
+//! than written per strategy, with Tool / Geometry / Heights / Passes /
+//! Linking as the form's groups.
 //!
 //! The **Passes** group is a WALK of the strategy's serialized parameters:
 //! a number is a scalar field, a bool a checkbox, a nested struct a sub-group,
 //! and a string an enum chosen from the model's own variant list for that
 //! field (the tables below, pinned against the model like the strategy
 //! kinds). So every one of the model's strategies — the thirty-odd today and
-//! the ones lane C0 adds — has a dialog the day its struct exists. The
+//! the ones added later — has a dialog the day its struct exists. The
 //! **Linking** group walks `LinkingParams` the same way. A strategy's
 //! containment, whose boundary loops and slope / Z ranges are arrays the
 //! walk cannot express, is shown as text ([`containment_as_text`]): the

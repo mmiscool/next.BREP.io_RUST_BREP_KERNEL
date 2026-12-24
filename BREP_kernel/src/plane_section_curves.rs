@@ -120,17 +120,17 @@ impl Run {
 /// relative to `centre`, by Simpson's rule on halved spans; `None` where a point does not refine.
 /// Every point it reads after `a` is pushed onto `points`, in order along the arc.
 #[allow(clippy::too_many_arguments)]
-fn arc_area(run: &Run, s0: f64, s1: f64, a: Vec3, b: Vec3, surface: &NurbsSurface, plane: &NurbsSurface, unit: Vec3, centre: Vec3, tolerance: f64, depth: u32, points: &mut Vec<Vec3>) -> Option<f64> {
+fn arc_area(run: &Run, s0: f64, s1: f64, a: Vec3, b: Vec3, surface: &NurbsSurface, plane: &NurbsSurface, unit: Vec3, centre: Vec3, tolerance: f64, point_tolerance: f64, depth: u32, points: &mut Vec<Vec3>) -> Option<f64> {
     let middle = 0.5 * (s0 + s1);
     // The polyline lies within its own chords' sagitta of the curve, which does not shrink as the
     // span does: reach the run's longest segment past the span.
     let reach = run.spacing + (s1 - s0).abs().max(b.sub(a).length()) + 10.0 * tolerance;
-    let m = refine_to_intersection(surface, plane, run.at(middle), tolerance, reach).ok()??;
+    let m = refine_to_intersection(surface, plane, run.at(middle), point_tolerance, reach).ok()??;
     let chord = b.sub(a);
     let sagitta = m.sub(a.add(chord.scale(0.5))).length();
     if depth < 3 || (depth < 40 && sagitta > SAGITTA * chord.length() && chord.length() > 1e-3 * tolerance) {
-        let left = arc_area(run, s0, middle, a, m, surface, plane, unit, centre, tolerance, depth + 1, points)?;
-        let right = arc_area(run, middle, s1, m, b, surface, plane, unit, centre, tolerance, depth + 1, points)?;
+        let left = arc_area(run, s0, middle, a, m, surface, plane, unit, centre, tolerance, point_tolerance, depth + 1, points)?;
+        let right = arc_area(run, middle, s1, m, b, surface, plane, unit, centre, tolerance, point_tolerance, depth + 1, points)?;
         return Some(left + right);
     }
     points.push(m);
@@ -150,7 +150,7 @@ fn outward(face: &FaceRecord, point: Vec3) -> Option<(Vec3, Vec2)> {
 /// The area of the cut of `solid` by the plane through `origin` square to the unit `unit`, from
 /// the faces' plane-section curves; `None` where it cannot be read (see the module).
 pub(crate) fn face_curve_area(solid: &BrepSolid, origin: Vec3, unit: Vec3) -> Option<f64> {
-    match read_area(solid, origin, unit) {
+    match read_area(solid, origin, unit, false) {
         Ok(area) => Some(area),
         Err(why) => {
             if brep_geometry::env_read::var("BREP_DEBUG_SECTION_CURVES").is_ok() {
@@ -161,7 +161,7 @@ pub(crate) fn face_curve_area(solid: &BrepSolid, origin: Vec3, unit: Vec3) -> Op
     }
 }
 
-fn read_area(solid: &BrepSolid, origin: Vec3, unit: Vec3) -> Result<f64, String> {
+pub(super) fn read_area(solid: &BrepSolid, origin: Vec3, unit: Vec3, refine_area: bool) -> Result<f64, String> {
     // The plane as a patch over the solid's extent.
     let mut extent = 0.0f64;
     for control in solid.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| face.surface.control_points.iter().flatten()) {
@@ -174,6 +174,10 @@ fn read_area(solid: &BrepSolid, origin: Vec3, unit: Vec3) -> Result<f64, String>
     let corner = origin.sub(u.scale(0.5 * size)).sub(v.scale(0.5 * size));
     let plane = crate::make_plane(corner, u, v, size, size)?;
     let tolerance = 1e-9 * (1.0 + extent);
+    // In a thin cut the two Green integrals nearly cancel. Refine only
+    // the quadrature points more closely, keeping the same reach, arc
+    // subdivision limits and tests of which spans lie inside the trim.
+    let point_tolerance = if refine_area { 1e-4 * tolerance } else { tolerance };
     let options = SurfaceIntersectionOptions { tolerance: 1e-7 * (1.0 + extent).min(1e3), ..Default::default() };
     let mut total = 0.0;
     let mut arcs = 0usize;
@@ -242,7 +246,7 @@ fn read_area(solid: &BrepSolid, origin: Vec3, unit: Vec3) -> Result<f64, String>
                     continue;
                 }
                 let mut points = vec![a];
-                let area = arc_area(&run, s0, s1, a, b, &face.surface, &plane, unit, origin, tolerance, 0, &mut points).ok_or("a point of an arc does not refine")?;
+                let area = arc_area(&run, s0, s1, a, b, &face.surface, &plane, unit, origin, tolerance, point_tolerance, 0, &mut points).ok_or("a point of an arc does not refine")?;
                 // The solid lies against the outward normal: on the arc's left when (n × t)·(−n_f) > 0.
                 let ahead = refine_to_intersection(&face.surface, &plane, run.at(0.5 * (s0 + s1) + 1e-3 * (s1 - s0)), tolerance, reach)?.ok_or("the tangent point does not refine")?;
                 let tangent = ahead.sub(middle);

@@ -20,23 +20,11 @@
 //! where it was. Every face, edge and vertex keeps its id and name, except
 //! that the short rim piece and the turned side's rim vertex are gone (the
 //! rim is consumed by the blend).
-//!
-//! Default ON: `BREP_FILLET_TURNED_RIM=0` (or `off`) turns it off.
 
 use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord};
 use crate::transform_topology::{transform_curve, transform_surface, AffineTransform};
 use crate::{KernelRefusal, NurbsCurve, Vec3};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-
-/// Whether the turned-rim canonicalisation runs.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn turned_rim_on() -> bool {
-    turned_rim_switch()
-}
-
-pub(crate) fn turned_rim_switch() -> bool {
-    switch!("BREP_FILLET_TURNED_RIM", true)
-}
 
 /// The canonicalised body and the selection on it: one point on the joined
 /// rim and the first selected name.

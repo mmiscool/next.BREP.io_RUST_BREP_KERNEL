@@ -4,7 +4,7 @@
 //! pattern ([`crate::panels::cam_setup`]): a flat params object mapped both
 //! ways, a patch applied by field name, every refusal naming its field.
 //!
-//! Validation is lane C12's `library::validate_tool`, so a tool the dialog
+//! Validation is `library::validate_tool`, so a tool the dialog
 //! accepts is a tool the library, the feeds calculator and the cutter
 //! profiles accept; its message is mapped back onto the field it names.
 

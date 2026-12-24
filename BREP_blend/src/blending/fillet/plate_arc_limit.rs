@@ -5,6 +5,9 @@
 use crate::{BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
+#[path = "prism_apex.rs"]
+pub(super) mod prism_apex;
+
 #[derive(Clone)]
 enum Piece {
     Line { a: Vec3, b: Vec3 },

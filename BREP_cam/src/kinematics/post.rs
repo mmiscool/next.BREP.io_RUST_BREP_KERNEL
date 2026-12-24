@@ -1,4 +1,4 @@
-//! Post resolution (lane C10, row 6; spec section 9): the rotary resolver
+//! Post resolution (row 6; spec section 9): the rotary resolver
 //! the post runtime calls before it walks a program.
 //!
 //! Input: the program's motion stream (setup coordinates, `tool_axis` per

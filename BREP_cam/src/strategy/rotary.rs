@@ -1,4 +1,4 @@
-//! Rotary (4th-axis) strategies (lane C10, row 3; spec section 6).
+//! Rotary (4th-axis) strategies (row 3; spec section 6).
 //!
 //! - [`wrap_toolpath`]: a flat 3-axis toolpath generated in the unwrapped
 //!   frame `(u, v, w)` (axial position, arc length on the wrap cylinder,
@@ -217,20 +217,34 @@ impl Dropper<'_> {
     }
 
     /// Whether the move `a`-`b` dips below the drop height by more than
-    /// `limit` anywhere along it. The move is linear in the unwrapped frame
-    /// (axial position, angle and radius together, as the machine
-    /// interpolates the rotary axis with the linear ones), sampled at most
-    /// `limit` apart (at least 0.01, at most a quarter cutter radius) and held
-    /// to half the limit, so a dip between two samples stays within it.
+    /// `limit` anywhere along it. The move is the straight tip segment
+    /// between the two CL points, as the machine cuts it (TCP on, or the
+    /// post's subdivision within its linearize tolerance with TCP off), with
+    /// the tool axis interpolated between the ends; it is sampled at most
+    /// half the limit apart (at least 0.01, at most a quarter cutter radius)
+    /// and held to half the limit, so a dip between two samples stays within
+    /// it.
     fn chord_dips(&mut self, a: Sample, b: Sample, limit: f64, runner: &mut Runner<'_>) -> Result<bool, CamError> {
-        let (pa, _) = place(self.d, a.u, a.theta, a.rho);
-        let (pb, _) = place(self.d, b.u, b.theta, b.rho);
-        let step = limit.max(0.01).min((0.25 * self.cutter.radius()).max(0.01));
-        let n = ((pa.distance(pb) / step).ceil() as usize).clamp(1, 100_000);
+        let (mesh, index, cutter) = (self.mesh, self.index, self.cutter);
+        // Not the parameter-space `(u, theta, rho)` line: it lies on a
+        // cylinder of changing radius and can pass beside a wall that the
+        // straight segment cuts through, where a spiral move joins a large
+        // jump in the drop radius.
+        let (p0, axis0) = place(self.d, a.u, a.theta, a.rho);
+        let (p1, axis1) = place(self.d, b.u, b.theta, b.rho);
+        let step = (0.5 * limit).max(0.01).min((0.25 * cutter.radius()).max(0.01));
+        let n = ((p0.distance(p1) / step).ceil() as usize).clamp(1, 100_000);
         for k in 1..n {
             let f = k as f64 / n as f64;
-            let (u, theta, rho) = (a.u + (b.u - a.u) * f, a.theta + (b.theta - a.theta) * f, a.rho + (b.rho - a.rho) * f);
-            if self.drop(u, theta, runner)? - rho > 0.5 * limit {
+            let p = p0.lerp(p1, f);
+            let axis = axis0
+                .lerp(axis1, f)
+                .normalized()
+                .ok_or_else(|| CamError::InvalidInput("rotary chord: degenerate tool axis".into()))?;
+            let drop = drop_along(mesh, index, cutter, p, axis, cutter.radius(), self.tolerance, runner)?;
+            self.samples += 1;
+            self.candidates += drop.candidates;
+            if drop.offset > 0.5 * limit {
                 return Ok(true);
             }
         }
@@ -463,7 +477,7 @@ pub fn generate_rotary_finish(
     out.report.approximations.push(ApproximationLimit {
         kind: "chord-tolerance".into(),
         bound: Some(chord),
-        detail: Some(format!("every rotary move certified to half the tolerance against the drop height, sampled every {:.3} (halved to depth {ROTARY_REFINE_DEPTH}, then a radial riser)", chord.max(0.01).min((0.25 * cutter.radius()).max(0.01)))),
+        detail: Some(format!("every rotary move certified as the straight tip segment to half the tolerance against the drop, sampled every {:.3} (halved to depth {ROTARY_REFINE_DEPTH}, then a radial riser)", (0.5 * chord).max(0.01).min((0.25 * cutter.radius()).max(0.01)))),
     });
     if breaks > 0 {
         out.report.warn(Diagnostic::new("chord-split", format!("{breaks} rotary moves could not be certified against the drop height even with a riser: the passes break there, retract and re-enter")));

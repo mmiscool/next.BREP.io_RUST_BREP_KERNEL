@@ -400,6 +400,9 @@ pub(super) fn pipe_parallel(source: &BrepSolid, distance: f64) -> Option<OffsetS
 }
 
 
+#[path = "pipe_poles.rs"]
+mod poles;
+
 /// The grown solid and, per face in shell order, the source face it images
 /// (`None` for a pipe).
 fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepSolid, Vec<Option<u64>>)>, KernelRefusal> {
@@ -407,9 +410,15 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
     let faces: Vec<&FaceRecord> = shell.faces.iter().collect();
     let edge_by_id: HashMap<u64, &EdgeRecord> = source.edges.iter().map(|edge| (edge.id, edge)).collect();
     let vertex_by_id: HashMap<u64, Vec3> = source.vertices.iter().map(|vertex| (vertex.id, vertex.point)).collect();
+    let mut expansion = poles::Expansion::default();
     let mut movers: HashMap<u64, Mover> = HashMap::default();
     for face in &faces {
         let Some(mover) = mover_of(face)? else {
+            if crate::switch!("BREP_OFFSET_SPINDLE_PARALLEL", true)
+                && expansion.prepare(face, source, distance, &mut movers).is_some()
+            {
+                continue;
+            }
             os_debug!("pipe parallel lane: face {} is not a plane, cylinder or sphere", face.id);
             return Ok(None);
         };
@@ -441,8 +450,8 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
     for (edge_id, edge_uses) in &uses {
         let Some(edge) = edge_by_id.get(edge_id) else { return Ok(None) };
         if edge.degenerate {
-            // A pole: a point every mover of its one face carries to a point
-            // (a corner ball's apex), moved with that face.
+            // A pole has no spine to round. Either it stays a point or
+            // its analytic image bounds the ball at this tip.
             if edge_uses.iter().all(|(face, _)| *face == edge_uses[0].0) {
                 continue;
             }
@@ -477,7 +486,7 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
             _ => return Ok(None),
         }
     }
-    if rounds.is_empty() && smooth.is_empty() {
+    if rounds.is_empty() && smooth.is_empty() && !expansion.any() {
         return Ok(None);
     }
     rounds.sort();
@@ -501,6 +510,11 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
     corner_ids.sort_unstable();
     corner_ids.dedup();
     for vertex_id in &corner_ids {
+        // A singular face contributes an extra arc between two normals.
+        // Complete that fan from the actual arcs once the pipes exist.
+        if expansion.corner(*vertex_id) {
+            continue;
+        }
         // (face, round leaving the vertex in that face's walk)
         let leaving = |face: &FaceRecord| -> Vec<u64> {
             face.loops
@@ -567,6 +581,8 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
     }
     for (edge_id, first, second) in &smooth {
         let edge = edge_by_id[edge_id];
+        let first = &expansion.side(*first, *edge_id);
+        let second = &expansion.side(*second, *edge_id);
         for vertex in [edge.start_vertex_id, edge.end_vertex_id] {
             let (a, b) = (root(&class, (*first, vertex)), root(&class, (*second, vertex)));
             if a != b {
@@ -590,7 +606,7 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
         .flat_map(|(edge_id, first, second)| [((*first, *edge_id), *second), ((*second, *edge_id), *first)])
         .collect();
     let mut vertex = |face: u64, source_vertex: u64, take: &mut dyn FnMut() -> u64, vertices: &mut Vec<VertexRecord>| -> Result<u64, KernelRefusal> {
-        let (face, source_vertex) = root(&class, (face, source_vertex));
+        let (face, source_vertex) = root(&class, (expansion.key(face, source_vertex), source_vertex));
         if let Some(id) = vertex_of.get(&(face, source_vertex)) {
             return Ok(*id);
         }
@@ -608,17 +624,21 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
                 continue;
             }
             let edge = edge_by_id[&coedge.edge_id];
-            let start = vertex(face.id, edge.start_vertex_id, &mut take, &mut vertices)?;
-            let end = vertex(face.id, edge.end_vertex_id, &mut take, &mut vertices)?;
+            let (left, right) = expansion.endpoints(face.id, edge.id);
+            let start = vertex(left, edge.start_vertex_id, &mut take, &mut vertices)?;
+            let end = vertex(right, edge.end_vertex_id, &mut take, &mut vertices)?;
             let id = take();
+            let (curve, [t0, t1]) = if let Some(arc) = expansion.arc(edge.id) {
+                let span = arc.domain().or_refuse(KernelStage::Refine, "domain")?;
+                (arc, span)
+            } else {
+                (moved_curve(&edge.curve, &movers[&left], distance)?, [edge.t0, edge.t1])
+            };
             edges.push(EdgeRecord {
-                id,
-                curve: moved_curve(&edge.curve, &movers[&face.id], distance)?,
-                t0: edge.t0,
-                t1: edge.t1,
+                id, curve, t0, t1,
                 start_vertex_id: start,
                 end_vertex_id: end,
-                degenerate: edge.degenerate,
+                degenerate: edge.degenerate && !expansion.has_tip(edge.id),
                 name: None,
             });
             edge_of.insert((face.id, coedge.edge_id), id);
@@ -640,11 +660,15 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
                 coedges: loop_record
                     .coedges
                     .iter()
-                    .map(|coedge| CoedgeRecord { id: take(), edge_id: edge_of[&(face.id, coedge.edge_id)], forward: coedge.forward, pcurve: coedge.pcurve.clone() })
+                    .map(|coedge| CoedgeRecord { id: take(), edge_id: edge_of[&(face.id, coedge.edge_id)], forward: coedge.forward || expansion.has_tip(coedge.edge_id), pcurve: coedge.pcurve.clone() })
                     .collect(),
             })
             .collect();
-        out_faces.push(FaceRecord { id: take(), surface: moved_surface(&face.surface, &movers[&face.id], distance)?, same_sense: face.same_sense, loops, name: face.name.clone() });
+        let surface = match expansion.image(face.id) {
+            Some(surface) => surface,
+            None => moved_surface(&face.surface, &movers[&face.id], distance)?,
+        };
+        out_faces.push(FaceRecord { id: take(), surface, same_sense: face.same_sense, loops, name: face.name.clone() });
     }
     // One pipe per closed edge, s = 0 on the face that walks the edge
     // backward (the pipe walks that rail forward), s = 1 on the other.
@@ -653,7 +677,8 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
     let mut arcs: HashMap<(u64, u64), u64> = HashMap::default();
     for (edge_id, forward_face, backward_face) in &rounds {
         let edge = edge_by_id[edge_id];
-        let Some(surface) = pipe_surface(&edge.curve, &movers[backward_face], &movers[forward_face], distance)? else {
+        let motion = |id: &u64| &movers[&expansion.side(*id, *edge_id)];
+        let Some(surface) = pipe_surface(&edge.curve, motion(backward_face), motion(forward_face), distance)? else {
             os_debug!("pipe parallel lane: edge {edge_id}'s pipe could not be read");
             return Ok(None);
         };
@@ -664,7 +689,7 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
         // not exact (a curve's net does not move by the cone's normal), and
         // the pipe's line is the exact image of the source edge.
         for (s, face_id, rail) in [(0.0, backward_face, rail_low), (1.0, forward_face, rail_high)] {
-            if movers[face_id].is_cone() {
+            if motion(face_id).is_cone() {
                 let curve = surface.iso_curve_v(s).or_refuse(KernelStage::Refine, "iso_curve_v")?;
                 edges.iter_mut().find(|e| e.id == rail).expect("rail").curve = curve;
             }
@@ -772,6 +797,11 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
         out_faces.push(patch);
         sources.push(None);
     }
+    if expansion.any() && expansion.close(
+        &arcs, &edge_of, &vertex_by_id, &mut vertices, &mut edges, &mut out_faces, &mut sources, distance, &mut take,
+    ).is_none() {
+        return Ok(None);
+    }
     let solid = BrepSolid {
         mass_properties_cache: Default::default(),
         cells: Default::default(),
@@ -786,6 +816,18 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
     if !issues.is_empty() {
         os_debug!("pipe parallel lane declined: {} validation issue(s), first {:?}", issues.len(), issues.first());
         return Ok(None);
+    }
+    if expansion.any() {
+        let areas = crate::shell_vector_areas(&solid);
+        let [shell] = areas.shells.as_slice() else { return Ok(None) };
+        let Ok(props) = crate::solid_mass_properties(&solid) else { return Ok(None) };
+        let area = props.surface_area;
+        if !(shell.closed && area.is_finite() && shell.trim_residual.length() <= 1e-9 * area) {
+            return Ok(None);
+        }
+        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+            eprintln!("pipe parallel: expanded pole");
+        }
     }
     os_debug!("pipe parallel lane built {} faces ({} pipes)", solid.shells[0].faces.len(), rounds.len());
     Ok(Some((solid, sources)))

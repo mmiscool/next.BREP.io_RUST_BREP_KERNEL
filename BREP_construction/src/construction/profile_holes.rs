@@ -3,6 +3,7 @@
 //! plane holding the outer loop round the holes. Built directly, not as a boolean per hole.
 
 use crate::gears::ShellBuilder;
+use crate::{env_read::Mode, profile_bands};
 use crate::{BrepSolid, KernelRefusal, KernelStage, NurbsCurve, Vec3, Vec4};
 
 fn refuse(code: &str, message: String) -> KernelRefusal {
@@ -77,14 +78,40 @@ fn hole_touching_enabled() -> bool {
 /// with [`hole_touching_enabled`]: its closest approach to the outer loop, refined from the nearest sample,
 /// within ten tolerances; every sample inside the outer loop or within ten tolerances of it, not all and none
 /// two in a row that near).
-fn profile_plane(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>]) -> Result<(Plane, Vec<f64>, Vec<bool>), KernelRefusal> {
+fn profile_plane(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], mode: Mode) -> Result<(Plane, Vec<f64>, Vec<bool>), KernelRefusal> {
     if outer.is_empty() || holes.iter().any(|h| h.is_empty()) {
         return Err(refuse("profile_empty", "A profile loop needs at least one curve.".into()));
     }
     let loops: Vec<&[NurbsCurve]> = std::iter::once(outer).chain(holes.iter().map(|h| h.as_slice())).collect();
     let samples: Vec<Vec<Vec3>> = loops.iter().map(|l| loop_samples(l)).collect::<Result<_, _>>()?;
     let scale = samples.iter().flatten().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(1.0_f64, f64::max);
-    let tolerance = 1e-7 * scale;
+    let check = |bands| check_plane(outer, holes, &loops, &samples, bands);
+    let original = || check((1e-7 * scale, 1e-6 * scale));
+    match mode {
+        Mode::Off => original(),
+        Mode::On => check(profile_bands::for_holes(&samples)),
+        Mode::Check => {
+            let old = original();
+            let new = check(profile_bands::for_holes(&samples));
+            // Compare the individual hole decisions as well as refusals. A
+            // touching hole takes a boolean cut instead of a separate wire.
+            let before = old.as_ref().map(|(_, _, touching)| touching);
+            let after = new.as_ref().map(|(_, _, touching)| touching);
+            if before.is_err() || after.is_err() || before.ok() != after.ok() {
+                eprintln!("profile_holes extent check before={before:?} after={after:?}");
+            }
+            old
+        }
+    }
+}
+
+fn check_plane(
+    outer: &[NurbsCurve],
+    holes: &[Vec<NurbsCurve>],
+    loops: &[&[NurbsCurve]],
+    samples: &[Vec<Vec3>],
+    (tolerance, planar): (f64, f64),
+) -> Result<(Plane, Vec<f64>, Vec<bool>), KernelRefusal> {
     for (index, curves) in loops.iter().enumerate() {
         for (i, curve) in curves.iter().enumerate() {
             let next = &curves[(i + 1) % curves.len()];
@@ -106,10 +133,10 @@ fn profile_plane(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>]) -> Result<(Pla
     let origin = outer_points[0];
     let x = n.perpendicular().map_err(|e| refuse("profile_degenerate", e))?;
     let plane = Plane { origin, x, y: n.cross(x), n };
-    for points in &samples {
+    for points in samples {
         for p in points {
             let off = p.sub(origin).dot(n).abs();
-            if off > 1e-6 * scale {
+            if off > planar {
                 return Err(refuse("profile_not_planar", format!("The profile is not planar: a point lies {off:.3e} off its plane.")));
             }
         }
@@ -209,9 +236,16 @@ fn finish(shell: ShellBuilder, genus: usize, what: &str) -> Result<BrepSolid, Ke
 /// holes, every hole a through-hole. The direction may be oblique to the profile but not in its plane. Faces
 /// are named `W<i>` (outer walls), `H<h>_<i>` (hole walls), `B` (the profile's cap) and `T` (the far cap).
 pub fn extrude_profile_with_holes(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], direction: Vec3, distance: f64) -> Result<BrepSolid, KernelRefusal> {
+    brep_geometry::scale_frame::legacy_rerun_on_refusal(
+        profile_bands::holes_mode() == Mode::On, "extrude_profile_with_holes",
+        || extrude_profile_with_holes_inner(outer, holes, direction, distance, profile_bands::holes_mode()),
+    )
+}
+
+fn extrude_profile_with_holes_inner(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], direction: Vec3, distance: f64, mode: Mode) -> Result<BrepSolid, KernelRefusal> {
     use crate::sweep_topology::{curve_to_plane_parameters, make_plane, parameter_line};
     let travel = direction.normalized().map_err(|_| refuse("direction", "The extrusion direction must be nonzero.".into()))?.scale(distance);
-    let (mut plane, mut areas, touching) = profile_plane(outer, holes)?;
+    let (mut plane, mut areas, touching) = profile_plane(outer, holes, mode)?;
     if touching.iter().any(|&t| t) {
         // A hole touching the outer loop: the rest built directly, each touching hole cut from it.
         let apart: Vec<Vec<NurbsCurve>> = holes.iter().zip(&touching).filter(|(_, &t)| !t).map(|(h, _)| h.clone()).collect();
@@ -301,7 +335,14 @@ pub fn extrude_profile_with_holes(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>
 /// solid; a part turn opens the holes through the end caps. Holes must lie off the axis and inside the outer
 /// loop. Every face is the profile curve revolved or a cap plane: exact.
 pub fn revolve_profile_with_holes(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], axis_point: Vec3, axis_direction: Vec3, angle: f64) -> Result<BrepSolid, KernelRefusal> {
-    let (plane, _, _) = profile_plane(outer, holes)?;
+    brep_geometry::scale_frame::legacy_rerun_on_refusal(
+        profile_bands::holes_mode() == Mode::On, "revolve_profile_with_holes",
+        || revolve_profile_with_holes_inner(outer, holes, axis_point, axis_direction, angle),
+    )
+}
+
+fn revolve_profile_with_holes_inner(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], axis_point: Vec3, axis_direction: Vec3, angle: f64) -> Result<BrepSolid, KernelRefusal> {
+    let (plane, _, _) = profile_plane(outer, holes, profile_bands::holes_mode())?;
     let axis = axis_direction.normalized().map_err(|_| refuse("axis", "The revolve axis must be nonzero.".into()))?;
     if axis.dot(plane.n).abs() > 1e-9 || axis_point.sub(plane.origin).dot(plane.n).abs() > 1e-6 * (1.0 + axis_point.length()) {
         return Err(refuse("axis", "The revolve axis must lie in the profile's plane.".into()));

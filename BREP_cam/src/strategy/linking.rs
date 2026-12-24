@@ -37,7 +37,7 @@ fn with_current_tool_holder<R>(f: impl for<'h> FnOnce(Option<Option<&'h Holder>>
 }
 
 /// A run of cut motions of the split path (`split_at_stock`) that the shank
-/// or the holder may not take through the stock: the shape of lane C4's
+/// or the holder may not take through the stock: the shape of
 /// `link::BlockedSpan` (motion range, reason, the highest material that may
 /// stand there, the blocking radius).
 #[derive(Clone,Debug,PartialEq)]
@@ -56,7 +56,7 @@ pub struct StockBlock {
 /// part's height at that same point: kept when it exceeds it by more than
 /// `margin`, and only when it is above `floor` (lower material cannot reach
 /// the non-cutting parts of the tool). Comparing with the part's lowest
-/// height over the whole cell instead (lane C16's first rule) read a wall
+/// height over the whole cell instead (the first rule) read a wall
 /// column as stock wherever its cell also held floor, at any cell size: 94 of
 /// the plate finish's 103 blocks (C7's measurement, 2026-10-20). Which cells a
 /// shank or holder reaches stays the conservative capsule test.
@@ -144,7 +144,7 @@ pub fn finish(path:&Toolpath,operation:&Operation,cutter:&Cutter,mesh:&MeshSnaps
     // Finishing cuts never take the shank or the holder through stock that
     // earlier operations left (integrator 2026-10-20, the plate's OP5): the
     // spans split_at_stock proves blocked are removed by link::trim_blocked,
-    // which relinks the gaps above the material it leaves (lane C4; one call,
+    // which relinks the gaps above the material it leaves (one call,
     // no second relink: its keep-outs live only inside it).
     let (mut out,kept,holder_known,known_stock)=crate::link::with_current_pre_op_stock(|stock|->Result<(Toolpath,Toolpath,bool,bool),CamError>{
         let context=LinkContext {mesh,cutter,index,tolerance,heights,feeds,params:&operation.linking,

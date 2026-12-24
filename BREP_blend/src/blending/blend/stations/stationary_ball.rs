@@ -1,5 +1,4 @@
-//! `BREP_BLEND_STATIONARY_BALL` (default on; =0 restores the march): a ball
-//! that cannot roll.
+//! A ball that cannot roll.
 //!
 //! A blend of radius r along an edge where one mate is a concave round of
 //! the same radius r (a cylinder of radius r met from inside, a fillet run
@@ -17,11 +16,6 @@
 //! other contact W (a rail with no length), and each section the sphere's
 //! great-circle arc between them.
 use super::*;
-
-/// The switch, default on (=0 restores the march).
-pub(in crate::blend) fn enabled() -> bool {
-    switch!("BREP_BLEND_STATIONARY_BALL", true)
-}
 
 fn unit_normal(surface: &NurbsSurface, point: Vec3) -> Option<(Vec3, Vec3)> {
     let foot = crate::project_point_to_surface(surface, point).ok()?;
@@ -43,7 +37,7 @@ pub(in crate::blend) fn is_still(stations: &[Station]) -> bool {
 /// whole edge, so they are read there (the overshoot runs off the round's
 /// carrier). None for any other stripe.
 pub(in crate::blend) fn reading_window(stations: &[Station], station_ts: &[f64], parameters: &[f64], edge: &EdgeRecord) -> Option<[f64; 2]> {
-    if !enabled() || !is_still(stations) || station_ts.len() != parameters.len() {
+    if !is_still(stations) || station_ts.len() != parameters.len() {
         return None;
     }
     let first = station_ts.iter().position(|&t| t >= edge.t0)?;
@@ -68,7 +62,7 @@ enum Touch {
 /// of this radius cross, media-found item I, 2026-12-02): the point their axes
 /// cross at. None where the edge is neither.
 fn still_ball(edge: &EdgeRecord, first: &BlendMate, second: &BlendMate, radius: f64) -> Option<(Vec3, [Touch; 2])> {
-    if !enabled() || !(radius.is_finite() && radius > 0.0) || first.rho.abs() != radius || second.rho.abs() != radius {
+    if !(radius.is_finite() && radius > 0.0) || first.rho.abs() != radius || second.rho.abs() != radius {
         return None;
     }
     let bar = 1e-9 * (1.0 + radius);

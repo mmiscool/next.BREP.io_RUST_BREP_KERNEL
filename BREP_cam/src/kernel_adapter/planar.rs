@@ -1,5 +1,5 @@
 //! Exact 2D regions and chains from kernel bodies and sketch profiles, in
-//! MACHINE space (lane C5 row 2). Lines and circular arcs are recognised
+//! MACHINE space. Lines and circular arcs are recognised
 //! from the kernel's NURBS curves so the planar engine keeps them exact;
 //! anything else becomes chords at the requested chordal tolerance.
 

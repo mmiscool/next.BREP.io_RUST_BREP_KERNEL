@@ -3,7 +3,7 @@
 //! and the pane's selection. These commands are the operations `panels::cam`
 //! performs, on the same helpers, so an agent authors the same document a
 //! person does. Generation, dialogs and target picking arrive with their rows
-//! (lane C1 rows 3-7); until then `cam_generate` says so rather than
+//!; until then `cam_generate` says so rather than
 //! succeeding at nothing.
 use crate::automation::command::{app_command, parse_args, schema_of, CommandSpec, Ctx, NoArgs, Outcome};
 use crate::automation::cmd_document::parse;
@@ -81,7 +81,7 @@ pub struct UpdateSetupArgs {
     /// `stockKind` + `stockX`/`stockY`/`stockTop`/`stockBottom` | `stockMin`/`stockMax` |
     /// `stockBase`/`stockAxis`/`stockRadius`/`stockHeight` | `stockSolid` | `stockSetup` (`fromRest`: an earlier
     /// setup's simulated stock), `clearance`,
-    /// `retract`, `feed`, `targets`, `protected`, `turningStickOut` (positive length or null)); absent keys are unchanged.
+    /// `retract`, `feed`, `targets`, `protected`, `positionerFixtures`, `turningStickOut` (positive length or null)); absent keys are unchanged.
     pub patch: Value,
 }
 
@@ -103,7 +103,7 @@ pub struct UpdateOperationArgs {
 pub struct SetRefArgs {
     /// The setup or the operation.
     pub id: String,
-    /// A setup's reference field (`zRef`, `xRef`, `originRef`, `stockSolid`, `targets`, `protected`) or an
+    /// A setup's reference field (`zRef`, `xRef`, `originRef`, `stockSolid`, `targets`, `protected`, `positionerFixtures`) or an
     /// operation's (`targetSolids`, `driveFaces`, `avoidFaces`, `protectedSolids`, `chainEdges`, `chainProfile`, `boundaryProfile`).
     pub field: String,
     /// The entity names to pick (a face `Box_PZ`, an edge, a vertex `Box@8,0,0`, a solid);
@@ -130,6 +130,9 @@ pub struct UpdateMachineArgs {
     /// `spindle.minRpm`/`maxRpm`, `feed.maxCutting`/`rapid`/`acceleration`, `accelerationSet`,
     /// `travelSet`, `travel.min`/`max`, `kinematics`, `yAxis`, `axes.<i>.name`/`direction`/
     /// `origin`/`limitsSet`/`limitsMin`/`limitsMax`); absent keys are unchanged.
+    /// For `kind: weldArm` or `weldGantry`, supply `weldModel` (version, profile,
+    /// toolInFlange, positioner, positionerSpeedDegSec, clearanceMm) and `weldCollision` (named link solids)
+    /// as complete calibration values.
     pub patch: Value,
 }
 
@@ -239,10 +242,294 @@ fn cam_weld_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
     Ok(Outcome::Done(result))
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldJobReviewArgs {
+    setup: String,
+    settings: Option<cam::JobSettings>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldJobEstimateArgs {
+    /// Saved multi-setup job ID or the setup ID for a saved single-setup job.
+    job: String,
+}
+
+fn cam_weld_job_estimate(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldJobEstimateArgs = parse_args(args)?;
+    let estimate = cam::weld_job_estimate(ctx.app.docs.engine(), &args.job)?;
+    serde_json::to_value(estimate).map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldQualityArgs {
+    job: cam::quality::JobRef,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldChecklistArgs {
+    job: cam::quality::JobRef,
+    token: String,
+    /// Every weld requires fit-up and visual inspection. Map selected welds to
+    /// their additional required nondestructive inspection method.
+    #[serde(default)]
+    ndt: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldCheckpointArgs {
+    job: cam::quality::JobRef,
+    token: String,
+    inspection: cam::quality::Inspection,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldReleaseArgs {
+    job: cam::quality::JobRef,
+    token: String,
+    signature: cam::quality::Signature,
+    #[serde(default)]
+    waivers: Vec<cam::quality::WaiverInput>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MachineCheckArgs {
+    job: cam::quality::JobRef,
+    settings: cam::weld_machine::Settings,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ApplyTravelProposalArgs {
+    request: cam::weld_machine::TravelPlanRequest,
+    token: String,
+}
+
+fn weld_machine_travel_plan(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let request = parse_args(args)?;
+    let proposal = cam::weld_machine::travel_proposal(ctx.app.docs.engine(), &request)?;
+    serde_json::to_value(proposal).map(Outcome::Done).map_err(|error| error.to_string())
+}
+
+fn weld_machine_apply_travel_plan(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: ApplyTravelProposalArgs = parse_args(args)?;
+    let settings = cam::weld_machine::apply_travel_proposal(ctx.app.docs.engine(), a.request, &a.token)?;
+    serde_json::to_value(settings).map(Outcome::Done).map_err(|error| error.to_string())
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MachineCheckId {
+    id: u64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MachineCheckSaveArgs {
+    id: u64,
+    token: String,
+}
+
+fn weld_machine_start(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: MachineCheckArgs = parse_args(args)?;
+    let id = ctx.app.cam.machine_check.start(ctx.app.docs.engine_mut(), a.job, a.settings)?;
+    Ok(Outcome::Done(json!(MachineCheckId { id })))
+}
+
+fn weld_machine_state(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: MachineCheckId = parse_args(args)?;
+    let state = ctx.app.cam.machine_check.state(ctx.app.docs.engine(), a.id)?;
+    serde_json::to_value(state).map(Outcome::Done).map_err(|e| e.to_string())
+}
+
+fn weld_machine_cancel(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: MachineCheckId = parse_args(args)?;
+    ctx.app.cam.machine_check.cancel(a.id)?;
+    Ok(Outcome::Done(json!({})))
+}
+
+fn weld_machine_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: MachineCheckSaveArgs = parse_args(args)?;
+    let report = ctx.app.cam.machine_check.save(ctx.app.docs.engine_mut(), a.id, &a.token)?;
+    serde_json::to_value(report).map(Outcome::Done).map_err(|e| e.to_string())
+}
+
+fn weld_machine_saved(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: WeldQualityArgs = parse_args(args)?;
+    let report = cam::weld_machine::saved(ctx.app.docs.engine(), &a.job)?;
+    serde_json::to_value(report).map(Outcome::Done).map_err(|e| e.to_string())
+}
+
+fn weld_quality_outcome(report: Result<cam::quality::Report, String>) -> Result<Outcome, String> {
+    serde_json::to_value(report?).map(Outcome::Done).map_err(|error| error.to_string())
+}
+
+fn weld_job_quality(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: WeldQualityArgs = parse_args(args)?;
+    weld_quality_outcome(cam::quality::read(ctx.app.docs.engine(), &a.job))
+}
+
+fn weld_job_checklist(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: WeldChecklistArgs = parse_args(args)?;
+    weld_quality_outcome(cam::quality::configure(ctx.app.docs.engine_mut(), &a.job, &a.token, a.ndt))
+}
+
+fn weld_job_checkpoint(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: WeldCheckpointArgs = parse_args(args)?;
+    weld_quality_outcome(cam::quality::append(ctx.app.docs.engine_mut(), &a.job, &a.token, a.inspection))
+}
+
+fn weld_job_release(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: WeldReleaseArgs = parse_args(args)?;
+    weld_quality_outcome(cam::quality::release(ctx.app.docs.engine_mut(), &a.job, &a.token, a.signature, a.waivers))
+}
+
+fn cam_weld_job_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldJobReviewArgs = parse_args(args)?;
+    let packet = cam::review_job(ctx.app.docs.engine(), &args.setup, args.settings)?;
+    serde_json::to_value(packet).map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WeldJobSaveArgs {
+    setup: String,
+    settings: cam::JobSettings,
+    preview_fingerprint: String,
+}
+
+fn cam_weld_job_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldJobSaveArgs = parse_args(args)?;
+    let packet = cam::save_job(ctx.app.docs.engine_mut(), &args.setup, args.settings, &args.preview_fingerprint)?;
+    serde_json::to_value(packet).map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct MultiSetupWeldJobs {
+    jobs: Vec<cam::MultiJobChoice>,
+}
+
+fn cam_multi_setup_weld_jobs(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    let doc = cam::cam_document(ctx.app.docs.engine())?;
+    serde_json::to_value(MultiSetupWeldJobs { jobs: cam::multi_jobs(&doc) })
+        .map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MultiSetupWeldJobReviewArgs {
+    /// A saved job ID. Omit it to start a new job.
+    job: Option<String>,
+    /// Supply settings for a draft, or omit them to check the saved job.
+    settings: Option<cam::MultiJobSettings>,
+}
+
+fn cam_multi_setup_weld_job_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: MultiSetupWeldJobReviewArgs = parse_args(args)?;
+    let packet = cam::review_multi_job(ctx.app.docs.engine(), args.job.as_deref(), args.settings)?;
+    serde_json::to_value(packet).map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct MultiSetupWeldJobSaveArgs {
+    /// A saved job ID. Omit it when saving a new job.
+    job: Option<String>,
+    settings: cam::MultiJobSettings,
+    preview_fingerprint: String,
+}
+
+fn cam_multi_setup_weld_job_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: MultiSetupWeldJobSaveArgs = parse_args(args)?;
+    let packet = cam::save_multi_job(
+        ctx.app.docs.engine_mut(), args.job.as_deref(), args.settings, &args.preview_fingerprint,
+    )?;
+    serde_json::to_value(packet).map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+fn cam_spot_weld_jobs(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    let doc = cam::cam_document(ctx.app.docs.engine())?;
+    serde_json::to_value(MultiSetupWeldJobs { jobs: cam::spot_job::jobs(&doc) })
+        .map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpotJobReviewArgs {
+    /// Saved spot station job ID. Omit when previewing a new job.
+    job: Option<String>,
+    /// Provide draft settings or omit to read the saved job's observed evidence.
+    settings: Option<cam::spot_job::Settings>,
+}
+
+fn cam_spot_weld_job_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: SpotJobReviewArgs = parse_args(args)?;
+    let packet = cam::spot_job::read(ctx.app.docs.engine(), args.job.as_deref(), args.settings)?;
+    serde_json::to_value(packet).map(Outcome::Done).map_err(|err| err.to_string())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SpotJobSaveArgs {
+    /// Saved job ID to replace. Omit when creating a job.
+    job: Option<String>,
+    settings: cam::spot_job::Settings,
+    preview_fingerprint: String,
+}
+
+fn cam_spot_weld_job_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: SpotJobSaveArgs = parse_args(args)?;
+    let packet = cam::spot_job::save(
+        ctx.app.docs.engine_mut(), args.job.as_deref(), args.settings, &args.preview_fingerprint,
+    )?;
+    serde_json::to_value(packet).map(Outcome::Done).map_err(|err| err.to_string())
+}
+
 fn weld_review_schema() -> Value {
+    let vector = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let gravity_station = json!({
+        "travelDeg":{"type":"integer","enum":[0,90,180,270]},
+        "torchToGravityDeg":{"type":"number","minimum":0,"maximum":180}
+    });
+    let mut motion_station = gravity_station.clone();
+    motion_station["workpieceDeg"] = json!({"type":"number"});
+    let rotation = json!({"type":"object","properties":{
+        "centre":vector,"axis":vector,"indexDeg":{"type":"number"},
+        "sweepDeg":{"enum":[-360,360]},"rateDegSec":{"type":"number"}
+    },"required":["centre","axis","indexDeg","sweepDeg","rateDegSec"],"additionalProperties":false});
     json!({"type":"object","properties":{"text":{"type":"string"},"events":{"type":"integer"},"arc":{"type":"boolean"},
         "sourceFingerprint":{"type":"string"},"runIds":{"type":"array","items":{"type":"string"}},
-        "tipMm":{"type":"number"},"depositedMm":{"type":"number"},"airMm":{"type":"number"}},
+        "tipMm":{"type":"number"},"depositedMm":{"type":"number"},"airMm":{"type":"number"},
+        "pipeLayers":{"type":"object","properties":{
+            "motion":{"enum":["fixedPipe","rotatedPipe"]},
+            "rootRadiusMm":{"type":"number"},"outsideRadiusMm":{"type":"number"},"gravityDirection":vector,
+            "passes":{"type":"array","minItems":2,"maxItems":128,"items":{"type":"object","properties":{
+                "run":{"type":"string"},"radiusMm":{"type":"number"},"heightMm":{"type":"number"},"lengthMm":{"type":"number"},
+                "rotation":rotation,
+                "stations":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"object",
+                    "properties":motion_station,"required":["travelDeg","torchToGravityDeg"],"additionalProperties":false}}
+            },"required":["run","radiusMm","heightMm","lengthMm","stations"],"additionalProperties":false}}
+        },"required":["motion","rootRadiusMm","outsideRadiusMm","gravityDirection","passes"],"additionalProperties":false,
+            "if":{"properties":{"motion":{"const":"rotatedPipe"}}},
+            "then":{"properties":{"passes":{"items":{"required":["rotation"],
+                "properties":{"stations":{"items":{"required":["workpieceDeg"]}}}}}}}},
+        "workpiece":{"type":"object","properties":{
+            "motion":{"enum":["fixedPipe","rotatedPipe"]},
+            "gravityDirection":vector,
+            "rotation":rotation,
+            "stations":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"object","properties":motion_station,
+                "required":["travelDeg","torchToGravityDeg"],"additionalProperties":false}}
+        },"required":["motion","gravityDirection","stations"],"additionalProperties":false,
+            "if":{"properties":{"motion":{"const":"rotatedPipe"}}},
+            "then":{"required":["rotation"],"properties":{"stations":{"items":{"required":["workpieceDeg"]}}}}}},
         "required":["text","events","arc"],"additionalProperties":false})
 }
 
@@ -549,7 +836,27 @@ fn cam_scrub_result_schema() -> Value {
 
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("cam", "cam_autoprogram", "Preview automatic programming from a setup, including additional fixed-axis setups for certified side features and named refusals for unreachable features. Document tools are preferred; builtin fallback tools are labelled. Select or untick setups (selectSetup) and features, then create setups, carried-stock links, tools and ordered operations in one undo step. State reports busy/stale; model edits re-recognise bound features at generation, or refuse missing features by name.", crate::panels::cam_autoprogram::CommandArgs, crate::panels::cam_autoprogram::command, Mutate, MUTATE_NOWAIT, super::cam_autoprogram_output_schema::result),
-    app_command!("cam", "cam_weld_review", "Offline review of fitted fillet chains, intermittent stretches and flush groove layers with optional weave, in setup coordinates. Angles in degrees, distances in mm and speed in mm/s. Returns non-executable text with unverified clearance and reach.", WeldReviewArgs, cam_weld_review, Read, READ, weld_review_schema),
+    app_command!("cam", "cam_weld_review", "Offline review of fitted fillet chains, intermittent stretches, flush groove layers and circumferential V stringers, in setup coordinates. For a double groove, choose path.grooveOpening. For a circumferential pass, path.pipeMotion selects fixedPipe or rotatedPipe. The rotated review indexes the pipe to the crown and reports signed workpiece rotation and torch-to-gravity angles. For either pipe motion, path.technique.layers from 2 to 128 gives root-to-cap circular passes with per-layer radii, lengths and gravity stations in pipeLayers. In rotated mode each layer has its own signed rate and carries the accumulated pipe angle into the next layer. Angles in degrees, distances in mm and speed in mm/s. Returns non-executable text with unverified clearance and reach.", WeldReviewArgs, cam_weld_review, Read, READ, weld_review_schema),
+    app_command!("cam", "cam_weld_job_review", "Read the saved assembly weld job or preview supplied settings. Map modeled tacks to final fillets with settings.tackFor. Tack rows precede deposition in fabrication order, show their exact stations in mm, and require separate approved procedure revisions. Reports pinned and observed procedure revisions, named weld refusals, qualification position checks, and between-joint tip-clearance warnings. Pipe rows report workpiece gravity stations and both solved wall thicknesses. A pipe with 2 to 128 layers in its torch technique reports the root-to-cap passes in pipeLayers. List circumferential welds in settings.rotatedPipes to plan stationary crown poses. Consecutive connected coaxial V seams can share a setup. A row with a crown clock change reports parkedReindex and requires a checked parked turn. Use settings.rotarySeamOrder to assign a complete ordered list of rotating seam IDs to each overridden setup. Omit an entry to use fabrication order. Inclined positions include measured travel and torch-entry angles and the nearest geometric category. Offline review in mm and seconds.", WeldJobReviewArgs, cam_weld_job_review, Read, READ, schema_of::<cam::ReviewPacket>),
+    app_command!("cam", "cam_weld_job_estimate", "Read the estimate for a saved assembly weld job, per weld in saved order and in total. Tack-first jobs also report tack and deposition subtotals. Arc time uses planned run lengths and reviewed travel rates. Transfer time covers process-off tip travel at the job's transfer rate. Deposited volume is measured from modeled beads. Mass uses procedure filler density or the common known base density. Wire and gas usage cover arc-on time. Efficiency is the ratio of deposited mass to fed wire mass, with an advisory outside 0.5 to 1.0. Incomplete quantities are null and carry named findings. Stale jobs retain their saved row identity and have no current quantities. The SDK and CSV carry full precision. The pane and drawing display six significant digits.", WeldJobEstimateArgs, cam_weld_job_estimate, Read, READ, schema_of::<cam::WeldJobEstimate>),
+    app_command!("cam", "cam_weld_job_save", "Save a complete assembly weld job after a fresh matching preview. Pins the effective seam order, approved procedure revision and solved motion source for each joint in one undo step.", WeldJobSaveArgs, cam_weld_job_save, Mutate, MUTATE, schema_of::<cam::ReviewPacket>),
+    app_command!("cam", "cam_weld_machine_travel_plan", "Propose unwrapped travel for a rotating setup in a current saved weld job. Supply normal machine placement settings and list receiving weld IDs in flexible to allow alternate turns at their authored park postures. Other turns and the seam order stay fixed. Reports the selected passes, or the first pass that every permitted angular sequence fails to reach. Checks rotary travel and rate. A proposed plan still needs the machine motion and clearance review.", cam::weld_machine::TravelPlanRequest, weld_machine_travel_plan, Read, READ, schema_of::<cam::weld_machine::TravelProposal>),
+    app_command!("cam", "cam_weld_machine_apply_travel_plan", "Apply a current rotary travel proposal to a copy of the supplied placement settings. Supply the current travel-plan request and returned token. The result is the settings object for cam_weld_machine_start. Applying never saves a job or a machine report.", ApplyTravelProposalArgs, weld_machine_apply_travel_plan, Read, READ, schema_of::<cam::weld_machine::Settings>),
+    app_command!("cam", "cam_weld_machine_start", "Begin the background offline check for a current saved single- or multi-setup weld job. Assign each setup a welding profile and supply its base registration, start and end axes, entry and exit times and positioner index where fitted. For a rotating pipe, indexDeg is the unwrapped starting machine coordinate and the profile supplies positionerSpeedDegSec. For a parked reindex or unwind between adjacent rotating seams, supply settings.setups[setupId].unwinds with fromWeld, toWeld, turns (-1, 0 or 1 extra turns), parkAxes and seconds. The default clock change is the shortest signed move, positive at a half turn. Matching clocks need an extra whole turn. Axis coordinates are mm or degrees and times are seconds. Returns the transient check ID.", MachineCheckArgs, weld_machine_start, Mutate, MUTATE_NOWAIT, schema_of::<MachineCheckId>),
+    app_command!("cam", "cam_weld_machine_state", "Read progress or the offline report with named pose, axis, timing and clearance findings. Fixed-stock phases include motionTimeline rows for entry, moves and exit with the source, process state, elapsed times and verdict. A row retains checked poses and a findingPose when the checker measured one. Unreached rows are Unverified. Fully checked fixed phases also include resolved events. A rotating pass reports signed positioner motion, static crown reach, and clearance against declared stock and fixtures. The motion timeline includes the park legs and any timed reindex or unwind, with signed start and end angles and a named clearance witness. Static reach reports validated axis coordinates and TCP error, an arm condition number with its limit, and branch selection relative to the preceding crown. A refused or unresolved crown reports its reason. Use protected for fixed fixtures and positionerFixtures for carried fixtures. Fixture findings report exact solid gaps or overlaps when available, with angles and located witnesses. The processOff legs report held-index approach, retract, layer links, transfers between coaxial seams and timed setup entry and exit. A transfer between seams includes fromWeld in the leg, timeline and any associated finding source. Entry and exit interpolate the authored machine axes while the pipe holds its starting or ending index. The checker bounds the resulting TCP and link sweep and checks timed axis limits and clearance. Machine link coverage includes declared links against stock and fixtures and non-adjacent arm links against each other. Machine-link findings name the pair, pass and angle and report exact gaps or overlaps when available. The positioner motionTimeline orders the setup rows with elapsed times, verdicts, phase finding indexes and retained machine poses. A pose gives the motion fraction, signed positioner angle, axes and TCP. Positions are in the machine base, in mm.", MachineCheckId, weld_machine_state, Read, READ, schema_of::<cam::weld_machine::CheckState>),
+    app_command!("cam", "cam_weld_machine_cancel", "Cancel an active machine check. Late results from its worker are discarded.", MachineCheckId, weld_machine_cancel, Mutate, MUTATE_NOWAIT),
+    app_command!("cam", "cam_weld_machine_save", "Save a completed machine report with its current preview token. Pins the saved weld job, machine profile, setup registration, obstacle geometry and checker revision in one undo step.", MachineCheckSaveArgs, weld_machine_save, Mutate, MUTATE, schema_of::<cam::weld_machine::Report>),
+    app_command!("cam", "cam_weld_machine_saved", "Read the saved offline machine report and whether its pinned inputs remain current. Stale reports retain their original findings and report the observed input bindings when available.", WeldQualityArgs, weld_machine_saved, Read, READ, schema_of::<cam::weld_machine::Saved>),
+    app_command!("cam", "cam_weld_job_quality", "Read required checkpoints, inspection history, findings and release records for a saved singleSetup or multiSetup weld job. Returns the current review token for writes. Use the row weld IDs to start a clash review covering the job with scene.weld_clash_start.", WeldQualityArgs, weld_job_quality, Read, READ, schema_of::<cam::quality::Report>),
+    app_command!("cam", "cam_weld_job_checklist", "Configure fit-up and visual inspection on every weld in a saved job, with an optional weld-to-NDT-method map. Supply a current token from cam_weld_job_quality. A changed checklist starts a new inspection revision in one undo step.", WeldChecklistArgs, weld_job_checklist, Mutate, MUTATE_NOWAIT, schema_of::<cam::quality::Report>),
+    app_command!("cam", "cam_weld_job_checkpoint", "Record the reviewer's ACCEPTED, REJECTED, REWORK or HOLD decision for a fitUp, visual or ndt checkpoint on the current saved job. A later acceptance needs current earlier acceptances. Supply the current token, inspection method, reviewer, date and optional evidence reference.", WeldCheckpointArgs, weld_job_checkpoint, Mutate, MUTATE_NOWAIT, schema_of::<cam::quality::Report>),
+    app_command!("cam", "cam_weld_job_release", "Record a release of the current saved weld job. Supply a fresh token after all required checkpoints are accepted and a completed current clash review covers every job weld. Each outside-scope qualification or overlap finding needs its own waiver by finding ID and reason. The reviewer, evidence, clash check and waivers are pinned in the release record.", WeldReleaseArgs, weld_job_release, Mutate, MUTATE_NOWAIT, schema_of::<cam::quality::Report>),
+    app_command!("cam", "cam_spot_weld_jobs", "List the IDs and names of saved resistance spot station jobs.", NoArgs, cam_spot_weld_jobs, Read, READ, schema_of::<MultiSetupWeldJobs>),
+    app_command!("cam", "cam_spot_weld_job_review", "Preview or read one authored spot weld in a CAM setup. The ordered station rows verify two opposed electrode contacts against the active stock and name blocking findings. Saved jobs report changes to their pinned procedure revision, setup frame, stage and contacts. Approach, gun clearance, transfers, weld schedules and controller output are outside this offline review.", SpotJobReviewArgs, cam_spot_weld_job_review, Read, READ, schema_of::<cam::spot_job::Review>),
+    app_command!("cam", "cam_spot_weld_job_save", "Save an offline resistance spot station job from a fresh, complete preview. Pass the same settings and preview fingerprint, and the same job ID when replacing a saved job.", SpotJobSaveArgs, cam_spot_weld_job_save, Mutate, MUTATE, schema_of::<cam::spot_job::Review>),
+    app_command!("cam", "cam_multi_setup_weld_jobs", "List the IDs and names of the document's saved multi-setup assembly weld jobs.", NoArgs, cam_multi_setup_weld_jobs, Read, READ, schema_of::<MultiSetupWeldJobs>),
+    app_command!("cam", "cam_multi_setup_weld_job_review", "Review a saved multi-setup weld job or preview supplied weld-to-setup assignments in fabrication order. Assign both rows of a verified double groove to distinct setups using the returned row keys in joint.weld. The two openings inherit the parent weld's procedure and have a process-off refixture between them. Map modeled tacks to final fillets with settings.weldSettings.tackFor to place them in the tack phase. List rotating circumferential rows in settings.weldSettings.rotatedPipes. Consecutive connected coaxial V seams can share a setup. A row with a crown clock change reports parkedReindex and requires a checked parked turn. Use settings.weldSettings.rotarySeamOrder to set the complete sequence of rotating seams within a setup. Reordering preserves setup boundaries. Assign fixed welds to a separate setup. Adjacent welds in the same setup have process-off transfers or a parked reindex requirement. A setup change gives a refixture checkpoint and names the following welds with reviewed, upward or unverified approaches in the destination setup frame. The upward findings are advisory. Each weld reports the observed qualification positions, with measured angles and the nearest category for inclined runs. Pipe rows include workpiece gravity stations and both solved wall thicknesses. A pipe with 2 to 128 layers in its torch technique reports the root-to-cap passes and their workpiece motion in the joint's pipeLayers.", MultiSetupWeldJobReviewArgs, cam_multi_setup_weld_job_review, Read, READ, schema_of::<cam::MultiReviewPacket>),
+    app_command!("cam", "cam_multi_setup_weld_job_save", "Save a complete multi-setup assembly weld job using the fresh preview fingerprint for its settings and target job. Pins the reviewed setup frames, effective seam order, procedure revisions, qualification bindings and transfer findings.", MultiSetupWeldJobSaveArgs, cam_multi_setup_weld_job_save, Mutate, MUTATE, schema_of::<cam::MultiReviewPacket>),
     app_command!("cam", "cam_state", "The document's CAM block in the shared model's form: every setup (with the ids of its operations), the tools, the operations (each naming its setup, tool and a `kind`-tagged strategy), the NC programs and the id counter; `strategies` lists the strategy kinds; plus the CAM pane's selected row, its last notice, and `error` when the block cannot be read (then every edit is refused); `generation` (busy, the operation in flight, the queue, progress, every result's summary) and `statuses` (per operation: idle / queued / running / ok / stale / error with its motion count or reason) describe the background generation, which never writes the document.", NoArgs, cam_state, Read, READ, super::cam_state_output_schema::state),
     app_command!("cam", "cam_add_setup", "Add a setup (the toolbar's New setup) and select it. Returns its id. The work coordinate system, stock and heights are edited in the setup dialog once it lands.", NamedArgs, cam_add_setup, Mutate, MUTATE, schema_of::<Added>),
     app_command!("cam", "cam_add_tool", "Add a tool to the document's library (the toolbar's New tool) with the next free tool number, and select it. Returns its id.", NamedArgs, cam_add_tool, Mutate, MUTATE, schema_of::<Added>),

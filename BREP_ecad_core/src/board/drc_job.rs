@@ -29,13 +29,8 @@ pub struct DrcProgress {
 pub struct DrcJob {
     board: Board,
     netlist: Netlist,
-    /// The refill: whether to run it, its solved zones so far, and the error
-    /// that stopped it.
-    refill: bool,
-    fill_profile: Option<Result<Option<ProfileBoundary>, String>>,
-    fill_conn: Option<Connectivity>,
-    solved: Vec<(Vec<FillPiece>, ZoneReport)>,
-    reports: Option<Vec<ZoneReport>>,
+    /// The refill, when it is asked for.
+    refill: Option<Refill>,
     /// The check.
     boundary: Option<Result<Option<ProfileBoundary>, String>>,
     conn: Option<Connectivity>,
@@ -45,6 +40,19 @@ pub struct DrcJob {
     violations: Vec<Violation>,
     finished: bool,
     done: usize,
+}
+
+/// Whether a board is small enough to refill and check in one go without the
+/// user seeing a pause: a few hundred pieces of copper and a modest pour.
+pub fn checks_at_once(board: &Board) -> bool {
+    let copper = board.placements.iter().map(|p| p.footprint.pads.len()).sum::<usize>() + board.tracks.len() + board.vias.len();
+    let fill: usize = board
+        .zones
+        .iter()
+        .flat_map(|z| &z.fill)
+        .map(|piece| piece.outer.len() + piece.holes.iter().map(Vec::len).sum::<usize>())
+        .sum();
+    copper < 1_500 && fill < 20_000
 }
 
 /// What a finished job found.
@@ -60,15 +68,11 @@ impl DrcJob {
     /// A check of `board` against `netlist`, refilling its zones first when
     /// `refill` (as the board view's button does).
     pub fn new(board: Board, netlist: Netlist, refill: bool) -> Self {
-        let refill = refill && !board.zones.is_empty();
+        let refill = (refill && !board.zones.is_empty()).then(Refill::default);
         Self {
             board,
             netlist,
             refill,
-            fill_profile: None,
-            fill_conn: None,
-            solved: vec![],
-            reports: None,
             boundary: None,
             conn: None,
             references: BTreeMap::new(),
@@ -80,20 +84,10 @@ impl DrcJob {
         }
     }
 
-    /// Whether the board is small enough to check in one go without the user
-    /// seeing a pause: a few hundred pieces of copper and a modest pour.
+    /// Whether the board is small enough to check in one go
+    /// ([`checks_at_once`]).
     pub fn is_small(&self) -> bool {
-        let copper = self.board.placements.iter().map(|p| p.footprint.pads.len()).sum::<usize>()
-            + self.board.tracks.len()
-            + self.board.vias.len();
-        let fill: usize = self
-            .board
-            .zones
-            .iter()
-            .flat_map(|z| &z.fill)
-            .map(|piece| piece.outer.len() + piece.holes.iter().map(Vec::len).sum::<usize>())
-            .sum();
-        copper < 1_500 && fill < 20_000
+        checks_at_once(&self.board)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -105,7 +99,7 @@ impl DrcJob {
     /// sorting.
     fn total(&self) -> usize {
         let zones = self.board.zones.len();
-        let refill = if self.refill { zones + 2 } else { 0 };
+        let refill = if self.refill.is_some() { zones + 2 } else { 0 };
         refill + 1 + 4 + zones + 1
     }
 
@@ -113,12 +107,8 @@ impl DrcJob {
         let zones = self.board.zones.len();
         let doing = if self.finished {
             "Done".to_owned()
-        } else if self.refill && self.reports.is_none() {
-            match self.fill_conn {
-                None => "Preparing the zone refill".to_owned(),
-                Some(_) if self.solved.len() < zones => format!("Refilling zone {} of {zones}", self.solved.len() + 1),
-                Some(_) => "Putting the refilled zones in place".to_owned(),
-            }
+        } else if let Some(refill) = self.refill.as_ref().filter(|r| !r.is_finished()) {
+            refill.doing(zones)
         } else if self.conn.is_none() && self.boundary.is_none() {
             "Finding the copper's connections".to_owned()
         } else {
@@ -154,8 +144,8 @@ impl DrcJob {
     }
 
     fn advance(&mut self) {
-        if self.refill && self.reports.is_none() {
-            return self.advance_refill();
+        if let Some(refill) = self.refill.as_mut().filter(|r| !r.is_finished()) {
+            return refill.step(&mut self.board, &self.netlist);
         }
         if self.boundary.is_none() {
             let boundary = self.board.curved_boundary();
@@ -208,37 +198,97 @@ impl DrcJob {
         }
     }
 
-    /// As [`Board::fill_zones`], a zone a step.
-    fn advance_refill(&mut self) {
-        let failed = |board: &Board, error: &str| Some(board.unfilled_reports(error));
-        match (&self.fill_profile, &self.fill_conn) {
+    /// The findings, once finished.
+    pub fn finish(self) -> Option<DrcOutcome> {
+        let reports = self.refill.and_then(|r| r.reports);
+        self.finished.then_some(DrcOutcome { board: self.board, reports, violations: self.violations })
+    }
+}
+
+/// [`Board::fill_zones`] a zone a step, on a board its caller keeps: preparing,
+/// one step per zone, then putting the fills in place, as one, in the last.
+#[derive(Default)]
+pub struct Refill {
+    profile: Option<Result<Option<ProfileBoundary>, String>>,
+    conn: Option<Connectivity>,
+    /// Each zone's new fill, by zone index, solved in [`Board::zone_fill_order`].
+    solved: Vec<Option<(Vec<FillPiece>, ZoneReport)>>,
+    /// How many zones are solved.
+    done: usize,
+    reports: Option<Vec<ZoneReport>>,
+    failed: bool,
+}
+
+impl Refill {
+    pub fn is_finished(&self) -> bool {
+        self.reports.is_some()
+    }
+
+    /// Whether the refill failed, as [`Board::try_fill_zones`] does, leaving
+    /// every zone as it was.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Each zone's report, once finished.
+    pub fn reports(&self) -> Option<&[ZoneReport]> {
+        self.reports.as_deref()
+    }
+
+    /// The steps it takes for a board with `zones` zones.
+    pub fn steps(zones: usize) -> usize {
+        zones + 2
+    }
+
+    fn doing(&self, zones: usize) -> String {
+        match self.conn {
+            None => "Preparing the zone refill".to_owned(),
+            Some(_) if self.done < zones => format!("Refilling zone {} of {zones}", self.done + 1),
+            Some(_) => "Putting the refilled zones in place".to_owned(),
+        }
+    }
+
+    /// One step of refilling `board` against `netlist`; the board changes only
+    /// in the last.
+    pub fn step(&mut self, board: &mut Board, netlist: &Netlist) {
+        let fail = |this: &mut Self, board: &Board, error: &str| {
+            this.reports = Some(board.unfilled_reports(error));
+            this.failed = true;
+        };
+        if self.is_finished() {
+            return;
+        }
+        match (&self.profile, &self.conn) {
             (None, _) => {
-                let profile = self.board.curved_boundary();
+                let profile = board.curved_boundary();
                 if let Err(error) = &profile {
-                    self.reports = failed(&self.board, error);
-                    return;
+                    return fail(self, board, error);
                 }
-                self.fill_conn = Some(self.board.connectivity_of(&self.netlist, false));
-                self.fill_profile = Some(profile);
+                self.conn = Some(board.connectivity_of(netlist, false));
+                self.profile = Some(profile);
             }
-            (Some(Ok(profile)), Some(conn)) if self.solved.len() < self.board.zones.len() => {
-                let stitch = stitching(&self.board, conn);
-                let drills = self.board.drills(conn, &stitch);
-                match self.board.solve_zone(profile.as_ref(), conn, &stitch, &drills, self.solved.len()) {
-                    Ok(solved) => self.solved.push(solved),
-                    Err(error) => self.reports = failed(&self.board, &error),
+            (Some(Ok(profile)), Some(conn)) if self.done < board.zones.len() => {
+                if self.solved.len() != board.zones.len() {
+                    self.solved = vec![None; board.zones.len()];
+                }
+                let index = board.zone_fill_order()[self.done];
+                let stitch = stitching(board, conn);
+                let drills = board.drills(conn, &stitch);
+                let above = super::zones::solved_fills(&self.solved);
+                match board.solve_zone(profile.as_ref(), conn, &stitch, &drills, index, &above) {
+                    Ok(solved) => {
+                        self.solved[index] = Some(solved);
+                        self.done += 1;
+                    }
+                    Err(error) => fail(self, board, &error),
                 }
             }
             _ => {
                 let solved = std::mem::take(&mut self.solved);
-                self.reports = Some(self.board.take_fills(solved));
-                self.fill_conn = None;
+                self.reports = Some(board.take_fills(solved.into_iter().map(|fill| fill.expect("every zone is solved")).collect()));
+                self.conn = None;
+                self.done = 0;
             }
         }
-    }
-
-    /// The findings, once finished.
-    pub fn finish(self) -> Option<DrcOutcome> {
-        self.finished.then_some(DrcOutcome { board: self.board, reports: self.reports, violations: self.violations })
     }
 }

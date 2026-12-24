@@ -1,3 +1,11 @@
+//! The body-kind report: what kind of body a [`BrepSolid`] record describes,
+//! derived from its edge uses. An edge is classed by its coedge count: wire =
+//! 0, lamina = 1, manifold = 2, spine = 3 or more. A body is a manifold solid
+//! when every edge joins just two faces, a sheet when its edges are manifold
+//! or lamina in one shell, a non-manifold solid when it has a spine edge and
+//! no wire edge, a wire when it has edges and no faces, empty when it has
+//! neither, and mixed otherwise.
+//!
 //! A REPORT, not a rule: nothing here changes what `validate()` accepts. The
 //! kind a body DECLARES is [`BodyKind`] below; the report never sets it and
 //! a consumer that branches by kind reads the declaration. Pure counting
@@ -56,25 +64,28 @@ impl BodyKind {
     }
 }
 
+/// The body classes, read from the edge census.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TopologyKind {
-    /// No faces and no edges (`IsEmptyModel`). A body of vertex records alone
-    /// reads here too.
+    /// No faces and no edges. A body of vertex records alone
+    /// reads here too: this kernel has no vertex shells, so a point
+    /// set has no class of its own.
     Empty,
-    /// Edges and no faces (`IsWireFrame`).
+    /// Edges and no faces.
     Wire,
-    /// Faces, and every edge used by exactly two coedges (`IsManifoldSolid`),
+    /// Faces, and every edge used by exactly two coedges,
     /// with no shell left open. Any number of shells: a box with a void is
     /// a manifold solid of two shells.
     ManifoldSolid,
     /// Faces in ONE shell, every edge lamina or manifold, at least one
-    /// lamina edge (`IsSheet`): an open shell or a lone face.
+    /// lamina edge: an open shell or a lone face.
     Sheet,
-    /// At least one spine edge, no wire edge (`IsNonManifoldSolid`): two
-    /// cells sharing a wall, a fin standing on a solid.
+    /// At least one spine edge, no wire edge: two
+    /// cells sharing a wall, a fin standing on a solid. Lamina edges are
+    /// allowed.
     NonManifoldSolid,
-    /// Anything else with faces (`IsMixedModel`): a wire edge beside faces,
+    /// Anything else with faces: a wire edge beside faces,
     /// lamina edges spread over more than one shell, two shells that share
     /// an edge once each.
     Mixed,

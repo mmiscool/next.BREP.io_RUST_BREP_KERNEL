@@ -1,6 +1,7 @@
 use super::{Definition, Edition, Ids, Project, angle, mm, profile, quoted, xy};
 use crate::board::profile::{ProfileEdge, ProfilePoint, ProfileRing};
-use crate::board::stackup::{DielectricKind, Stackup};
+use crate::board::reference::{Justify, ReferenceText};
+use crate::board::stackup::{CopperLayerType, DielectricKind, EdgeConnector, Settings, Stackup};
 use crate::board::{
     Board, COPPER_THICKNESS, DesignRules, MASK_OVER_COPPER, Pad, PadShape, Placement,
     SUBSTRATE_THICKNESS, Track, layer_name,
@@ -15,6 +16,10 @@ use std::fmt::Write;
 struct FootprintOutput {
     frame: FootprintFrame,
     reverse_template: bool,
+    /// The placed part's fitting, written in the footprint's attributes as
+    /// its symbol writes it, so KiCad's schematic parity check agrees. The
+    /// library copy carries none.
+    fitting: crate::Fitting,
 }
 
 enum Net<'a> {
@@ -65,6 +70,7 @@ impl<'a> BoardNets<'a> {
             .chain(&project.track_nets)
             .chain(&project.via_nets)
             .chain(project.document.board.zones.iter().map(|zone| &zone.net))
+            .chain(project.document.board.placements.iter().flat_map(|p| p.footprint.apertures.iter().map(|a| &a.net)))
             .map(String::as_str)
             .filter(|name| !name.is_empty())
             .collect();
@@ -113,6 +119,10 @@ pub(super) fn check_board(board: &Board, edition: Edition) -> Result<(), String>
     if let Some(stack) = &board.stackup {
         check_stack(stack)?;
     }
+    if edition == Edition::Ten && board.stackup_settings.castellated_pads {
+        // KiCad 10 drops this board-level setting when it writes the board.
+        return Err("KiCad 10 export cannot preserve the board stackup setting 'castellated_pads'. Export as KiCad 9 to keep it.".into());
+    }
     if board.profile_is_curved() {
         profile::check(board, edition)?;
     }
@@ -130,6 +140,23 @@ pub(super) fn check_board(board: &Board, edition: Edition) -> Result<(), String>
         return Err("KiCad export of an explicit via span is outside this slice".into());
     }
     let rules = &board.rules;
+    if edition == Edition::Nine {
+        let mut capping = rules.via_protection.capping == Some(true);
+        let mut filling = rules.via_protection.filling == Some(true);
+        for via in &board.vias {
+            capping |= via.protection.capping == Some(true);
+            filling |= via.protection.filling == Some(true);
+        }
+        let treatment = match (capping, filling) {
+            (true, true) => Some("capping and filling"),
+            (true, false) => Some("capping"),
+            (false, true) => Some("filling"),
+            (false, false) => None,
+        };
+        if let Some(treatment) = treatment {
+            return Err(format!("KiCad 9 export cannot preserve via {treatment}. Export as KiCad 10 to keep it."));
+        }
+    }
     if let Some((net, _)) = rules.net_widths.first_key_value() {
         return Err(format!("KiCad export cannot preserve net width overrides on '{net}'"));
     }
@@ -140,18 +167,6 @@ pub(super) fn check_board(board: &Board, edition: Edition) -> Result<(), String>
         return Err(
             "KiCad export cannot carry the customized native autorouter grid or via policy".into(),
         );
-    }
-    let mut pour_nets = BTreeMap::new();
-    for zone in &board.zones {
-        if pour_nets
-            .insert(zone.layer, &zone.net)
-            .is_some_and(|old| old != &zone.net)
-        {
-            return Err(format!(
-                "KiCad export needs priority support for different-net zones on {}",
-                layer_name(zone.layer, board.layer_count)
-            ));
-        }
     }
     Ok(())
 }
@@ -207,9 +222,9 @@ pub(super) fn check_part(component: &Component, placement: &Placement) -> Result
             "{reference}: the assembly footprint and board placement need to be synchronized"
         ));
     }
-    if footprint.model.is_some() || footprint.courtyard_margin.is_some() {
+    if footprint.courtyard_margin.is_some() {
         return Err(format!(
-            "{reference}: KiCad export of external footprint models or custom courtyard margins is outside this slice"
+            "{reference}: KiCad export of custom courtyard margins is outside this slice"
         ));
     }
     let pins: BTreeSet<_> = component
@@ -219,34 +234,33 @@ pub(super) fn check_part(component: &Component, placement: &Placement) -> Result
         .map(|pin| &pin.number)
         .collect();
     let pads: BTreeSet<_> = footprint.pads.iter().map(|pad| &pad.number).collect();
-    if pads != pins || pads.len() != footprint.pads.len() {
+    // Pads that repeat a pin's number are one connection, and a pad numbered
+    // as no pin is on no net, as KiCad reads them; every pin needs a pad.
+    if !pins.is_subset(&pads) {
         return Err(format!(
-            "{reference}: KiCad export needs one numbered pad per symbol pin"
+            "{reference}: KiCad export needs a pad for every symbol pin"
         ));
     }
-    for pad in &footprint.pads {
-        if !pad.plated
-            || pad.vias.is_some()
+    let openings = footprint.apertures.iter().enumerate().map(|(index, a)| (format!("paste opening {}", index + 1), &a.pad));
+    for (name, pad) in footprint.pads.iter().map(|pad| (format!("pad {}", pad.number), pad)).chain(openings) {
+        if pad.vias.is_some()
             || pad.layers.paste_windows.is_some()
             || pad.shape == PadShape::Custom
         {
             return Err(format!(
-                "{reference} pad {}: KiCad export of the padstack, custom copper or paste windows is outside this slice",
-                pad.number
+                "{reference} {name}: KiCad export of the padstack, custom copper or paste windows is outside this slice"
             ));
         }
         if pad.shape == PadShape::Circle && pad.size.x != pad.size.y
             || pad.shape == PadShape::RoundRect && pad.effective_corner_radius() <= 0
         {
             return Err(format!(
-                "{reference} pad {}: the pad shape cannot be reproduced in KiCad",
-                pad.number
+                "{reference} {name}: the pad shape cannot be reproduced in KiCad"
             ));
         }
         if pad.layers.mask_margin == Some(0) {
             return Err(format!(
-                "{reference} pad {}: KiCad cannot retain a zero mask expansion override",
-                pad.number
+                "{reference} {name}: KiCad cannot retain a zero mask expansion override"
             ));
         }
     }
@@ -290,8 +304,10 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
     writeln!(out, "  (general (thickness {thickness})) (paper \"A4\")").unwrap();
     out.push_str("  (layers\n");
     if edition == Edition::Nine && board.layer_count == 2 {
+        let front = copper_type(board, 0);
+        let back = copper_type(board, 1);
+        writeln!(out, "    (0 \"F.Cu\" {front}) (31 \"B.Cu\" {back})").unwrap();
         out.push_str(concat!(
-            "    (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)\n",
             "    (35 \"F.Paste\" user) (34 \"B.Paste\" user)\n",
             "    (37 \"F.SilkS\" user) (36 \"B.SilkS\" user)\n",
             "    (39 \"F.Mask\" user) (38 \"B.Mask\" user)\n",
@@ -301,9 +317,9 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
             "  )\n"
         ));
     } else {
-        write_layers(&mut out, board.layer_count);
+        write_layers(&mut out, board);
     }
-    write_stack(&mut out, &board.rules, board.stackup.as_ref(), edition);
+    write_stack(&mut out, board, edition);
     nets.write_table(&mut out);
     for part in &project.parts {
         let component = part.component;
@@ -316,6 +332,7 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
                 bottom: placement.bottom,
             },
             reverse_template: false,
+            fitting: component.fitting,
         };
         let layer = if placement.bottom { "B.Cu" } else { "F.Cu" };
         let at = xy(placement.at);
@@ -347,20 +364,27 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
         )
         .unwrap();
         if edition == Edition::Ten {
-            out.push_str("    (units (unit (name \"A\") (pins");
-            for pin in &component.symbol.pins {
-                write!(out, " {}", quoted(&pin.number)).unwrap();
+            out.push_str("    (units");
+            let count = component.symbol.gate_count();
+            for unit in 1..=count.max(1) {
+                write!(out, " (unit (name {}) (pins", quoted(&crate::gate_letter(unit))).unwrap();
+                let gate = if count == 0 { 0 } else { unit };
+                for pin in component.symbol.pins.iter().filter(|pin| pin.gate == gate) {
+                    write!(out, " {}", quoted(&pin.number)).unwrap();
+                }
+                out.push_str("))");
             }
-            out.push_str(")))\n");
+            out.push_str(")\n");
         }
         footprint_body(
             &mut out,
             definition,
-            &component.reference,
+            (&component.reference, Some(placement.reference_text())),
             &component.value,
             output,
             &part.nets,
             &nets,
+            true,
         );
         out += "  )\n";
     }
@@ -371,9 +395,9 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
         write_track(&mut out, track, nets.net(net), board.layer_count, ids);
     }
     for (via, net) in board.vias.iter().zip(&project.via_nets) {
-        writeln!(
+        write!(
             out,
-            "  (via (at {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\"){} (uuid \"{}\"))",
+            "  (via (at {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\"){} (uuid \"{}\")",
             xy(via.at),
             mm(via.diameter),
             mm(via.drill),
@@ -381,20 +405,52 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
             ids.next()
         )
         .unwrap();
+        if edition == Edition::Ten {
+            write_via_protection(&mut out, via.protection);
+        }
+        out += ")\n";
     }
+    let mut layer_nets = BTreeMap::new();
+    let mut competing = BTreeSet::new();
     for zone in &board.zones {
+        if layer_nets.insert(zone.layer, &zone.net).is_some_and(|net| net != &zone.net) {
+            competing.insert(zone.layer);
+        }
+    }
+    for (index, zone) in board.zones.iter().enumerate() {
+        let explicit = board.explicit_zone_priorities(zone.layer);
+        let id = if explicit { zone.id } else { ids.next() };
+        let priority = if explicit {
+            Some(zone.priority.unwrap_or(0))
+        } else if competing.contains(&zone.layer) {
+            // Native boards use drawing order. Encode that order on this layer.
+            Some((board.zones.len() - 1 - index) as u32)
+        } else {
+            None
+        };
         writeln!(
             out,
             "  (zone {} (layer \"{}\") (uuid \"{}\") (hatch edge 0.5)",
             nets.net(&zone.net).zone_fields(),
             layer_name(zone.layer, board.layer_count),
-            ids.next()
+            id
         )
         .unwrap();
+        if let Some(priority) = priority {
+            writeln!(out, "    (priority {priority})").unwrap();
+        }
+        // The connection the zone was given: a zone made here is filled with
+        // thermal reliefs on through-hole pads only, which KiCad calls
+        // `thru_hole_only`, so KiCad refills the same copper.
+        let mode = match zone.pad_connection {
+            crate::board::zones::PadConnection::ThroughHole => " thru_hole_only",
+            crate::board::zones::PadConnection::Every => "",
+            crate::board::zones::PadConnection::Solid => " yes",
+        };
         writeln!(
             out,
-            "    (connect_pads (clearance {})) (min_thickness {})",
-            mm(board.rules.min_clearance()),
+            "    (connect_pads{mode} (clearance {})) (min_thickness {})",
+            mm(zone.clearance.unwrap_or_else(|| board.rules.min_clearance())),
             mm(zone.min_width)
         )
         .unwrap();
@@ -411,18 +467,66 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
         }
         out += "))\n  )\n";
     }
+    for area in &board.rule_areas {
+        let net = match edition {
+            Edition::Nine => "(net 0) (net_name \"\")",
+            Edition::Ten => "(net \"\")",
+        };
+        write!(out, "  (zone {net} (uuid \"{}\") (name {})", area.id, quoted(&area.name)).unwrap();
+        if area.layers.len() == 1 {
+            write!(out, " (layer {})", quoted(&layer_name(area.layers[0], board.layer_count))).unwrap();
+        } else {
+            out += " (layers";
+            for &layer in &area.layers {
+                write!(out, " {}", quoted(&layer_name(layer, board.layer_count))).unwrap();
+            }
+            out += ")";
+        }
+        out += " (hatch edge 0.5)\n    (keepout";
+        let flags = &area.restrictions;
+        for (name, blocked) in [
+            ("tracks", flags.tracks), ("vias", flags.vias), ("pads", flags.pads),
+            ("copperpour", flags.copperpour), ("footprints", flags.footprints),
+        ] {
+            let value = if blocked { "not_allowed" } else { "allowed" };
+            write!(out, " ({name} {value})").unwrap();
+        }
+        out += ")\n";
+        if let Some(fields) = &area.disabled_placement {
+            out += "    (placement (enabled no)";
+            for (key, value) in fields {
+                write!(out, " ({key} {})", quoted(value)).unwrap();
+            }
+            out += ")\n";
+        }
+        out += "    (polygon (pts";
+        for &point in &area.outline {
+            write!(out, " (xy {})", xy(point)).unwrap();
+        }
+        out += "))\n  )\n";
+    }
     out += ")\n";
     out
 }
 
-fn write_layers(out: &mut String, layer_count: u8) {
+fn copper_type(board: &Board, layer: u8) -> &'static str {
+    match board.stackup_settings.copper_type(layer) {
+        CopperLayerType::Signal => "signal",
+        CopperLayerType::Power => "power",
+        CopperLayerType::Mixed => "mixed",
+        CopperLayerType::Jumper => "jumper",
+    }
+}
+
+fn write_layers(out: &mut String, board: &Board) {
     // KiCad 9 and 10 number copper F.Cu 0, B.Cu 2 and In{k}.Cu 2k+2, and
     // list it in stack order.
-    out.push_str("    (0 \"F.Cu\" signal)");
-    for inner in 1..layer_count.saturating_sub(1) {
-        write!(out, " ({} \"In{inner}.Cu\" signal)", 2 * u32::from(inner) + 2).unwrap();
+    let back = board.layer_count - 1;
+    write!(out, "    (0 \"F.Cu\" {})", copper_type(board, 0)).unwrap();
+    for inner in 1..back {
+        write!(out, " ({} \"In{inner}.Cu\" {})", 2 * u32::from(inner) + 2, copper_type(board, inner)).unwrap();
     }
-    out.push_str(" (2 \"B.Cu\" signal)\n");
+    writeln!(out, " (2 \"B.Cu\" {})", copper_type(board, back)).unwrap();
     out.push_str(concat!(
         "    (13 \"F.Paste\" user) (15 \"B.Paste\" user)\n",
         "    (5 \"F.SilkS\" user) (7 \"B.SilkS\" user)\n",
@@ -449,7 +553,7 @@ pub(super) fn library_footprint(definition: &Definition<'_>, edition: Edition) -
     footprint_body(
         &mut out,
         definition,
-        "REF**",
+        ("REF**", None),
         value,
         FootprintOutput {
             frame: FootprintFrame::default(),
@@ -457,9 +561,11 @@ pub(super) fn library_footprint(definition: &Definition<'_>, edition: Edition) -
             // Reversing the template's positions matches the native
             // left-to-right reflection of a bottom placement.
             reverse_template: definition.for_bottom,
+            fitting: crate::Fitting::default(),
         },
         &BTreeMap::new(),
         &BoardNets::default(),
+        false,
     );
     out += ")\n";
     out
@@ -468,28 +574,51 @@ pub(super) fn library_footprint(definition: &Definition<'_>, edition: Edition) -
 fn footprint_body(
     out: &mut String,
     definition: &Definition<'_>,
-    reference: &str,
+    // The reference, and on the board where its text is printed.
+    (reference, text): (&str, Option<ReferenceText>),
     value: &str,
     output: FootprintOutput,
     nets: &BTreeMap<&str, String>,
     board_nets: &BoardNets<'_>,
+    // On the board, where a paste opening keeps the net KiCad gave it; a
+    // library copy has no nets.
+    placed: bool,
 ) {
     let footprint = definition.footprint;
-    property(out, "Reference", reference, -2, output);
+    match text {
+        Some(text) => reference_property(out, reference, text, output.frame),
+        None => property(out, "Reference", reference, -2, output),
+    }
     property(out, "Value", value, 2, output);
     let attribute = if footprint.pads.iter().any(|pad| pad.drill.is_some()) {
         "through_hole"
     } else {
         "smd"
     };
-    writeln!(out, "    (attr {attribute})").unwrap();
+    // In the order KiCad writes them.
+    let fitting = output.fitting;
+    let flags: String = [
+        (fitting.exclude_from_position_files, " exclude_from_pos_files"),
+        (fitting.exclude_from_bom, " exclude_from_bom"),
+        (fitting.do_not_populate, " dnp"),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, flag)| *flag)
+    .collect();
+    writeln!(out, "    (attr {attribute}{flags})").unwrap();
     for pad in &footprint.pads {
         write_pad(
             out,
             pad,
             output,
             board_nets.net(nets.get(pad.number.as_str()).map_or("", String::as_str)),
+            false,
         );
+    }
+    for aperture in &footprint.apertures {
+        let net = if placed { aperture.net.as_str() } else { "" };
+        write_pad(out, &aperture.pad, output, board_nets.net(net), true);
     }
     for points in &footprint.silk {
         write_graphic(
@@ -506,6 +635,65 @@ fn footprint_body(
     for graphic in &footprint.graphics {
         write_graphic(out, graphic, output);
     }
+    // The files the footprint keeps inside the board file, written back as
+    // they were read: KiCad's own compressed data and checksum.
+    if !footprint.embedded.is_empty() {
+        out.push_str("    (embedded_files\n");
+        for file in &footprint.embedded {
+            let data = definition
+                .embedded
+                .binary_search_by(|d| d.checksum.cmp(&file.checksum))
+                .map_or("", |n| definition.embedded[n].data.as_str());
+            write!(out, "      (file\n        (name {})\n        (type {})\n        (data |", quoted(&file.name), file.kind).unwrap();
+            let lines: Vec<&str> = data.as_bytes().chunks(76).map(|line| std::str::from_utf8(line).unwrap()).collect();
+            out.push_str(&lines.join("\n          "));
+            writeln!(out, "|)\n        (checksum {})\n      )", quoted(&file.checksum)).unwrap();
+        }
+        out.push_str("    )\n");
+    }
+    // The 3D model as the footprint names it, in the footprint's own frame:
+    // the library copy and the placed one alike, as KiCad compares them.
+    if let Some(model) = &footprint.model {
+        let xyz = |v: [f64; 3]| format!("(xyz {} {} {})", v[0], v[1], v[2]);
+        writeln!(
+            out,
+            "    (model {}\n      (offset {})\n      (scale {})\n      (rotate {})\n    )",
+            quoted(&model.path),
+            xyz(model.offset),
+            xyz(model.scale),
+            xyz(model.rotation)
+        )
+        .unwrap();
+    }
+}
+
+/// A placed part's Reference field where its text is printed, as KiCad
+/// writes it: the point in the placed, unturned footprint's frame, the angle
+/// on the board.
+fn reference_property(out: &mut String, reference: &str, text: ReferenceText, frame: FootprintFrame) {
+    let angle = if frame.bottom { -text.angle } else { text.angle };
+    let angle = (angle + frame.board_angle as i32).rem_euclid(360);
+    let layer = frame.graphic_layer(text.layer);
+    let unlocked = if text.unlocked { " (unlocked yes)" } else { "" };
+    let hide = if text.hidden { " (hide yes)" } else { "" };
+    let justify = match (text.justify, text.mirrored != frame.bottom) {
+        (Justify::Centre, false) => "",
+        (Justify::Centre, true) => " (justify mirror)",
+        (Justify::Left, false) => " (justify left)",
+        (Justify::Left, true) => " (justify left mirror)",
+        (Justify::Right, false) => " (justify right)",
+        (Justify::Right, true) => " (justify right mirror)",
+    };
+    let height = mm(text.height);
+    writeln!(
+        out,
+        "    (property \"Reference\" {} (at {} {angle}){unlocked} (layer \"{}\"){hide} (effects (font (size {height} {height}) (thickness {})){justify}))",
+        quoted(reference),
+        xy(frame.point(text.at)),
+        layer.name(),
+        mm(text.width),
+    )
+    .unwrap();
 }
 
 fn property(out: &mut String, name: &str, value: &str, y: i32, output: FootprintOutput) {
@@ -518,7 +706,9 @@ fn property(out: &mut String, name: &str, value: &str, y: i32, output: Footprint
     writeln!(out, "    (property \"{name}\" {} (at 0 {y} 0) (layer \"{layer}\") (hide yes) (effects (font (size 1 1) (thickness 0.15)){justify}))", quoted(value)).unwrap();
 }
 
-fn write_pad(out: &mut String, pad: &Pad, output: FootprintOutput, net: Net<'_>) {
+/// One pad, or with `opening` a paste opening with no copper: a pad on its
+/// side's paste layer alone.
+fn write_pad(out: &mut String, pad: &Pad, output: FootprintOutput, net: Net<'_>, opening: bool) {
     let shape = match pad.shape {
         PadShape::Rect => "rect",
         PadShape::Circle => "circle",
@@ -527,10 +717,10 @@ fn write_pad(out: &mut String, pad: &Pad, output: FootprintOutput, net: Net<'_>)
         PadShape::Trapezoid => "trapezoid",
         PadShape::Custom => unreachable!("preflight rejects custom pads"),
     };
-    let kind = if pad.drill.is_some() {
-        "thru_hole"
-    } else {
-        "smd"
+    let kind = match (pad.drill, pad.plated) {
+        (Some(_), true) => "thru_hole",
+        (Some(_), false) => "np_thru_hole",
+        (None, _) => "smd",
     };
     let frame = output.frame;
     let rotation = frame.board_angle;
@@ -567,7 +757,9 @@ fn write_pad(out: &mut String, pad: &Pad, output: FootprintOutput, net: Net<'_>)
         std::mem::swap(&mut layers.cover_front, &mut layers.cover_back);
     }
     let mut names = Vec::new();
-    if pad.drill.is_some() {
+    if opening {
+        names.push(if pad.back != frame.bottom { "B.Paste" } else { "F.Paste" });
+    } else if pad.drill.is_some() {
         names.push("*.Cu");
         if !layers.cover_front {
             names.push("F.Mask");
@@ -602,6 +794,9 @@ fn write_pad(out: &mut String, pad: &Pad, output: FootprintOutput, net: Net<'_>)
     }
     if let Some(margin) = layers.paste_margin {
         write!(out, " (solder_paste_margin {})", mm(margin)).unwrap();
+    }
+    if let Some(connection) = pad.zone_connection {
+        write!(out, " (zone_connect {})", connection.kicad()).unwrap();
     }
     writeln!(out, "{})", net.pad_field()).unwrap();
 }
@@ -673,7 +868,8 @@ fn write_graphic(out: &mut String, graphic: &LayerGraphic, output: FootprintOutp
     }
 }
 
-fn write_stack(out: &mut String, rules: &DesignRules, stack: Option<&Stackup>, edition: Edition) {
+fn write_stack(out: &mut String, board: &Board, edition: Edition) {
+    let rules = &board.rules;
     writeln!(
         out,
         "  (setup (pad_to_mask_clearance {})",
@@ -685,13 +881,48 @@ fn write_stack(out: &mut String, rules: &DesignRules, stack: Option<&Stackup>, e
         (false, Edition::Nine) => " none",
         (false, Edition::Ten) => "",
     };
-    writeln!(out, "    (tenting{tenting})\n    (stackup").unwrap();
-    if let Some(stack) = stack {
+    write!(out, "    (tenting{tenting})").unwrap();
+    if edition == Edition::Ten {
+        write_via_protection(out, rules.via_protection);
+    }
+    out.push_str("\n    (stackup\n");
+    if let Some(stack) = &board.stackup {
         write_physical_stack(out, stack);
     } else {
         write_implicit_stack(out);
     }
+    write_stack_settings(out, &board.stackup_settings);
     out.push_str("    )\n  )\n");
+}
+
+fn write_stack_settings(out: &mut String, settings: &Settings) {
+    if let Some(finish) = &settings.copper_finish {
+        writeln!(out, "      (copper_finish {})", quoted(finish)).unwrap();
+    }
+    for (name, enabled) in [
+        ("dielectric_constraints", settings.dielectric_constraints),
+        ("edge_plating", settings.edge_plating),
+        ("castellated_pads", settings.castellated_pads),
+    ] {
+        if enabled {
+            writeln!(out, "      ({name} yes)").unwrap();
+        }
+    }
+    let edge_connector = match settings.edge_connector {
+        EdgeConnector::None => return,
+        EdgeConnector::Yes => "yes",
+        EdgeConnector::Bevelled => "bevelled",
+    };
+    writeln!(out, "      (edge_connector {edge_connector})").unwrap();
+}
+
+fn write_via_protection(out: &mut String, protection: crate::board::ViaProtection) {
+    for (name, value) in [("capping", protection.capping), ("filling", protection.filling)] {
+        if let Some(value) = value {
+            let value = if value { "yes" } else { "no" };
+            write!(out, " ({name} {value})").unwrap();
+        }
+    }
 }
 
 fn write_physical_stack(out: &mut String, stack: &Stackup) {

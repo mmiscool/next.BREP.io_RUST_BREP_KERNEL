@@ -12,12 +12,6 @@ use super::*;
 pub use super::support::EndCorner;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 
-/// Whether a two-face end is built by surgery: on unless
-/// `BREP_FILLET_SPLIT_FLOOR_END=0`/`off`.
-fn split_floor_on() -> bool {
-    switch!(live "BREP_FILLET_SPLIT_FLOOR_END", true)
-}
-
 const SECTIONS: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -185,7 +179,7 @@ pub(in crate::blend) fn plan_split_floor(
     first_edge_id: u64,
     second_edge_id: u64,
 ) -> Option<(u64, SplitFloor, (NurbsCurve, NurbsCurve, NurbsCurve))> {
-    if !split_floor_on() || !rows.exact_extrusion {
+    if !rows.exact_extrusion {
         return None;
     }
     let faces = || solid.shells.iter().flat_map(|shell| &shell.faces);

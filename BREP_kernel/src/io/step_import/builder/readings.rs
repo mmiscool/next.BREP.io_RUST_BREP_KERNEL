@@ -41,6 +41,7 @@ pub(in crate::step_import) struct TrimCapture {
 /// the import report by class — the file's residual or the fitter's miss.
 #[derive(Clone, Debug)]
 pub(in crate::step_import) struct BoundedTrim {
+    pub(in crate::step_import) retained_source: bool,
     /// The `ADVANCED_FACE` entity the trim belongs to.
     pub(in crate::step_import) face_ref: usize,
     pub(in crate::step_import) surface_ref: usize,

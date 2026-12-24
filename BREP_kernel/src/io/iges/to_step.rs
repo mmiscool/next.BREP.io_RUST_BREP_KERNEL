@@ -290,8 +290,8 @@ pub(super) fn manifold_solid_to_step(
     Ok(translator.finish(&pointer.to_string()))
 }
 
-/// Translate the 514 at `pointer`, a shell no 186 uses (the form an
-/// OCC-written IGES file's free shells come from), to a Part 21 document: a
+/// Translate the 514 at `pointer`, a shell no 186 uses (the form some
+/// writers give free shells), to a Part 21 document: a
 /// closed shell of several faces as a solid, any other as a surface model.
 pub(super) fn free_shell_to_step(
     file: &IgesFile,
@@ -469,7 +469,7 @@ impl<'a> Translator<'a> {
     /// refused by name, as a 186 is. The STEP lane's surface model would count
     /// any failure to build as a sheet (m0273: a 184-face closed shell its
     /// STEP source holds as a MANIFOLD_SOLID_BREP came in as nothing). An open
-    /// shell, or a closed one of a single face (a full untrimmed surface, OCC's
+    /// shell, or a closed one of a single face (a full untrimmed surface,
     /// reference geometry), stays a surface model: a sheet, skipped and counted.
     fn surface_model(&mut self, pointer: i64) -> Result<(), String> {
         let entity = self.file.entity(pointer)?;
@@ -1390,7 +1390,7 @@ impl<'a> Translator<'a> {
 
 /// Remove every edge a loop walks once each way, splitting the loop there.
 ///
-/// OCC joins separate boundaries of a face with a bridge edge so that the face
+/// Some writers join separate boundaries of a face with a bridge edge so that the face
 /// has one loop. A bridge bounds nothing, and the STEP builder places a periodic
 /// chart from the boundary, so it cannot follow one away from the chart edge;
 /// the pieces are the boundaries the face has. A true seam at the chart edge

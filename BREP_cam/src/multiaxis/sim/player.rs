@@ -1,4 +1,4 @@
-//! Simulation player model (lane C17, row 1): a timeline over a program's
+//! Simulation player model (row 1): a timeline over a program's
 //! motion stream with play/pause/step/scrub/speed and per-operation ranges,
 //! and a driver that advances C7's Z-dexel (3-axis) or the tri-dexel
 //! (multi-axis) incrementally with checkpoints so scrubbing backwards

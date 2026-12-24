@@ -19,6 +19,8 @@
 //! Everything else is declined, including every near-tangent or flush
 //! configuration inside the margin.
 use super::{Built, Decline};
+
+pub(super) mod parallel_drills;
 use crate::classification::{parameter_point_in_face, PolygonClass};
 use crate::topology::{
     BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, HashMap, HashSet, LoopRecord, VertexRecord,
@@ -148,6 +150,8 @@ struct Crossing {
     /// Whether the face's outward normal points along the axis (the drill
     /// leaves material here) or against it (it enters).
     leaves: bool,
+    /// The drill's end (0 its base) that lies on this face, if one does.
+    end: Option<usize>,
 }
 
 fn control_points(controls: impl Iterator<Item = Vec4>, into: &mut Vec<Vec3>) -> Result<(), Decline> {
@@ -158,17 +162,6 @@ fn control_points(controls: impl Iterator<Item = Vec4>, into: &mut Vec<Vec3>) ->
         into.push(control.point().map_err(|_| "a control point is not finite")?);
     }
     Ok(())
-}
-
-/// Whether the soundness scan's carriers-apart certificate is on
-/// (`BREP_SOUNDNESS_CARRIERS_APART`, `brep/soundness/analytic_body.rs`: planes
-/// and parallel cylinders apart in closed form). With it, a scan that reads
-/// an untouched parallel cylinder beside the new wall ends without meshing,
-/// so the rule answers those calls too; without it they are left to the
-/// pipeline (see `crossings`).
-#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
-fn carriers_apart_certificate() -> bool {
-    crate::soundness::analytic_body::carriers_apart_enabled()
 }
 
 /// A lower bound on the distance from `centre` to the edge, both in one plane
@@ -198,15 +191,10 @@ fn edge_clearance(edge: &EdgeRecord, centre: Vec3, axis: Vec3, scale: f64) -> Re
 }
 
 /// The faces of `body` the drill passes through, lowest first. An error
-/// where the drill touches the body in any way the rule does not cover.
-///
-/// `tool_bounds`: an untouched face whose control-net box reaches these is
-/// one the soundness scan must read with the wall (the pipeline leaves such
-/// a face out only where its imprint proved the pair apart, which nothing
-/// here can stand in for). With such a face the scan is no cheaper than the
-/// pipeline's and can be dearer, so the rule declines.
-fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolerances, tool_bounds: crate::Aabb) -> Result<Vec<Crossing>, Decline> {
-    const REACHES: Decline = "an untouched face's box reaches the drill";
+/// where the drill touches the body in any way the rule does not cover. A
+/// drill may end on a face it passes, or up to `flush` beyond it, where the
+/// caller gives a `flush`; it then passes the face at its own end.
+fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, flush: Option<f64>, policy: &KernelTolerances) -> Result<Vec<Crossing>, Decline> {
     let edges: HashMap<u64, &EdgeRecord> = body.edges.iter().map(|edge| (edge.id, edge)).collect();
     let reach = drill.radius + margin;
     let scale = drill.radius.max(drill.height);
@@ -215,8 +203,6 @@ fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolera
     for (shell_index, shell) in body.shells.iter().enumerate() {
         for (face_index, face) in shell.faces.iter().enumerate() {
             let analytic = face.surface.analytic();
-            let reaches = !carriers_apart_certificate()
-                && !crate::Aabb::from_surface_controls(&face.surface).is_ok_and(|own| !own.intersects(tool_bounds, policy.sew_search));
             let plane = match analytic {
                 Some(AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) => {
                     Some((*origin, *u_dir, *v_dir, u_dir.cross(*v_dir).normalized().map_err(|_| "a degenerate plane")?))
@@ -229,9 +215,6 @@ fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolera
                 if (rho0 - rho1).abs() <= 1e-12 * rho0.abs() && frame.axis.dot(drill.axis).abs() > 1.0 - 1e-12 {
                     let apart = drill.radial(frame.origin).length();
                     if apart > reach + rho0 || apart + reach < *rho0 {
-                        if reaches {
-                            return Err(REACHES);
-                        }
                         continue;
                     }
                 }
@@ -253,9 +236,6 @@ fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolera
             if hull.iter().all(|point| drill.axial(*point) > drill.height + margin)
                 || hull.iter().all(|point| drill.axial(*point) < -margin)
             {
-                if reaches {
-                    return Err(REACHES);
-                }
                 continue;
             }
             let radials: Vec<Vec3> = hull.iter().map(|point| drill.radial(*point)).collect();
@@ -266,9 +246,6 @@ fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolera
                 direction.normalized().is_ok_and(|direction| radials.iter().all(|radial| radial.dot(direction) > reach))
             });
             if separated {
-                if reaches {
-                    return Err(REACHES);
-                }
                 continue;
             }
             // Not shown clear: it must be a flat face square to the axis,
@@ -278,9 +255,18 @@ fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolera
             if along.abs() < 1.0 - 1e-12 {
                 return Err("the drill reaches a flat face not square to its axis");
             }
-            let level = drill.axial(origin);
+            let mut level = drill.axial(origin);
+            let mut end = None;
             if !(level > margin && level < drill.height - margin) {
-                return Err("a drill end is flush with or near a face");
+                // The face may be past the drill's end by rounding only: the
+                // wall is a piece of the drill's side and ends where it does.
+                let rounding = 1e-10 * scale;
+                let ends_on = |past: f64| flush.is_some_and(|flush| past >= -rounding && past <= flush);
+                end = [level, drill.height - level].into_iter().position(ends_on);
+                if end.is_none() {
+                    return Err("a drill end is flush with or near a face");
+                }
+                level = level.clamp(0.0, drill.height);
             }
             let centre = drill.base.add(drill.axis.scale(level));
             for coedge in face.loops.iter().flat_map(|ring| &ring.coedges) {
@@ -301,11 +287,10 @@ fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolera
             let parameter = Vec2 { x: (pu * vv - pv * uv) / determinant, y: (pv * uu - pu * uv) / determinant };
             match parameter_point_in_face(face, parameter, policy.model) {
                 Ok(PolygonClass::Inside) => {}
-                Ok(PolygonClass::Outside) if !reaches => continue,
-                Ok(PolygonClass::Outside) => return Err(REACHES),
+                Ok(PolygonClass::Outside) => continue,
                 _ => return Err("the drill's axis is not clearly inside or outside a face"),
             }
-            found.push(Crossing { shell: shell_index, face: face_index, level, leaves: (along > 0.0) == face.same_sense });
+            found.push(Crossing { shell: shell_index, face: face_index, level, leaves: (along > 0.0) == face.same_sense, end });
         }
     }
     found.sort_by(|a, b| a.level.total_cmp(&b.level));
@@ -354,20 +339,50 @@ pub(super) fn subtract(body: &BrepSolid, tool: &BrepSolid, policy: &KernelTolera
     // The decline band: well above every band the pipeline snaps within, so
     // a configuration it could read as touching is never answered here.
     let margin = (1e3 * policy.sew_search).max(1e-4 * drill.radius);
-    let tool_bounds = super::super::operand_bounds(tool);
-    crossings(body, &drill, margin, policy, tool_bounds)?;
+    crossings(body, &drill, margin, None, policy)?;
     // The operands as the pipeline would read them (healed, band seams
     // normalised), and the crossings again on that body.
     let (mut result, _) = super::super::prepared_operands(body, tool, policy).map_err(|_| "operand preparation refuses")?;
-    let found = crossings(&result, &drill, margin, policy, tool_bounds)?;
+    let found = crossings(&result, &drill, margin, None, policy)?;
+    let next_vertex = result.vertices.iter().map(|vertex| vertex.id).max().unwrap_or(0) + 1;
+    let next_edge = result.edges.iter().map(|edge| edge.id).max().unwrap_or(0) + 1;
+    let mut ids = (next_vertex, next_edge);
+    let touched_at = append_walls(&mut result, &drill, &found, &mut ids)?;
+    let from_body: usize = body.shells.iter().map(|shell| shell.faces.len()).sum();
+    super::renumber(&mut result);
+    result.mass_properties_cache = Default::default();
+    super::super::refresh_derived_genus(&mut result);
+    let touched = touched_at.iter().map(|(shell, face)| result.shells[*shell].faces[*face].id).collect();
+    // The walls were appended to one shell; every other face is the body's.
+    let wall_ids: HashSet<u64> =
+        result.shells[found[0].shell].faces.iter().rev().take(found.len() / 2).map(|face| face.id).collect();
+    let operand_of = result
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .map(|face| (face.id, u8::from(wall_ids.contains(&face.id))))
+        .collect();
+    debug_assert_eq!(result.shells.iter().map(|shell| shell.faces.len()).sum::<usize>(), from_body + found.len() / 2);
+    Ok(Built { solid: result, touched, operand_of })
+}
+
+/// Append to already certified cap faces. New walls come last, so the
+/// cap indices remain valid for every disjoint drill in a batch.
+fn append_walls(
+    result: &mut BrepSolid,
+    drill: &Drill,
+    found: &[Crossing],
+    ids: &mut (u64, u64),
+) -> Result<Vec<(usize, usize)>, Decline> {
     const BUILD: Decline = "the hole's geometry does not build";
     let surface = &drill.side.surface;
-    let mut next_vertex = result.vertices.iter().map(|vertex| vertex.id).max().unwrap_or(0) + 1;
-    let mut next_edge = result.edges.iter().map(|edge| edge.id).max().unwrap_or(0) + 1;
+    let (mut next_vertex, mut next_edge) = *ids;
     // Face, loop and coedge ids are renumbered below.
     let base_circle = surface.iso_curve_v(0.0).map_err(|_| BUILD)?;
     let base_start = surface.evaluate(0.0, 0.0).map_err(|_| BUILD)?;
     let base_quarter = surface.evaluate(0.25, 0.0).map_err(|_| BUILD)?;
+    // The seam is cut at each crossing but one at the drill's end.
+    let from_base = usize::from(found.first().is_some_and(|crossing| crossing.end == Some(0)));
     let mut walls = Vec::new();
     let mut touched_at: Vec<(usize, usize)> = found.iter().map(|crossing| (crossing.shell, crossing.face)).collect();
     for (wall, pair) in found.chunks(2).enumerate() {
@@ -398,6 +413,8 @@ pub(super) fn subtract(body: &BrepSolid, tool: &BrepSolid, policy: &KernelTolera
             // A section edge is named after the two faces it is between,
             // where both have a name.
             let name = match (&face.name, &drill.side.name) {
+                // At its own end the drill's rim is the edge.
+                _ if crossing.end.is_some() => crossing.end.and_then(|end| drill.caps[end].1.name.clone()),
                 // (in the order the two names sort).
                 (Some(a), Some(b)) => Some(if a <= b { format!("{a}|{b}") } else { format!("{b}|{a}") }),
                 _ => None,
@@ -421,7 +438,7 @@ pub(super) fn subtract(body: &BrepSolid, tool: &BrepSolid, policy: &KernelTolera
         // levels, on the drill's curve as the pipeline leaves it: a later
         // operation that lengthens the wall (a blend over the hole's rim)
         // runs the seam on along that curve.
-        let (seam_curve, seam_t0, seam_t1) = seam_piece(&drill, low_point, high_point)?;
+        let (seam_curve, seam_t0, seam_t1) = seam_piece(drill, low_point, high_point)?;
         result.edges.push(EdgeRecord {
             id: seam_id,
             curve: seam_curve,
@@ -432,7 +449,11 @@ pub(super) fn subtract(body: &BrepSolid, tool: &BrepSolid, policy: &KernelTolera
             degenerate: false,
             // The crossings cut the drill's seam into pieces numbered from
             // its base; this wall's piece is the one after its lower rim.
-            name: drill.seam.name.as_deref().map(|seam| format!("{seam}_{}", 2 * wall + 1)),
+            // The first piece keeps the seam's name.
+            name: drill.seam.name.as_deref().map(|seam| match 2 * wall + 1 - from_base {
+                0 => seam.to_string(),
+                piece => format!("{seam}_{piece}"),
+            }),
         });
         let line = |u0: f64, v0: f64, u1: f64, v1: f64| parameter_line(u0, v0, u1, v1).map_err(|_| BUILD);
         // The drill's side with its sense turned: the mirror of the loop a
@@ -455,24 +476,10 @@ pub(super) fn subtract(body: &BrepSolid, tool: &BrepSolid, policy: &KernelTolera
         });
     }
     let Some(shell) = result.shells.get_mut(found[0].shell) else { return Err(BUILD) };
-    let from_body: usize = body.shells.iter().map(|shell| shell.faces.len()).sum();
     touched_at.extend((0..walls.len()).map(|wall| (found[0].shell, shell.faces.len() + wall)));
     shell.faces.extend(walls);
-    super::renumber(&mut result);
-    result.mass_properties_cache = Default::default();
-    super::super::refresh_derived_genus(&mut result);
-    let touched = touched_at.iter().map(|(shell, face)| result.shells[*shell].faces[*face].id).collect();
-    // The walls were appended to one shell; every other face is the body's.
-    let wall_ids: HashSet<u64> =
-        result.shells[found[0].shell].faces.iter().rev().take(found.len() / 2).map(|face| face.id).collect();
-    let operand_of = result
-        .shells
-        .iter()
-        .flat_map(|shell| &shell.faces)
-        .map(|face| (face.id, u8::from(wall_ids.contains(&face.id))))
-        .collect();
-    debug_assert_eq!(result.shells.iter().map(|shell| shell.faces.len()).sum::<usize>(), from_body + found.len() / 2);
-    Ok(Built { solid: result, touched, operand_of })
+    *ids = (next_vertex, next_edge);
+    Ok(touched_at)
 }
 
 /// The drill's seam curve and the parameters on it of `low` and `high`, the

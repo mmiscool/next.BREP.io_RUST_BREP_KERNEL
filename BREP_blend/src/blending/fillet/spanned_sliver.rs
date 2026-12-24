@@ -8,7 +8,7 @@
 //! runs there between the two supports, and the chain refused "support curve
 //! does not reach the end boundary edge".
 //!
-//! Behind `BREP_FILLET_SPANNED_SLIVER` (default on; `=0` off), and only for a
+//! Only for a
 //! selection that refuses on the body as it came, the round is built on a
 //! SCRATCH copy in which the sliver is gone (the consumed-strip recipe,
 //! `blend/consumed_ring.rs`): each rim edge of the sliver is dropped onto the
@@ -21,11 +21,6 @@
 use super::*;
 use super::edges::resolve_edge_by_point;
 use crate::topology::CoedgeRecord;
-
-/// `BREP_FILLET_SPANNED_SLIVER` (default on; `=0` off).
-pub(super) fn spanned_sliver_on() -> bool {
-    switch!(live "BREP_FILLET_SPANNED_SLIVER", true)
-}
 
 /// The scratch body and the selection on it.
 pub(super) struct Spanned {
@@ -73,9 +68,6 @@ fn drop_onto(surface: &crate::NurbsSurface, point: Vec3, direction: Vec3) -> Opt
 /// The scratch for `edge_points` on `solid`, or `None` when no sliver
 /// interrupts the selection.
 pub(super) fn spanned(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[String]>, radius: f64) -> Option<Spanned> {
-    if !spanned_sliver_on() {
-        return None;
-    }
     let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let picked: Vec<u64> = edge_points.iter().map(|p| resolve_edge_by_point(solid, *p).ok()).collect::<Option<Vec<u64>>>()?;
     let edges: rustc_hash::FxHashMap<u64, &EdgeRecord> = solid.edges.iter().map(|edge| (edge.id, edge)).collect();

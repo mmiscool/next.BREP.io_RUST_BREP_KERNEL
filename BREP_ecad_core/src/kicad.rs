@@ -1,5 +1,5 @@
 //! KiCad 6+ symbol and footprint importers with inherited and multi-unit device support.
-use crate::board::{Footprint, Model, Pad, PadLayers, PadShape};
+use crate::board::{Footprint, Model, Pad, PadLayers, PadShape, PasteAperture};
 use crate::graphic::{GraphicLayer, GraphicShape, LayerGraphic, arc_points};
 use crate::{Graphic, Pin, Point, Symbol};
 pub mod project;
@@ -163,6 +163,18 @@ fn resolve(
     definitions: &BTreeMap<&str, &Expr>,
     visited: &mut BTreeSet<String>,
 ) -> Result<Symbol, String> {
+    resolve_in_frame(name, nickname, definitions, visited, true)
+}
+
+/// A library preview spreads the gates out. A project already positions each
+/// gate, so it needs the original coordinates relative to each unit's origin.
+fn resolve_in_frame(
+    name: &str,
+    nickname: &str,
+    definitions: &BTreeMap<&str, &Expr>,
+    visited: &mut BTreeSet<String>,
+    spread_gates: bool,
+) -> Result<Symbol, String> {
     if visited.len() >= 32 || !visited.insert(name.into()) {
         return Err("Cyclic or overly deep inheritance".into());
     }
@@ -170,7 +182,7 @@ fn resolve(
         .get(name)
         .ok_or_else(|| format!("Missing parent {name}"))?;
     let mut symbol = if let Some(parent) = node.child("extends") {
-        resolve(parent.arg(1), nickname, definitions, visited)?
+        resolve_in_frame(parent.arg(1), nickname, definitions, visited, spread_gates)?
     } else {
         Symbol {
             library_id: String::new(),
@@ -397,6 +409,12 @@ fn resolve(
     // not split at all.
     let count = units.keys().copied().max().unwrap_or(1).max(1);
     let common = units.remove(&0).unwrap_or_default();
+    if !spread_gates && count > 1 && !common.1.is_empty() {
+        return Err("Multi-unit symbol pins shared by several unit drawings are unsupported".into());
+    }
+    if !spread_gates && count > 1 && !units.keys().copied().eq(1..=count) {
+        return Err("Multi-unit symbol has missing unit definitions".into());
+    }
     let mut offset = 0;
     for number in 1..=count {
         let (mut graphics, mut pins) = units.remove(&number).unwrap_or_default();
@@ -442,10 +460,26 @@ fn resolve(
         }
         symbol.graphics.extend(graphics);
         symbol.pins.extend(pins);
-        offset += width + 12700;
+        if spread_gates {
+            offset += width + 12700;
+        }
     }
     let mut pins = BTreeSet::new();
+    if !spread_gates && symbol.gate_count() > 1
+        && !symbol.pins.iter().all(|pin| pins.insert(pin.number.clone()))
+    {
+        return Err("Multi-unit symbol repeats a physical pin number".into());
+    }
+    pins.clear();
     symbol.pins.retain(|p| pins.insert(p.number.clone()));
+    // A power symbol's one pin names its net and has no pad, so KiCad lets it
+    // go unnumbered (older libraries do); it reads as pin 1.
+    if symbol.power_net.is_some()
+        && let [pin] = symbol.pins.as_mut_slice()
+        && pin.number.is_empty()
+    {
+        pin.number = "1".into();
+    }
     if symbol.pins.iter().any(|p| p.number.is_empty()) {
         return Err("Empty pin number".into());
     }
@@ -496,6 +530,35 @@ impl FootprintFrame {
     }
 }
 
+/// A footprint's `(model …)` entry: the file and the placement KiCad gives it on
+/// the pads. Read as KiCad 9.0.0 reads it (`PCB_IO_KICAD_SEXPR_PARSER::parse3DModel`):
+/// each entry in file order, a later one replacing an earlier, and `at`, the offset's
+/// name before KiCad 5, in INCHES. `hide` and `opacity` are left to the caller.
+fn model_entry(model: &Expr) -> Result<Model, String> {
+    let xyz = |entry: &Expr| -> Result<[f64; 3], String> {
+        let xyz = entry.required("xyz")?;
+        Ok([xyz.number(1)?, xyz.number(2)?, xyz.number(3)?])
+    };
+    let mut placed = Model {
+        path: model.arg(1).trim().to_owned(),
+        offset: [0.; 3],
+        scale: [1.; 3],
+        rotation: [0.; 3],
+    };
+    for entry in model.list().iter().skip(2) {
+        match entry.head() {
+            "offset" => placed.offset = xyz(entry)?,
+            // KiCad multiplies by the float `25.4f`, which lands a one-inch
+            // offset 3.8e-7 mm short; this takes the inch exactly.
+            "at" => placed.offset = xyz(entry)?.map(|inches| inches * 25.4),
+            "scale" => placed.scale = xyz(entry)?,
+            "rotate" => placed.rotation = xyz(entry)?,
+            _ => {}
+        }
+    }
+    Ok(placed)
+}
+
 fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, Vec<String>), String> {
     if !matches!(root.head(), "footprint" | "module") {
         return Err("Expected a KiCad .kicad_mod footprint".into());
@@ -509,35 +572,10 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
         |e: &Expr| -> Result<Point, String> { Ok(Point::new(um(e.number(1)?), um(e.number(2)?))) };
     let mut warnings = vec![];
     let mut pads = vec![];
-    // The 3D model, with the placement KiCad gives it on the pads. Read as KiCad 9.0.0
-    // reads it (`PCB_IO_KICAD_SEXPR_PARSER::parse3DModel`): each entry in file order,
-    // a later one replacing an earlier, and `at`, the offset's name before KiCad 5, in
-    // INCHES. Only the first `(model …)` is kept; `hide` and `opacity` are not read.
-    let xyz = |entry: &Expr| -> Result<[f64; 3], String> {
-        let xyz = entry.required("xyz")?;
-        Ok([xyz.number(1)?, xyz.number(2)?, xyz.number(3)?])
-    };
+    let mut apertures = vec![];
+    // Only the first `(model …)` is kept; `hide` and `opacity` are not read.
     let model = match root.child("model") {
-        Some(model) if !model.arg(1).trim().is_empty() => {
-            let mut placed = Model {
-                path: model.arg(1).trim().to_owned(),
-                offset: [0.; 3],
-                scale: [1.; 3],
-                rotation: [0.; 3],
-            };
-            for entry in model.list().iter().skip(2) {
-                match entry.head() {
-                    "offset" => placed.offset = xyz(entry)?,
-                    // KiCad multiplies by the float `25.4f`, which lands a one-inch
-                    // offset 3.8e-7 mm short; this takes the inch exactly.
-                    "at" => placed.offset = xyz(entry)?.map(|inches| inches * 25.4),
-                    "scale" => placed.scale = xyz(entry)?,
-                    "rotate" => placed.rotation = xyz(entry)?,
-                    _ => {}
-                }
-            }
-            Some(placed)
-        }
+        Some(model) if !model.arg(1).trim().is_empty() => Some(model_entry(model)?),
         _ => None,
     };
     let mut drawn: Vec<LayerGraphic> = vec![];
@@ -616,8 +654,8 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                         // A slot at an angle is not a shape here: drilled round at
                         // its width, which never cuts copper the slot would not.
                         warnings.push(format!(
-                            "Pad {} slot rotated {rotation}° is drilled round at its width",
-                            item.arg(1)
+                            "{} slot rotated {rotation}° is drilled round at its width",
+                            pad_label(item)
                         ));
                         (drill, drill_height) = (Some(width.min(height)), None);
                     }
@@ -645,16 +683,16 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                     "custom" => PadShape::Custom,
                     "chamfered_rect" => {
                         warnings.push(format!(
-                            "Pad {} shape {} is approximated by a rectangle",
-                            item.arg(1),
+                            "{} shape {} is approximated by a rectangle",
+                            pad_label(item),
                             item.arg(3)
                         ));
                         PadShape::Rect
                     }
                     other => {
                         warnings.push(format!(
-                            "Pad {} shape {other} is approximated by a rectangle",
-                            item.arg(1)
+                            "{} shape {other} is approximated by a rectangle",
+                            pad_label(item)
                         ));
                         PadShape::Rect
                     }
@@ -671,10 +709,17 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                         .iter()
                         .any(|l| *l == name || *l == format!("*{kind}") || *l == format!("F&B{kind}"))
                 };
+                // A pad on a paste layer alone is a stencil opening with no
+                // copper, on the side of its paste.
+                let opening = paste_only(item);
                 let back = drill.is_none()
-                    && named.as_ref().is_some_and(|l| has(l, "B.Cu") && !has(l, "F.Cu"));
+                    && named.as_ref().is_some_and(|l| if opening {
+                        has(l, "B.Paste") && !has(l, "F.Paste")
+                    } else {
+                        has(l, "B.Cu") && !has(l, "F.Cu")
+                    });
                 let mut layers = PadLayers::default();
-                if let Some(named) = &named {
+                if let Some(named) = named.as_ref().filter(|_| !opening) {
                     let (front_cu, back_cu) = if drill.is_some() { (true, true) } else { (!back, back) };
                     layers.cover_front = front_cu && !has(named, "F.Mask");
                     layers.cover_back = back_cu && !has(named, "B.Mask");
@@ -714,8 +759,8 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                         }
                         None => {
                             warnings.push(format!(
-                                "Pad {} shape custom is approximated by a rectangle",
-                                item.arg(1)
+                                "{} shape custom is approximated by a rectangle",
+                                pad_label(item)
                             ));
                             shape = PadShape::Rect;
                         }
@@ -735,8 +780,8 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                     (w, h) = (f64::from(max.x - min.x) / 1000., f64::from(max.y - min.y) / 1000.);
                 } else if boxed {
                     warnings.push(format!(
-                        "Pad {} rotated {rotation}° is approximated by its bounding box",
-                        item.arg(1)
+                        "{} rotated {rotation}° is approximated by its bounding box",
+                        pad_label(item)
                     ));
                 }
                 let (dx, dy) = (drill.unwrap_or(0), drill_height.or(drill).unwrap_or(0));
@@ -746,7 +791,7 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                     // between the heights of its left and right sides.
                     trapezoid_delta.x = -trapezoid_delta.x;
                 }
-                pads.push(Pad {
+                let pad = Pad {
                     number: if kind == "np_thru_hole" {
                         String::new()
                     } else {
@@ -764,7 +809,15 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                     trapezoid_delta,
                     polygon,
                     vias: None,
-                });
+                    zone_connection: item
+                        .child("zone_connect")
+                        .and_then(|connect| crate::board::zones::PadZoneConnection::from_kicad(connect.arg(1))),
+                };
+                if opening {
+                    apertures.push(PasteAperture { pad, net: String::new() });
+                } else {
+                    pads.push(pad);
+                }
             }
             "fp_line" if layer.is_some() => {
                 let points = vec![frame.point(xy(item.required("start")?)?), frame.point(xy(item.required("end")?)?)];
@@ -880,9 +933,31 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
             model,
             courtyard_margin: None,
             graphics: drawn,
+            embedded: vec![],
+            apertures,
         },
         warnings,
     ))
+}
+
+/// A pad as a message names it: by number, or by position when it has none.
+fn pad_label(pad: &Expr) -> String {
+    match pad.arg(1) {
+        "" => format!("Unnumbered pad{}", pad_at(pad)),
+        number => format!("Pad {number}"),
+    }
+}
+
+/// Where a pad sits in its footprint, as a message gives it: " at (x, y) mm".
+fn pad_at(pad: &Expr) -> String {
+    pad.child("at").map_or(String::new(), |at| format!(" at ({}, {}) mm", at.arg(1), at.arg(2)))
+}
+
+/// Whether a KiCad pad is a paste opening alone: a surface-mount pad whose
+/// layers are one side's paste and nothing else, with no copper under it.
+fn paste_only(pad: &Expr) -> bool {
+    let layers: Vec<&str> = pad.child("layers").map_or(vec![], |l| l.list().iter().skip(1).map(Expr::atom).collect());
+    matches!(pad.arg(2), "smd" | "connect") && matches!(layers.as_slice(), ["F.Paste"] | ["B.Paste"])
 }
 
 /// Where KiCad puts a footprint's 3D model, as a row-major 4×4 matrix taking a point

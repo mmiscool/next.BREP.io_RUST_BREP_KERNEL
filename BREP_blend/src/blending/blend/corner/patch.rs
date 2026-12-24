@@ -344,43 +344,33 @@ pub fn build_general_corner_patch(
 }
 
 // ----------------------------------------------------------------------
-// The exact octant for an orthogonal corner (the box fillet's corner
-// closures). On a corner whose three mate normals are mutually orthogonal
-// the three tangent arcs are iso-parameter lines of the sphere revolved
-// about one normal with another as its x-axis — the equator and two
+// The exact octant for an orthogonal corner (the box fillet's
+// corner closures: an analytic surface first when three or four ribs
+// permit it).  On a corner whose three mate normals are mutually
+// orthogonal the three tangent arcs are iso-parameter lines of the sphere
+// revolved about one normal with another as its x-axis — the equator and two
 // meridians — so the patch's pcurves are exact parameter lines and nothing
 // is fitted ([`build_octant_face`], which `round_convex_corner` already
-// uses). The general patch fits each arc's track on a sphere framed away
+// uses).  The general patch fits each arc's track on a sphere framed away
 // from its poles (`fit_curve_track`, 512 dense samples), which on the box
 // fillet is 28.1 of the surgery's 28.4 ms of closures (measured 2026-10-12:
 // the fit 19.1, the projection 9.2; a coarser dense grid moves the body's
 // bytes at 256 samples already and verifies the same rungs against fewer
-// midpoints). The octant's pole is a degenerate edge the caller must push
-// into the solid, hence the pair returned. Behind `BREP_BLEND_EXACT_OCTANT`
-// (default on, see `exact_octant_on`); it moves the box pin's bytes, whose
-// fitted road the byte pins hold with `historical_corner_for_test`.
+// midpoints).  The octant's pole is a degenerate edge the caller must push
+// into the solid, hence the pair returned.  Default since its
+// promotion (2026-10-28): after fixes for two regressions (a concave
+// corner's sense, the delete-face readers' pole), with thicken
+// and the offset shell's joint path reading a pole vertex that is also a
+// corner of real edges; the pinched shells' edge-use reads skip a degenerate
+// edge as `validate` does.  It moved the box pin's bytes.
 // ----------------------------------------------------------------------
 
-/// `BREP_BLEND_EXACT_OCTANT=1`/`on` turns the exact octant on, `=0`/`off`
-/// off; `set_exact_octant_for_test` forces it on a test's own thread. Default
-/// ON since lane O's promotion (2026-10-28): lane N fixed its two census
-/// regressions (a concave corner's sense, the delete-face readers' pole), and
-/// lane O taught thicken and the offset shell's joint lane to read a pole
-/// vertex that is also a corner of real edges; the pinched shells' edge-use
-/// reads skip a degenerate edge as `validate` does.
-const EXACT_OCTANT_DEFAULT: bool = true;
-
-pub(in crate::blend) fn exact_octant_on() -> bool {
-    switch!(live "BREP_BLEND_EXACT_OCTANT", EXACT_OCTANT_DEFAULT)
-}
-
-
 /// [`build_general_corner_patch`], taking the exact octant first when the
-/// switch is on and the corner permits it: three mutually orthogonal normals
+/// corner permits it: three mutually orthogonal normals
 /// (to 1e-12) and three arcs whose ends sit on the tangent points
 /// `C + r·nₖ` (to 1e-9·(1 + r)) in one consistent cycle.  Returns the face
 /// and, for the octant, its degenerate pole edge, which the caller pushes
-/// into the solid's edges.  Every other corner, and the switch off, is the
+/// into the solid's edges.  Every other corner is the
 /// fitted patch with `None`, byte for byte.
 pub fn build_corner_patch_exact(
     center: Vec3,
@@ -391,10 +381,21 @@ pub fn build_corner_patch_exact(
     name: Option<&str>,
     next_id: &mut dyn FnMut() -> u64,
 ) -> Result<(FaceRecord, Option<EdgeRecord>), KernelRefusal> {
-    if exact_octant_on() {
-        if let Some((face, pole)) = try_exact_octant(center, radius, normals, arc_edges, outward, name, next_id)? {
-            return Ok((face, Some(pole)));
-        }
+    build_corner_patch_with_limit(center, radius, normals, arc_edges, outward, name, next_id, ball::OCTANT_DOT)
+}
+
+pub(in crate::blend) fn build_corner_patch_with_limit(
+    center: Vec3,
+    radius: f64,
+    normals: &[Vec3],
+    arc_edges: &[EdgeRecord],
+    outward: bool,
+    name: Option<&str>,
+    next_id: &mut dyn FnMut() -> u64,
+    angle_limit: f64,
+) -> Result<(FaceRecord, Option<EdgeRecord>), KernelRefusal> {
+    if let Some((face, pole)) = try_exact_octant(center, radius, normals, arc_edges, outward, name, next_id, angle_limit)? {
+        return Ok((face, Some(pole)));
     }
     Ok((build_general_corner_patch(center, radius, normals, arc_edges, outward, name, next_id)?, None))
 }
@@ -409,11 +410,12 @@ fn try_exact_octant(
     outward: bool,
     name: Option<&str>,
     next_id: &mut dyn FnMut() -> u64,
+    angle_limit: f64,
 ) -> Result<Option<(FaceRecord, EdgeRecord)>, KernelRefusal> {
     if normals.len() != 3 || arc_edges.len() != 3 {
         return Ok(None);
     }
-    let orthogonal = (0..3).all(|i| ((i + 1)..3).all(|j| normals[i].dot(normals[j]).abs() <= 1e-12));
+    let orthogonal = (0..3).all(|i| ((i + 1)..3).all(|j| normals[i].dot(normals[j]).abs() <= angle_limit));
     if !orthogonal || normals.iter().any(|n| (n.length() - 1.0).abs() > 1e-12) {
         return Ok(None);
     }

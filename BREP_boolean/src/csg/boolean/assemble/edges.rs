@@ -415,8 +415,7 @@ pub fn reconstruct_edges_from_carriers(solid: &mut BrepSolid, tolerance: f64) ->
 
 /// [`reconstruct_edges_from_carriers`] over the edges with a use on a face
 /// in `scope` (`None` reads every edge): a boolean passes the faces it
-/// touched; an edge between two untouched faces stands where the operand
-/// put it.
+/// touched; an edge between two untouched faces stands where the operand put it.
 pub fn reconstruct_edges_from_carriers_in(
     solid: &mut BrepSolid,
     tolerance: f64,

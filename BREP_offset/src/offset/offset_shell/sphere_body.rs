@@ -1,5 +1,4 @@
-//! Lane O row 36 (`BREP_OFFSET_SPHERE_BODY`, default on since batch 17; `0`/`off` restores the pipeline):
-//! the offset BODY of a ball, built directly.
+//! The offset BODY of a ball, built directly.
 //!
 //! A sphere's normal is radial, so the offset of every point of a sphere of
 //! radius `R` about `c` is that point scaled about `c` by `k = (R ± d)/R`. A
@@ -17,20 +16,11 @@
 //! refusal the pipeline would not give.
 use super::*;
 
-/// The switch, default on (batch 17): `0`/`off` sends the whole-body offset of a ball
-/// to the pipeline instead of the lane.
-fn sphere_body_on() -> bool {
-    switch!("BREP_OFFSET_SPHERE_BODY", true)
-}
 
-
-/// The lane's answer, or `None` when it declines (or the switch is off).
+/// The lane's answer, or `None` when it declines.
 /// `distance` carries the pipeline's sign: positive moves opposite each face's
 /// outward normal.
 pub(super) fn sphere_body(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !sphere_body_on() {
-        return None;
-    }
     match build(source, distance) {
         Ok(result) => {
             os_debug!("sphere body lane built (thread {})", std::thread::current().name().unwrap_or("main"));

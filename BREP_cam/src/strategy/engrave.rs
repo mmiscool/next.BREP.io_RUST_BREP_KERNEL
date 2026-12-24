@@ -1,4 +1,4 @@
-//! Engrave and V-carve (lane C5 row 6). Engraving runs the tool centre
+//! Engrave and V-carve. Engraving runs the tool centre
 //! along chains in depth levels. V-carving fills closed regions with a
 //! V-bit whose depth follows the local width: at depth `h` the bit of half
 //! angle `a` is `h tan a` wide, so the region offset inward by `h tan a` at

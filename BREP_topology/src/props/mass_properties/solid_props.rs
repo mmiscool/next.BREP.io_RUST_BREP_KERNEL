@@ -103,11 +103,6 @@ fn profiled_scalar_properties(
     let token = super::profile::begin("solid_mass_properties");
     let result = solid_mass_properties_cached(solid, query_mode);
     super::profile::end(token);
-    if result.is_ok() && sign_terms_oracle_enabled() && solid.kind == crate::BodyKind::Solid
-        && !solid.shells.is_empty() && solid.shells.iter().all(|shell| !shell.faces.is_empty())
-    {
-        verify_solid_sign_terms(solid)?;
-    }
     if let (Some(dump), Ok(properties)) = (super::profile::identity_dump(), result.as_ref()) {
         super::profile::emit_identity(
             dump,
@@ -150,7 +145,7 @@ fn solid_mass_properties_cached(
     solid.mass_properties_cache.entry.set(None);
     let eager = query_mode != Mode::Off && scalar_can_fill_moments(solid);
     if eager && query_mode == Mode::On {
-        let caps = super::sphere_caps::sphere_caps_mode();
+        let caps = super::sphere_caps::sphere_caps_on();
         if let Some(full) = full_one_read_keep(solid, identity) {
             solid.mass_properties_cache.full.set(Some((identity, caps, full)));
             return Ok(MassProperties { volume: full.volume, surface_area: full.surface_area });
@@ -174,7 +169,6 @@ fn scalar_can_fill_moments(solid: &BrepSolid) -> bool {
         && moments_fill_allowed()
         && moments_one_pass_mode() == Mode::On
         && !super::profile::mass_profile_enabled()
-        && !sign_terms_oracle_enabled()
         && super::profile::identity_dump().is_none()
         && solid.shells.iter().flat_map(|shell| &shell.faces)
             .any(|face| face.surface.degree_u > 1 || face.surface.degree_v > 1)
@@ -199,12 +193,11 @@ fn check_scalar_fills_moments(
 }
 
 /// Whether a full reading may be read in one pass and kept:
-/// the memo on (`BREP_MASS_MOMENTS_MEMO`, not its check) and allowed to keep
-/// a reading on this thread now (`moments_memo_holds`: switches read once,
+/// the moments memo allowed to keep a reading on this thread now (`moments_memo_holds`: switches read once,
 /// no sign reading's scope open, which covers the coarse quadtree and the
 /// sliver measure, nothing forced for a test).
 fn moments_fill_allowed() -> bool {
-    matches!(moments_memo_mode(), crate::env_read::Mode::On) && moments_memo_holds()
+    moments_memo_holds()
 }
 
 pub fn solid_mass_properties_inner(solid: &BrepSolid) -> Result<MassProperties, String> {
@@ -228,7 +221,9 @@ pub fn solid_mass_properties_inner(solid: &BrepSolid) -> Result<MassProperties, 
             let line_before = face_lines.then(super::profile::snapshot);
             let line_started = face_lines.then(Instant::now);
             let gate_started = super::profile::profile_started();
-            let (area, volume) = if let Some(values) = biperiodic_band_integral(face, &kinds)? {
+            let (area, volume) = if let Some(values) = super::iso_flux::scalars(face, reference) {
+                values
+            } else if let Some(values) = biperiodic_band_integral(face, &kinds)? {
                 mass_profile(|p| {
                     p.route_biperiodic += 1;
                     p.gate_ms += super::profile::elapsed_ms(gate_started);
@@ -309,9 +304,6 @@ pub fn solid_signed_volume(solid: &BrepSolid) -> Result<f64, String> {
         solid_signed_volume_uncached(solid)
     };
     super::profile::end(token);
-    if result.is_ok() && sign_terms_oracle_enabled() && solid.kind == crate::BodyKind::Solid {
-        verify_solid_sign_terms(solid)?;
-    }
     if let (Some(dump), Ok(volume)) = (super::profile::identity_dump(), result.as_ref()) {
         super::profile::emit_identity(dump, "solid_signed_volume", solid, &[("signed_bits", *volume)]);
     }
@@ -365,11 +357,7 @@ pub fn solid_signed_volume_for_sign(solid: &BrepSolid, bar: f64) -> Result<f64, 
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,
     };
-    let result = solid_signed_volume_for_sign_with_bound(solid, bar, enabled);
-    if result.is_ok() && sign_terms_oracle_enabled() {
-        verify_solid_sign_terms(solid)?;
-    }
-    result
+    solid_signed_volume_for_sign_with_bound(solid, bar, enabled)
 }
 
 pub fn solid_signed_volume_for_sign_with_bound(solid: &BrepSolid, bar: f64, enabled: bool) -> Result<f64, String> {
@@ -401,22 +389,6 @@ pub fn solid_signed_volume_for_sign_with_bound(solid: &BrepSolid, bar: f64, enab
 /// The quadtree depth of [`solid_sign_coarse_certificate`]: boundary cells
 /// split this often, against four times for the exact reading.
 pub const COARSE_SIGN_DEPTH: usize = 1;
-
-/// `BREP_SEW_SIGN_COARSE_THIN` (default on since the 2026-11-20
-/// promotion; `=0` restores the coarse quadtree on every face): in
-/// [`solid_sign_coarse_certificate`], a face whose trim cannot hold one whole
-/// coarse cell ([`trim_holds_no_coarse_cell`]) is read by its exact route
-/// instead of the coarse quadtree. The coarse pass reads nothing of such a
-/// face and bounds all of it by its net, so this only replaces a bound with
-/// the reading's own terms.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn sign_coarse_thin_enabled() -> bool {
-    sign_coarse_thin_switch()
-}
-
-pub(crate) fn sign_coarse_thin_switch() -> bool {
-    crate::switch!("BREP_SEW_SIGN_COARSE_THIN", true)
-}
 
 /// Whether no cell of the coarse quadtree at `depth` can lie inside the
 /// face's trim, so that the coarse pass would integrate none of it. The
@@ -486,8 +458,7 @@ pub struct CoarseSign {
 /// `depth` and the partial cells left there are NOT integrated
 /// ([`super::trimmed::with_coarse_quadtree`]). The full cells, the chord
 /// corrections and every other route are term for term the exact reading's.
-/// Under `BREP_SEW_SIGN_COARSE_THIN` ([`sign_coarse_thin_enabled`]) a face
-/// whose trim cannot hold one whole cell at `depth`
+/// A face whose trim cannot hold one whole cell at `depth`
 /// ([`trim_holds_no_coarse_cell`]) is read whole by its exact route, with no
 /// skipped region and so no bound: a thin strip of a full-turn carrier, whose
 /// coarse cells are all boundary cells, otherwise adds its whole area times
@@ -576,9 +547,8 @@ fn coarse_certificate(solid: &BrepSolid, depth: usize, exact_declined: bool) -> 
     }
     faces.sort_by(|a, b| b.3.total_cmp(&a.3));
     {
-        let thin_route = sign_coarse_thin_switch();
         for &(face, local, reference, _) in &faces {
-            let (terms, measure) = if thin_route && trim_holds_no_coarse_cell(face, depth) {
+            let (terms, measure) = if trim_holds_no_coarse_cell(face, depth) {
                 // Read whole by its exact route: bound zero, the reading's own terms.
                 (face_volume_terms_about(face, local), super::trimmed::CoarseMeasure { depth, ..Default::default() })
             } else {
@@ -645,14 +615,12 @@ fn control_box_volume(solid: &BrepSolid) -> f64 {
     if volume.is_finite() { volume } else { f64::INFINITY }
 }
 
-/// `BREP_SIGN_SLIVER_BOUND` (on by default since 2026-11-03,
-/// promotion; `0`/`off` restores the reading alone): before the sign
-/// reading, try a certificate that integrates every face's cells exactly as
-/// the reading does but skips the surface stations of its chord corrections,
-/// bounding them instead (see [`sliver_bound_certificate`]). Read on every
-/// call.
+/// Before the sign reading, try a certificate that integrates every face's
+/// cells exactly as the reading does but skips the surface stations of its
+/// chord corrections, bounding them instead (see [`sliver_bound_certificate`]).
+/// Always, except where a test forces the reading alone.
 fn sliver_bound_enabled() -> bool {
-    switch!(live "BREP_SIGN_SLIVER_BOUND", true)
+    true
 }
 
 
@@ -677,31 +645,12 @@ fn sliver_bound_enabled() -> bool {
 /// `None`, and the reading runs as before (an error anywhere also yields
 /// `None`, so the reading reports it).
 ///
-/// Under `BREP_SIGN_CANONICAL_LOOPS` ([`sign_canonical_loops_mode`]) every face
-/// is read in its canonical rotation ([`canonical_loops`]), so that a face a
-/// later boolean hands back with its loops started one coedge further on keys
-/// and reads the same terms as before.
+/// Every face is read in its canonical rotation ([`canonical_loops`]), so
+/// that a face a later boolean hands back with its loops started one coedge
+/// further on keys and reads the same terms as before.
 pub fn sliver_bound_certificate(solid: &BrepSolid, bar: f64) -> Option<f64> {
-    match sign_canonical_loops_mode() {
-        crate::env_read::Mode::Off => sliver_bound_reading(solid, bar, false),
-        crate::env_read::Mode::On => sliver_bound_reading(solid, bar, true),
-        crate::env_read::Mode::Check => {
-            let given = sliver_bound_reading(solid, bar, false);
-            let canonical = sliver_bound_reading(solid, bar, true);
-            canonical_loops_check(solid, given, canonical);
-            given
-        }
-    }
+    sliver_bound_reading(solid, bar)
 }
-
-/// `BREP_SIGN_CANONICAL_LOOPS` (default on since the 2026-11-21
-/// promotion; `0|off` reads every face as given; `check` reads both and prints
-/// one `mass.sign_canonical_check` line per certificate, the given rotation
-/// deciding): see [`sliver_bound_certificate`].
-pub fn sign_canonical_loops_mode() -> crate::env_read::Mode {
-    crate::mode_switch!(live "BREP_SIGN_CANONICAL_LOOPS", true)
-}
-
 
 /// `face` with each loop started at the coedge that makes its sequence of
 /// `(pcurve identity, sense)` least (loop order kept): the same region, read
@@ -744,81 +693,6 @@ pub fn sign_face_identity(face: &FaceRecord, reference: Vec3) -> [u64; 2] {
     super::identity::face_contribution_identity(face, local)
 }
 
-/// The check mode of `BREP_SIGN_CANONICAL_LOOPS`: both certificates' verdicts,
-/// and per face the worst relative difference between its bounded terms read
-/// in the given and the canonical rotation (its contribution about the shell
-/// reference against the face's own magnitude, and its vector area).
-fn canonical_loops_check(solid: &BrepSolid, given: Option<f64>, canonical: Option<f64>) {
-    let (mut faces, mut rotated, mut worst_contribution, mut worst_area, mut unread) = (0usize, 0usize, 0.0f64, 0.0f64, 0usize);
-    let mut worst_face = String::from("-");
-    let mut worst_of_bound = 0.0f64;
-    // The certificate's margin is relative to the faces' summed magnitudes, so
-    // each face's difference is read against that too.
-    let (mut worst_absolute, mut total_magnitude) = (0.0f64, 0.0f64);
-    super::trimmed::with_straight_corrections_skipped(|| {
-        for shell in &solid.shells {
-            let Ok(reference) = shell_volume_reference(shell) else { continue };
-            for face in &shell.faces {
-                faces += 1;
-                if let Some(local) = face_volume_reference(face) {
-                    if let Ok(terms) = face_volume_terms_about(face, local) {
-                        let area = Vec3::new(terms[1], terms[2], terms[3]);
-                        total_magnitude += (terms[0] + local.sub(reference).dot(area)).abs();
-                    }
-                }
-                let canon = canonical_loops(face);
-                let std::borrow::Cow::Owned(canon) = canon else { continue };
-                rotated += 1;
-                let read = |face: &FaceRecord| {
-                    let local = face_volume_reference(face).unwrap_or(reference);
-                    let offset = local.sub(reference).length();
-                    let (terms, bound) = match bounded_face_terms(face, local) {
-                        Some((terms, per_offset, fixed, _)) => (terms, fixed + per_offset * offset),
-                        None => (face_volume_terms_about(face, local).ok()?, 0.0),
-                    };
-                    let area = Vec3::new(terms[1], terms[2], terms[3]);
-                    Some((terms[0] + local.sub(reference).dot(area), area, terms[0].abs() + offset * area.length(), bound))
-                };
-                match (read(face), read(&canon)) {
-                    (Some((c0, a0, m0, b0)), Some((c1, a1, m1, b1))) => {
-                        // Both readings leave the same region's corrections out and bound them:
-                        // their difference must lie inside the two bounds together.
-                        worst_of_bound = worst_of_bound.max((c0 - c1).abs() / (b0 + b1).max(f64::MIN_POSITIVE));
-                        worst_absolute = worst_absolute.max((c0 - c1).abs());
-                        let magnitude = m0.max(m1).max(f64::MIN_POSITIVE);
-                        let relative = (c0 - c1).abs() / magnitude;
-                        if relative > worst_contribution {
-                            worst_contribution = relative;
-                            let (closed_u, closed_v) = face.surface.closed_directions().unwrap_or((false, false));
-                            worst_face = format!(
-                                "{}:{}{}:loops{}",
-                                face.surface.analytic().map_or("freeform", |kind| kind.kind_label()).replace(' ', "_"),
-                                if closed_u { "U" } else { "u" },
-                                if closed_v { "V" } else { "v" },
-                                face.loops.len()
-                            );
-                        }
-                        worst_area = worst_area.max(a0.sub(a1).length() / a0.length().max(a1.length()).max(f64::MIN_POSITIVE));
-                    }
-                    _ => unread += 1,
-                }
-            }
-        }
-    });
-    let verdict = |value: Option<f64>| if value.is_some() { "certified" } else { "none" };
-    // Both certify, or both leave the sign to the reading: anything else is a
-    // disagreement to look at, though either outcome stays sound.
-    let agree = given.is_some() == canonical.is_some();
-    eprintln!(
-        "mass.sign_canonical_check{} given={} canonical={} faces={faces} rotated={rotated} unread={unread} worst_rel_contribution={worst_contribution:.3e} worst_rel_area={worst_area:.3e} worst_face={worst_face} difference_of_bound={worst_of_bound:.3e} difference_of_shell={:.3e} thread={}",
-        if agree { "" } else { " DISAGREE" },
-        verdict(given),
-        verdict(canonical),
-        worst_absolute / total_magnitude.max(f64::MIN_POSITIVE),
-        std::thread::current().name().unwrap_or("-"),
-    );
-}
-
 /// A face's bounded sign terms read about `from` (the canonical rotation's
 /// reference), restated about `to` (the given rotation's): the volume term moves
 /// by `(from - to) · area`, exactly as the divergence theorem moves it, and the
@@ -850,14 +724,14 @@ fn rebase_terms(from: Vec3, to: Vec3, terms: [f64; 4]) -> [f64; 4] {
     [terms[0] + from.sub(to).dot(area), terms[1], terms[2], terms[3]]
 }
 
-fn sliver_bound_reading(solid: &BrepSolid, bar: f64, canonical: bool) -> Option<f64> {
+fn sliver_bound_reading(solid: &BrepSolid, bar: f64) -> Option<f64> {
     if !bar.is_finite() {
         return None;
     }
     let token = super::profile::begin("solid_sign_sliver_bound");
-    // `BREP_SIGN_PREFETCH`: a large solid's face terms start on idle threads;
+    // A large solid's face terms start on idle threads ([`SignPrefetch`]);
     // the loop below takes each finished one in place of computing it.
-    let mut prefetched = SignPrefetch::spawn(solid, canonical);
+    let mut prefetched = SignPrefetch::spawn(solid);
     let outcome = super::trimmed::with_straight_corrections_skipped(|| -> Option<(f64, f64, f64, f64, [usize; 3])> {
         let (mut reading, mut magnitude, mut bound, mut scale) = (0.0, 0.0, 0.0, 0.0);
         let mut counts = [0usize; 3]; // exact terms held, bounded, integrated exactly
@@ -870,9 +744,9 @@ fn sliver_bound_reading(solid: &BrepSolid, bar: f64, canonical: bool) -> Option<
                 // own reference, then restated about the given rotation's, so every
                 // number below is the given rotation's to rounding.
                 let given = face_volume_reference(face).unwrap_or(reference);
-                let held = if canonical { canonical_loops(face) } else { std::borrow::Cow::Borrowed(face) };
+                let held = canonical_loops(face);
                 let read_face: &FaceRecord = &held;
-                let local = if canonical { face_volume_reference(read_face).unwrap_or(reference) } else { given };
+                let local = face_volume_reference(read_face).unwrap_or(reference);
                 let identity = super::identity::face_contribution_identity(read_face, local);
                 let moved = [local.x, local.y, local.z].map(f64::to_bits) != [given.x, given.y, given.z].map(f64::to_bits);
                 let offset = given.sub(reference);
@@ -946,27 +820,18 @@ fn sliver_bound_reading(solid: &BrepSolid, bar: f64, canonical: bool) -> Option<
     certified.then_some(lower)
 }
 
-/// `BREP_SIGN_PREFETCH` (default on; `0` off, `check` compares): the sliver
-/// certificate's face terms for a solid of [`SIGN_PREFETCH_MIN_FACES`] or more
-/// faces are computed on idle pool threads ahead of its face loop
-/// ([`crate::claim_slots`]). Each helper computes exactly what the loop would
-/// on a memo miss — [`bounded_face_terms`], and [`face_volume_terms_about`]
-/// when that declines — under the same straight-chord flag, on a clone of the
-/// face, about the same local reference. The loop is unchanged: it consults
-/// the memos in the same order, and only where it would have computed a term
-/// does it take the helper's instead (or compute it, when the helper has not
-/// finished; it never waits). `check` computes every term on the loop as before
-/// and compares it with the helper's (`mass.sign_prefetch` under
-/// `BREP_PROFILE`). A helper's face-level profile counters are not added to
-/// the loop's `mass.profile` line.
+/// The sliver certificate's face terms for a solid of
+/// [`SIGN_PREFETCH_MIN_FACES`] or more faces are computed on idle pool threads
+/// ahead of its face loop ([`crate::claim_slots`]). Each helper computes
+/// exactly what the loop would on a memo miss — [`bounded_face_terms`], and
+/// [`face_volume_terms_about`] when that declines — under the same
+/// straight-chord flag, on a clone of the face, about the same local
+/// reference. The loop is unchanged: it consults the memos in the same order,
+/// and only where it would have computed a term does it take the helper's
+/// instead (or compute it, when the helper has not finished; it never waits).
+/// A helper's face-level profile counters are not added to the loop's
+/// `mass.profile` line.
 const SIGN_PREFETCH_MIN_FACES: usize = 64;
-
-fn sign_prefetch_mode() -> crate::env_read::Mode {
-    #[cfg(not(test))]
-    {
-        crate::mode_switch!("BREP_SIGN_PREFETCH", true)
-    }
-}
 
 
 type BoundedTerms = Option<([f64; 4], f64, f64, f64)>;
@@ -985,46 +850,34 @@ fn sign_job(job: SignJob) -> SignReady {
     })
 }
 
-#[derive(Clone, Copy, Default)]
-struct SignPrefetchTally {
-    check: bool,
-    hits: usize,
-    compared: usize,
-    disagree: usize,
-}
-
 thread_local! {
-    /// The tally of the certificate loop running on this thread, if prefetched.
-    static SIGN_PREFETCH_TALLY: std::cell::Cell<Option<SignPrefetchTally>> = const { std::cell::Cell::new(None) };
+    /// How many helper terms the certificate loop running on this thread used,
+    /// if prefetched.
+    static SIGN_PREFETCH_HITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 struct SignPrefetch {
     slots: crate::claim_slots::ClaimSlots<SignJob, SignReady>,
-    previous: Option<SignPrefetchTally>,
+    previous: Option<usize>,
 }
 
 impl SignPrefetch {
-    fn spawn(solid: &BrepSolid, canonical: bool) -> Option<Self> {
-        let mode = sign_prefetch_mode();
+    fn spawn(solid: &BrepSolid) -> Option<Self> {
         let faces: usize = solid.shells.iter().map(|shell| shell.faces.len()).sum();
-        if mode == crate::env_read::Mode::Off
-            || faces < SIGN_PREFETCH_MIN_FACES
-            || !crate::claim_slots::helpers_available()
-        {
+        if faces < SIGN_PREFETCH_MIN_FACES || !crate::claim_slots::helpers_available() {
             return None;
         }
         let mut jobs = Vec::with_capacity(faces);
         for shell in &solid.shells {
             let reference = shell_volume_reference(shell).ok()?;
             for face in &shell.faces {
-                let face = if canonical { canonical_loops(face).into_owned() } else { face.clone() };
+                let face = canonical_loops(face).into_owned();
                 let local = face_volume_reference(&face).unwrap_or(reference);
                 jobs.push(SignJob { face, local });
             }
         }
         let slots = crate::claim_slots::ClaimSlots::spawn(jobs, sign_job)?;
-        let tally = SignPrefetchTally { check: mode == crate::env_read::Mode::Check, ..Default::default() };
-        let previous = SIGN_PREFETCH_TALLY.with(|cell| cell.replace(Some(tally)));
+        let previous = SIGN_PREFETCH_HITS.with(|cell| cell.replace(Some(0)));
         Some(Self { slots, previous })
     }
 
@@ -1033,44 +886,25 @@ impl SignPrefetch {
     }
 
     fn report(self) {
-        let tally = SIGN_PREFETCH_TALLY.with(|cell| cell.replace(self.previous)).unwrap_or_default();
+        let hits = SIGN_PREFETCH_HITS.with(|cell| cell.replace(self.previous)).unwrap_or_default();
         if crate::profile::profile_enabled() {
             profile_line!(
-                "mass.sign_prefetch faces={} check={} taken={} claimed={} hits={} compared={} disagree={}",
+                "mass.sign_prefetch faces={} taken={} claimed={} hits={hits}",
                 self.slots.len(),
-                u8::from(tally.check),
                 self.slots.taken,
                 self.slots.claimed,
-                tally.hits,
-                tally.compared,
-                tally.disagree
             );
         }
     }
 }
 
-/// A helper's value when the loop holds one for this face, else `compute`;
-/// in check mode always `compute`, compared with the helper's to the bit
-/// (shortest round-trip rendering of every float).
-fn prefetched_or<T: std::fmt::Debug>(ready: Option<T>, compute: impl FnOnce() -> T) -> T {
+/// A helper's value when the loop holds one for this face, else `compute`.
+fn prefetched_or<T>(ready: Option<T>, compute: impl FnOnce() -> T) -> T {
     let Some(value) = ready else {
         return compute();
     };
-    let check = SIGN_PREFETCH_TALLY.with(|cell| cell.get()).is_some_and(|tally| tally.check);
-    if !check {
-        SIGN_PREFETCH_TALLY.with(|cell| cell.set(cell.get().map(|mut tally| { tally.hits += 1; tally })));
-        return value;
-    }
-    let fresh = compute();
-    let agrees = format!("{fresh:?}") == format!("{value:?}");
-    SIGN_PREFETCH_TALLY.with(|cell| {
-        cell.set(cell.get().map(|mut tally| {
-            tally.compared += 1;
-            tally.disagree += usize::from(!agrees);
-            tally
-        }))
-    });
-    fresh
+    SIGN_PREFETCH_HITS.with(|cell| cell.set(cell.get().map(|hits| hits + 1)));
+    value
 }
 
 /// One face's sign terms with the chord corrections bounded, as
@@ -1215,30 +1049,6 @@ fn solid_sign_terms_reading(solid: &BrepSolid) -> Result<(f64, f64), String> {
     })
 }
 
-fn sign_terms_oracle_enabled() -> bool {
-    switch!(live "BREP_SIGN_TERMS_ORACLE", false)
-}
-
-/// Diagnostic census only; the shipped reading and the sphere certificate
-/// stay unchanged. The cold oracle never uses the mass cache or reading memo.
-fn verify_solid_sign_terms(solid: &BrepSolid) -> Result<(), String> {
-    let token = super::profile::begin("solid_sign_terms_oracle");
-    let reading = solid_sign_terms_reading(solid).map(|pair| pair.0);
-    super::profile::end(token);
-    check_sign_terms(solid, reading?)
-}
-
-pub fn check_sign_terms(solid: &BrepSolid, reading: f64) -> Result<(), String> {
-    let exact = solid_signed_volume_uncached(solid)?;
-    let error = (reading - exact).abs();
-    let bar = 1e-9 * exact.abs();
-    if !reading.is_finite() || !exact.is_finite() || error > bar {
-        return Err(format!("sign terms oracle: retained {reading:.17e}, whole-body {exact:.17e}, error {error:.3e} exceeds {bar:.3e}"));
-    }
-    super::profile::emit_sign_oracle(solid, reading, exact)?;
-    Ok(())
-}
-
 /// [`shell_signed_volume`]'s sum under the caller's correction policy, with
 /// the sum of the face contributions' magnitudes beside it (the scale the
 /// sign reading's margin is read against).
@@ -1360,7 +1170,10 @@ pub fn shell_signed_volume(shell: &ShellRecord) -> Result<f64, String> {
         mass_profile(|p| p.faces += 1);
         let line_before = face_lines.then(super::profile::snapshot);
         let line_started = face_lines.then(Instant::now);
-        let contribution = face_volume_contribution_about(face, reference)?;
+        let contribution = match super::iso_flux::scalars(face, reference) {
+            Some((_, volume)) => volume,
+            None => face_volume_contribution_about(face, reference)?,
+        };
         emit_face_line(
             "shell_signed_volume",
             0,
@@ -1402,9 +1215,11 @@ pub(super) fn affine_moment(face: &FaceRecord, kind: Integrand) -> Result<f64, S
         let point = p00.add(du.scale(u - u0)).add(dv.scale(v - v0));
         integrand_value(kind, point, weighted_normal)
     };
+    // The antiderivative's anchor: u0, or the trim's own u under BREP_MASS_AFFINE_CENTRED.
+    let from = super::affine_centred::anchor(face)?.map_or(u0, |centre| centre.x);
     let inner = |u: f64, v: f64| {
-        let half = (u - u0) * 0.5;
-        let middle = (u + u0) * 0.5;
+        let half = (u - from) * 0.5;
+        let middle = (u + from) * 0.5;
         let mut sum = 0.0;
         for index in 0..GAUSS_X.len() {
             sum += GAUSS_W[index] * g(middle + half * GAUSS_X[index], v);
@@ -1504,9 +1319,10 @@ pub(super) fn affine_moments_multi(face: &FaceRecord, kinds: &[Integrand]) -> Re
     let weighted_normal = du.cross(dv);
     let point_at = |u: f64, v: f64| p00.add(du.scale(u - u0)).add(dv.scale(v - v0));
     let g = |kind: Integrand, u: f64, v: f64| integrand_value(kind, point_at(u, v), weighted_normal);
+    let from = super::affine_centred::anchor(face)?.map_or(u0, |centre| centre.x);
     let inner = |kind: Integrand, u: f64, v: f64| {
-        let half = (u - u0) * 0.5;
-        let middle = (u + u0) * 0.5;
+        let half = (u - from) * 0.5;
+        let middle = (u + from) * 0.5;
         let mut sum = 0.0;
         for index in 0..GAUSS_X.len() {
             sum += GAUSS_W[index] * g(kind, middle + half * GAUSS_X[index], v);
@@ -1518,8 +1334,8 @@ pub(super) fn affine_moments_multi(face: &FaceRecord, kinds: &[Integrand]) -> Re
     let hoist = crate::switch!("BREP_MASS_AFFINE_MOMENT_POINTS", true);
     let add_station = |totals: &mut [f64], u: f64, v: f64, weight: f64, tangent_y: f64| {
         if hoist {
-            let half = (u - u0) * 0.5;
-            let middle = (u + u0) * 0.5;
+            let half = (u - from) * 0.5;
+            let middle = (u + from) * 0.5;
             let points = GAUSS_X.map(|x| point_at(middle + half * x, v));
             for (total, &kind) in totals.iter_mut().zip(kinds) {
                 let mut sum = 0.0;
@@ -1700,50 +1516,16 @@ pub fn principal_frame(inertia: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 /// path integrates the boundary with divergence-theorem quadrature. The
 /// opt-in polygon path shares its signed tetrahedra with scalar queries.
 pub fn solid_mass_properties_full(solid: &BrepSolid) -> Result<FullMassProperties, String> {
-    polyhedral_or(solid, true, || solid_mass_properties_full_reference(solid))
+    polyhedral_or(solid, true, || full_memo_reference(solid))
 }
 
-pub(super) fn solid_mass_properties_full_reference(solid: &BrepSolid) -> Result<FullMassProperties, String> {
-    match moments_memo_mode() {
-        crate::env_read::Mode::Off => solid_mass_properties_full_quadrature(solid),
-        crate::env_read::Mode::On => full_memo_reference(solid),
-        crate::env_read::Mode::Check => {
-            // The memo's entry, if it is this solid's, against a fresh read.
-            let fresh = solid_mass_properties_full_quadrature(solid);
-            if !moments_memo_holds() {
-                return fresh;
-            }
-            let identity = face_set_identity(solid);
-            let caps = super::sphere_caps::sphere_caps_mode();
-            let held = solid.mass_properties_cache.full.get().filter(|(id, route, _)| *id == identity && *route == caps);
-            match (held, fresh.as_ref()) {
-                (Some((_, _, held)), Ok(fresh)) => {
-                    let same = format!("{held:?}") == format!("{fresh:?}");
-                    eprintln!("mass.moments_memo{} faces={}", if same { "" } else { " DISAGREE" }, identity.faces);
-                }
-                (Some(_), Err(_)) => eprintln!("mass.moments_memo DISAGREE faces={} held a reading the fresh read refuses", identity.faces),
-                (None, _) => {}
-            }
-            solid.mass_properties_cache.full.set(fresh.as_ref().ok().map(|properties| (identity, caps, *properties)));
-            fresh
-        }
-    }
-}
-
-/// `BREP_MASS_MOMENTS_MEMO` (default on since 0.37.0, `=0` off; `=check` reads afresh every time,
-/// prints a `mass.moments_memo` line where the memo held this solid's
-/// reading, `DISAGREE` where it differs in any bit, and the fresh read
-/// decides): [`solid_mass_properties_full`] keeps its reading in the solid's
-/// [`MassPropertiesCache`] beside area and volume, under the same face-set
-/// content identity, read again on every call, so an edited solid misses.
-/// A caller asking for the centroid and then the inertia (the Info panel,
-/// a conformance adapter) read every moment twice.
-pub fn moments_memo_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_MASS_MOMENTS_MEMO", true)
-}
-
-/// The memo's route: this solid's held reading when its identity and the
-/// sphere caps route (read live) still match, otherwise a fresh read, kept
+/// The moments memo: [`solid_mass_properties_full`] keeps its reading in the
+/// solid's [`MassPropertiesCache`] beside area and volume, under the same
+/// face-set content identity, read again on every call, so an edited solid
+/// misses (a caller asking for the centroid and then the inertia, the Info
+/// panel or a conformance adapter, read every moment twice before). The
+/// memo's route: this solid's held reading when its identity and the
+/// sphere caps route still match, otherwise a fresh read, kept
 /// when it succeeds (a failed read and an entry for other geometry are never
 /// kept). Where [`moments_memo_holds`] says no, a fresh read, kept nowhere.
 pub fn solid_mass_properties_full_memo(solid: &BrepSolid) -> Result<FullMassProperties, String> {
@@ -1755,7 +1537,7 @@ pub(super) fn full_memo_reference(solid: &BrepSolid) -> Result<FullMassPropertie
         return solid_mass_properties_full_quadrature(solid);
     }
     let identity = face_set_identity(solid);
-    let caps = super::sphere_caps::sphere_caps_mode();
+    let caps = super::sphere_caps::sphere_caps_on();
     if let Some((held, route, properties)) = solid.mass_properties_cache.full.get() {
         if held == identity && route == caps {
             return Ok(properties);
@@ -1792,7 +1574,7 @@ pub fn solid_mass_properties_full_read(solid: &BrepSolid) -> Result<FullMassProp
 fn polyhedral_mode() -> crate::env_read::Mode {
     use crate::env_read::Mode;
     let mode = crate::mode_switch!("BREP_MASS_POLYHEDRAL_MOMENTS", true);
-    if mode != Mode::Off && (sign_terms_oracle_enabled() || super::profile::identity_dump().is_some()) {
+    if mode != Mode::Off && super::profile::identity_dump().is_some() {
         return Mode::Off;
     }
     mode
@@ -1808,7 +1590,7 @@ fn polyhedral_full(solid: &BrepSolid, memo: bool) -> Option<FullMassProperties> 
     {
         return None;
     }
-    let key = (memo && moments_memo_mode() == crate::env_read::Mode::On
+    let key = (memo
         && mass_memo_policy_is_stable(Some("BREP_MASS_POLYHEDRAL_MOMENTS")))
         .then(|| solid.validate_memo_key())
         .flatten();
@@ -1869,41 +1651,6 @@ pub(super) fn solid_mass_properties_full_quadrature(solid: &BrepSolid) -> Result
     result
 }
 
-/// `BREP_MASS_MOMENT_BAND_ROUTE` (default on; `=0` restores the old route): the moment
-/// integrals take the bi-periodic band route first, as the area and volume
-/// read in [`solid_mass_properties_inner`] and [`face_moment`] already do.
-/// Without it a trimmed torus band (two rim loops round the carrier) goes
-/// straight to the trimmed cell walk, whose raw polygons collapse to a sliver
-/// on such a band: the face's moments read about zero while its volume reads
-/// in full, so the centroid is off and moves by a multiple of any
-/// translation (a 107-face part with three such bands: 2.4e-3 of the offset
-/// along x and z, and hundreds of millimetres along the torus axis at 1000).
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn moment_band_route_on() -> bool {
-    moment_band_route_switch()
-}
-
-fn moment_band_route_switch() -> bool {
-    crate::switch!("BREP_MASS_MOMENT_BAND_ROUTE", true)
-}
-
-/// `BREP_MASS_MOMENT_LOCAL_FRAME` (default on; `=0` reads about the world origin): the
-/// first and second moments are read about a point of the body instead of
-/// the world origin. In the world frame a moment integrand grows with the
-/// square of the distance, so a shell whose faces do not close exactly (an
-/// imported tolerant body: net vector area 1.4e-4 mm² on a 78-face part)
-/// moves its centroid by `t²/2 · Σn / V` under a translation `t` (0.11 mm at
-/// 1000 on that part), and the inertia's parallel-axis step cancels digits.
-/// About a point that moves with the body, both are translation invariant.
-#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
-pub fn moment_local_frame_on() -> bool {
-    moment_local_frame_switch()
-}
-
-fn moment_local_frame_switch() -> bool {
-    crate::switch!("BREP_MASS_MOMENT_LOCAL_FRAME", true)
-}
-
 fn solid_mass_properties_full_moments(
     solid: &BrepSolid,
     base: MassProperties,
@@ -1920,9 +1667,15 @@ fn solid_mass_properties_full_moments(
 }
 
 /// The nine moment integrands the full reading takes, and the point they are
-/// read about (`BREP_MASS_MOMENT_LOCAL_FRAME`: every moment about one point
-/// of the body, the first non-empty shell's volume reference, the point the
-/// volume is read about; the centroid is that point plus the local one).
+/// read about (every moment about one point of the body, the first non-empty
+/// shell's volume reference, the point the volume is read about; the centroid
+/// is that point plus the local one). In the world frame a moment integrand
+/// grows with the square of the distance, so a shell whose faces do not close
+/// exactly (an imported tolerant body: net vector area 1.4e-4 mm² on a
+/// 78-face part) would move its centroid by `t²/2 · Σn / V` under a
+/// translation `t` (0.11 mm at 1000 on that part), and the inertia's
+/// parallel-axis step would cancel digits. About a point that moves with the
+/// body, both are translation invariant.
 fn moment_kinds_for(solid: &BrepSolid) -> Result<(Option<Vec3>, [Integrand; 9]), String> {
     const MOMENT_KINDS: [Integrand; 9] = [
         Integrand::MomentX,
@@ -1935,11 +1688,7 @@ fn moment_kinds_for(solid: &BrepSolid) -> Result<(Option<Vec3>, [Integrand; 9]),
         Integrand::ProductXZ,
         Integrand::ProductYZ,
     ];
-    let origin = if moment_local_frame_switch() {
-        solid.shells.iter().find(|shell| !shell.faces.is_empty()).map(shell_volume_reference).transpose()?
-    } else {
-        None
-    };
+    let origin = solid.shells.iter().find(|shell| !shell.faces.is_empty()).map(shell_volume_reference).transpose()?;
     let kinds = origin.map_or(MOMENT_KINDS, |r| {
         [
             Integrand::MomentAbout(0, r),
@@ -1979,16 +1728,15 @@ impl MomentSums {
     }
 }
 
-/// One face's nine moments by the full reading's own route: the band route
-/// (`BREP_MASS_MOMENT_BAND_ROUTE`), one trimmed pass, or `face_moment` per
+/// One face's nine moments by the full reading's own route: the bi-periodic
+/// band route first, as the area and volume read in
+/// [`solid_mass_properties_inner`] and [`face_moment`] already do (a trimmed
+/// torus band, two rim loops round the carrier, would otherwise collapse to a
+/// sliver in the trimmed cell walk), one trimmed pass, or `face_moment` per
 /// kind (`BREP_MASS_MOMENTS_ONE_PASS`: in one pass).
 fn face_moments_full_route(face: &FaceRecord, kinds: &[Integrand; 9]) -> Result<Vec<f64>, String> {
     mass_profile(|p| p.faces += 1);
-    let band = if moment_band_route_switch() {
-        biperiodic_band_integral(face, kinds)?
-    } else {
-        None
-    };
+    let band = biperiodic_band_integral(face, kinds)?;
     Ok(if let Some(values) = band {
         mass_profile(|p| p.route_biperiodic += 1);
         values
@@ -2078,7 +1826,7 @@ fn full_from_moment_sums(
 /// ([`solid_mass_properties_inner_with_moments`]) and keeps both: the area
 /// and volume in the volume memo, the full reading in the moments memo (by
 /// [`solid_mass_properties_full_memo`]). Only where the moments memo may
-/// keep a reading (its switch on, `moments_memo_holds`), never with the sign
+/// keep a reading (`moments_memo_holds`), never with the sign
 /// terms oracle or the identity dump on (the volume entry runs those), and
 /// never when the volume memo already holds this solid (nothing to share).
 /// An area and volume read alone ([`solid_mass_properties`]) is untouched,
@@ -2099,7 +1847,6 @@ fn full_one_read(solid: &BrepSolid) -> Option<FullMassProperties> {
     let mode = full_one_read_mode();
     if matches!(mode, crate::env_read::Mode::Off)
         || !moments_fill_allowed()
-        || sign_terms_oracle_enabled()
         || super::profile::identity_dump().is_some()
     {
         return None;
@@ -2215,7 +1962,9 @@ pub fn solid_mass_properties_inner_with_moments(
             let line_started = face_lines.then(Instant::now);
             let gate_started = super::profile::profile_started();
             let mut moments: Option<Result<Vec<f64>, String>> = None;
-            let (area, volume) = if let Some(values) = biperiodic_band_integral(face, &kinds)? {
+            let (area, volume) = if let Some(values) = super::iso_flux::scalars(face, reference) {
+                values
+            } else if let Some(values) = biperiodic_band_integral(face, &kinds)? {
                 mass_profile(|p| {
                     p.route_biperiodic += 1;
                     p.gate_ms += super::profile::elapsed_ms(gate_started);

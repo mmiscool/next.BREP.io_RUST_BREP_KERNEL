@@ -105,6 +105,7 @@ impl Document {
             drawing.wires = child.wires.clone();
             drawing.junctions = child.junctions.clone();
             drawing.labels = child.labels.clone();
+            drawing.notes = child.notes.clone();
             drawing.zones.clear();
             drawing.board_zone = None;
         }
@@ -222,6 +223,7 @@ impl Document {
                 updated.wires = drawing.wires;
                 updated.junctions = drawing.junctions;
                 updated.labels = drawing.labels;
+                updated.notes = drawing.notes;
                 (&mut hierarchy.root_global_labels, &updated.labels)
             }
             Page::Child => {
@@ -229,6 +231,7 @@ impl Document {
                 hierarchy.child.wires = drawing.wires;
                 hierarchy.child.junctions = drawing.junctions;
                 hierarchy.child.labels = drawing.labels;
+                hierarchy.child.notes = drawing.notes;
                 (&mut hierarchy.child.global_labels, &hierarchy.child.labels)
             }
             Page::Instance(_) => unreachable!("the repeated form was handled above"),
@@ -260,6 +263,8 @@ impl Document {
             .board
             .placements
             .retain(|placement| component_ids.contains(&placement.component));
+        // A page edit can mirror the first part, or the last one back.
+        updated.refresh_version();
         updated.validate()?;
         *self = updated;
         Ok(())

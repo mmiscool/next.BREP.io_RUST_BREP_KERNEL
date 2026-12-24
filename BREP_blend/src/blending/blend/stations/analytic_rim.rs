@@ -2,10 +2,6 @@
 use super::*;
 
 
-fn enabled() -> bool {
-    switch!("BREP_ANALYTIC_CAP_RIM", true)
-}
-
 /// Positive rational bases form a partition of unity. For identical bases,
 /// this bounds the entire rational curve/patch difference, including between
 /// samples, from the homogeneous control differences and denominator floor.
@@ -52,7 +48,6 @@ pub(in crate::blend) fn construct(
     edge: &EdgeRecord, first: &BlendMate, second: &BlendMate,
     constant: Option<f64>, chamfer: bool, anchor: Option<f64>,
 ) -> Option<(Vec<Station>, FittedRows)> {
-    if !enabled() { return None; }
     let radius = constant?;
     if !(radius.is_finite() && radius > 0.0 && first.rho.abs() == radius && second.rho.abs() == radius)
         || anchor != Some(0.0) || first.loop_index != 0 || second.loop_index != 0

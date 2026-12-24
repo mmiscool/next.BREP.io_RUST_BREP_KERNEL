@@ -2,7 +2,7 @@
 //! exact revolution stations in closed form, no Newton solve. Other geometry
 //! marches as before.
 //!
-//! Lane N row 3 (2026-10-28). The stadium's two round ends are quarter-turn
+//! The stadium's two round ends are quarter-turn
 //! blends along half-turn arcs between its top plane and its semicylinder
 //! walls; the exact revolution lane (`exact_revolution_rows`) already builds
 //! their rows as the carrier's own circle carried along, but only after
@@ -24,16 +24,9 @@
 //! generatrix along the axis — the stadium's extruded half-turn walls); the
 //! edge is rational quadratic spans of the carrier's parallel circle at the
 //! plane's height (each span's ends at `(ρ₀, z₀)`, its apex at `ρ₀ / w` for
-//! its standard-form weight `w`). ON by default since lane N's promotion
-//! (2026-10-28); `BREP_ANALYTIC_NETWORK_ARC=0` is the escape hatch;
-//! `force_for_test` steers a test's own thread.
+//! its standard-form weight `w`). Promoted (2026-10-28).
 use super::*;
 pub use super::analytic_network::CertifiedCylinder;
-
-
-fn enabled() -> bool {
-    switch!("BREP_ANALYTIC_NETWORK_ARC", true)
-}
 
 fn finite(point: Vec3) -> bool { point.x.is_finite() && point.y.is_finite() && point.z.is_finite() }
 
@@ -121,7 +114,6 @@ pub(in crate::blend) fn construct(
     edge: &EdgeRecord, first: &BlendMate, second: &BlendMate,
     axis: (Vec3, Vec3), constant: Option<f64>, overshoot: f64, ends: [f64; 2],
 ) -> Option<CertifiedCylinder> {
-    if !enabled() { return None; }
     construct_impl(edge, first, second, axis, constant, overshoot, ends, false)
 }
 
@@ -129,7 +121,6 @@ pub(in crate::blend) fn construct_chamfer(
     edge: &EdgeRecord, first: &BlendMate, second: &BlendMate,
     axis: (Vec3, Vec3), constant: Option<f64>, overshoot: f64, ends: [f64; 2],
 ) -> Option<CertifiedCylinder> {
-    if !super::analytic_network::chamfer_enabled() { return None; }
     construct_impl(edge, first, second, axis, constant, overshoot, ends, true)
 }
 

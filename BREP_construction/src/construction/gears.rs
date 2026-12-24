@@ -17,6 +17,7 @@
 //! spans, refined until every span is within the fit bound of the closed form at
 //! its sample parameters), while the tip and root lands are exact circular arcs.
 use crate::{extrude_profile_brep, make_arc, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, Vec3, Vec4};
+use brep_engineering::gears::{self as engineering, ISO_53_TYPE_A};
 use std::f64::consts::{PI, TAU};
 
 /// The fit bound of every fitted gear curve, as a fraction of the module: the
@@ -57,11 +58,11 @@ impl Default for SpurGear {
         Self {
             module: 2.0,
             teeth: 20,
-            pressure_angle: 20f64.to_radians(),
+            pressure_angle: ISO_53_TYPE_A.pressure_angle_degrees.to_radians(),
             profile_shift: 0.0,
-            addendum: 1.0,
-            dedendum: 1.25,
-            root_fillet: 0.38,
+            addendum: ISO_53_TYPE_A.addendum,
+            dedendum: ISO_53_TYPE_A.dedendum,
+            root_fillet: ISO_53_TYPE_A.root_fillet,
             backlash: 0.0,
             face_width: 10.0,
         }
@@ -145,8 +146,8 @@ struct RackCutter {
 impl RackCutter {
     fn new(gear: &SpurGear) -> Self {
         let m = gear.module;
-        let r = m * gear.teeth as f64 / 2.0;
-        let p = PI * m;
+        let r = engineering::pitch_radius(m, gear.teeth);
+        let p = engineering::circular_pitch(m);
         let alpha = gear.pressure_angle;
         let x_ref = r + gear.profile_shift * m;
         let y0 = p / 4.0 - gear.backlash / 2.0;
@@ -328,7 +329,7 @@ fn generated_section(gear: &SpurGear) -> Result<GearSection, KernelRefusal> {
     let rack = RackCutter::new(gear);
     let alpha = rack.alpha;
     let r = rack.r;
-    let r_b = r * alpha.cos();
+    let r_b = engineering::base_radius(r, alpha);
     let r_a = r + (gear.addendum + gear.profile_shift) * m;
     let r_f = rack.r_f;
     let half_pitch = PI / z;
@@ -611,10 +612,10 @@ impl Default for Rack {
         Self {
             module: 2.0,
             teeth: 10,
-            pressure_angle: 20f64.to_radians(),
-            addendum: 1.0,
-            dedendum: 1.25,
-            root_fillet: 0.38,
+            pressure_angle: ISO_53_TYPE_A.pressure_angle_degrees.to_radians(),
+            addendum: ISO_53_TYPE_A.addendum,
+            dedendum: ISO_53_TYPE_A.dedendum,
+            root_fillet: ISO_53_TYPE_A.root_fillet,
             backlash: 0.0,
             face_width: 10.0,
             height: 6.0,
@@ -672,7 +673,7 @@ fn rack_section_checked(rack: &Rack, max_pressure_degrees: f64) -> Result<GearSe
             format!("The rack height below the pitch line ({:.4}) must exceed the dedendum ({:.4}).", rack.height, hf),
         ));
     }
-    let p = PI * m;
+    let p = engineering::circular_pitch(m);
     let w = p / 4.0 - rack.backlash / 2.0; // half the tooth thickness on the pitch line
     let tip_half = w - ha * alpha.tan();
     if tip_half <= 1e-6 * m {
@@ -843,11 +844,11 @@ impl Default for RingGear {
         Self {
             module: 2.0,
             teeth: 60,
-            pressure_angle: 20f64.to_radians(),
+            pressure_angle: ISO_53_TYPE_A.pressure_angle_degrees.to_radians(),
             profile_shift: 0.0,
-            addendum: 1.0,
-            dedendum: 1.25,
-            root_fillet: 0.38,
+            addendum: ISO_53_TYPE_A.addendum,
+            dedendum: ISO_53_TYPE_A.dedendum,
+            root_fillet: ISO_53_TYPE_A.root_fillet,
             backlash: 0.0,
             face_width: 10.0,
             rim: 6.0,
@@ -889,8 +890,8 @@ fn ring_section_checked(gear: &RingGear, max_pressure_degrees: f64) -> Result<Ge
     }
     let z = gear.teeth as f64;
     let alpha = gear.pressure_angle;
-    let r = m * z / 2.0;
-    let r_b = r * alpha.cos();
+    let r = engineering::pitch_radius(m, gear.teeth);
+    let r_b = engineering::base_radius(r, alpha);
     let r_a = r - (gear.addendum - gear.profile_shift) * m; // inner (tip) circle
     let r_f = r + (gear.dedendum + gear.profile_shift) * m; // outer (root) circle
     let rho = gear.root_fillet * m;
@@ -1047,7 +1048,7 @@ pub fn ring_solid_helical(gear: &RingGear, helix_angle: f64, hand: Hand, herring
     let c = beta.cos();
     let transverse = RingGear {
         module: gear.module / c,
-        pressure_angle: (gear.pressure_angle.tan() / c).atan(),
+        pressure_angle: engineering::transverse_pressure_angle(gear.pressure_angle, c),
         profile_shift: gear.profile_shift * c,
         addendum: gear.addendum * c,
         dedendum: gear.dedendum * c,
@@ -1592,7 +1593,7 @@ pub fn helical_transverse(gear: &HelicalGear) -> Result<SpurGear, KernelRefusal>
     Ok(SpurGear {
         module: n.module / c,
         teeth: n.teeth,
-        pressure_angle: (n.pressure_angle.tan() / c).atan(),
+        pressure_angle: engineering::transverse_pressure_angle(n.pressure_angle, c),
         profile_shift: n.profile_shift * c,
         addendum: n.addendum * c,
         dedendum: n.dedendum * c,
@@ -2933,7 +2934,7 @@ pub fn cycloidal_gear_section(gear: &CycloidalGear) -> Result<GearSection, Kerne
         return Err(refuse("gear_input", format!("A cycloidal gear needs from 6 to 1000 teeth (it has {}).", gear.teeth)));
     }
     let z = gear.teeth as f64;
-    let r = m * z / 2.0;
+    let r = engineering::pitch_radius(m, gear.teeth);
     let rho = gear.generating_radius;
     let rf = r - gear.dedendum * m;
     if !(rf > 0.0) {

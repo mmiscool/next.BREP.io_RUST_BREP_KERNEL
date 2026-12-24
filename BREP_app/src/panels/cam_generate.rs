@@ -123,7 +123,7 @@ pub fn inputs_hash(state: &EngineState, doc: &CamDocument, op_id: &str) -> Optio
             0u64.hash(&mut hasher);
         }
     }
-    // The stock this operation starts from (lane C7): every earlier operation
+    // The stock this operation starts from: every earlier operation
     // of its setup and of the setups it continues from, as defined and as last
     // generated (their stored result hashes, so this never recurses).
     let (previous, _) = setup_chain(doc, setup);
@@ -256,11 +256,11 @@ pub fn job_for(state: &EngineState, doc: &CamDocument, op_id: &str) -> Result<(C
         Some(id) => Some(doc.machine(id.as_str()).ok_or_else(|| format!("{op_id}: its setup's machine `{id}` is not defined"))?),
         None => None,
     };
-    // Lane C7: what the runner replays into the stock this operation starts
+    // What the runner replays into the stock this operation starts
     // from — the setup's earlier operations and the setups it continues from.
     let earlier = planned_operations(state, doc, setup.id.as_str(), Some(op_id));
     let previous_setups = setup_history(state, doc, setup);
-    // A multi-axis finish carries its designated three-axis source (lane C17).
+    // A multi-axis finish carries its designated three-axis source.
     let (source, source_operation) = crate::panels::cam_multiaxis::job_source(state, doc, op)?;
     Ok((
         CamJob {
@@ -286,7 +286,7 @@ pub fn job_for(state: &EngineState, doc: &CamDocument, op_id: &str) -> Result<(C
 
 /// The job for `op_id` built from the document as it stands NOW: the engine
 /// calls it as each queued job is submitted, so an operation carries the
-/// results of the operations generated before it in the same queue (lane C7
+/// results of the operations generated before it in the same queue (the
 /// pre-operation stock) and any edit made while it waited.
 pub fn job_at_dispatch(state: &EngineState, op_id: &str) -> Result<(CamJob, u64), String> {
     let doc = crate::panels::cam::cam_document(state)?;

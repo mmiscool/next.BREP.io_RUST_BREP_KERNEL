@@ -64,6 +64,7 @@ pub fn setup_form_fields() -> Vec<FormField> {
         scalar("feed", "Feed height", "Heights"),
         reference("targets", "Bodies to machine", "Bodies", &["SOLID"], true),
         reference("protected", "Protected bodies (fixtures)", "Bodies", &["SOLID"], true),
+        reference("positionerFixtures", "Positioner-carried fixtures", "Bodies", &["SOLID"], true),
         field("machine", "Machine", "Machine", FieldKind::Enum { variants: machine_choices(), labels: Vec::new() }),
         field("machineBase", "Custom: kinematics from", "Machine", FieldKind::Enum { variants: library::builtin_ids(), labels: Vec::new() }),
         field("machineName", "Custom: name", "Machine", FieldKind::Text { read_only: false }),
@@ -118,6 +119,7 @@ pub fn machine_form_params(doc: &CamDocument, setup: &Setup) -> Value {
     let custom = id.as_deref().and_then(|id| doc.machines.iter().find(|m| m.id.as_str() == id));
     let choice = match (&id, custom) {
         (None, _) => "none".to_string(),
+        (Some(id), Some(machine)) if matches!(machine.kind, MachineKind::Welding { .. }) => id.clone(),
         (Some(_), Some(_)) => "custom".to_string(),
         (Some(id), None) => id.clone(),
     };
@@ -192,6 +194,10 @@ pub fn apply_machine_form(params: &Value, doc: &mut CamDocument, setup_id: &str)
     if is_custom(&next, &machine_id) {
         let id = machine_id.clone().unwrap();
         let machine = next.machine_mut(&id).unwrap();
+        if matches!(machine.kind, MachineKind::Welding { .. }) {
+            *doc = next;
+            return Ok(());
+        }
         if let Some(base_id) = params.get("machineBase").and_then(Value::as_str) {
             let base = library::builtin(base_id).ok_or_else(|| format!("machineBase: no built-in machine `{base_id}`"))?;
             if base_of(machine).as_deref() != Some(base_id) {
@@ -305,6 +311,7 @@ pub fn setup_form_params(setup: &Setup, orientation: &SetupOrientation) -> Value
         "feed": setup.heights.feed,
         "targets": refs(&setup.targets),
         "protected": refs(&setup.protected),
+        "positionerFixtures": refs(&setup.positioner_fixtures),
     });
     match &setup.stock {
         Stock::BoundsOffset { x, y, top, bottom } => {
@@ -489,6 +496,9 @@ pub fn apply_setup_form(params: &Value, setup: &mut Setup, orientation: &mut Set
     if let Some(list) = name_list(params, "protected") {
         next.protected = list.into_iter().map(TargetRef::solid).collect();
     }
+    if let Some(list) = name_list(params, "positionerFixtures") {
+        next.positioner_fixtures = list.into_iter().map(TargetRef::solid).collect();
+    }
     if let Some(value) = params.get("turningStickOut") {
         next.turning_stick_out = serde_json::from_value(value.clone()).map_err(|e| format!("turningStickOut: {e}"))?;
         if let Some(stick) = next.turning_stick_out {
@@ -512,6 +522,7 @@ pub fn pick_path(setup_id: &str, key: &str) -> Option<(Vec<String>, Vec<String>,
         "stockSolid" => (vec!["setups".into(), format!("#{setup_id}"), "stock".into(), "solid".into()], names(&["SOLID"]), false, "Stock body".into()),
         "targets" => (vec!["setups".into(), format!("#{setup_id}"), "targets".into()], names(&["SOLID"]), true, "Bodies to machine".into()),
         "protected" => (vec!["setups".into(), format!("#{setup_id}"), "protected".into()], names(&["SOLID"]), true, "Protected bodies".into()),
+        "positionerFixtures" => (vec!["setups".into(), format!("#{setup_id}"), "positionerFixtures".into()], names(&["SOLID"]), true, "Positioner-carried fixtures".into()),
         _ => return None,
     })
 }

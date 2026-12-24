@@ -15,7 +15,8 @@
 //! Plugin workbenches use the document-scoped [`OwnedWorkbench`] overlay;
 //! their owned strings and schemas never enter the static built-in registry.
 //!
-//! `"All"` is special: it accepts every feature and its buttons are the DERIVED
+//! `"All"` is special: it accepts every feature an import does not write
+//! ([`IMPORT_ONLY_FEATURES`]) and its buttons are the DERIVED
 //! union of every other workbench's buttons ([`workbench_buttons`]) — never
 //! hand-maintained — so adding a workbench automatically grows it.
 //!
@@ -445,7 +446,7 @@ fn press_refusal_in(registry: &[&'static Workbench], id: &str, state: &ButtonSta
 /// U+2713 ✓ is a status tick (a resolved annotation, the switcher's active
 /// entry), not "finish". Rotate and finish have pictures of their own.
 pub const SYNONYMS: &[(&[&str], &str)] = &[
-    (&["sketch.tool.text", "symbol.tool.text", "pads.tool.text", "pcb.board.tool.text"], "places text in the active editor"),
+    (&["sketch.tool.text", "symbol.tool.text", "pads.tool.text", "pcb.board.tool.text", "schematic.sheet.tool.text"], "places text in the active editor"),
     (
         &[
             "sketch.tool.select",
@@ -458,14 +459,14 @@ pub const SYNONYMS: &[(&[&str], &str)] = &[
         ],
         "select and drag, in every editor",
     ),
-    (&["sketch.tool.line", "sketch3d.tool.line", "symbol.tool.line", "pads.tool.line", "pcb.board.tool.draw"], "draws a straight line (on the board, corner by corner)"),
+    (&["sketch.tool.line", "sketch3d.tool.line", "symbol.tool.line", "pads.tool.line", "pcb.board.tool.draw", "schematic.sheet.tool.line"], "draws a straight line (on the board, corner by corner)"),
     (&["sketch.tool.point", "sketch3d.tool.point"], "places a point"),
     (&["sketch.tool.arc", "sketch3d.tool.arc", "pads.tool.arc"], "draws an arc (a sketch's from centre, start and end; the Pads editor's along a chord)"),
     (&["sketch.tool.bezier", "sketch3d.tool.bezier"], "draws a cubic bezier"),
     (&["sketch.tool.pickEdges", "sketch3d.tool.pickRef"], "links model geometry into the sketch as a fixed reference"),
     (&["sketch.tool.rect", "symbol.tool.rectangle", "pads.tool.rectangle"], "draws a rectangle"),
     (&["sketch.tool.circle", "symbol.tool.circle", "pads.tool.circle"], "draws a circle"),
-    (&["schematic.sheet.wire.finish", "pcb.board.route.finish", "pcb.board.draw.finish"], "ends the path being drawn"),
+    (&["schematic.sheet.wire.finish", "schematic.sheet.line.finish", "pcb.board.route.finish", "pcb.board.draw.finish"], "ends the path being drawn"),
     (&["pcb.board.zone.finish", "pcb.board.cutout.finish"], "closes the outline being drawn"),
 ];
 
@@ -529,6 +530,12 @@ fn dedupe_buttons<'a>(
 /// UI. The ONE entry point the palette + context-offer filters call: builds a
 /// [`FeatureInfo`] from the feature `type_code` and runs the resolved workbench's
 /// predicate (each workbench file owns its classification off the code).
+/// Features only an import writes: their inputs (a polyhedron's corners and
+/// faces) come from the imported file and no form draws them, so no
+/// workbench offers them as a command. Their edit dialog still opens from the
+/// history.
+pub const IMPORT_ONLY_FEATURES: &[&str] = &["P.PH", "HULL", "MINKOWSKI"];
+
 pub fn includes_feature(active_id: &str, type_code: &str) -> bool {
     let info = FeatureInfo { type_code };
     (resolve(active_id).includes)(&info)

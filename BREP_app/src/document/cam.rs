@@ -4,14 +4,14 @@
 //! ([`brep_render::history::History::cam_block`]).
 //!
 //! This is the ONE place the block's shape is spelled. The model types are
-//! lane C0's and serialize as the persistence contract says (camelCase,
+//! The and serialize as the persistence contract says (camelCase,
 //! `kind`-tagged enums, `serde(default)` on every newer field); this module
 //! owns only the container around them and the document-level identities —
 //! the id counter and the NC program records, which are user input the post
 //! lane (C4) assembles into a `brep_cam::program::ProgramInput` at post time.
 //!
 //! Reading is version-tolerant two ways: fields the model gained later
-//! default, and a block written before the model was imported (lane C1 row 1:
+//! default, and a block written before the model was imported (it held
 //! an operation's `strategy` as a bare kind name, a tool with no geometry) is
 //! upgraded on read. A block that still does not parse is reported, never
 //! replaced: [`load`] fails, the pane shows why, and every mutation is
@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 /// An NC program: an ordered group of operations posted through one
 /// post-processor to one file. User input; the motion stream it posts is
-/// derived at post time (lane C4).
+/// derived at post time.
 #[cfg_attr(feature = "automation", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -331,12 +331,27 @@ pub fn vertex_position(name: &str) -> Option<Point3> {
     Some(position)
 }
 
+/// The selected deposit of a verified closed-root double groove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature="automation", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum GrooveOpening {
+    OpeningFace,
+    OppositeFace,
+}
+
 /// Offline inputs only. The accepted joint geometry is never saved here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature="automation", derive(schemars::JsonSchema))]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct WeldPath {
     pub weld: String,
+    /// Select one opening of a verified double groove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groove_opening: Option<GrooveOpening>,
+    /// Select which body moves in a verified circumferential pipe review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipe_motion: Option<brep_cam::weld::sequence::WorkpieceMotion>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub technique: Option<brep_cam::weld::layers::Technique>,
     #[serde(default,skip_serializing_if="String::is_empty")]
@@ -363,6 +378,18 @@ pub struct WeldPath {
 pub struct CamDocument {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub weld_paths: BTreeMap<String,WeldPath>,
+    /// Preserve records from newer weld-job formats on unrelated CAM edits.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub weld_jobs: BTreeMap<String, Value>,
+    /// Reviewed jobs with welds assigned to several setups.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub multi_setup_weld_jobs: BTreeMap<String, Value>,
+    /// Setup-bound offline electrode-contact reviews.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub spot_weld_jobs: BTreeMap<String, Value>,
+    /// Offline machine reports keyed by saved weld job identity.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub weld_machine_reports: BTreeMap<String, Value>,
     pub setups: Vec<Setup>,
     pub tools: Vec<Tool>,
     pub operations: Vec<Operation>,
@@ -391,7 +418,7 @@ pub struct CamDocument {
 /// The strategy kinds, in the model's order: the serde tag of each
 /// [`Strategy`] variant, READ FROM THE MODEL rather than pinned here — serde
 /// names every variant when it refuses an unknown tag, and that list is the
-/// enum's declaration order — so a kind lane C0 adds reaches the pane, the
+/// enum's declaration order — so a kind the model adds reaches the pane, the
 /// automation and the operation dialog without an edit in the app. Computed
 /// once; `strategy_kinds_are_the_models` checks that each one builds.
 pub fn strategy_kinds() -> &'static [&'static str] {
@@ -410,7 +437,9 @@ pub fn strategy_of_kind(kind: &str) -> Result<Strategy, String> {
 impl CamDocument {
     /// Whether the block holds nothing — then it is omitted from the file.
     pub fn is_empty(&self) -> bool {
-        self.weld_paths.is_empty() && self.setups.is_empty() && self.tools.is_empty() && self.operations.is_empty() && self.nc_programs.is_empty() && self.machines.is_empty()
+        self.weld_paths.is_empty() && self.weld_jobs.is_empty() && self.multi_setup_weld_jobs.is_empty()
+            && self.spot_weld_jobs.is_empty() && self.setups.is_empty() && self.tools.is_empty() && self.operations.is_empty()
+            && self.nc_programs.is_empty() && self.machines.is_empty() && self.weld_machine_reports.is_empty()
     }
 
     /// A setup's orientation picks (empty when none were made).
@@ -472,6 +501,7 @@ impl CamDocument {
             || self.tool(id).is_some()
             || self.operation(id).is_some()
             || self.program(id).is_some()
+            || self.multi_setup_weld_jobs.contains_key(id)
             || self.machines.iter().any(|m| m.id.as_str() == id)
     }
 
@@ -645,6 +675,10 @@ impl CamDocument {
         self.setups.retain(|s| s.id.as_str() != id);
         self.orientations.remove(id);
         self.weld_paths.remove(id);
+        self.weld_jobs.remove(id);
+        // Removing a setup leaves its weld assignments as named stale job facts.
+        self.multi_setup_weld_jobs.remove(id);
+        self.weld_machine_reports.remove(id);
         self.multi_axis_sources.retain(|finish, source| !gone.contains(finish) && !gone.contains(source));
         self.tools.retain(|t| t.id.as_str() != id);
         self.machines.retain(|m| m.id.as_str() != id);
@@ -658,7 +692,7 @@ impl CamDocument {
     }
 }
 
-/// Upgrade a block written by lane C1 row 1, before the model was imported:
+/// Upgrade a block written before the model was imported:
 /// an operation's `strategy` was its kind NAME and a tool carried only `id`,
 /// `number` and `name`. The model's defaults cover the tool; the strategy
 /// becomes the tagged object the model reads.
@@ -672,8 +706,8 @@ fn upgrade_row1(value: &mut Value) {
     }
 }
 
-/// A reference pick commits NAMES (`["Box"]`) at a setup's `targets` /
-/// `protected` and an operation's `targets.driveFaces` / `avoidFaces`,
+/// A reference pick commits NAMES (`["Box"]`) at a setup's `targets`,
+/// `protected` or `positionerFixtures` and an operation's `targets.driveFaces` / `avoidFaces`,
 /// which the model holds as `TargetRef` objects; the names become
 /// references on read (a body name a whole-body reference, a face name a
 /// face reference whose owning solid the pane fills from the scene), so the
@@ -766,7 +800,7 @@ pub fn chain_from_names(names: &[String]) -> Option<ChainRef> {
 fn normalise_target_refs(value: &mut Value) {
     if let Some(setups) = value.get_mut("setups").and_then(Value::as_array_mut) {
         for setup in setups {
-            for key in ["targets", "protected"] {
+            for key in ["targets", "protected", "positionerFixtures"] {
                 if let Some(list) = setup.get_mut(key).and_then(Value::as_array_mut) {
                     for entry in list.iter_mut() {
                         if let Some(name) = entry.as_str().map(str::to_string) {
