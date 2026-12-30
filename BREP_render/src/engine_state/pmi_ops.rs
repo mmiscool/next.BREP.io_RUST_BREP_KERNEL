@@ -269,6 +269,7 @@ impl EngineState {
     pub fn pmi_state_value(&self) -> serde_json::Value {
         let state = self.pmi_state();
         serde_json::json!({
+            "unreadable": self.history.block_readable(crate::unreadable::PMI).err(),
             "weldStandard": state.weld_standard.as_deref().unwrap_or("AWS"),
             "views": state.views,
             "idCounter": state.id_counter,
@@ -1302,23 +1303,7 @@ impl EngineState {
             .and_then(|report| report.annotation(id))
             .map(|row| row.references.clone())
             .unwrap_or_default();
-        let mut solids: Vec<String> = Vec::new();
-        let mut faces: Vec<String> = Vec::new();
-        let mut edges: Vec<String> = Vec::new();
-        for reference in &references {
-            if let Some(at) = reference.find('@') {
-                solids.push(reference[..at].to_string());
-            } else if self.scene_has_face(reference) {
-                faces.push(reference.clone());
-            } else if self.scene_has_edge(reference) {
-                edges.push(reference.clone());
-            } else if self.scene.solid(reference).is_some() {
-                solids.push(reference.clone());
-            } else {
-                let prefix = format!("{reference}:");
-                solids.extend(self.scene.solids().iter().filter(|s| s.name.starts_with(&prefix)).map(|s| s.name.clone()));
-            }
-        }
+        let (solids, faces, edges) = self.referenced_geometry(&references);
         self.clear_hover();
         self.emphasis.hovered_solids.extend(solids);
         self.emphasis.hovered_faces.extend(faces);
@@ -1547,7 +1532,14 @@ impl EngineState {
     /// Merge a file's lifted PMI (`read_step_pmi`) into the document beside
     /// the import that added its geometry: views append with fresh ids, the
     /// import's undo checkpoint covers both (no second checkpoint).
+    ///
+    /// Nothing is merged into a block that cannot be read; the geometry is
+    /// there and the user is told that the file's annotations are not.
     pub(crate) fn pmi_merge_imported(&mut self, lifted: PmiState) {
+        if let Err(reason) = self.history.block_readable(crate::unreadable::PMI) {
+            self.push_notice(format!("The annotations of the imported file were not added. {reason}"));
+            return;
+        }
         let mut state = self.pmi_state();
         for view in lifted.views {
             let id = state.next_id("VIEW");
@@ -1604,6 +1596,7 @@ use crate::view::mat4_mul_column_major as mat4_mul;
 fn reset_posed_geometry(display: &mut crate::scene::SolidDisplay, original: &crate::scene::SolidDisplay) {
     display.mesh.positions.clone_from(&original.mesh.positions);
     display.mesh.normals.clone_from(&original.mesh.normals);
+    display.picture.clone_from(&original.picture);
     if display.edges.len() == original.edges.len() {
         for (edge, from) in display.edges.iter_mut().zip(&original.edges) {
             edge.polyline.clone_from(&from.polyline);

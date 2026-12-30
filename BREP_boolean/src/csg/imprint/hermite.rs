@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::SurfaceIntersectionCurve;
+use std::cell::Cell;
 pub use crate::carried_uv::carried_uv_min_stations;
 
 
@@ -127,6 +128,75 @@ fn crease_lines(surface: &NurbsSurface) -> [Vec<f64>; 2] {
     [lines(&surface.knots_u, surface.degree_u), lines(&surface.knots_v, surface.degree_v)]
 }
 
+enum CreaseSearch {
+    Found(Station3),
+    /// No intersection point at a trial place.
+    NoPoint,
+    RanOut,
+}
+
+/// The place in a span, 0 to 1, where the parameter `read` of the station `at` it is on `line`; `ends` is its distance from the line at both ends,
+/// of opposite signs. By secant on the bracket. Where the parameter bends one way that keeps one end of the bracket for good and the miss falls
+/// by a steady factor only, 0.62 on two users' shells, which 40 steps do not bring to the last digits. With `halve` (`BREP_IMPRINT_CREASE_SEARCH`)
+/// an end that is kept twice running counts half.
+fn crease_search(
+    at: &dyn Fn(f64) -> Result<Option<Station3>, String>,
+    read: &dyn Fn(&Station3) -> f64,
+    line: f64,
+    ends: [f64; 2],
+    halve: bool,
+) -> Result<CreaseSearch, String> {
+    let ([mut f0, mut f1], mut s0, mut s1) = (ends, 0.0, 1.0);
+    let mut s = f0 / (f0 - f1);
+    let mut moved_low = None;
+    for _ in 0..40 {
+        let Some(station) = at(s)? else { return Ok(CreaseSearch::NoPoint) };
+        let f = read(&station) - line;
+        if f.abs() <= 1e-13 * (1.0 + line.abs()) {
+            return Ok(CreaseSearch::Found(station));
+        }
+        let low = f.signum() == f0.signum();
+        if low { s0 = s; f0 = f } else { s1 = s; f1 = f }
+        if halve && moved_low == Some(low) {
+            if low { f1 *= 0.5 } else { f0 *= 0.5 }
+        }
+        moved_low = Some(low);
+        let secant = s0 + (s1 - s0) * f0 / (f0 - f1);
+        s = if secant > s0 && secant < s1 { secant } else { 0.5 * (s0 + s1) };
+    }
+    Ok(CreaseSearch::RanOut)
+}
+
+/// [`crease_search`] as today; where it runs out and `again` (asked only then) allows it, once more with the kept end counted half. `retried` says from then on that what
+/// follows is ground today's search never reached (see [`declined_after_retry`]).
+fn crease_place(
+    at: &dyn Fn(f64) -> Result<Option<Station3>, String>,
+    read: &dyn Fn(&Station3) -> f64,
+    line: f64,
+    ends: [f64; 2],
+    again: &dyn Fn() -> bool,
+    retried: &Cell<bool>,
+) -> Result<Option<Station3>, String> {
+    let mut found = crease_search(at, read, line, ends, false)?;
+    if matches!(found, CreaseSearch::RanOut) && again() {
+        retried.set(true);
+        found = crease_search(at, read, line, ends, true)?;
+    }
+    Ok(if let CreaseSearch::Found(station) = found { Some(station) } else { None })
+}
+
+/// Without the second search the section was declined where the first ran out, and the fit stood. So an error met after that point, in the search
+/// itself or in the checks of the section it saved, declines too: the caller makes a refusal of an error.
+fn declined_after_retry<T>(made: Result<Option<T>, String>, retried: &Cell<bool>) -> Result<Option<T>, String> {
+    match made {
+        Err(_) if retried.get() => {
+            decline_3d(13);
+            Ok(None)
+        }
+        made => made,
+    }
+}
+
 /// The C1 cubic of the 3-D section lane through `run` with its two pcurves
 /// on the same knots, or `None`. A station is placed exactly on every crease
 /// line of either carrier the run crosses, and each span's parameter Hermites
@@ -157,6 +227,19 @@ fn hermite_section_3d_stations(
     second: &NurbsSurface,
     budget: f64,
     thin: bool,
+) -> Result<Option<(NurbsCurve, [NurbsCurve; 2])>, String> {
+    let retried = Cell::new(false);
+    declined_after_retry(hermite_section_3d_made(run, branch, first, second, budget, thin, &retried), &retried)
+}
+
+fn hermite_section_3d_made(
+    run: &[Vec3],
+    branch: &SurfaceIntersectionCurve,
+    first: &NurbsSurface,
+    second: &NurbsSurface,
+    budget: f64,
+    thin: bool,
+    retried: &Cell<bool>,
 ) -> Result<Option<(NurbsCurve, [NurbsCurve; 2])>, String> {
     if run.len() < 2 || !(budget > 0.0 && budget.is_finite()) {
         { decline_3d(1); return Ok(None); }
@@ -353,21 +436,10 @@ fn hermite_section_3d_stations(
             let tangent = if cross.dot(direction3) < 0.0 { cross.normalized()?.scale(-1.0) } else { cross.normalized()? };
             Ok(Some((point, tangent, near_a(uv_a, a.2), near_b(uv_b, a.3))))
         };
-        let (mut s0, mut f0, mut s1, mut f1) = (0.0, x0 - line, 1.0, x1 - line);
-        let mut s = f0 / (f0 - f1);
-        for _ in 0..40 {
-            let Some(station) = at(s)? else { return Ok(None) };
-            let f = read(&station) - line;
-            if f.abs() <= 1e-13 * (1.0 + line.abs()) {
-                let mut station = station;
-                if carrier == 0 { station.2[direction] = line } else { station.3[direction] = line }
-                return Ok(Some(station));
-            }
-            if f.signum() == f0.signum() { s0 = s; f0 = f } else { s1 = s; f1 = f }
-            let secant = s0 + (s1 - s0) * f0 / (f0 - f1);
-            s = if secant > s0 && secant < s1 { secant } else { 0.5 * (s0 + s1) };
-        }
-        Ok(None)
+        let again = || crate::switch!("BREP_IMPRINT_CREASE_SEARCH", true);
+        let Some(mut station) = crease_place(&at, &read, line, [x0 - line, x1 - line], &again, retried)? else { return Ok(None) };
+        if carrier == 0 { station.2[direction] = line } else { station.3[direction] = line }
+        Ok(Some(station))
     };
     // Keep only the stations a span needs. A
     // span from station i reaches as far ahead as it holds the budget: the

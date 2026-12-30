@@ -14,6 +14,7 @@ mod flare;
 #[path = "weld_groove_ring.rs"]
 mod ring;
 pub use ring::CircumferentialGroove;
+use crate::feature_pipeline::features::{frame_sides::Sides, weld_names as names};
 use crate::feature_pipeline::{FeatureContext, FeatureResult, SceneMap, ScenePoint, SelectionProbe};
 use crate::{BrepSolid, Vec3};
 use std::sync::Arc;
@@ -139,7 +140,7 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     let built = if ctx.param("prepareVariantOnly").is_some_and(|value| *value == true) {
         let scene = ctx.scene.nominal_weld_stock();
         let nominal = FeatureContext { id:ctx.id.clone(), feature_type:ctx.feature_type.clone(), params:ctx.params,
-            persistent:ctx.persistent, env:ctx.env, scene:&scene, later_inputs:None, rejoin_references:None };
+            persistent:ctx.persistent, env:ctx.env, scene:&scene, later_inputs:None, rim_halves: ctx.rim_halves, rejoin_references:None };
         build(&nominal, None)
     } else { build(ctx, None) };
     built.unwrap_or_else(|error| ctx.fail(format!("groove weld: {error}")))
@@ -497,7 +498,7 @@ fn build(ctx: &FeatureContext, mut capture: Option<(&str, &mut Cut)>) -> Result<
             let [before, after] = joint.ends[side].map(|ends| if ends { margin } else { 0.0 });
             let cut_seam = Seam::line(joint.origin.sub(joint.d.scale(before)), joint.d, joint.length + before + after, None);
             let back = |x: f64, y: f64| at(x, y).sub(joint.d.scale(before));
-            let mut outlines: Vec<(&str, Vec<Flat>)> = Vec::new();
+            let mut outlines: Vec<(Sides, Vec<Flat>)> = Vec::new();
             if prepare && section.edges[side] != Edge::Square {
                 // Carried past the face by at least the part's step, so a
                 // thicker part's flank runs on to its own face; where the
@@ -514,7 +515,8 @@ fn build(ctx: &FeatureContext, mut capture: Option<(&str, &mut Cut)>) -> Result<
                     }
                     !grooved
                 });
-                outlines.push(("Face", section.cutter(side, margin + rise, run_on)?));
+                let cutter = section.cutter(side, margin + rise, run_on)?;
+                outlines.push((section.cutter_sides(side, &cutter)?, cutter));
             }
             if let Some((_, captured)) = capture.as_mut() {
                 let (bevel, radius) = match section.edges[side] {
@@ -535,16 +537,17 @@ fn build(ctx: &FeatureContext, mut capture: Option<(&str, &mut Cut)>) -> Result<
                 });
             }
             for (top, rise) in tapers {
-                outlines.push(("Taper", section.taper(side, top, rise, slope, margin)?));
+                // The taper is the outline's first side; the rest runs clear of the part.
+                let taper = if top { "Taper" } else { "BackTaper" };
+                outlines.push((Sides::plain(vec![taper.into(), CLEAR.into(), CLEAR.into(), CLEAR.into()]), section.taper(side, top, rise, slope, margin)?));
             }
-            for (kind, flats) in outlines {
+            for (sides, flats) in outlines {
                 let outline: Vec<Side> = flats.into_iter().map(|side| side.place(&back)).collect();
                 let mut cutter = fit::sweep_outline(&cut_seam, &outline, &Trim::default())?;
                 // The faces the cut leaves on the part are named for the weld
                 // and the side, so the two prepared parts never share a name.
-                for (i, face) in cutter.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
-                    face.name = Some(format!("{}:Prep{}{kind}{}", ctx.id, side + 1, i + 1));
-                }
+                let base = names::preparation(&ctx.id, side);
+                sides.name(&mut cutter, &base, None, &base);
                 if let Some((_, captured)) = capture.as_mut() { captured.tools.push(cutter.clone()); }
                 if let (Some(step), Some(stock)) = (old, alone.take()) {
                     alone = Some(common::subtract_solid(stock, cutter.clone())
@@ -638,12 +641,10 @@ fn build(ctx: &FeatureContext, mut capture: Option<(&str, &mut Cut)>) -> Result<
             && root_face > tolerance && cap == 0.0 && matches!(shape, Shape::V | Shape::Bevel);
         let mut reviewed_openings = Vec::new();
         for (n, region) in regions.iter().enumerate() {
-            let name = if n == 0 { ctx.id.clone() } else { format!("{}:Bead{}", ctx.id, n + 1) };
+            let name = names::bead_name(&ctx.id, n);
             let outline: Vec<Side> = region.outline.iter().map(|side| side.place(&at)).collect();
             let mut bead = fit::sweep_outline(&seam, &outline, &Trim::default())?;
-            for (i, face) in bead.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
-                face.name = Some(format!("{name}:BeadFace{}", i + 1));
-            }
+            names::name_bead(&mut bead, &name, &section.bead_sides(region), None);
             // Exact checks: clear of every body (the prepared parts as cut),
             // and every side the bead lays against a part backed by it.
             let replaced: Vec<(&str, &crate::BrepSolid)> = parts.iter().map(|(name, body)| (name.as_str(), body)).collect();
@@ -967,7 +968,88 @@ fn slab_depth() -> f64 {
     100.0 * crate::tolerance::WELD_FLOOR
 }
 
+/// A cutter's side that runs clear of the part it cuts.
+const CLEAR: &str = "Clear";
+
+/// Whether `a` and `b` are one side, run either way.
+fn same_side(a: &Flat, b: &Flat, tolerance: f64) -> bool {
+    let near = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]) <= tolerance;
+    let (a0, a1) = (start(std::slice::from_ref(a)), a.end());
+    let (b0, b1) = (start(std::slice::from_ref(b)), b.end());
+    (near(a0, b0) && near(a1, b1)) || (near(a0, b1) && near(a1, b0))
+}
+
 impl Section {
+    /// What a side of a part along the groove is: the `Land` at the root, the
+    /// root's `Radius`, the `Flank`; with `Back` before it in the half of a
+    /// double groove that opens to the back.
+    fn groove_side(&self, flat: &Flat) -> String {
+        let ([x0, y0], [x1, y1]) = (start(std::slice::from_ref(flat)), flat.end());
+        let (low, high) = (y0.min(y1), y0.max(y1));
+        let middle = self.thickness * 0.5;
+        let square = (x0 - x1).abs() <= self.tolerance;
+        let land = if self.double { low < middle - self.tolerance && high > middle + self.tolerance } else { low <= self.tolerance };
+        let kind = match flat {
+            Flat::Arc { .. } => "Radius",
+            Flat::Line(..) if square && land => "Land",
+            Flat::Line(..) => "Flank",
+        };
+        let back = self.double && kind != "Land" && high <= middle + self.tolerance;
+        format!("{}{kind}", if back { "Back" } else { "" })
+    }
+
+    /// The sides of a bead body: those on a part named for the groove, with
+    /// the part's number; a `Toe` on a part's own face past the groove, a
+    /// `Step` up a thicker part; and the free `Cap`.
+    fn bead_sides(&self, region: &Region) -> Sides {
+        let middle = self.thickness * 0.5;
+        Sides::plain(region.outline.iter().map(|side| {
+            let ([_, y0], [_, y1]) = (start(std::slice::from_ref(side)), side.end());
+            let (low, high) = (y0.min(y1), y0.max(y1));
+            let back = if high <= middle { "Back" } else { "" };
+            let Some((part, _)) = region.contacts.iter().find(|(_, contact)| same_side(side, contact, self.tolerance)) else {
+                return format!("{back}Cap");
+            };
+            let part = part + 1;
+            if high > self.thickness + self.tolerance || low < -self.tolerance {
+                format!("{back}Step{part}")
+            } else if (y0 - y1).abs() <= self.tolerance {
+                format!("{back}Toe{part}")
+            } else {
+                format!("{}{part}", self.groove_side(side))
+            }
+        }).collect())
+    }
+
+    /// The sides of part `side`'s cutter: the groove's, and `Runout` where a
+    /// flank is carried on past the joint's face.
+    fn cutter_sides(&self, side: usize, cutter: &[Flat]) -> Result<Sides, String> {
+        let boundary = self.boundary(side)?;
+        let faces = [0.0, self.thickness];
+        Ok(Sides::plain(cutter.iter().map(|flat| {
+            if boundary.iter().any(|groove| same_side(flat, groove, self.tolerance)) {
+                return self.groove_side(flat);
+            }
+            // Carried on from the groove's edge at a face, to outside the joint.
+            let (y0, y1) = (start(std::slice::from_ref(flat))[1], flat.end()[1]);
+            let carried = |face: f64, out: f64| {
+                let (near, far) = if (y0 - face).abs() <= self.tolerance { (y0, y1) } else { (y1, y0) };
+                let from = if near == y0 { start(std::slice::from_ref(flat)) } else { flat.end() };
+                (near - face).abs() <= self.tolerance && (far - face) * out > self.tolerance
+                    && boundary.iter().any(|groove| {
+                        [start(std::slice::from_ref(groove)), groove.end()].iter().any(|p| (p[0] - from[0]).hypot(p[1] - from[1]) <= self.tolerance)
+                    })
+            };
+            if carried(faces[1], 1.0) {
+                "Runout".to_string()
+            } else if self.double && carried(faces[0], -1.0) {
+                "BackRunout".to_string()
+            } else {
+                CLEAR.to_string()
+            }
+        }).collect()))
+    }
+
     /// Where the groove of face `side` starts (its root) and its profile up
     /// to the face it opens to, as sides from the root up, in the first
     /// face's frame (x ≤ 0 is into the part). `base` is the root's height,

@@ -83,7 +83,7 @@ impl Ruled {
 
 fn ruled_carrier(face: &FaceRecord) -> Option<Ruled> {
     match face.surface.analytic()? {
-        AnalyticSurface::RuledRevolution { frame, rho0, rho1, height } if *height > 0.0 => Some(Ruled {
+        AnalyticSurface::RuledRevolution { frame, rho0, rho1, height } if *height != 0.0 => Some(Ruled {
             origin: frame.origin,
             axis: frame.axis,
             rho0: *rho0,
@@ -500,7 +500,7 @@ pub fn recut_convex_body(
     // along its seam); one carrier is one face, as the input had it.
     let body = crate::merge_same_surface_faces(&body, tolerance).unwrap_or(body);
     let mut body = restamp(body, solid, &regions, face_ids, &motion, band);
-    super::face_move_redrill::restore_edge_names(&mut body, solid, band);
+    crate::face_names::stamp_derived_edge_names(&mut body);
     Ok(body)
 }
 

@@ -145,6 +145,7 @@ fn assemble_fragments_impl(
     mut sources_out: Option<&mut HashMap<u64, crate::imprint::FaceKey>>,
 ) -> Result<(BrepSolid, Option<AssemblyScope>), KernelRefusal> {
     let _wall = crate::wall_profile::Stage::open("assembly");
+    let _welds = super::weld_ends::Scope::open(solids.values().copied());
     if selected.is_empty() {
         return Err(KernelRefusal::new(
             RefusalClass::ConservativeEmptyOverlap,
@@ -1013,6 +1014,9 @@ fn assemble_fragments_impl(
             }
         }
     }
+    if issues.is_empty() {
+        super::weld_ends::finish(&mut solid, |trial| validate_in(trial).is_empty());
+    }
     let mut off_carriers = Vec::new();
     if issues.is_empty() {
         // EDGE RECONSTRUCTION (repair-not-refuse; `edges.rs`): a two-use edge
@@ -1029,7 +1033,7 @@ fn assemble_fragments_impl(
                 *pass_started = Instant::now();
             }
         };
-        let settled = if super::exact_sections() { Vec::new() } else { settle_vertices_onto_carriers_in(&mut solid, tolerance, &assembler.imprint_edges, touched_vertices.as_ref(), &mut off_carriers)? };
+        let settled = if super::exact_sections() { Vec::new() } else { settle_vertices_onto_carriers_in(&mut solid, tolerance, &assembler.imprint_edges, touched_vertices.as_ref(), &mut off_carriers, super::carrier_corner::resolution(solids.values().copied()))? };
         pass_ms("settle", &mut pass_started);
         let rebuilt = reconstruct_edges_from_carriers_in(&mut solid, tolerance, touched_faces)?;
         pass_ms("reconstruct", &mut pass_started);
@@ -1063,7 +1067,7 @@ fn assemble_fragments_impl(
                 // A move is kept only where the new point is within the pass's own bar of every
                 // carrier of the vertex, the bar under which nothing is recorded; a neighbour left
                 // off its carriers was measured by itself and stays in the list.
-                off_carriers.retain(|(id, _)| !settled.iter().any(|moved| moved.vertex_id == *id));
+                off_carriers.retain(|(id, _)| !settled.iter().any(|moved| moved.on_carriers && moved.vertex_id == *id));
                 if let (Some(scope), Some(faces)) = (&mut scope, widened) {
                     scope.examined = faces;
                 }
@@ -1105,6 +1109,9 @@ fn assemble_fragments_impl(
             ));
         }
         if let Some(refusal) = super::off_carriers::refusal(&solid, &off_carriers, &operands) {
+            return Err(refusal);
+        }
+        if let Some(refusal) = super::edge_off_carriers::refusal(&solid, &operands, match (&scope, touched_passes) { (Some(scope), true) => Some(&scope.touched), _ => None }) {
             return Err(refusal);
         }
     }

@@ -74,8 +74,9 @@
 //! expression.
 //!
 //! SOFT no-op (an empty result, no error) for an empty selection, names that all
-//! fail to resolve, faces spanning multiple solids, and the IDENTITY motion — a
-//! half-filled dialog must not shout. A kernel `Err` → `ctx.fail` (halt): the
+//! fail to resolve (reported as lost picks), and the IDENTITY motion — a
+//! half-filled dialog must not shout. Faces of several bodies are refused by
+//! name. A kernel `Err` → `ctx.fail` (halt): the
 //! refusal names the offending entity, and neither primitive mutates its input,
 //! so the source solid is untouched.
 //!
@@ -100,7 +101,7 @@ use crate::face_refusal_slugs::{PIVOT_GEOMETRY, RIGID_SCALE};
 use std::collections::HashSet;
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureRefusal, FeatureResult, SceneMap};
+use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult, SceneMap};
 use crate::{move_faces_unchecked, rotate_faces_unchecked, BrepSolid, KernelRefusal, KernelStage, Vec3};
 
 /// Stations per boundary edge in [`selection_centre`]. A power of two, so a
@@ -415,7 +416,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     let Some((target_handle, face_ids)) =
         resolve_selection(ctx.scene, &names, &mut result.unresolved)
     else {
-        return Ok(result); // Only unresolved names, or faces on several solids.
+        if result.unresolved.len() < names.len() {
+            // Some faces did resolve, so they lie on several bodies. One
+            // motion turns about ONE pivot, which no body of several owns.
+            return Err("Transform Face: the selected faces belong to more than one body; pick faces of one body and give each other body a Transform Face of its own".into());
+        }
+        return Ok(result); // Only unresolved names.
     };
     // The feature proceeds on the faces that resolved: a miss is reported as
     // a typed partial fulfilment beside `unresolved`, never silently.
@@ -503,17 +509,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     };
     result.notes.extend(notes);
 
-    // Both roads preserve every name — collect, never re-stamp.
-    let face_names = common::collect_face_names(&moved);
-    let edge_names = common::collect_edge_names(&moved);
-    let handle = crate::register_solid_value(moved);
-    result.added.push(AddedSolid {
-        handle,
-        name: target_name.clone(),
-        face_names,
-        edge_names,
-        ..AddedSolid::default()
-    });
+    result.added.push(common::register_added(moved, &target_name));
     result.removed.push(target_name);
     Ok(result)
 }
@@ -717,15 +713,33 @@ fn solve_motion(
                     // class is what the boundary reports, unless a road's
                     // decline names the input (`with_declines_class`) — and
                     // the other roads' declines are appended as context.
-                    Err(redrill) => {
-                        let combined = refusal.with_message(|refusal| {
-                            format!(
-                                "{refusal}. The re-cut road was offered it too and declined: \
-                                 {reason}. The re-drill road declined: {redrill}"
-                            )
-                        });
-                        return Err((with_declines_class(combined, &[&reason, &redrill]), None))
-                    }
+                    Err(redrill) => match resink_past_a_refusal(solid, face_ids, turn, translation) {
+                        // A pocket's faces carried into another face of the
+                        // body: the pocket filled in, and its own volume cut
+                        // again where the motion leaves it
+                        // (`edit/direct_edit/face_move_cavity.rs`).
+                        Some(Ok(body)) => {
+                            notes.push(
+                                "transformFace: the pocket was RE-SUNK: filled in, and cut again where \
+                                 the motion leaves it"
+                                    .to_string(),
+                            );
+                            body
+                        }
+                        resink => {
+                            let resink = match resink {
+                                Some(Err(decline)) => format!(". The re-sunk pocket declined: {decline}"),
+                                _ => String::new(),
+                            };
+                            let combined = refusal.with_message(|refusal| {
+                                format!(
+                                    "{refusal}. The re-cut road was offered it too and declined: \
+                                     {reason}. The re-drill road declined: {redrill}{resink}"
+                                )
+                            });
+                            return Err((with_declines_class(combined, &[&reason, &redrill]), None))
+                        }
+                    },
                 },
             }
         }
@@ -791,6 +805,22 @@ fn redrill_past_a_refusal(
     crate::accept_sound(body, "transformFace").map_err(|reason| {
         reason.with_message(|reason| format!("the re-drill built a body the acceptance refused — {reason}"))
     })
+}
+
+/// The re-sunk pocket offered last, for a translation, checked by the same
+/// acceptance; `None` where the selection is not a pocket's.
+fn resink_past_a_refusal(
+    solid: &BrepSolid,
+    face_ids: &[u64],
+    turn: Option<(Vec3, Vec3, f64)>,
+    translation: Vec3,
+) -> Option<Result<BrepSolid, KernelRefusal>> {
+    use brep_direct_edit::direct_edit::{resink_cavity, CavityEdit};
+    if turn.is_some() {
+        return None;
+    }
+    let body = resink_cavity(solid, face_ids, CavityEdit::Translate(translation))?;
+    Some(body.and_then(|body| crate::accept_sound(body, "transformFace")))
 }
 
 /// The translation primitive's refusal for a straight edge it inverts or

@@ -465,11 +465,15 @@ impl EngineState {
         let holds = |solid: &&crate::scene::SolidDisplay| {
             opening.as_deref().is_some_and(|name| solid.name == name || solid.faces.iter().any(|face| face.name.starts_with(name)))
         };
+        // The arrow shows `distance`, so it stands on a wall that has it. A shell beside its source
+        // names its faces `{name}::{feature}`.
+        let others = brep_kernel::feature_pipeline::shell_walls_with_own_thickness(params);
         let solids = self.scene.solids();
         let solid = solids.iter().find(holds).or_else(|| solids.iter().find(|s| s.faces.iter().any(|f| f.name.ends_with("_Offset"))))?;
         let face = solid.faces.iter().find(|face| {
             !face.name.is_empty()
                 && !face.name.ends_with("_Offset")
+                && !others.iter().any(|name| face.name.strip_prefix(name.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("::")))
                 && solid.faces.iter().any(|inner| inner.name == format!("{}_Offset", face.name))
                 && self.scene.face_is_planar(&face.name)
         })?;

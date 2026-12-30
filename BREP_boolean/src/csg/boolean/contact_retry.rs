@@ -1,4 +1,4 @@
-//! `BREP_BOOLEAN_CONTACT_RETRY` (default off): a second attempt at model scale for operands whose
+//! `BREP_BOOLEAN_CONTACT_RETRY` (default on): a second attempt at model scale for operands whose
 //! faces touch within the operation's resolution `r`.
 //!
 //! A large operation that refuses at model scale is tried on operands scaled down
@@ -21,7 +21,7 @@ pub(super) fn retry(
     refused: KernelRefusal,
     attempt: impl FnOnce() -> Result<BrepSolid, KernelRefusal>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    if !crate::switch!("BREP_BOOLEAN_CONTACT_RETRY", false) {
+    if !crate::switch!("BREP_BOOLEAN_CONTACT_RETRY", true) {
         return Err(refused);
     }
     let fires = crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES");

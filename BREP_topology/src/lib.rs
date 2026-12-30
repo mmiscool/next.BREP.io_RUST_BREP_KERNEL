@@ -151,19 +151,21 @@ pub mod watertight_tessellation;
 pub use watertight_tessellation::{
     sample_edge_polyline_checked, EdgeChordError, EdgeChordFailure, TessellationError,
     tessellate_brep_watertight_checked,
-    sample_edge_polylines, sample_edges_encoded, tessellate_brep_watertight,
+    drawn_area::{faces_drawn_off, FaceDrawnOff}, tessellate_brep_picture_for_export, distinct_points, picture_holds, ExportPicture, Numbers, Written, sample_edge_polylines, sample_edges_encoded, tessellate_brep_watertight,
     tessellate_brep_watertight_face_stride, tessellate_brep_watertight_face_stride_with_samples,
 };
 #[path = "brep/classification.rs"]
 #[doc(hidden)]
 pub mod classification;
 pub use classification::{
-    classify_point, containment_lane, horizon_cross_frame, parameter_point_in_face,
+    classify_point, containment_lane, horizon_cross_frame, horizon_turns, parameter_point_in_face,
     trim_sample_count, trim_station, ContainmentLane, PointClass, PointClassification,
     PolygonClass, SolidClassifier, NO_SPHERE_CHART_TRIM_SWITCH,
 };
 #[doc(hidden)]
 pub use classification::parameter_point_in_face_scan;
+#[doc(hidden)]
+pub use classification::{read_stored_trims, read_stored_trims_over, trim_chord_reaches, StoredTrims};
 #[path = "brep/pair_classification.rs"]
 #[doc(hidden)]
 pub mod pair_classification;
@@ -211,6 +213,10 @@ pub mod edge_subcurve;
 #[path = "brep/solid_tolerance.rs"]
 pub mod solid_tolerance;
 pub use solid_tolerance::{display_chord_tolerance, solid_model_scale, solid_scale};
+#[doc(hidden)]
+#[path = "brep/ball_axis.rs"]
+pub mod ball_axis;
+pub use ball_axis::{ball_axis_off_face, boundary_clears, BallAxis};
 #[doc(hidden)]
 #[path = "brep/construction_profile.rs"]
 pub mod construction_profile;

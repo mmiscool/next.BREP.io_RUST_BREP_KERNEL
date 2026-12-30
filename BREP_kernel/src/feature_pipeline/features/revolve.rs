@@ -11,14 +11,15 @@
 //! or a resident solid EDGE (`scene.resolve_edge` → `common::edge_axis`).
 //!
 //! `revolve_profile_brep_named_seamed` (revolve_topology.rs) stamps the FINAL face names
-//! itself, carrying `side_names` across winding normalization + axis-lying-curve
-//! skips: `side_names[i] = {edgeName}_RV` (aligned with the outer loop curves);
-//! `cap_names = [{id}:L{loopId}_START, {id}:L{loopId}_END]` (a partial revolution
-//! only), one pair PER REGION keyed by that region's outer loop's stable identity
-//! (see the sketch feature's `loop_ids`) so a cap name never moves when a
-//! DIFFERENT loop is edited; the un-keyed `{id}_START/_END` is registered as the
-//! CONTAINER standing for all of them. Face order out is
-//! `[side faces (non-axis)..., start_cap, end_cap]`.
+//! itself, carrying `side_names` across winding normalization + axis-lying-curve skips.
+//! The names are the sweep standard: `side_names[i] = {id}:{edgeName}_SW` (aligned with
+//! the outer loop curves); `cap_names = [{cap_base}:L{loopId}_START,
+//! {cap_base}:L{loopId}_END]` (a partial revolution only), one pair PER REGION keyed by
+//! that region's outer loop's stable identity (see the sketch feature's `loop_ids`) so a
+//! cap name never moves when a DIFFERENT loop is edited, with `cap_base` =
+//! `{id}:{sketch}:PROFILE` for a sketch and `{id}:{face}` for a face profile; the
+//! un-keyed `{cap_base}_START/_END` is registered as the CONTAINER standing for all of
+//! them. Face order out is `[side faces (non-axis)..., start_cap, end_cap]`.
 //!
 //! Each profile REGION revolves to its own solid about the SAME oriented axis
 //! (region holes revolve the SAME sweep into cutters —
@@ -91,17 +92,16 @@ fn build(ctx: &FeatureContext, review: &mut hole_side::Review) -> Result<Feature
         oriented
     };
 
-    // FINAL names (the kernel stamps them below the boundary). Caps are
-    // `{featureId}_START/_END` for BOTH profile branches — the deliberate Rust
-    // respelling of the legacy `sourceProfileBaseName` caps, already re-pinned
-    // browser-side ("R13_END is the Rust spelling of the legacy P.CU1_PY_END",
-    // test_generated_history_20260725060008). Legacy histories that still
-    // reference `{faceName}_START/_END` need the same owner-side re-pin.
-    // Per-loop cap names keyed off each region's STABLE loop identity, with the
-    // un-keyed `{id}_START/_END` as the containers standing for all of them (see
-    // `common::CapNames`). A full revolution emits no caps at all — the names are
-    // built either way and simply go unused.
-    let caps = common::CapNames::new(&ctx.id, &profile.regions);
+    // FINAL names (the kernel stamps them below the boundary). Caps are The sweep
+    // standard, as Extrude names its faces: walls `{id}:{edge}_SW`, caps under
+    // `cap_base` = `{id}:{sketch}:PROFILE` for a sketch profile and `{id}:{face}`
+    // for a face profile. Per-loop cap names keyed off each region's STABLE loop
+    // identity, with the un-keyed `{cap_base}_START/_END` as the containers
+    // standing for all of them (see `common::CapNames`). A full revolution emits
+    // no caps at all — the names are built either way and simply go unused.
+    let tag = if ctx.id.is_empty() { String::new() } else { format!("{}:", ctx.id) };
+    let cap_base = if from_face { format!("{tag}{name}") } else { format!("{tag}{name}:PROFILE") };
+    let caps = common::CapNames::new(&cap_base, &profile.regions);
 
     // One revolved solid per REGION (about the SAME oriented axis), unioned
     // below. Each region's holes revolve the SAME sweep into cutters and
@@ -125,7 +125,7 @@ fn build(ctx: &FeatureContext, review: &mut hole_side::Review) -> Result<Feature
         let side_names: Vec<Option<String>> = outer
             .edge_names
             .iter()
-            .map(|edge| edge.as_ref().map(|name| format!("{name}_RV")))
+            .map(|edge| edge.as_ref().map(|edge| common::WallNames::wall(&tag, edge)))
             .collect();
 
         let (start, end) = &caps.per_loop[region_index];
@@ -148,7 +148,7 @@ fn build(ctx: &FeatureContext, review: &mut hole_side::Review) -> Result<Feature
                 &ctx.id,
                 None,
                 &mut |loop_index, _depth| {
-                    // Hole walls carry the hole loop's OWN `{edgeName}_RV` names
+                    // Hole walls carry the hole loop's OWN `{id}:{edgeName}_SW` names
                     // (the `revolveProfilesWithHoles` behavior — each hole
                     // revolved with its `faceNames`); caps stay unnamed and pick
                     // up the `{id}:HOLE:{index}` cutter stamp.
@@ -156,7 +156,7 @@ fn build(ctx: &FeatureContext, review: &mut hole_side::Review) -> Result<Feature
                     let hole_side_names: Vec<Option<String>> = hole
                         .edge_names
                         .iter()
-                        .map(|edge| edge.as_ref().map(|name| format!("{name}_RV")))
+                        .map(|edge| edge.as_ref().map(|edge| common::WallNames::wall(&tag, edge)))
                         .collect();
                     revolve_profile_brep_named_seamed(
                         &hole.curves,
@@ -179,7 +179,7 @@ fn build(ctx: &FeatureContext, review: &mut hole_side::Review) -> Result<Feature
 
     // Role metadata (sidewall/cap convention): walk the ACTUAL faces so a full
     // revolve (no caps) or a skipped axis wall stamps nothing phantom.
-    common::stamp_sweep_roles_multi(&solid, "_RV", &caps.starts(), &caps.ends());
+    common::stamp_sweep_roles_multi(&solid, common::WallNames::SUFFIX, &caps.starts(), &caps.ends());
 
     let mut result = common::finalize_solid_grouped(ctx, solid, &ctx.id, &caps.containers());
     if result.error.is_some() {

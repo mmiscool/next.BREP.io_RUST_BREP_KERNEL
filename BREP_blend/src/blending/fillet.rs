@@ -48,6 +48,10 @@ pub use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
 
 #[path = "fillet/analyze.rs"]
 pub mod analyze;
+#[path = "fillet/convex_proof.rs"]
+mod convex_proof;
+#[path = "fillet/picked_rim.rs"]
+pub mod picked_rim;
 #[path = "fillet/arc_carrier.rs"]
 mod arc_carrier;
 #[path = "fillet/g2_prism.rs"]
@@ -56,6 +60,10 @@ mod g2_prism;
 mod section_rollover;
 #[path = "fillet/extended_eave_rim.rs"]
 mod extended_eave_rim;
+#[path = "fillet/corner_built.rs"]
+mod corner_built;
+#[path = "fillet/corner_note.rs"]
+mod corner_note;
 #[path = "fillet/sphere_rim.rs"]
 mod sphere_rim;
 #[path = "fillet/g2_turned.rs"]
@@ -152,6 +160,10 @@ pub use periodic_reseam::wrapped_round_reseamed;
 mod pinned_ball;
 #[path = "fillet/spine_first.rs"]
 mod spine_first;
+#[path = "fillet/corner_order.rs"]
+mod corner_order;
+#[path = "fillet/mixed_end_pads.rs"]
+mod mixed_end_pads;
 
 pub use edges::{
     chamfer_edge, chamfer_edge_angle, chamfer_edge_asymmetric, chamfer_edges_angle,

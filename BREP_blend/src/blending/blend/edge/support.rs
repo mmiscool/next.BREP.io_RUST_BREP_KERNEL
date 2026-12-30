@@ -2518,8 +2518,7 @@ pub(in crate::blend) fn resolve_free_end(
     // two leave the vertex in opposite directions — and that the 3D
     // intersector cannot cross is a tangent chain, not a corner: the rail runs
     // a rail offset beside it along its whole extension.  What the
-    // parameter-space fallback found there on the 2026-10-12 star boss (lane
-    // L, 2026-10-14) was a PHANTOM on the boundary's backward extension, which
+    // parameter-space fallback found there on a star boss was a PHANTOM on the boundary's backward extension, which
     // the EXTEND polish then put on the end face inside the row's domain — a
     // seam wall ending at 55 % of its seam with a 0.24-long cut across the
     // side face, validating.  Refused by name instead — only where the 3D

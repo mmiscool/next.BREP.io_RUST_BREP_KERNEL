@@ -223,6 +223,7 @@ impl EngineState {
         if self.run_pending() || self.expression_preview().is_some() {
             return Err("Review requires settled model history outside expression preview".into());
         }
+        self.body_readable()?;
         Ok(())
     }
 

@@ -153,6 +153,7 @@ impl SweepStationReport {
             edges: Vec::new(),
             budget: None,
             fit_tolerance: None,
+            part: None,
             message: format!(
                 "the swept wall is lofted through {} stations ({} from the floors, {} refinement \
                  round(s)); the loft's centre track stands within {:.3e} mm of the path against \

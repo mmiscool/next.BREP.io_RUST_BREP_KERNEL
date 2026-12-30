@@ -1193,13 +1193,13 @@ fn pose_display_rigid(display: &mut crate::scene::SolidDisplay, start: &Componen
 /// Shared with the motion-study bake (`simulation_play`), which slices its
 /// solving under the same kind of per-frame budget.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(super) fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     js_sys::Date::now()
 }
 

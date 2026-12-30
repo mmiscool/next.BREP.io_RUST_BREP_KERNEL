@@ -25,7 +25,7 @@ impl Profile {
         }
         for field in item.list().iter().skip(1) {
             match field.head() {
-                "start" | "end" | "mid" | "center" | "pts" | "stroke" | "layer" | "uuid" => {}
+                "start" | "end" | "mid" | "center" | "pts" | "stroke" | "layer" | "uuid" | "locked" => {}
                 "fill" if matches!(field.arg(1), "no" | "none") => {}
                 other => return Err(format!("unsupported Edge.Cuts {kind} setting '{other}'")),
             }

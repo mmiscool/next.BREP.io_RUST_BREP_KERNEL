@@ -14,6 +14,7 @@ impl EngineState {
 
     pub fn set_weldment_state(&mut self, state: brep_kernel::feature_pipeline::weldment::State) -> Result<(), String> {
         if let Some(reason) = self.history.locked() { return Err(reason.to_owned()); }
+        self.history.block_readable(crate::unreadable::WELDMENT)?;
         let features: Vec<_> = (0..self.history_len()).map(|i|
             (self.feature_id_at(i).unwrap_or_default(), self.feature_type_at(i).unwrap_or_default())).collect();
         state.boundary(features.iter().map(|(id, kind)| (id.as_str(), kind.as_str())))?;
@@ -239,6 +240,7 @@ impl EngineState {
                 continue; // cancelled, or a document switch — nobody is waiting
             }
             if let Some(outline) = reply.outline {
+                self.chosen_ball_holds.extend(reply.ball_holds.map(|holds| (reply.id, holds)));
                 let outcome = match outline {
                     Ok(Some(outline)) => super::StepProbeOutcome::Outline(
                         super::model_io::StepAssemblyProbe {
@@ -271,6 +273,16 @@ impl EngineState {
                 Err(error) => super::StepProbeOutcome::Failed(error),
             };
             self.step_probe_results.push_back((reply.id, outcome));
+        }
+        if let Some(at) = self.runner.poll_scad_import_progress() {
+            if let Some((_, _, step)) = self.pending_scad_import.as_mut().filter(|(id, ..)| *id == at.id) {
+                *step = at.step;
+            }
+        }
+        while let Some(reply) = self.runner.poll_scad_import() {
+            if self.pending_scad_import.take_if(|(id, ..)| *id == reply.id).is_some() {
+                self.scad_import_result = Some(reply.outcome);
+            }
         }
         // The in-flight run's latest progress report (a background runner
         // posts one before each feature it executes). Kept only for a run
@@ -491,7 +503,10 @@ impl EngineState {
     pub(super) fn cancel_run_with_notice(&mut self, notify: bool) -> bool {
         if self.plugin_installation_pending() { return false; }
         if self.cancel_plugin_action() { return true; }
-        if !self.run_pending() || !self.runner.cancel() {
+        if !self.run_pending() {
+            return self.cancel_step_probes();
+        }
+        if !self.runner.cancel() {
             return false;
         }
         let (stalled_on, dropped_imports, dropped_probes) = self.forget_runner_work();
@@ -508,6 +523,20 @@ impl EngineState {
             });
         }
         self.notice_dropped_runner_work(dropped_imports, dropped_probes);
+        true
+    }
+
+    /// Stop the STEP files being read while no history runs. Nothing inside a
+    /// read is interruptible, so the runner is replaced as for a run, and the
+    /// model, complete until then, is built again on the new one: that takes
+    /// its time, but the next edit does not wait for a read nobody wants.
+    fn cancel_step_probes(&mut self) -> bool {
+        if !self.step_probes_pending() || !self.runner.cancel() {
+            return false;
+        }
+        let (_, dropped_imports, dropped_probes) = self.forget_runner_work();
+        self.notice_dropped_runner_work(dropped_imports, dropped_probes);
+        self.rerun_history();
         true
     }
 
@@ -536,6 +565,9 @@ impl EngineState {
         self.superseded_displays.clear();
         let dropped_imports = self.pending_mesh_imports.len();
         self.pending_mesh_imports.clear();
+        if self.pending_scad_import.take().is_some() {
+            self.scad_import_result = Some(crate::scad_import::ScadImportOutcome::Failed("the import's background worker was stopped".to_string()));
+        }
         let dropped_probes = self.pending_step_probes.len();
         self.pending_step_probes.clear();
         self.pending_fit = false;
@@ -1159,8 +1191,6 @@ impl EngineState {
     ///   that blob stays the user's boot preference; a document's workbench is
     ///   session-scoped (the next explicit dropdown change persists as usual).
     pub fn set_history_json(&mut self, request_json: &str) -> Result<String, String> {
-        // A new document: its toolpaths are not this one's.
-        self.cam.clear();
         // A locked history (a PLM revision this user may not change) is not
         // replaced either: a fresh `History` would arrive unlocked, which is the
         // one door `History::lock` cannot hold by itself. Opening another
@@ -1168,6 +1198,13 @@ impl EngineState {
         if let Some(reason) = self.history.locked() {
             return Err(format!("this document is read-only: {reason}"));
         }
+        // A document that is not opened leaves the open one as it is: asked
+        // before anything of it is dropped.
+        let mut document: serde_json::Value = serde_json::from_str(request_json)
+            .map_err(|error| format!("history parse: {error}"))?;
+        crate::history::no_feature_list(&document)?;
+        // A new document: its toolpaths are not this one's.
+        self.cam.clear();
         // A document switch is a wholesale model replacement: drop the incremental
         // cache so the new model starts from a clean slate (no cross-document
         // staleness, no unbounded cache growth across many opens). The roll/edit
@@ -1190,8 +1227,11 @@ impl EngineState {
         // chose here (and hold its solids resident until they did). A probe
         // still running is likewise the old document's: its answer is dropped.
         self.pending_step_assembly = None;
+        self.chosen_ball_holds.clear();
         self.pending_step_probes.clear();
         self.step_probe_results.clear();
+        self.pending_scad_import = None;
+        self.scad_import_result = None;
         // Everything the previous document's run shipped belongs to THAT
         // document: the assembly tail, the component projection, its consumed
         // names, and the main-side session's generation stamp. The new
@@ -1209,14 +1249,23 @@ impl EngineState {
         self.simulation_forget_playback();
         // A preview belongs to the document being replaced.
         self.expression_preview = None;
-        let mut document: serde_json::Value = serde_json::from_str(request_json)
-            .map_err(|error| format!("history parse: {error}"))?;
+        // What this version cannot read stays as it is stored: it is out of
+        // the document while the updates below run, `null` in its place.
+        let aside = brep_kernel::Aside::take(&mut document, &crate::unreadable::reads);
+        // A document saved before its features named their faces the way they
+        // do now has every stored name brought over first (the metadata keys
+        // too, so this runs before they are lifted off). Part of the loaded
+        // baseline, like the loop-id stamp below: no undo step, not dirty.
+        // What it may not decide for the user is said below.
+        let mut kept_names = brep_kernel::update_face_names_beside(&mut document, &aside).kept;
         let thumbnail = document.as_object_mut().and_then(|o| o.remove("thumbnail"));
         self.thumbnail_cache.replace(None);
         // Pull `metadata` out of the document so the engine holds the single copy
-        // (kept off the History recipe the kernel executes).
+        // (kept off the History recipe the kernel executes). One that cannot be
+        // read stays there, as every block of the kind does.
         let metadata_value = document
             .as_object_mut()
+            .filter(|object| object.get("metadata").is_some_and(|value| !value.is_null()))
             .and_then(|object| object.remove("metadata"));
         self.metadata.load_json(metadata_value.as_ref());
         // Lift the saved active-workbench id off the kernel recipe (`metadata`'s
@@ -1260,6 +1309,12 @@ impl EngineState {
         // the Constraints tab shows the tree. Older files carry the flag, some on
         // every row (constraints added by a script were each minted open).
         strip_constraint_open_flags(&mut document);
+        // What followed each feature is written down once, so that nothing
+        // added after it changes its body. Part of the loaded baseline too,
+        // and after every step that changes a feature's inputs. Not beside a
+        // block that is held: its document stays as it is, without the number.
+        let doubtful = if aside.holds_of("") { Vec::new() } else { brep_kernel::hold_later(&mut document).doubtful };
+        aside.put_back(&mut document, super::document_signature);
         // SEED this thread's kernel parts library from the document's block.
         // The per-run request no longer carries the block (see
         // `History::parts_library`), so this explicit install is the ONE door
@@ -1277,6 +1332,27 @@ impl EngineState {
         self.document_thumbnail.replace(thumbnail.map(|image| (self.history.edit_serial(), image)));
         for notice in migration_notices {
             self.push_notice(notice);
+        }
+        if !doubtful.is_empty() {
+            self.push_notice_as(super::NoticeSeverity::Warning, format!(
+                "This document was changed by an older version of the app; check fillets, chamfers and colours on these: {}",
+                doubtful.join(", ")
+            ));
+        }
+        // Said until the document is saved: a saved one is not brought over
+        // again. Few enough lines that none pushes another out.
+        const KEPT_LINES: usize = 6;
+        if kept_names.len() > KEPT_LINES {
+            let more = kept_names.len() - (KEPT_LINES - 1);
+            kept_names.truncate(KEPT_LINES - 1);
+            kept_names.push(format!("{more} more features or notes hold an old pick that could not be brought over"));
+        }
+        for line in kept_names {
+            self.push_notice_as(super::NoticeSeverity::Warning, line);
+        }
+        let unreadable = self.history.unreadable_sentences();
+        if !unreadable.is_empty() {
+            self.push_notice(unreadable.join(" "));
         }
         // The document's first run on a background runner shows each part
         // another kernel build made from its stored snapshot, at once, and the
@@ -1320,7 +1396,8 @@ impl EngineState {
     pub fn history_request_value(&self) -> serde_json::Value {
         let mut document = self.history.request_value();
         if let Some(object) = document.as_object_mut() {
-            if !self.metadata.is_empty() {
+            // One that cannot be read stayed in the document.
+            if !self.metadata.is_empty() && self.history.block_readable(crate::unreadable::METADATA).is_ok() {
                 object.insert("metadata".into(), self.metadata.to_json());
             }
             object.insert("thumbnail".into(), self.model_thumbnail());
@@ -1330,7 +1407,9 @@ impl EngineState {
             );
         }
         // Which constraint's dialog is open is the session's, never the file's.
+        let aside = brep_kernel::Aside::take_known(&mut document, self.history.unreadable());
         strip_constraint_open_flags(&mut document);
+        aside.put_back(&mut document, super::document_signature);
         document
     }
 
@@ -1455,7 +1534,9 @@ impl EngineState {
 
     fn edit_document_at(&mut self, mut value: serde_json::Value, through_end: bool) -> Result<String, String> {
         use serde::Deserialize;
-        let library = value.get("partsLibrary").map(brep_kernel::PartsLibraryMap::deserialize)
+        // A library that cannot be read is carried through as it is, and has
+        // nothing for the store.
+        let library = value.get("partsLibrary").filter(|block| block.is_object()).map(brep_kernel::PartsLibraryMap::deserialize)
             .transpose().map_err(|e| format!("parts library: {e}"))?;
         if let Some(object) = value.as_object_mut() {
             object.remove("workbench");
@@ -1696,12 +1777,22 @@ impl EngineState {
         Ok(self.rerun_history())
     }
 
+    /// Whether `features` can be added: a component names a part of the
+    /// library, so none can be placed while the library cannot be read.
+    pub(super) fn placeable(&self, features: &[serde_json::Value]) -> Result<(), String> {
+        if features.iter().any(|f| matches!(f["type"].as_str(), Some("ACOMP" | "ASSEMBLY COMPONENT"))) {
+            self.history.block_readable(crate::unreadable::PARTS_LIBRARY)?;
+        }
+        Ok(())
+    }
+
     /// Append a feature (a full `{type, inputParams, …}` descriptor) and roll to
     /// it. The caller assigns a unique `id` (see [`Self::next_feature_id`]).
     pub fn add_feature(&mut self, feature_json: &str) -> Result<String, String> {
         let mut feature: serde_json::Value =
             serde_json::from_str(feature_json).map_err(|e| format!("feature parse: {e}"))?;
         brep_kernel::feature_pipeline::validate_literal_feature_params(feature["type"].as_str().unwrap_or_default(), &feature["inputParams"])?;
+        self.placeable(std::slice::from_ref(&feature))?;
         self.stamp_new_sketch_face_map(&mut feature);
         self.screen_incoming_fixed_flags(&mut feature);
         self.refuse_duplicate_ids(std::slice::from_ref(&feature))?;
@@ -1762,7 +1853,7 @@ impl EngineState {
     /// append — is refused, naming the id. (Two features sharing an id made the
     /// name resolve to one solid in the kernel and to the other in the display
     /// and the measurements, depending on which run produced it.)
-    fn refuse_duplicate_ids(&self, features: &[serde_json::Value]) -> Result<(), String> {
+    pub(super) fn refuse_duplicate_ids(&self, features: &[serde_json::Value]) -> Result<(), String> {
         let mut seen: Vec<&str> = Vec::new();
         for feature in features {
             let Some(id) = feature.get("inputParams").and_then(|p| p.get("id")).and_then(serde_json::Value::as_str) else {
@@ -1961,7 +2052,7 @@ impl EngineState {
 ///
 /// Malformed features are skipped rather than rejected: this is a best-effort
 /// enrichment on the way to the kernel, which validates the document itself.
-fn stamp_sketch_loop_ids(document: &mut serde_json::Value) {
+pub(super) fn stamp_sketch_loop_ids(document: &mut serde_json::Value) {
     /// Depth cap for the embedded sub-document walk — a guard against a
     /// hand-edited or corrupt document that nests libraries into each other.
     const MAX_LIBRARY_DEPTH: usize = 8;
@@ -2185,12 +2276,23 @@ pub fn approximation_summary(approximation: &brep_kernel::Approximation) -> Stri
     } else {
         String::new()
     };
+    // A copy its placement stretches: the measurement is of the body before
+    // that, the volume bound of the copy.
+    let (as_defined, copy) = if approximation.code.ends_with(brep_kernel::APPROXIMATION_AS_DEFINED) {
+        (" as defined, before its placement stretches it,", " of this copy")
+    } else {
+        ("", "")
+    };
+    let part = approximation.part.as_ref().map_or(String::new(), |part| match part.copies {
+        1 => format!(" (part {})", part.name),
+        copies => format!(" (part {}, alike in {copies} copies)", part.name),
+    });
     let bound = approximation
         .volume_bound
-        .map(|bound| format!("; volume determined to ±{bound:.3e} mm³"))
+        .map(|bound| format!("; volume{copy} determined to ±{bound:.3e} mm³"))
         .unwrap_or_default();
     format!(
-        "approximate ({}): {} measured {:.3e} against a bar of {:.3e}{ratio}{bound}",
+        "approximate ({}): {}{part}{as_defined} measured {:.3e} against a bar of {:.3e}{ratio}{bound}",
         approximation.code, approximation.body, approximation.measured, approximation.bar
     )
 }

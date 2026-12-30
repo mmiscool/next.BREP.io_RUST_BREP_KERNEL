@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use super::openscad_history::{cubic_at, split_cubic, ImportWatch, OpenScadImportStep};
 use super::{execute_feature, kept_piece_producers, Env, FeatureDescriptor, SceneMap};
 use crate::openscad::{DrawingLoop, DrawingSegment};
 use crate::{AnalyticSurface, BrepSolid, NurbsCurve, Vec3, Vec4};
@@ -20,8 +21,9 @@ type Edge = (NurbsCurve, f64, f64, bool);
 
 /// `read` of the solid `solid` that `features` build, in a scene of their
 /// own; `None` when the solid was emptied (a Boolean that left nothing).
-/// Every solid the features made is let go before this returns.
-fn with_built<T>(features: &[Value], solid: &str, read: impl FnOnce(&BrepSolid) -> Result<T, String>) -> Result<Option<T>, String> {
+/// Every solid the features made is let go before this returns. `watch` is
+/// asked before each feature and may stop it there.
+fn with_built<T>(features: &[Value], solid: &str, watch: &dyn ImportWatch, read: impl FnOnce(&BrepSolid) -> Result<T, String>) -> Result<Option<T>, String> {
     let descriptors: Vec<FeatureDescriptor> = features
         .iter()
         .map(|f| serde_json::from_value(f.clone()).map_err(|e| format!("the solid is not a history: {e}")))
@@ -32,6 +34,9 @@ fn with_built<T>(features: &[Value], solid: &str, read: impl FnOnce(&BrepSolid) 
     let mut made = Vec::new();
     let built = (|| {
         for descriptor in &descriptors {
+            if !watch.go(OpenScadImportStep::Joining) {
+                return Err("the import was stopped".to_string());
+            }
             let result = execute_feature(descriptor, &env, &scene);
             made.extend(result.added.iter().map(|added| added.handle));
             if let Some(error) = &result.error {
@@ -52,13 +57,15 @@ fn with_built<T>(features: &[Value], solid: &str, read: impl FnOnce(&BrepSolid) 
 
 /// The regions of the section by z = 0 of the solid `solid` that `features`
 /// build (each region its outline first, then its holes), in the plane's
-/// x and y; none when the solid was emptied.
-pub(super) fn section_regions(features: &[Value], solid: &str) -> Result<Vec<Vec<DrawingLoop>>, String> {
-    let faces = with_built(features, solid, |s| {
+/// x and y; none when the solid was emptied. `cubics` are the Béziers the
+/// solid was extruded from square to the plane: an edge of the cut that runs
+/// along one of them is that Bézier's span.
+pub(super) fn section_regions(features: &[Value], solid: &str, cubics: &[[[f64; 2]; 4]], watch: &dyn ImportWatch) -> Result<Vec<Vec<DrawingLoop>>, String> {
+    let faces = with_built(features, solid, watch, |s| {
         crate::solid_section_loops(s, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0)).map_err(|refusal| refusal.to_string())
     })?
     .unwrap_or_default();
-    faces.iter().map(|loops| loops.iter().map(|edges| drawing_loop(edges)).collect()).collect()
+    faces.iter().map(|loops| loops.iter().map(|edges| drawing_loop(edges, cubics)).collect()).collect()
 }
 
 /// The shadow on z = 0 of the solid `solid` that `features` build, as one
@@ -68,9 +75,17 @@ pub(super) fn section_regions(features: &[Value], solid: &str) -> Result<Vec<Vec
 /// solid's, and a sheet's shadow is bounded by its outline, flattened. The
 /// sheets' regions may overlap; uniting them is the caller's. None when the
 /// solid was emptied.
-pub(super) fn shadow_sheets(features: &[Value], solid: &str) -> Result<Vec<Vec<DrawingLoop>>, String> {
-    let sheets = with_built(features, solid, |s| shadow_of(s, &[]))?.unwrap_or_default();
-    sheets.iter().map(|loops| loops.iter().map(|edges| drawing_loop(&flattened(edges))).collect()).collect()
+pub(super) fn shadow_sheets(features: &[Value], solid: &str, watch: &dyn ImportWatch) -> Result<Vec<(Vec<DrawingLoop>, bool)>, String> {
+    let sheets = with_built(features, solid, watch, |s| shadow_of(s, &[]))?.unwrap_or_default();
+    sheets.iter().map(|sheet| Ok((sheet.outline.iter().map(|edges| drawing_loop(&flattened(edges), &[])).collect::<Result<_, String>>()?, sheet.plane))).collect()
+}
+
+/// Faces that look up, joined through the edges they share.
+struct Sheet {
+    /// Its outline as loops, each loop the edges in order.
+    outline: Vec<Vec<Edge>>,
+    /// One plane face, which covers nothing twice.
+    plane: bool,
 }
 
 /// The most planes a solid is split by, one for each kind of turning face.
@@ -80,7 +95,7 @@ const MOST_SPLITS: usize = 8;
 /// planes. A face that turns over seen from above (a sphere, a lying
 /// cylinder) turns along a curve in one plane: the piece is split there and
 /// each side's sheets taken, where that face looks one way.
-fn shadow_of(solid: &BrepSolid, split: &[Side]) -> Result<Vec<Vec<Vec<Edge>>>, String> {
+fn shadow_of(solid: &BrepSolid, split: &[Side]) -> Result<Vec<Sheet>, String> {
     for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
         let Facing::Turns(turn) = facing(face, split)? else { continue };
         if split.len() >= MOST_SPLITS {
@@ -269,23 +284,23 @@ fn facing(face: &crate::FaceRecord, split: &[Side]) -> Result<Facing, String> {
     })
 }
 
-/// The sheets of `solid`'s faces that look up, joined where they share an
-/// edge: for each, its outline as loops, each loop the edges in order.
-fn up_sheets(solid: &BrepSolid, split: &[Side]) -> Result<Vec<Vec<Vec<Edge>>>, String> {
-    let faces: Vec<&crate::FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
+/// The sheets of `solid`'s faces that look up.
+fn up_sheets(solid: &BrepSolid, split: &[Side]) -> Result<Vec<Sheet>, String> {
     let mut up = Vec::new();
-    for face in &faces {
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
         if matches!(facing(face, split)?, Facing::Up) {
-            up.push(*face);
+            up.push(face);
         }
     }
     let edges: HashMap<u64, &crate::topology::EdgeRecord> = solid.edges.iter().map(|e| (e.id, e)).collect();
-    // The up faces holding each edge, and the faces joined through them.
-    let mut holders: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (k, face) in up.iter().enumerate() {
-        for coedge in face.loops.iter().flat_map(|l| &l.coedges) {
-            holders.entry(coedge.edge_id).or_default().push(k);
-        }
+    // Every run of an up face along an edge: its face, its loop and its place there.
+    type Run = (usize, usize, usize);
+    let runs: Vec<Run> =
+        up.iter().enumerate().flat_map(|(k, face)| face.loops.iter().enumerate().flat_map(move |(l, ring)| (0..ring.coedges.len()).map(move |i| (k, l, i)))).collect();
+    let coedge = |(k, l, i): Run| &up[k].loops[l].coedges[i];
+    let mut along: HashMap<u64, Vec<Run>> = HashMap::new();
+    for &run in &runs {
+        along.entry(coedge(run).edge_id).or_default().push(run);
     }
     let mut sheet: Vec<usize> = (0..up.len()).collect();
     fn root(sheet: &mut [usize], mut k: usize) -> usize {
@@ -295,66 +310,58 @@ fn up_sheets(solid: &BrepSolid, split: &[Side]) -> Result<Vec<Vec<Vec<Edge>>>, S
         }
         k
     }
-    for faces in holders.values() {
-        for pair in faces.windows(2) {
-            let (a, b) = (root(&mut sheet, pair[0]), root(&mut sheet, pair[1]));
+    for runs in along.values() {
+        for pair in runs.windows(2) {
+            let (a, b) = (root(&mut sheet, pair[0].0), root(&mut sheet, pair[1].0));
             sheet[a] = b;
         }
     }
-    // Each sheet's outline: the coedges of edges it holds once, chained
-    // end to start through their vertices.
-    let mut by_sheet: Vec<(usize, Vec<(u64, u64, Edge)>)> = Vec::new();
-    for (k, face) in up.iter().enumerate() {
-        let r = root(&mut sheet, k);
-        let at = match by_sheet.iter().position(|(s, _)| *s == r) {
-            Some(at) => at,
-            None => {
-                by_sheet.push((r, Vec::new()));
-                by_sheet.len() - 1
-            }
-        };
-        for coedge in face.loops.iter().flat_map(|l| &l.coedges) {
-            let edge = edges.get(&coedge.edge_id).ok_or_else(|| format!("projection(): edge {} is missing", coedge.edge_id))?;
-            if edge.degenerate || holders[&coedge.edge_id].len() != 1 {
-                continue;
-            }
-            let (from, to) = if coedge.forward { (edge.start_vertex_id, edge.end_vertex_id) } else { (edge.end_vertex_id, edge.start_vertex_id) };
-            by_sheet[at].1.push((from, to, (edge.curve.clone(), edge.t0, edge.t1, coedge.forward)));
-        }
-    }
-    by_sheet.into_iter().map(|(_, outline)| chained(outline)).collect()
-}
-
-/// Outline coedges `(from, to, edge)` chained into loops through their
-/// vertices; refused where the outline meets itself at a vertex, as two
-/// sheets of one shadow touching at a point would.
-fn chained(mut outline: Vec<(u64, u64, Edge)>) -> Result<Vec<Vec<Edge>>, String> {
-    let mut leaving: HashMap<u64, usize> = HashMap::new();
-    for (k, (from, _, _)) in outline.iter().enumerate() {
-        if leaving.insert(*from, k).is_some() {
-            return Err("projection() of faces that meet at a single point is not built yet".into());
-        }
-    }
-    let mut used = vec![false; outline.len()];
-    let mut loops = Vec::new();
-    for first in 0..outline.len() {
-        if used[first] {
+    let edge_of = |run: Run| edges.get(&coedge(run).edge_id).copied().ok_or_else(|| format!("projection(): edge {} is missing", coedge(run).edge_id));
+    // The outline runs along the edges one up face alone holds. After one of
+    // them comes the next such run round the corner the sheet fills there,
+    // across the faces that meet in it: so outlines that touch at a vertex
+    // each go on along their own sheet.
+    let mut sheets: Vec<(usize, Sheet)> = Vec::new();
+    let mut used: std::collections::HashSet<Run> = Default::default();
+    for &first in &runs {
+        if used.contains(&first) || along[&coedge(first).edge_id].len() != 1 || edge_of(first)?.degenerate {
             continue;
         }
-        let mut chain = Vec::new();
-        let mut k = first;
-        while !used[k] {
-            used[k] = true;
-            chain.push(k);
-            k = *leaving.get(&outline[k].1).ok_or("projection(): a sheet's outline does not close")?;
+        let mut outline = Vec::new();
+        let mut run = first;
+        while used.insert(run) {
+            let edge = edge_of(run)?;
+            outline.push((edge.curve.clone(), edge.t0, edge.t1, coedge(run).forward));
+            for step in 0.. {
+                if step > runs.len() {
+                    return Err("projection(): a sheet's outline does not close".into());
+                }
+                let (k, l, i) = run;
+                run = (k, l, (i + 1) % up[k].loops[l].coedges.len());
+                if edge_of(run)?.degenerate {
+                    continue;
+                }
+                match along[&coedge(run).edge_id][..] {
+                    [_] => break,
+                    [a, b] => run = if a == run { b } else { a },
+                    _ => return Err("projection(): more than two faces meet along an edge".into()),
+                }
+            }
         }
-        if k != first {
+        if run != first {
             return Err("projection(): a sheet's outline does not close".into());
         }
-        loops.push(chain);
+        let of = root(&mut sheet, first.0);
+        match sheets.iter_mut().find(|(s, _)| *s == of) {
+            Some((_, sheet)) => sheet.outline.push(outline),
+            None => {
+                let faces = (0..up.len()).filter(|&k| root(&mut sheet, k) == of).count();
+                let plane = faces == 1 && matches!(up[first.0].surface.analytic(), Some(AnalyticSurface::Plane { .. }));
+                sheets.push((of, Sheet { outline: vec![outline], plane }));
+            }
+        }
     }
-    let mut taken: Vec<Option<Edge>> = outline.drain(..).map(|(_, _, e)| Some(e)).collect();
-    Ok(loops.into_iter().map(|chain| chain.into_iter().filter_map(|k| taken[k].take()).collect()).collect())
+    Ok(sheets.into_iter().map(|(_, sheet)| sheet).collect())
 }
 
 /// The edges dropped straight down onto z = 0: an affine map, so each
@@ -377,10 +384,10 @@ const ON_PLANE: f64 = 1e-9;
 
 /// One loop of the cut as a drawing outline: its edges end to end, each
 /// joint one point, a loop of one whole circle or ellipse that curve.
-fn drawing_loop(edges: &[(NurbsCurve, f64, f64, bool)]) -> Result<DrawingLoop, String> {
+fn drawing_loop(edges: &[(NurbsCurve, f64, f64, bool)], cubics: &[[[f64; 2]; 4]]) -> Result<DrawingLoop, String> {
     let mut segments: Vec<DrawingSegment> = Vec::new();
     for (curve, t0, t1, forward) in edges {
-        let mut pieces = edge_segments(curve, *t0, *t1)?;
+        let mut pieces = edge_segments(curve, *t0, *t1, cubics)?;
         if !forward {
             pieces.reverse();
         }
@@ -452,8 +459,9 @@ fn planar(p: Vec3, size: f64) -> Result<[f64; 2], String> {
 }
 
 /// The edge `curve` from `t0` to `t1` as drawing segments in that order: a
-/// line, or one arc for each run of spans on one circle or ellipse.
-fn edge_segments(curve: &NurbsCurve, t0: f64, t1: f64) -> Result<Vec<DrawingSegment>, String> {
+/// line, one arc for each run of spans on one circle or ellipse, or the span
+/// of the one of `cubics` it runs along.
+fn edge_segments(curve: &NurbsCurve, t0: f64, t1: f64, cubics: &[[[f64; 2]; 4]]) -> Result<Vec<DrawingSegment>, String> {
     let points: Vec<Vec3> = curve.control_points.iter().map(|c| c.point()).collect::<Result<_, _>>()?;
     let size = points.iter().fold(0.0f64, |m, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
     let at = |t: f64| -> Result<[f64; 2], String> { planar(curve.evaluate(t)?, size) };
@@ -471,8 +479,101 @@ fn edge_segments(curve: &NurbsCurve, t0: f64, t1: f64) -> Result<Vec<DrawingSegm
     match curve.degree {
         1 => Err("the cut's edge is a polyline with a bend, which is not read here".into()),
         2 if rational => conic_segments(curve, &points, &weights, t0, t1, a, b, size),
-        degree => Err(format!("the cut meets a surface in a curve (of degree {degree}) that is not a line, circle or ellipse, which has no exact outline here")),
+        degree => source_span(curve, t0, t1, size, cubics)?.map(|p| vec![DrawingSegment::Cubic { p }]).ok_or_else(|| format!("the cut meets a surface in a curve (of degree {degree}) that is not a line, circle or ellipse, which has no exact outline here")),
     }
+}
+
+/// The span of one of `cubics` that `curve` from `t0` to `t1` runs along: its
+/// ends and points between them lie on that Bézier, in order along it. The
+/// span is cut out of the Bézier itself, so it is as exact as that one.
+fn source_span(curve: &NurbsCurve, t0: f64, t1: f64, size: f64, cubics: &[[[f64; 2]; 4]]) -> Result<Option<[[f64; 2]; 4]>, String> {
+    const SAMPLES: usize = 9;
+    let tol = ON_PLANE * size.max(1.0);
+    let run = (0..SAMPLES)
+        .map(|k| planar(curve.evaluate(t0 + (t1 - t0) * k as f64 / (SAMPLES - 1) as f64)?, size))
+        .collect::<Result<Vec<_>, String>>()?;
+    let near = |p: &[[f64; 2]; 4]| {
+        (0..2).all(|k| {
+            let (lo, hi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q[k]), hi.max(q[k])));
+            run.iter().all(|q| q[k] >= lo - tol && q[k] <= hi + tol)
+        })
+    };
+    for p in cubics.iter().filter(|p| near(p)) {
+        let on: Vec<Vec<f64>> = run.iter().map(|q| cubic_parameters(p, *q, tol)).collect();
+        for &from in &on[0] {
+            for &to in &on[SAMPLES - 1] {
+                // Each point between them further along than the last.
+                let ahead = |s: f64, last: f64| if from < to { s > last && s < to } else { s < last && s > to };
+                let mut last = from;
+                let ordered = from != to
+                    && on[1..SAMPLES - 1].iter().all(|at| match at.iter().copied().find(|&s| ahead(s, last)) {
+                        Some(s) => {
+                            last = s;
+                            true
+                        }
+                        None => false,
+                    });
+                if ordered {
+                    let (lo, hi) = (from.min(to), from.max(to));
+                    let past = if lo > 0.0 { split_cubic(*p, lo).1 } else { *p };
+                    let mut span = if hi < 1.0 { split_cubic(past, (hi - lo) / (1.0 - lo)).0 } else { past };
+                    if from > to {
+                        span.reverse();
+                    }
+                    return Ok(Some(span));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The parameters at which the Bézier `p` passes within `tol` of `q`: each
+/// place the distance is least, a start or end within `tol` counting as 0 or 1.
+fn cubic_parameters(p: &[[f64; 2]; 4], q: [f64; 2], tol: f64) -> Vec<f64> {
+    const STEPS: usize = 64;
+    let gap = |t: f64| {
+        let c = cubic_at(p, t);
+        (c[0] - q[0]).hypot(c[1] - q[1])
+    };
+    let mut found: Vec<f64> = [0.0, 1.0].into_iter().filter(|&t| gap(t) <= tol).collect();
+    let at = |k: usize| k as f64 / STEPS as f64;
+    let gaps: Vec<f64> = (0..=STEPS).map(|k| gap(at(k))).collect();
+    for k in 0..=STEPS {
+        if (k > 0 && gaps[k - 1] < gaps[k]) || (k < STEPS && gaps[k + 1] < gaps[k]) {
+            continue;
+        }
+        // Golden section between the neighbours, then Newton steps on the
+        // distance's slope for the last digits.
+        let (mut lo, mut hi) = (at(k.saturating_sub(1)), at((k + 1).min(STEPS)));
+        for _ in 0..40 {
+            let (a, b) = (lo + 0.382 * (hi - lo), lo + 0.618 * (hi - lo));
+            if gap(a) < gap(b) { hi = b } else { lo = a }
+        }
+        let mut t = 0.5 * (lo + hi);
+        for _ in 0..4 {
+            let c = cubic_at(p, t);
+            let d = |k: usize| {
+                let s = 1.0 - t;
+                3.0 * (s * s * (p[1][k] - p[0][k]) + 2.0 * s * t * (p[2][k] - p[1][k]) + t * t * (p[3][k] - p[2][k]))
+            };
+            let (dx, dy) = (d(0), d(1));
+            let speed = dx * dx + dy * dy;
+            if speed == 0.0 {
+                break;
+            }
+            let next = (t - ((c[0] - q[0]) * dx + (c[1] - q[1]) * dy) / speed).clamp(0.0, 1.0);
+            if gap(next) >= gap(t) {
+                break;
+            }
+            t = next;
+        }
+        let end = |e: f64| found.contains(&e) && { let (c, d) = (cubic_at(p, t), cubic_at(p, e)); (c[0] - d[0]).hypot(c[1] - d[1]) <= tol && (t - e).abs() < 0.5 };
+        if gap(t) <= tol && !end(0.0) && !end(1.0) && !found.contains(&t) {
+            found.push(t);
+        }
+    }
+    found
 }
 
 /// The control points of `curve` trimmed to its part between `t0` and `t1`.
@@ -525,7 +626,8 @@ fn span_ellipse(p: [[f64; 2]; 3], w: [f64; 3]) -> Result<([f64; 2], [f64; 2], [f
 
 /// A degree-2 rational edge from `t0` to `t1` (ends `a`, `b`): its spans in
 /// Bézier form (each inner knot doubled), those it covers read as conics,
-/// consecutive ones on one ellipse made one arc.
+/// consecutive ones on one ellipse made one arc (a Boolean may have joined
+/// edges on two ellipses into one).
 #[allow(clippy::too_many_arguments)]
 fn conic_segments(curve: &NurbsCurve, points: &[Vec3], weights: &[f64], t0: f64, t1: f64, a: [f64; 2], b: [f64; 2], size: f64) -> Result<Vec<DrawingSegment>, String> {
     let knots = &curve.knots;
@@ -536,32 +638,44 @@ fn conic_segments(curve: &NurbsCurve, points: &[Vec3], weights: &[f64], t0: f64,
         return Err("the cut's conic edge is not in span-by-span form, which is not read here".into());
     }
     let (lo, hi) = (t0.min(t1), t0.max(t1));
-    let mut runs: Vec<([f64; 2], [f64; 2], [f64; 2])> = Vec::new();
+    // Each ellipse, and where the curve comes onto it.
+    let mut runs: Vec<(([f64; 2], [f64; 2], [f64; 2]), [f64; 2])> = Vec::new();
     for i in 0..spans {
         let (k0, k1) = (knots[2 + 2 * i], knots[3 + 2 * i]);
         if k1 <= lo || k0 >= hi {
             continue;
         }
         let p = [0, 1, 2].map(|j| planar(points[2 * i + j], size)).into_iter().collect::<Result<Vec<_>, _>>()?;
-        let (c, u, v) = span_ellipse([p[0], p[1], p[2]], [weights[2 * i], weights[2 * i + 1], weights[2 * i + 2]])?;
-        match runs.last() {
-            Some(&(c0, u0, v0)) if same_ellipse((c0, u0, v0), (c, u, v), size) => {}
-            Some(_) => return Err("the cut's edge runs over two different ellipses, which is not read here".into()),
-            None => runs.push((c, u, v)),
+        let ellipse = span_ellipse([p[0], p[1], p[2]], [weights[2 * i], weights[2 * i + 1], weights[2 * i + 2]])?;
+        if !runs.last().is_some_and(|&(last, _)| same_ellipse(last, ellipse, size)) {
+            runs.push((ellipse, p[0]));
         }
     }
-    let Some(&(center, u, v)) = runs.first() else { return Err("the cut's conic edge covers no span".into()) };
-    // The arc runs as the curve's parameter grows; from t1 back when t1 < t0.
+    if runs.is_empty() {
+        return Err("the cut's conic edge covers no span".into());
+    }
+    // The arcs run as the curve's parameter grows; from t1 back when t1 < t0.
     let (from, to) = if t0 <= t1 { (a, b) } else { (b, a) };
-    Ok(vec![match circular(u, v, size) {
-        Some(radius) => {
-            // A sketch arc runs counter-clockwise.
-            let ccw = u[0] * v[1] - u[1] * v[0] > 0.0;
-            let (a, b) = if ccw { (from, to) } else { (to, from) };
-            DrawingSegment::Arc { center, radius, a, b }
-        }
-        None => DrawingSegment::EllipseArc { center, u, v, a: from, b: to },
-    }])
+    let mut arcs: Vec<DrawingSegment> = (0..runs.len())
+        .map(|k| {
+            let ((center, u, v), start) = runs[k];
+            let from = if k == 0 { from } else { start };
+            let to = runs.get(k + 1).map_or(to, |next| next.1);
+            match circular(u, v, size) {
+                Some(radius) => {
+                    // A sketch arc runs counter-clockwise.
+                    let ccw = u[0] * v[1] - u[1] * v[0] > 0.0;
+                    let (a, b) = if ccw { (from, to) } else { (to, from) };
+                    DrawingSegment::Arc { center, radius, a, b }
+                }
+                None => DrawingSegment::EllipseArc { center, u, v, a: from, b: to },
+            }
+        })
+        .collect();
+    if t0 > t1 {
+        arcs.reverse();
+    }
+    Ok(arcs)
 }
 
 /// Whether two spans' conics are one ellipse turning one way: the same
@@ -582,3 +696,4 @@ fn same_ellipse(e: ([f64; 2], [f64; 2], [f64; 2]), f: ([f64; 2], [f64; 2], [f64;
         && on([d[0] + x[0], d[1] + x[1]])
         && det.signum() == (w[0] * x[1] - w[1] * x[0]).signum()
 }
+

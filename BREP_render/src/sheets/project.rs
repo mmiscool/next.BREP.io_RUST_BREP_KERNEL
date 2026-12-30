@@ -2399,14 +2399,14 @@ fn mesh_solids(displays: &[&crate::scene::SolidDisplay], report: Option<&PmiView
         .map(|solid| {
             let poses = poses_of(report, &solid.name);
             let pose = |p: [f64; 3]| poses.iter().fold(p, |p, pose| pose.apply(p));
-            let count = solid.mesh.positions.len();
-            let (triangles, faces) = solid
-                .mesh
+            let mesh = solid.drawn();
+            let count = mesh.positions.len();
+            let (triangles, faces) = mesh
                 .indices
                 .chunks_exact(3)
                 .enumerate()
                 .filter(|(_, c)| c.iter().all(|i| (*i as usize) < count))
-                .map(|(t, c)| ([c[0], c[1], c[2]], solid.mesh.face_ids.get(t).copied().unwrap_or(u32::MAX)))
+                .map(|(t, c)| ([c[0], c[1], c[2]], mesh.face_ids.get(t).copied().unwrap_or(u32::MAX)))
                 .unzip();
             let bits = |p: [f32; 3]| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
             let mut at: std::collections::HashMap<[u32; 3], Option<u64>> = std::collections::HashMap::new();
@@ -2418,16 +2418,19 @@ fn mesh_solids(displays: &[&crate::scene::SolidDisplay], report: Option<&PmiView
             }
             let vertex_of = |p: &[f32; 3]| at.get(&bits(*p)).copied().flatten();
             super::hlr::MeshSolid {
-                positions: solid.mesh.positions.iter().map(|p| pose(world(p))).collect(),
+                positions: mesh.positions.iter().map(|p| pose(world(p))).collect(),
                 triangles,
                 faces,
                 edges: solid
                     .edges
                     .iter()
                     .filter(|edge| !edge.aux && !edge.centerline && edge.polyline.len() >= 2)
-                    .map(|edge| super::hlr::MeshEdge {
-                        points: edge.polyline.iter().map(|p| pose(world(p))).collect(),
-                        ends: vertex_of(&edge.polyline[0]).zip(vertex_of(edge.polyline.last().unwrap())),
+                    .map(|edge| {
+                        let line = solid.drawn_line(edge);
+                        super::hlr::MeshEdge {
+                            points: line.iter().map(|p| pose(world(p))).collect(),
+                            ends: vertex_of(&line[0]).zip(vertex_of(line.last().unwrap())),
+                        }
                     })
                     .collect(),
             }

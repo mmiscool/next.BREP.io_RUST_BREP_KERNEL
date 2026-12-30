@@ -38,9 +38,11 @@ pub fn locks(document: &Value) -> Vec<String> {
     entries(document).iter().filter_map(entry_key).map(str::to_owned).collect()
 }
 
-/// Whether `document` locks `key`, or `key` would edit the lock itself.
+/// Whether `document` locks `key`, or `key` would edit the lock itself. Locks
+/// that cannot be read may name any key: all are locked.
 pub fn is_locked(document: &Value, key: &str) -> bool {
-    key == LOCKS || entries(document).iter().any(|entry| entry_key(entry) == Some(key))
+    let unread = document.get(LOCKS).is_some_and(|locks| !locks.is_array() && !locks.is_null());
+    key == LOCKS || unread || entries(document).iter().any(|entry| entry_key(entry) == Some(key))
 }
 
 /// The message a refused edit gives.
@@ -62,10 +64,10 @@ fn add_entry(document: &mut Value, entry: Value) {
     }
     let Some(object) = document.as_object_mut() else { return };
     let list = object.entry(LOCKS).or_insert_with(|| Value::Array(vec![]));
-    if !list.is_array() {
-        *list = Value::Array(vec![]);
+    // One that is no list cannot be read, and is kept as it is.
+    if let Some(list) = list.as_array_mut() {
+        list.push(entry);
     }
-    list.as_array_mut().expect("an array").push(entry);
 }
 
 /// Put `old`'s locks and locked values back on `new`, the document replacing

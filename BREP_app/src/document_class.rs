@@ -139,6 +139,10 @@ pub fn is_template(engine: &EngineState) -> bool {
 /// Write the class into the engine's document without an undo step: this is
 /// bookkeeping (what the file is), not an edit the user could undo.
 pub fn set_document_class(engine: &mut EngineState, class: DocumentClass) {
+    // A class of a newer version stays: what the file says, not what is shown.
+    if engine.history.block_readable(DOCUMENT_CLASS_KEY).is_err() {
+        return;
+    }
     if document_class(engine) == class
         && (class != DocumentClass::Normal
             || engine.history.document_block(DOCUMENT_CLASS_KEY).is_none())

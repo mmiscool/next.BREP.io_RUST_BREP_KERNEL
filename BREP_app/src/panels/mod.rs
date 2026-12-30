@@ -92,6 +92,7 @@ pub mod auto_constraints;
 pub mod links;
 mod stock;
 pub mod interference;
+pub mod import_warnings;
 /// The Draft Analysis window (Modeling > Blend > Draft Analysis).
 pub mod draft_analysis;
 pub mod kicad_import;

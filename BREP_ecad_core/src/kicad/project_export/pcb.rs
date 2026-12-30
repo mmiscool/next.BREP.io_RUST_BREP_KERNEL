@@ -1,6 +1,7 @@
 use super::{Definition, Edition, Ids, Project, angle, mm, profile, quoted, xy};
 use crate::board::profile::{ProfileEdge, ProfilePoint, ProfileRing};
-use crate::board::reference::{Justify, ReferenceText};
+use crate::board::field_text::{Justify, FieldText, Vertical};
+use crate::board::footprint_texts::PlacedField;
 use crate::board::stackup::{CopperLayerType, DielectricKind, EdgeConnector, Settings, Stackup};
 use crate::board::{
     Board, COPPER_THICKNESS, DesignRules, MASK_OVER_COPPER, Pad, PadShape, Placement,
@@ -258,24 +259,6 @@ pub(super) fn check_part(component: &Component, placement: &Placement) -> Result
                 "{reference} {name}: the pad shape cannot be reproduced in KiCad"
             ));
         }
-        if pad.layers.mask_margin == Some(0) {
-            return Err(format!(
-                "{reference} {name}: KiCad cannot retain a zero mask expansion override"
-            ));
-        }
-    }
-    if footprint.silk.is_empty()
-        && !footprint
-            .graphics
-            .iter()
-            .any(|item| item.layer == GraphicLayer::FrontSilk)
-        && footprint.graphics.iter().any(|item| {
-            item.layer == GraphicLayer::FrontFab && !matches!(item.shape, GraphicShape::Text { .. })
-        })
-    {
-        return Err(format!(
-            "{reference}: a fabrication-only outline cannot re-import on its original layer"
-        ));
     }
     for item in &footprint.graphics {
         if let GraphicShape::Text { text, .. } = &item.shape
@@ -303,7 +286,7 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
     );
     writeln!(out, "  (general (thickness {thickness})) (paper \"A4\")").unwrap();
     out.push_str("  (layers\n");
-    if edition == Edition::Nine && board.layer_count == 2 {
+    if edition == Edition::Nine && board.layer_count == 2 && board.kept.drawings.is_empty() {
         let front = copper_type(board, 0);
         let back = copper_type(board, 1);
         writeln!(out, "    (0 \"F.Cu\" {front}) (31 \"B.Cu\" {back})").unwrap();
@@ -339,8 +322,9 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
         let id = ids.next();
         writeln!(
             out,
-            "  (footprint {} (layer \"{layer}\") (uuid \"{id}\") (at {at} {rotation})",
-            quoted(&definition.library_id())
+            "  (footprint {}{} (layer \"{layer}\") (uuid \"{id}\") (at {at} {rotation})",
+            quoted(&definition.library_id()),
+            if board.kept.locked_parts.contains(&component.id) { " (locked yes)" } else { "" }
         )
         .unwrap();
         let (path, sheet_name, file) = match part.child {
@@ -380,7 +364,8 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
             &mut out,
             definition,
             (&component.reference, Some(placement.reference_text())),
-            &component.value,
+            (&component.value, placement.value_text),
+            &placement.fields,
             output,
             &part.nets,
             &nets,
@@ -390,6 +375,9 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
     }
     for ring in board.profile_rings() {
         outline(&mut out, ring, ids);
+    }
+    for drawing in &board.kept.drawings {
+        writeln!(out, "  {}", drawing.source).unwrap();
     }
     for (track, net) in board.tracks.iter().zip(&project.track_nets) {
         write_track(&mut out, track, nets.net(net), board.layer_count, ids);
@@ -493,7 +481,8 @@ pub(super) fn write(project: &Project<'_>, ids: &mut Ids) -> String {
         }
         out += ")\n";
         if let Some(fields) = &area.disabled_placement {
-            out += "    (placement (enabled no)";
+            let enabled = if board.kept.placement_areas.contains(&area.id) { "yes" } else { "no" };
+            write!(out, "    (placement (enabled {enabled})").unwrap();
             for (key, value) in fields {
                 write!(out, " ({key} {})", quoted(value)).unwrap();
             }
@@ -534,8 +523,20 @@ fn write_layers(out: &mut String, board: &Board) {
         "    (25 \"Edge.Cuts\" user)\n",
         "    (31 \"F.CrtYd\" user) (29 \"B.CrtYd\" user)\n",
         "    (35 \"F.Fab\" user) (33 \"B.Fab\" user)\n",
-        "  )\n"
     ));
+    let used: BTreeSet<&str> = board.kept.drawings.iter().map(|drawing| drawing.layer.as_str()).collect();
+    for layer in used {
+        let number = match layer {
+            "Dwgs.User" => 17,
+            "Cmts.User" => 19,
+            "Eco1.User" => 21,
+            "Eco2.User" => 23,
+            // `User.1` is 39, and each after it two more.
+            _ => 37 + 2 * layer.trim_start_matches("User.").parse::<u32>().unwrap_or(1),
+        };
+        writeln!(out, "    ({number} \"{layer}\" user)").unwrap();
+    }
+    out.push_str("  )\n");
 }
 
 pub(super) fn library_footprint(definition: &Definition<'_>, edition: Edition) -> String {
@@ -554,7 +555,8 @@ pub(super) fn library_footprint(definition: &Definition<'_>, edition: Edition) -
         &mut out,
         definition,
         ("REF**", None),
-        value,
+        (value, None),
+        &[],
         FootprintOutput {
             frame: FootprintFrame::default(),
             // KiCad checks the library copy after a top-to-bottom flip.
@@ -574,9 +576,12 @@ pub(super) fn library_footprint(definition: &Definition<'_>, edition: Edition) -
 fn footprint_body(
     out: &mut String,
     definition: &Definition<'_>,
-    // The reference, and on the board where its text is printed.
-    (reference, text): (&str, Option<ReferenceText>),
-    value: &str,
+    // The reference and the value, and on the board where each one's text
+    // is printed; a value with none is written hidden, as BREP keeps it.
+    (reference, text): (&str, Option<FieldText>),
+    (value, value_text): (&str, Option<FieldText>),
+    // The placed part's other fields; a library copy has none.
+    fields: &[PlacedField],
     output: FootprintOutput,
     nets: &BTreeMap<&str, String>,
     board_nets: &BoardNets<'_>,
@@ -586,10 +591,16 @@ fn footprint_body(
 ) {
     let footprint = definition.footprint;
     match text {
-        Some(text) => reference_property(out, reference, text, output.frame),
+        Some(text) => field_property(out, "Reference", reference, text, output.frame),
         None => property(out, "Reference", reference, -2, output),
     }
-    property(out, "Value", value, 2, output);
+    match value_text {
+        Some(text) => field_property(out, "Value", value, text, output.frame),
+        None => property(out, "Value", value, 2, output),
+    }
+    for field in fields {
+        field_property(out, &field.name, &field.value, field.look, output.frame);
+    }
     let attribute = if footprint.pads.iter().any(|pad| pad.drill.is_some()) {
         "through_hole"
     } else {
@@ -607,6 +618,10 @@ fn footprint_body(
     .map(|(_, flag)| *flag)
     .collect();
     writeln!(out, "    (attr {attribute}{flags})").unwrap();
+    if !footprint.net_ties.is_empty() {
+        let groups: String = footprint.net_ties.iter().map(|g| format!(" {}", quoted(&g.join(", ")))).collect();
+        writeln!(out, "    (net_tie_pad_groups{groups})").unwrap();
+    }
     for pad in &footprint.pads {
         write_pad(
             out,
@@ -634,6 +649,9 @@ fn footprint_body(
     }
     for graphic in &footprint.graphics {
         write_graphic(out, graphic, output);
+    }
+    for text in &footprint.texts {
+        printed_text(out, "fp_text user", &text.text, text.look, output);
     }
     // The files the footprint keeps inside the board file, written back as
     // they were read: KiCad's own compressed data and checksum.
@@ -667,29 +685,47 @@ fn footprint_body(
     }
 }
 
-/// A placed part's Reference field where its text is printed, as KiCad
-/// writes it: the point in the placed, unturned footprint's frame, the angle
-/// on the board.
-fn reference_property(out: &mut String, reference: &str, text: ReferenceText, frame: FootprintFrame) {
+/// A placed part's field `name`, Reference or Value, saying `value`, where
+/// its text is printed, as KiCad writes it: the point in the placed,
+/// unturned footprint's frame, the angle on the board.
+fn field_property(out: &mut String, name: &str, value: &str, text: FieldText, frame: FootprintFrame) {
+    let output = FootprintOutput { frame, reverse_template: false, fitting: crate::Fitting::default() };
+    printed_text(out, &format!("property {}", quoted(name)), value, text, output);
+}
+
+/// A footprint text, `head` (`property "MPN"`, `fp_text user`) saying
+/// `value`, where and how it is printed, as KiCad writes it.
+fn printed_text(out: &mut String, head: &str, value: &str, text: FieldText, output: FootprintOutput) {
+    let frame = output.frame;
     let angle = if frame.bottom { -text.angle } else { text.angle };
     let angle = (angle + frame.board_angle as i32).rem_euclid(360);
     let layer = frame.graphic_layer(text.layer);
     let unlocked = if text.unlocked { " (unlocked yes)" } else { "" };
     let hide = if text.hidden { " (hide yes)" } else { "" };
-    let justify = match (text.justify, text.mirrored != frame.bottom) {
-        (Justify::Centre, false) => "",
-        (Justify::Centre, true) => " (justify mirror)",
-        (Justify::Left, false) => " (justify left)",
-        (Justify::Left, true) => " (justify left mirror)",
-        (Justify::Right, false) => " (justify right)",
-        (Justify::Right, true) => " (justify right mirror)",
-    };
+    // KiCad's order: along the line, across it, then mirror.
+    let words: Vec<&str> = [
+        match text.justify {
+            Justify::Left => Some("left"),
+            Justify::Centre => None,
+            Justify::Right => Some("right"),
+        },
+        match text.vertical {
+            Vertical::Top => Some("top"),
+            Vertical::Centre => None,
+            Vertical::Bottom => Some("bottom"),
+        },
+        (text.mirrored != frame.bottom).then_some("mirror"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let justify = if words.is_empty() { String::new() } else { format!(" (justify {})", words.join(" ")) };
     let height = mm(text.height);
     writeln!(
         out,
-        "    (property \"Reference\" {} (at {} {angle}){unlocked} (layer \"{}\"){hide} (effects (font (size {height} {height}) (thickness {})){justify}))",
-        quoted(reference),
-        xy(frame.point(text.at)),
+        "    ({head} {} (at {} {angle}){unlocked} (layer \"{}\"){hide} (effects (font (size {height} {height}) (thickness {})){justify}))",
+        quoted(value),
+        xy(output.point(text.at)),
         layer.name(),
         mm(text.width),
     )
@@ -809,19 +845,28 @@ fn write_graphic(out: &mut String, graphic: &LayerGraphic, output: FootprintOutp
     let width = mm(graphic.width());
     let pen = format!("(stroke (width {width}) (type default))");
     let fill = if graphic.filled { "yes" } else { "no" };
+    // Copper with its mask open is on both layers, the opening's own margin after them.
+    let on = match graphic.mask {
+        None => format!("(layer \"{layer}\")"),
+        Some(mask) => {
+            let opened = if physical_layer.front() { "F.Mask" } else { "B.Mask" };
+            let margin = mask.margin.map_or(String::new(), |m| format!(" (solder_mask_margin {})", mm(m)));
+            format!("(layers \"{layer}\" \"{opened}\"){margin}")
+        }
+    };
     match &graphic.shape {
         GraphicShape::Polyline { points } if graphic.closed() => {
             out.push_str("    (fp_poly (pts");
             for &p in &points[..points.len() - 1] {
                 write!(out, " (xy {})", point(p)).unwrap();
             }
-            writeln!(out, ") {pen} (fill {fill}) (layer \"{layer}\"))").unwrap();
+            writeln!(out, ") {pen} (fill {fill}) {on})").unwrap();
         }
         GraphicShape::Polyline { points } => {
             for pair in points.windows(2) {
                 writeln!(
                     out,
-                    "    (fp_line (start {}) (end {}) {pen} (layer \"{layer}\"))",
+                    "    (fp_line (start {}) (end {}) {pen} {on})",
                     point(pair[0]),
                     point(pair[1])
                 )
@@ -831,7 +876,7 @@ fn write_graphic(out: &mut String, graphic: &LayerGraphic, output: FootprintOutp
         GraphicShape::Arc { start, mid, end } => {
             writeln!(
                 out,
-                "    (fp_arc (start {}) (mid {}) (end {}) {pen} (layer \"{layer}\"))",
+                "    (fp_arc (start {}) (mid {}) (end {}) {pen} {on})",
                 point(*start),
                 point(*mid),
                 point(*end)
@@ -842,7 +887,7 @@ fn write_graphic(out: &mut String, graphic: &LayerGraphic, output: FootprintOutp
             let end = center.offset(Point::new(*radius, 0));
             writeln!(
                 out,
-                "    (fp_circle (center {}) (end {}) {pen} (fill {fill}) (layer \"{layer}\"))",
+                "    (fp_circle (center {}) (end {}) {pen} (fill {fill}) {on})",
                 point(*center),
                 point(end)
             )
@@ -885,12 +930,24 @@ fn write_stack(out: &mut String, board: &Board, edition: Edition) {
     if edition == Edition::Ten {
         write_via_protection(out, rules.via_protection);
     }
-    out.push_str("\n    (stackup\n");
-    if let Some(stack) = &board.stackup {
-        write_physical_stack(out, stack);
-    } else {
-        write_implicit_stack(out);
+    for (name, at) in &board.kept.origins {
+        write!(out, "\n    ({name} {at})").unwrap();
     }
+    out.push_str("\n    (stackup\n");
+    let colours = &board.kept.colours;
+    // KiCad lists the silkscreen in the stack only for its colour here.
+    let legend = |out: &mut String, layer: &str, kind: &str| {
+        if colours.contains_key(layer) {
+            writeln!(out, "      (layer \"{layer}\" (type \"{kind}\"){})", colour(colours, layer)).unwrap();
+        }
+    };
+    legend(out, "F.SilkS", "Top Silk Screen");
+    if let Some(stack) = &board.stackup {
+        write_physical_stack(out, stack, colours);
+    } else {
+        write_implicit_stack(out, colours);
+    }
+    legend(out, "B.SilkS", "Bottom Silk Screen");
     write_stack_settings(out, &board.stackup_settings);
     out.push_str("    )\n  )\n");
 }
@@ -925,12 +982,18 @@ fn write_via_protection(out: &mut String, protection: crate::board::ViaProtectio
     }
 }
 
-fn write_physical_stack(out: &mut String, stack: &Stackup) {
+/// The colour kept for stackup layer `layer`, as KiCad writes it.
+fn colour(colours: &BTreeMap<String, String>, layer: &str) -> String {
+    colours.get(layer).map_or_else(String::new, |colour| format!(" (color {})", quoted(colour)))
+}
+
+fn write_physical_stack(out: &mut String, stack: &Stackup, colours: &BTreeMap<String, String>) {
     let layers = stack.layers();
     let count = stack.layer_count();
     writeln!(
         out,
-        "      (layer \"F.Mask\" (type \"Top Solder Mask\") (thickness {}))",
+        "      (layer \"F.Mask\" (type \"Top Solder Mask\"){} (thickness {}))",
+        colour(colours, "F.Mask"),
         nm(layers.mask_nm[0])
     )
     .unwrap();
@@ -943,7 +1006,8 @@ fn write_physical_stack(out: &mut String, stack: &Stackup) {
             };
             writeln!(
                 out,
-                "      (layer \"dielectric {index}\" (type \"{kind}\") (thickness {}) (material {}) (epsilon_r {}) (loss_tangent {}))",
+                "      (layer \"dielectric {index}\" (type \"{kind}\"){} (thickness {}) (material {}) (epsilon_r {}) (loss_tangent {}))",
+                colour(colours, &format!("dielectric {index}")),
                 nm(dielectric.thickness_nm),
                 quoted(dielectric.material.as_ref().unwrap()),
                 dielectric.epsilon_r.unwrap(),
@@ -961,7 +1025,8 @@ fn write_physical_stack(out: &mut String, stack: &Stackup) {
     }
     writeln!(
         out,
-        "      (layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness {}))",
+        "      (layer \"B.Mask\" (type \"Bottom Solder Mask\"){} (thickness {}))",
+        colour(colours, "B.Mask"),
         nm(layers.mask_nm[1])
     )
     .unwrap();
@@ -971,10 +1036,11 @@ fn nm(value: u64) -> String {
     format!("{}.{:06}", value / 1_000_000, value % 1_000_000)
 }
 
-fn write_implicit_stack(out: &mut String) {
+fn write_implicit_stack(out: &mut String, colours: &BTreeMap<String, String>) {
     writeln!(
         out,
-        "      (layer \"F.Mask\" (type \"Top Solder Mask\") (thickness {}))",
+        "      (layer \"F.Mask\" (type \"Top Solder Mask\"){} (thickness {}))",
+        colour(colours, "F.Mask"),
         mm(MASK_OVER_COPPER)
     )
     .unwrap();
@@ -984,7 +1050,7 @@ fn write_implicit_stack(out: &mut String) {
         mm(COPPER_THICKNESS)
     )
     .unwrap();
-    writeln!(out, "      (layer \"dielectric 1\" (type \"core\") (thickness {}) (material \"FR4\") (epsilon_r 4.5) (loss_tangent 0.02))", mm(SUBSTRATE_THICKNESS)).unwrap();
+    writeln!(out, "      (layer \"dielectric 1\" (type \"core\"){} (thickness {}) (material \"FR4\") (epsilon_r 4.5) (loss_tangent 0.02))", colour(colours, "dielectric 1"), mm(SUBSTRATE_THICKNESS)).unwrap();
     writeln!(
         out,
         "      (layer \"B.Cu\" (type \"copper\") (thickness {}))",
@@ -993,7 +1059,8 @@ fn write_implicit_stack(out: &mut String) {
     .unwrap();
     writeln!(
         out,
-        "      (layer \"B.Mask\" (type \"Bottom Solder Mask\") (thickness {}))",
+        "      (layer \"B.Mask\" (type \"Bottom Solder Mask\"){} (thickness {}))",
+        colour(colours, "B.Mask"),
         mm(MASK_OVER_COPPER)
     )
     .unwrap();

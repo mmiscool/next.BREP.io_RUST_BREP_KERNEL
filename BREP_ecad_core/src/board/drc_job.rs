@@ -100,7 +100,7 @@ impl DrcJob {
     fn total(&self) -> usize {
         let zones = self.board.zones.len();
         let refill = if self.refill.is_some() { zones + 2 } else { 0 };
-        refill + 1 + 4 + zones + 1
+        refill + 1 + 5 + zones + 1
     }
 
     pub fn progress(&self) -> DrcProgress {
@@ -118,6 +118,7 @@ impl DrcJob {
                 Some(DrcStage::Edges) => "Checking edges, track widths and courtyards".to_owned(),
                 Some(DrcStage::Holes) => "Checking layers, rings and holes".to_owned(),
                 Some(DrcStage::Nets) => "Checking pins, stitching and connections".to_owned(),
+                Some(DrcStage::Legend) => "Checking the silkscreen".to_owned(),
                 None => "Sorting the findings".to_owned(),
             }
         };

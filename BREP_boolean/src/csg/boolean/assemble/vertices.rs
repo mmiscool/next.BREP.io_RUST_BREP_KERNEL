@@ -51,6 +51,8 @@ use rustc_hash::FxHashMap as HashMap;
 pub(in crate::boolean) struct VertexMove {
     pub vertex_id: u64,
     pub previous: Vec3,
+    /// The new point is within the bar of every carrier; a corner made of two has no such point.
+    pub on_carriers: bool,
     /// Incident edges as they were: `(edge id, curve, t0, t1)`.
     pub edges: Vec<(u64, crate::NurbsCurve, f64, f64)>,
     /// Constructed-section trims refreshed from their re-snapped edge, as
@@ -728,19 +730,22 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers(
     tolerance: f64,
     constructed: &rustc_hash::FxHashSet<u64>,
 ) -> Result<Vec<VertexMove>, KernelRefusal> {
-    settle_vertices_onto_carriers_in(solid, tolerance, constructed, None, &mut Vec::new())
+    settle_vertices_onto_carriers_in(solid, tolerance, constructed, None, &mut Vec::new(), None)
 }
 
 /// [`settle_vertices_onto_carriers`] over the vertices in `scope` only
 /// (`None` reads every vertex): a boolean passes the vertices of the faces
 /// it touched; the rest stand where the operand put them, on carriers the operation never changed.
 /// Every vertex found off a carrier is added to `off` with its distance, moved or not.
+/// `carriers_r` is `carrier_corner::resolution`: with it, a vertex this pass has no place for is put
+/// where `carrier_corner::place` says.
 pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
     solid: &mut BrepSolid,
     tolerance: f64,
     constructed: &rustc_hash::FxHashSet<u64>,
     scope: Option<&rustc_hash::FxHashSet<u64>>,
     off: &mut Vec<(u64, f64)>,
+    carriers_r: Option<f64>,
 ) -> Result<Vec<VertexMove>, KernelRefusal> {
     let policy = KernelTolerances::for_solid(solid, 1e-7);
     let bar = policy.model.min(tolerance.max(1e-12));
@@ -777,7 +782,7 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
         }
     }
 
-    let mut moves = Vec::<(u64, Vec3, Vec3, f64, f64)>::new();
+    let mut moves = Vec::<(u64, Vec3, Vec3, f64, f64, bool)>::new();
     let mut declined = Vec::<String>::new();
     for vertex in &solid.vertices {
         if scope.is_some_and(|scope| !scope.contains(&vertex.id)) {
@@ -815,6 +820,11 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
             settle_supported_boundary(solid, &faces, adjacent, vertex.id, vertex.point, bar, limit)
         });
         let Some(settled) = settled else {
+            // `BREP_SETTLE_ON_CARRIERS`: no place on the faces' patches; one more look on their carriers.
+            if let Some((point, least)) = carriers_r.and_then(|r| super::carrier_corner::place(&surfaces, vertex.point, bar, r, limit)) {
+                moves.push((vertex.id, vertex.point, point, before, least, true));
+                continue;
+            }
             declined.push(format!(
                 "vertex {} ({before:.3e} off): no point on all {} carriers within {limit:.3e}",
                 vertex.id,
@@ -828,12 +838,13 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
             declined.push(format!("vertex {} ({before:.3e} off): solved point {after:.3e} off, moved {moved:.3e} (limit {limit:.3e})", vertex.id));
             continue;
         }
-        moves.push((vertex.id, vertex.point, settled, before, after));
+        moves.push((vertex.id, vertex.point, settled, before, after, false));
     }
 
     let mut accepted = Vec::<VertexMove>::new();
     let mut resnapped_constructed: Vec<u64> = Vec::new();
-    for (vertex_id, previous, settled, residual_before, residual_after) in moves {
+    for (vertex_id, previous, settled, residual_before, residual_after, on_carriers) in moves {
+        let edges_before = on_carriers.then(|| super::carrier_corner::edges_off(solid, vertex_id)).flatten();
         if let Some(vertex) = solid
             .vertices
             .iter_mut()
@@ -859,6 +870,32 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
             [edge.t0, edge.t1] = snapped.domain().or_refuse(KernelStage::Sew, "domain")?;
             edge.curve = snapped;
         }
+        if on_carriers {
+            let edges_after = super::carrier_corner::edges_off(solid, vertex_id);
+            let stand = carriers_r.is_some_and(|r| super::carrier_corner::edges_stand(edges_before.as_deref(), edges_after.as_deref(), residual_after, r));
+            if debug || crate::debug_flag!("BREP_VERTEX_OFF_CARRIERS_COUNT") {
+                eprintln!(
+                    "{} CORNER vertex {vertex_id} off {residual_before:.3e} -> {residual_after:.3e}, moved {:.3e}, r {:.3e}, edges off {} -> {} {}",
+                    if residual_after <= bar { "CARRIER" } else { "MERGED" },
+                    settled.sub(previous).length(),
+                    carriers_r.unwrap_or_default(),
+                    super::carrier_corner::listed(edges_before.as_deref()),
+                    super::carrier_corner::listed(edges_after.as_deref()),
+                    if stand { "kept" } else { "put back" }
+                );
+            }
+            if !stand {
+                for vertex in solid.vertices.iter_mut().filter(|vertex| vertex.id == vertex_id) {
+                    vertex.point = previous;
+                }
+                for (edge_id, curve, t0, t1) in edges {
+                    for edge in solid.edges.iter_mut().filter(|edge| edge.id == edge_id) {
+                        (edge.curve, edge.t0, edge.t1) = (curve.clone(), t0, t1);
+                    }
+                }
+                continue;
+            }
+        }
         for (edge_id, _, _, _) in &edges {
             if constructed.contains(edge_id) && !resnapped_constructed.contains(edge_id) {
                 resnapped_constructed.push(*edge_id);
@@ -873,6 +910,7 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
         accepted.push(VertexMove {
             vertex_id,
             previous,
+            on_carriers: !on_carriers || residual_after <= bar,
             edges,
             pcurves: Vec::new(),
         });

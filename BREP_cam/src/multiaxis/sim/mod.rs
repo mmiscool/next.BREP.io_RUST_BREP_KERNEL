@@ -1,8 +1,8 @@
-//! Multi-axis stock simulation and machine collision (lane C10c): the
+//! Multi-axis stock simulation and machine collision: the
 //! tri-dexel stock cut along tilted tool axes, link solids on the kinematic
 //! chain checked along the resolved machine motion, and deviation maps of
-//! multi-axis results through C7's verify module. C7 owns `stock_sim`;
-//! this module shares only through its public API.
+//! multi-axis results through the `verify` module. `stock_sim` is
+//! shared only through its public API.
 
 pub mod deviation;
 pub mod machine;

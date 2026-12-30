@@ -15,7 +15,7 @@
 //! connected body; `check_loop_self_crossings` sees a simple loop (the folded
 //! trim does not cross itself); only the shell vector-area scan reads it, and
 //! only as a number nobody had attached to a cause.  On the 2026-09-08 rib-base
-//! document the reported fillet F8 leaves `RIB6:S5:G0_TOP` with four trims up to
+//! document the reported fillet F8 leaves `RIB6:S5:G0_SW` with four trims up to
 //! 3.030e-1 outside its 9.7705 x 2.0000 chart, and the body it integrates reads
 //! **350.388894999** against the edge-bounded **350.358599** — a 3.03e-2 error
 //! that `validate()` passes, with the face's closure departure at 2.026e-1

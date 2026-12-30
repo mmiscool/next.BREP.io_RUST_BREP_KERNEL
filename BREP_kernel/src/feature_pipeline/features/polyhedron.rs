@@ -4,14 +4,16 @@
 //! - `inputParams.points` — the corners, `[[x, y, z], ...]`.
 //! - `inputParams.faces` — the faces, `[[i, j, k, ...], ...]`: each a loop of
 //!   corner indices running counter-clockwise seen from outside, flat.
+//! - `inputParams.holes` — optional, the holes in faces, `[[f, [i, j, k, ...]], ...]`:
+//!   the face's index and a loop in its plane running clockwise.
 //! - `transform` and `boolean` as every primitive has them.
 //!
 //! `points` and `faces` are written by the import that makes the feature (the
-//! OpenSCAD import's `polyhedron()`); no form draws them, so the schema
+//! OpenSCAD import's `polyhedron()` and twisted extrusions); no form draws them, so the schema
 //! exposes only `id`, `transform` and `boolean`, and no workbench offers the
 //! feature as a command.
 //!
-//! The solid is [`crate::make_polyhedron_brep`]'s; its refusals (faces that do
+//! The solid is [`crate::make_pierced_polyhedron_brep`]'s; its refusals (faces that do
 //! not close, a face that is not flat or has no area, an index past the
 //! points, closed parts other than one outer shell holding voids) are the
 //! feature's. Face `i` is named
@@ -19,7 +21,7 @@
 
 use crate::feature_pipeline::features::{common, transform_bake};
 use crate::feature_pipeline::{FeatureContext, FeatureResult};
-use crate::{make_polyhedron_brep, Vec3};
+use crate::{make_pierced_polyhedron_brep, Vec3};
 use std::collections::HashMap;
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
@@ -32,10 +34,12 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
 fn build(ctx: &FeatureContext) -> Result<FeatureResult, crate::feature_pipeline::FeatureRefusal> {
     let points = read_points(ctx)?;
     let faces = read_faces(ctx)?;
-    let mut solid = make_polyhedron_brep(&points, &faces)?;
+    let holes = read_holes(ctx)?;
+    let mut solid = make_pierced_polyhedron_brep(&points, &faces, &holes)?;
     // The builder's shells are the closed parts, numbered by their first
     // face, each holding its faces in the order given.
-    let order = faces_by_part(&faces);
+    // (One with holes is one part.)
+    let order = if holes.is_empty() { faces_by_part(&faces) } else { (0..faces.len()).collect() };
     let built: Vec<_> = solid.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()).collect();
     if built.len() != order.len() {
         return Err(format!("polyhedron builder produced {} faces, expected {}", built.len(), order.len()).into());
@@ -111,6 +115,11 @@ fn read_faces(ctx: &FeatureContext) -> Result<Vec<Vec<usize>>, String> {
             }
         })
         .collect()
+}
+
+fn read_holes(ctx: &FeatureContext) -> Result<Vec<(usize, Vec<usize>)>, String> {
+    let Some(holes) = ctx.param("holes") else { return Ok(Vec::new()) };
+    serde_json::from_value(holes.clone()).map_err(|_| "param `holes` must be a list of [face, corner indices]".to_string())
 }
 
 /// Context-bar applicability ([`crate::feature_pipeline::context_offer`]):

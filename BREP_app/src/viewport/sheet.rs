@@ -1061,7 +1061,6 @@ impl Viewport {
             }
         }
         if response.dragged() {
-            let delta = response.drag_delta();
             if let Some(id) = self.sheet.dim_dragging.clone() {
                 if let Some(pos) = pointer {
                     let at = self.sheet.to_sheet(rect, pos);
@@ -1073,7 +1072,7 @@ impl Viewport {
                     intents.push(SheetIntent::MoveOrdinate(id, [at.x as f64, at.y as f64]));
                 }
             } else if self.sheet.panning {
-                self.sheet.offset += delta;
+                self.sheet.offset += brep_ecad_egui::pan_delta(response);
             } else if let Some((id, grab)) = self.sheet.dragging.clone() {
                 if let Some(pos) = pointer {
                     let target = self.sheet.to_sheet(rect, pos) - grab;

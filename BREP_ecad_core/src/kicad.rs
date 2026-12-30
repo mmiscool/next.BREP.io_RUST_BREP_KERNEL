@@ -6,7 +6,7 @@ pub mod project;
 pub mod project_export;
 mod project_net_classes;
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Expr {
     Atom(String),
     List(Vec<Expr>),
@@ -47,6 +47,43 @@ impl Expr {
             (-self.number(2)? * 1000.).round() as i32,
         ))
     }
+}
+/// The text of each list directly inside the file's one list, in order: how a
+/// file that [`parse`] has read wrote each of its items.
+fn source_lists(text: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut start) = (vec![], 0usize, 0);
+    let (mut quoted, mut escaped, mut comment) = (false, false, false);
+    // Where a token may begin; a `;` or a quote inside one is part of it.
+    let mut fresh = true;
+    for (at, c) in text.char_indices() {
+        if comment {
+            comment = c != '\n';
+        } else if quoted {
+            quoted = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+            fresh = !quoted;
+        } else {
+            match c {
+                ';' if fresh => comment = true,
+                '"' if fresh => quoted = true,
+                '(' => {
+                    if depth == 1 {
+                        start = at;
+                    }
+                    depth += 1;
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 1 {
+                        out.push(&text[start..=at]);
+                    }
+                }
+                _ => {}
+            }
+            fresh = c.is_whitespace() || matches!(c, '(' | ')');
+        }
+    }
+    out
 }
 fn parse(text: &str) -> Result<Expr, String> {
     if text.len() > 32 * 1024 * 1024 {
@@ -498,17 +535,24 @@ fn hidden(item: &Expr) -> Option<bool> {
     })
 }
 
-/// Import a KiCad 6+ `.kicad_mod` footprint. Lines, rectangles, polygons, circles,
-/// arcs and user text on F/B.SilkS, F/B.Fab and F/B.CrtYd are kept on their layers
-/// with their widths; without front silkscreen, the front fabrication outlines become
-/// the silkscreen, as they always have. Pads rotated by other than a multiple of 90° are approximated by
+/// Import a KiCad 6+ `.kicad_mod` footprint. Lines, rectangles, polygons, circles
+/// and arcs on F/B.SilkS, F/B.Fab and F/B.CrtYd are kept on their layers with their
+/// widths, and user text there as written ([`Footprint::texts`]), a footprint without silkscreen included: as KiCad plots it, its
+/// fabrication drawing is not printed. Pads rotated by other than a multiple of 90° are approximated by
 /// their bounding box and reported in the warnings.
 pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> {
     footprint_from_expr(&parse(text)?)
 }
 
 fn footprint_from_expr(root: &Expr) -> Result<(Footprint, Vec<String>), String> {
-    footprint_in_frame(root, FootprintFrame::default())
+    let (mut footprint, mut warnings) = footprint_in_frame(root, FootprintFrame::default())?;
+    // The footprint's own texts, read as a board footprint's are, the
+    // footprint named in their warnings.
+    let mut notes = project::field_text::Warnings::default();
+    footprint.texts = project::footprint_texts::texts(root, FootprintFrame::default(), &footprint.name, &mut notes)?;
+    project::footprint_texts::note_drawings_left_out(root, &footprint.name, &mut notes);
+    warnings.extend(notes.into_warnings());
+    Ok((footprint, warnings))
 }
 
 /// Board snapshots store child positions in the placed, unrotated footprint's
@@ -578,10 +622,17 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
         Some(model) if !model.arg(1).trim().is_empty() => Some(model_entry(model)?),
         _ => None,
     };
+    // `(net_tie_pad_groups "1, 2" "3, 4")`: each text is one group.
+    let net_ties: Vec<Vec<String>> = (root.list().iter().filter(|e| e.head() == "net_tie_pad_groups"))
+        .flat_map(|groups| groups.list().iter().skip(1))
+        .map(|group| group.atom().split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|group| !group.is_empty())
+        .collect();
     let mut drawn: Vec<LayerGraphic> = vec![];
     for item in root.list().iter().skip(2) {
-        let layer = GraphicLayer::from_name(item.child("layer").map_or("", |l| l.arg(1)))
-            .map(|layer| frame.graphic_layer(layer));
+        let on = project::footprint_texts::drawn_on(item);
+        let mask = on.and_then(|(_, mask)| mask);
+        let layer = on.map(|(layer, _)| frame.graphic_layer(layer));
         // The pen: `(stroke (width w))` since KiCad 7, `(width w)` before.
         let width = item
             .child("stroke")
@@ -597,9 +648,15 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
             if let Some(layer) = layer {
                 let mut graphic = LayerGraphic::new(layer, shape);
                 graphic.filled = filled && closed;
+                graphic.mask = mask;
                 // No pen is the layer's own, except on a filled shape, which
                 // KiCad draws without an outline.
-                let width = pen.or(width).filter(|w| *w > 0 || graphic.filled);
+                let width = match pen.or(width) {
+                    // KiCad plots a hollow shape of no width with a 0.1 mm pen,
+                    // copper too, whose own default here is another.
+                    Some(w) if w <= 0 && !graphic.filled && layer.is_copper() => Some(100),
+                    width => width.filter(|w| *w > 0 || graphic.filled),
+                };
                 graphic.width = width.filter(|w| *w != layer.default_width());
                 drawn.push(graphic);
             }
@@ -725,14 +782,11 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                     layers.cover_back = back_cu && !has(named, "B.Mask");
                     layers.no_paste = drill.is_none() && !has(named, if back { "B.Paste" } else { "F.Paste" });
                 }
-                let margin = |key: &str| {
-                    item.child(key)
-                        .and_then(|m| m.number(1).ok())
-                        .filter(|m| *m != 0.)
-                        .map(um)
-                };
+                let margin = |key: &str| item.child(key).and_then(|m| m.number(1).ok()).map(um);
+                // A pad's own mask margin of 0 replaces the board's; a paste
+                // margin of 0 is what a pad without one has.
                 layers.mask_margin = margin("solder_mask_margin");
-                layers.paste_margin = margin("solder_paste_margin");
+                layers.paste_margin = margin("solder_paste_margin").filter(|m| *m != 0);
                 // A trapezoid or custom pad is a polygon in the pad's own frame,
                 // turned here by the pad's rotation exactly, whatever it is.
                 let (mut shape, mut trapezoid_delta, mut polygon) = (shape, Point::default(), vec![]);
@@ -830,13 +884,16 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                 draw(GraphicShape::Polyline { points }, true, None);
             }
             "fp_poly" if layer.is_some() => {
-                let mut points = item
-                    .required("pts")?
-                    .list()
-                    .iter()
-                    .skip(1)
-                    .map(|p| xy(p).map(|p| frame.point(p)))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut points = vec![];
+                for p in item.required("pts")?.list().iter().skip(1) {
+                    if p.head() == "arc" {
+                        // A rounded corner: its arc, run in as short lines.
+                        let [a, m, b] = [xy(p.required("start")?)?, xy(p.required("mid")?)?, xy(p.required("end")?)?];
+                        points.extend(crate::graphic::arc_points(a, m, b).into_iter().map(|p| frame.point(p)));
+                    } else {
+                        points.push(frame.point(xy(p)?));
+                    }
+                }
                 if let Some(&first) = points.first() {
                     points.push(first);
                 }
@@ -864,60 +921,8 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
                     warnings.push("Legacy arc without a midpoint skipped".into());
                 }
             }
-            // Text the footprint itself carries; the reference and value are the
-            // placed part's, which the board writes.
-            // Hidden text (`hide`, `(hide yes)`, or hidden in its effects) is
-            // not drawn by KiCad, so it is not drawn here.
-            "fp_text"
-                if layer.is_some()
-                    && item.arg(1) == "user"
-                    && !hidden(item).unwrap_or(false)
-                    && !item.child("effects").and_then(hidden).unwrap_or(false) =>
-            {
-                let text = item.arg(2).trim().to_owned();
-                let at = item.required("at")?;
-                let height = item
-                    .child("effects")
-                    .and_then(|e| e.child("font"))
-                    .and_then(|f| f.child("size"))
-                    .and_then(|s| s.number(1).ok())
-                    .map_or(1000, um);
-                // `${REFERENCE}` and the like stand for the placed part's fields.
-                if !text.is_empty() && !text.contains("${") {
-                    // The angle is whole degrees counter-clockwise, as KiCad
-                    // writes it; a fraction of a degree is rounded off.
-                    let degrees = at.number(3).unwrap_or(0.) - frame.board_angle;
-                    if degrees.fract() != 0. {
-                        warnings.push(format!("Text \"{text}\" is turned to the nearest whole degree"));
-                    }
-                    let degrees = if frame.bottom { -degrees } else { degrees };
-                    let angle = crate::graphic::normal_angle(degrees.round() as i64);
-                    let at = frame.point(xy(at)?);
-                    // The stroke font's pen is the font's thickness.
-                    let thickness = item
-                        .child("effects")
-                        .and_then(|e| e.child("font"))
-                        .and_then(|f| f.child("thickness"))
-                        .and_then(|t| t.number(1).ok())
-                        .filter(|t| *t > 0.)
-                        .map(um);
-                    draw(GraphicShape::Text { at, text, height: height.clamp(100, 100_000), angle }, false, thickness);
-                }
-            }
             _ => {}
         }
-    }
-    // A footprint with no front silkscreen has always shown its front
-    // fabrication drawing as its silkscreen.
-    let mut silk = vec![];
-    if !drawn.iter().any(|g| g.layer == GraphicLayer::FrontSilk) {
-        drawn.retain(|g| {
-            if g.layer != GraphicLayer::FrontFab || matches!(g.shape, GraphicShape::Text { .. }) {
-                return true;
-            }
-            silk.extend(g.strokes(false));
-            false
-        });
     }
     // Anything the board could not store is left out, with a word.
     let before = drawn.len();
@@ -929,12 +934,14 @@ fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, 
         Footprint {
             name,
             pads,
-            silk,
+            silk: vec![],
             model,
             courtyard_margin: None,
             graphics: drawn,
             embedded: vec![],
             apertures,
+            texts: vec![],
+            net_ties,
         },
         warnings,
     ))

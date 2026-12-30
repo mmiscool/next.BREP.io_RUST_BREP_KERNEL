@@ -886,10 +886,12 @@ impl EngineState {
             let Some(inner) = document_in_chain_mut(&mut document, &chain) else { continue };
             let prefix = format!("{home}:");
             let local = |reference: &str| reference.strip_prefix(&prefix).unwrap_or(reference).to_string();
+            let mut written = false;
             for entry in inner["assembly"]["constraints"].as_array_mut().into_iter().flatten() {
                 if entry["inputParams"]["id"].as_str() != Some(inner_id.as_str()) {
                     continue;
                 }
+                let before = entry.clone();
                 for (_, old_ref, new_ref) in reattached.iter().filter(|(id, _, _)| *id == mate.id) {
                     for element in entry["inputParams"]["elements"].as_array_mut().into_iter().flatten() {
                         if element == local(old_ref).as_str() {
@@ -913,8 +915,16 @@ impl EngineState {
                     }
                     entry["persistentData"][REPLACE_MARKER] = marker;
                 }
+                written |= *entry != before;
             }
-            chains.insert(chain);
+            // The new version may no longer have the mate: a document nothing
+            // was written into stays as it was signed.
+            if written {
+                chains.insert(chain);
+            }
+        }
+        if chains.is_empty() {
+            return;
         }
         // Deepest first, so each signature covers the rewrites below it.
         let mut prefixes: BTreeSet<Vec<String>> = BTreeSet::new();

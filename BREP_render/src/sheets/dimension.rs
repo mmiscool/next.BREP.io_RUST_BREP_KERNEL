@@ -543,17 +543,12 @@ impl SheetAnchor {
     /// Parse a reference string, or say what is wrong with it.
     pub fn parse(text: &str) -> Result<SheetAnchor, String> {
         let bad = || format!("'{text}' is not a sheet anchor (expected SV2:vertex:Solid#7)");
-        let mut parts = text.splitn(3, ':');
-        let view = parts.next().unwrap_or_default().trim();
-        let kind = parts.next().ok_or_else(bad)?.trim();
-        let rest = parts.next().ok_or_else(bad)?;
-        if view.is_empty() {
-            return Err(bad());
+        let kind = text.split(':').nth(1).map(str::trim).unwrap_or_default();
+        if text.splitn(3, ':').count() == 3 && ![VERTEX, EDGE, CIRCLE].contains(&kind) {
+            return Err(format!("no anchor kind '{kind}' in '{text}'"));
         }
-        let (solid, entity) = rest.split_once('#').ok_or_else(bad)?;
-        if solid.is_empty() || entity.is_empty() {
-            return Err(bad());
-        }
+        let anchor = brep_kernel::sheet_anchor_parts(text).ok_or_else(bad)?;
+        let (view, solid, entity) = (anchor.view.trim(), anchor.solid, anchor.entity);
         match kind {
             VERTEX => {
                 let id: u64 = entity
@@ -562,19 +557,16 @@ impl SheetAnchor {
                 Ok(SheetAnchor::vertex(view, solid, id))
             }
             EDGE => {
-                let (edge, fraction) = entity
-                    .rsplit_once('@')
-                    .ok_or_else(|| format!("'{text}' is an edge anchor with no fraction"))?;
+                let fraction = anchor.fraction.ok_or_else(|| format!("'{text}' is an edge anchor with no fraction"))?;
                 let fraction: f64 = fraction
                     .parse()
                     .map_err(|_| format!("'{fraction}' is not a fraction in '{text}'"))?;
                 if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
                     return Err(format!("'{text}': a fraction runs 0 to 1"));
                 }
-                Ok(SheetAnchor::edge(view, solid, edge, fraction))
+                Ok(SheetAnchor::edge(view, solid, entity, fraction))
             }
-            CIRCLE => Ok(SheetAnchor::circle(view, solid, entity)),
-            other => Err(format!("no anchor kind '{other}' in '{text}'")),
+            _ => Ok(SheetAnchor::circle(view, solid, entity)),
         }
     }
 }

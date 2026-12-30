@@ -588,7 +588,8 @@ pub fn trim_loops_charted(
     // Segments per cell: the cell (i, j) has corners (i, j), (i+1, j), (i+1, j+1), (i, j+1);
     // its edges: bottom (i, j, ψ), right (i+1, j, ψ... along σ at j+1), etc. Keys name edges.
     type Key = (usize, usize, u8);
-    let mut links: std::collections::HashMap<Key, Vec<Key>> = std::collections::HashMap::new();
+    // Ordered: of two ends equally near a rim crossing, the first one is taken. No test has such a tie.
+    let mut links: std::collections::BTreeMap<Key, Vec<Key>> = std::collections::BTreeMap::new();
     for i in 0..rows {
         for j in 0..columns {
             if held(0.5 * (sigma_at(i) + sigma_at(i + 1)), 0.5 * (psi_at(j) + psi_at(j + 1))) {

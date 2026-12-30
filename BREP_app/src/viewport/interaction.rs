@@ -261,6 +261,9 @@ impl Viewport {
             // The Move gizmo's typed-value card, in the top-left corner (never
             // at the gizmo: it takes presses).
             self.move_card.draw(&ctx, rect, state);
+            if let Some(reason) = state.history.body_notice() {
+                Self::draw_body_notice(&ctx, rect, &reason);
+            }
             // Assembly-constraint labels (§8.4): status-colored chips at each
             // constraint's anchor — hover highlights the referenced geometry,
             // click expands the row in the Assembly Constraints panel.
@@ -405,8 +408,7 @@ impl Viewport {
         // Delete / Backspace: the shell's one delete-selection command
         // (`crate::delete_selection`, run from `handle_shortcuts`).
         if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let (lx, ly) = local(pos);
+            if let Some((lx, ly)) = drag_start_local(response, rect) {
                 if let Some((cx, cy)) = self.viewcube_local(state, lx, ly) {
                     state.viewcube_click(cx, cy);
                 } else if !draw_mode && state.sketch3d_drag_begin(lx, ly) {
@@ -445,7 +447,8 @@ impl Viewport {
             }
         }
         if response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            let at = if draw_mode { response.interact_pointer_pos() } else { self.pick_pos(response) };
+            if let Some(pos) = at {
                 let (lx, ly) = local(pos);
                 if let Some((cx, cy)) = self.viewcube_local(state, lx, ly) {
                     state.viewcube_click(cx, cy);
@@ -535,8 +538,7 @@ impl Viewport {
         // `handle_shortcuts` behind its text-edit guard).
 
         if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let (lx, ly) = local(pos);
+            if let Some((lx, ly)) = drag_start_local(response, rect) {
                 // ViewCube first (a view snap); then the freehand handdraw stroke
                 // capture (S6b-3 — a drag IS the stroke, never a camera orbit); then a
                 // sketch point grab (SELECT mode only — other draw modes never grab, so
@@ -552,9 +554,7 @@ impl Viewport {
                 } else if let Some(mode) = (!draw_mode).then(|| box_select_mode(ui.ctx(), response, state)).flatten() {
                     // Shift+LEFT-drag in SELECT mode: a BOX over the sketch's
                     // points and curves (window / crossing, as in the 3D view).
-                    let start = drag_start_local(response, rect).unwrap_or((lx, ly));
-                    self.box_drag = Some(super::BoxDrag { start, end: (lx, ly), mode, previewed: None });
-                    state.sketch_box_preview(start, (lx, ly));
+                    self.box_drag = Some(super::BoxDrag { start: (lx, ly), end: (lx, ly), mode, previewed: None });
                 } else if !draw_mode && {
                     self.touch_drag_offset = (0.0, 0.0);
                     let (gx, gy) = if finger {
@@ -563,11 +563,7 @@ impl Viewport {
                         self.touch_drag_offset = (point.0 - lx, point.1 - ly);
                         point
                     } else {
-                        // Anchor the grab where the button went down: egui reports
-                        // the drag start a few pixels into the gesture, and anchoring
-                        // there left the dragged point or glyph that far behind the
-                        // cursor for the whole drag.
-                        drag_start_local(response, rect).unwrap_or((lx, ly))
+                        (lx, ly)
                     };
                     state.sketch_drag_begin(gx, gy)
                 } {
@@ -644,7 +640,7 @@ impl Viewport {
         // A double-click on a constraint glyph the user dragged off its line puts it
         // back at its default place (SELECT mode only; draw tools keep their clicks).
         if response.double_clicked() && state.sketch_active_tool().is_none() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(pos) = self.pick_pos(response) {
                 let (lx, ly) = local(pos);
                 state.sketch_reset_glyph_offset_at(lx, ly);
             }
@@ -654,7 +650,8 @@ impl Viewport {
         // entity under the cursor (SELECT mode: Ctrl/Cmd adds/toggles, empty clears).
         // A click over the ViewCube corner snaps the camera, never a sketch pick/place.
         if response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            let at = if draw_mode { response.interact_pointer_pos() } else { self.pick_pos(response) };
+            if let Some(pos) = at {
                 let (lx, ly) = local(pos);
                 if let Some((cx, cy)) = self.viewcube_local(state, lx, ly) {
                     // A plain click on the ViewCube corner snaps the camera. A plain
@@ -746,6 +743,14 @@ impl Viewport {
         }
     }
 
+    /// Where a click PICKS: where the button went down. A hand trembles up to
+    /// egui's click radius (6 pt) before the release, and what lay under the
+    /// press is what the user pointed at. A drawing tool's click is not one of
+    /// these: its preview follows the pointer, and the point lands where shown.
+    fn pick_pos(&self, response: &egui::Response) -> Option<egui::Pos2> {
+        self.clicked_at.or_else(|| response.interact_pointer_pos())
+    }
+
     /// A plain RIGHT-click (no drag) on an assembly component's geometry:
     /// the component under the pointer, selected, and where its menu opens.
     /// Nothing while a reference pick, a sketch or a gizmo owns the pointer.
@@ -762,7 +767,7 @@ impl Viewport {
         {
             return None;
         }
-        let pos = response.interact_pointer_pos()?;
+        let pos = self.pick_pos(response)?;
         let (lx, ly) = ((pos.x - rect.min.x) as f64, (pos.y - rect.min.y) as f64);
         let hit: serde_json::Value = serde_json::from_str(&state.hover_json(lx, ly)).unwrap_or_default();
         let component = hit["solid"]
@@ -864,6 +869,8 @@ impl Viewport {
             },
         );
         self.touch_suppressed = touch.suppress_pointer;
+        self.clicked_at = click_place(ui.ctx(), self.pressed_at);
+        self.pressed_at = ui.ctx().input(|i| i.pointer.press_origin());
         if touch.started {
             // Finish the existing single-finger interaction at its last valid
             // position before multitouch takes over, or when touch is cancelled.
@@ -982,12 +989,12 @@ impl Viewport {
                         } else {
                             BUTTON_LEFT
                         };
-                        // The camera anchors at the CURRENT pointer position, not
-                        // the press origin: `pointer_move` deltas run from whatever
-                        // `pointer_down` recorded, so anchoring at the (older) press
-                        // origin would make the first orbit frame jump by the whole
-                        // click-radius drift.
-                        state.pointer_down(lx, ly, btn);
+                        // The camera too starts where the button went down, and the
+                        // `dragged()` branch below makes up the way since in this
+                        // same frame: started here instead, the part trailed the
+                        // cursor by the click radius for the whole drag, and by a
+                        // whole flick when a slow frame brought it in one step.
+                        state.pointer_down(gx, gy, btn);
                         self.dragging = true;
                     }
                 }
@@ -1085,7 +1092,7 @@ impl Viewport {
         // snapped in this branch (checked right after the popup), never a
         // selection/pick.
         if response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(pos) = self.pick_pos(response) {
                 let on_popup = self.candidate_popup.is_some()
                     && self
                         .candidate_popup_rect
@@ -1297,7 +1304,10 @@ impl Viewport {
             && self.box_drag.is_none()
             && !label_hover
         {
-            match response.hover_pos() {
+            // While the button is down over the view the highlight stays with
+            // the press: it shows what the click will take.
+            let held = self.pressed_at.filter(|p| response.is_pointer_button_down_on() && rect.contains(*p));
+            match held.or_else(|| response.hover_pos()) {
                 Some(pos) => {
                     let (lx, ly) = local(pos);
                     match self.viewcube_local(state, lx, ly) {
@@ -2004,7 +2014,8 @@ pub(super) fn constraint_handle_hits_json(view: Option<egui::Rect>, state: &Engi
     crate::automation::hit_rects::hits_json(hits.iter().map(|(key, rect)| (key, rect)))
 }
 
-/// The VIEWPORT-LOCAL point a drag-start hit test must be taken at. The ONE
+/// The VIEWPORT-LOCAL point every drag starts from: what it hits, and what its
+/// first move is measured from. The ONE
 /// place that choice is made — the dispatch and its tests both call THIS, so a
 /// test can never pass against a call site that resolved the point differently.
 ///
@@ -2027,6 +2038,25 @@ fn drag_start_local(response: &egui::Response, rect: egui::Rect) -> Option<(f64,
         .input(|i| i.pointer.press_origin())
         .or_else(|| response.interact_pointer_pos())?;
     Some(((p.x - rect.min.x) as f64, (p.y - rect.min.y) as f64))
+}
+
+/// Where the click that ends in this frame went down, if one does; `held` is
+/// where the button was down when the frame began. egui forgets the place in
+/// the frame of the release, and after slow work several events arrive at once
+/// (a release and the whole next click), so the events are followed in order:
+/// a release belongs to the press before it.
+fn click_place(ctx: &egui::Context, held: Option<egui::Pos2>) -> Option<egui::Pos2> {
+    let (mut down, mut click) = (held, None);
+    ctx.input(|i| {
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton { pos, pressed: true, .. } => down = Some(*pos),
+                egui::Event::PointerButton { pressed: false, .. } => click = down,
+                _ => {}
+            }
+        }
+    });
+    click
 }
 
 /// Dispatch ONE viewport drag-start at viewport-local px `(x, y)`: the first

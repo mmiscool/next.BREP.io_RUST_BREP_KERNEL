@@ -619,7 +619,7 @@ pub fn sheet_from_sheets(sheets: &[BrepSolid], tolerance: f64) -> Result<BrepSol
 /// `BREP_SEW_SPLIT_AT_CORNERS`: open edges split where another sheet's corner
 /// lies on them, then sewn again (off by default).
 fn split_at_corners_on() -> bool {
-    crate::switch!("BREP_SEW_SPLIT_AT_CORNERS", false)
+    crate::switch!("BREP_SEW_SPLIT_AT_CORNERS", true)
 }
 
 /// How many times the faces of `solid` use each of its edges.

@@ -180,7 +180,7 @@ pub use tolerance::{
 #[doc(hidden)]
 pub mod diagnostics;
 pub use diagnostics::{
-    Approximation, ApproximationBudget, Backing, BudgetMechanism, BudgetReason, MeasuredComponent, DiagnosticEvent, DiagnosticSeverity, EdgeOrigin, KernelDiagnostics,
+    ApproximatedPart, Approximation, ApproximationBudget, Backing, BudgetMechanism, BudgetReason, MeasuredComponent, DiagnosticEvent, DiagnosticSeverity, EdgeOrigin, KernelDiagnostics,
     KernelOutcome, KernelRefusal, OffCarrierEdge,
     KernelStage, OrRefuse, RefusalClass, SoundnessDefect, UndecidedCause,
 };
@@ -309,6 +309,9 @@ pub mod exact_line_surface;
 #[path = "intersect/curve_clear.rs"]
 #[doc(hidden)]
 pub mod curve_clear;
+#[path = "intersect/free_azimuth.rs"]
+#[doc(hidden)]
+pub mod free_azimuth;
 #[path = "intersect/curve_curve_intersection.rs"]
 #[doc(hidden)]
 pub mod curve_curve_intersection;

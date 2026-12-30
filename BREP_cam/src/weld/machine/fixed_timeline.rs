@@ -40,11 +40,11 @@ pub(super) struct FixedTrace {
     rows: Vec<FixedMotionRow>,
     visited: usize,
     extra_poses: usize,
-    missing_geometry: bool,
+    missing_geometry: Option<String>,
 }
 
 impl FixedTrace {
-    pub(super) fn new(phase: &Phase, missing_geometry: bool) -> Self {
+    pub(super) fn new(phase: &Phase, missing_geometry: Option<String>) -> Self {
         let mut moves = phase.events.iter().filter_map(|event| match event {
             Event::Move(leg) => Some(leg),
             _ => None,
@@ -74,10 +74,10 @@ impl FixedTrace {
     pub(super) fn begin(&mut self) -> &MotionSource {
         let row = &mut self.rows[self.visited];
         self.visited += 1;
-        (row.status, row.reason) = if self.missing_geometry {
+        (row.status, row.reason) = if let Some(reason) = &self.missing_geometry {
             (
                 Status::Unverified,
-                Some("Declared clearance geometry is incomplete".into()),
+                Some(reason.clone()),
             )
         } else {
             (Status::Checked, None)
@@ -87,6 +87,15 @@ impl FixedTrace {
 
     pub(super) fn still(&mut self) {
         self.rows[self.visited - 1].seconds = Some(0.);
+    }
+
+    #[cfg(feature = "kernel")]
+    pub(super) fn missing_bead(&mut self, reason: String) {
+        let row = &mut self.rows[self.visited - 1];
+        if row.status == Status::Checked {
+            row.status = Status::Unverified;
+            row.reason = Some(reason);
+        }
     }
 
     pub(super) fn checked(&mut self, fraction: f64, axes: &[f64], tcp_in_base: RigidTransform) {
@@ -145,7 +154,7 @@ impl FixedTrace {
 
 fn priority(finding: &Finding) -> u8 {
     match finding.detail {
-        FindingKind::MissingTiming => 0,
+        FindingKind::MissingTiming | FindingKind::BudgetExceeded => 0,
         FindingKind::ClearanceUnverified { .. } => 1,
         _ if finding.is_unverified() => 2,
         _ => 3,

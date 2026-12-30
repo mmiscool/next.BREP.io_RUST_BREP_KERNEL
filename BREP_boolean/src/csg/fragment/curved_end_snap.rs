@@ -65,3 +65,45 @@ pub(super) fn keeps_place(
     keep
 }
 
+/// `BREP_FRAGMENT_END_KEEP_ROUND` (default off): the same limit on a face that is not flat, where the
+/// snap crosses to a rim (a seam has its own rule in `face_split`). The snap's reach is a share of
+/// the face's parameters: on a tool's wall 188 long it came to 0.013, and a section's end 5.9e-3
+/// above the tool's rim was moved down onto it. The limit is a length, so a face's size and
+/// parameters do not enter.
+pub(super) fn keeps_place_round(
+    face: &FaceRecord,
+    piece: &ImprintPieceRecord,
+    index: &FragmentIndex,
+    original: Vec2,
+    snapped: Vec2,
+) -> bool {
+    if (original.x == snapped.x && original.y == snapped.y)
+        || !crate::switch!("BREP_FRAGMENT_END_KEEP_ROUND", false)
+        || face.surface.is_affine().unwrap_or(true)
+    {
+        return false;
+    }
+    let closed = face.surface.closed_directions().unwrap_or((true, true));
+    if (closed.0 && snapped.x != original.x) || (closed.1 && snapped.y != original.y) {
+        return false;
+    }
+    let Some(r) = crate::imprint::loopback::working_resolution() else {
+        return false;
+    };
+    let (Ok(at), Ok(moved)) = (
+        face.surface.evaluate(original.x, original.y),
+        face.surface.evaluate(snapped.x, snapped.y),
+    ) else {
+        return false;
+    };
+    let keep = [piece.start_vertex_id, piece.end_vertex_id]
+        .iter()
+        .filter_map(|id| index.vertex_points.get(id).copied())
+        .min_by(|p, q| p.sub(at).length().total_cmp(&q.sub(at).length()))
+        .is_some_and(|vertex| at.sub(vertex).length() < r && moved.sub(vertex).length() >= 10. * r);
+    if keep && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+        eprintln!("round end keep f={} d={:e} r={r:e}", face.id, moved.sub(at).length());
+    }
+    keep
+}
+

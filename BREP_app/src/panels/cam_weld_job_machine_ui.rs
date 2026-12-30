@@ -1,13 +1,13 @@
 use super::{
     apply_travel_proposal, saved, travel_proposal, CheckState, Placement, Report, Runtime, Saved,
-    SeamPair, SeamPairs, Settings, TravelPlanRequest, TravelProposal,
+    SeamPair, SeamPairs, Settings, SetupBinding, TravelPlanRequest, TravelProposal,
 };
 use crate::document::cam::CamDocument;
 use crate::panels::cam::weld_job::{input_stamp, quality::JobRef, InputStamp};
 use crate::ui_kit;
 use brep_cam::weld::machine::{
     CrownBranch, CrownReach, Finding, FindingKind, MachineLinkClearance, MachineLinkObstacle,
-    ParkedUnwind, Role, Status, WeldMachine, NOTICE,
+    ParkedUnwind, PhaseReport, Role, Status, WeldMachine, NOTICE,
 };
 use brep_cam::{MachineKind, Point3, RigidTransform};
 use brep_render::engine_state::EngineState;
@@ -617,11 +617,40 @@ fn review(
             ui.label(&phase.declaration);
         } else {
             ui.label(format!(
-                "{} declared link solids · {} obstacle bodies · {} mm clearance",
+                "{} declared link solids · {} stock and fixture bodies · {} mm clearance",
                 phase.available_links.len(),
                 phase.available_obstacles.len(),
                 phase.clearance_mm
             ));
+            if let Some(clearance) = &phase.fixed_clearance {
+                ui.collapsing("Solid clearance coverage", |ui| {
+                    ui.label(format!(
+                        "{} interval pairs considered · {} of {} exact checks · {} arm self pairs",
+                        clearance.pairs_tested,
+                        clearance.exact_checks,
+                        clearance.exact_check_budget,
+                        clearance.coverage.self_pairs,
+                    ));
+                    ui.label(format!("Machine envelopes · {}", clearance.coverage.links.join(", ")));
+                    if !phase.available_obstacles.is_empty() {
+                        ui.label(format!("Stock and fixtures · {}", phase.available_obstacles.join(", ")));
+                    }
+                });
+            }
+        }
+        if !phase.deposited_beads.is_empty() {
+            ui.collapsing("Earlier weld deposits", |ui| {
+                ui.label("The wire and arc intentionally meet the joint. Clearance uses the declared solids, with no separate wire or arc geometry.");
+                ui.label(format!("Required clearance · {} mm", phase.clearance_mm));
+                for bead in &phase.deposited_beads {
+                    let label = bead.name.as_deref().unwrap_or(&bead.pass);
+                    if let Some(size) = bead.model_envelope_mm {
+                        ui.label(format!("{label} · {}", bead_envelope(size)));
+                    } else if let Some(reason) = &bead.reason {
+                        ui.label(format!("{label} · {reason}"));
+                    }
+                }
+            });
         }
         ui.collapsing("Declared motion limits", |ui| {
             ui.label(format!(
@@ -653,11 +682,32 @@ fn review(
                 };
             }
             if *selected == Some((i, j)) {
-                overlay = witness(doc, report, &phase.setup, finding);
+                overlay = witness(report, &phase.setup, finding);
+                if let Some(size) = bead_envelope_for_finding(phase, finding) {
+                    ui.label(bead_envelope(size));
+                }
             }
         }
     }
     overlay
+}
+
+fn bead_envelope(size: Point3) -> String {
+    format!("Estimated model envelope {:.3} × {:.3} × {:.3} mm", size.x, size.y, size.z)
+}
+
+fn bead_envelope_for_finding(phase: &PhaseReport, finding: &Finding) -> Option<Point3> {
+    let name = match &finding.detail {
+        FindingKind::ClearanceBreach { obstacle, obstacle_kind: MachineLinkObstacle::DepositedBead, .. }
+        | FindingKind::ClearanceUnverified { obstacle, obstacle_kind: MachineLinkObstacle::DepositedBead, .. }
+        | FindingKind::MachineLinkClearanceBreach { obstacle, obstacle_kind: MachineLinkObstacle::DepositedBead, .. }
+        | FindingKind::MachineLinkClearanceUnverified { obstacle, obstacle_kind: MachineLinkObstacle::DepositedBead, .. }
+        | FindingKind::FixtureClearanceBreach { obstacle, .. }
+        | FindingKind::FixtureClearanceUnverified { obstacle, .. } => obstacle,
+        _ => return None,
+    };
+    phase.deposited_beads.iter().filter(|bead| bead.name.as_ref() == Some(name))
+        .find_map(|bead| bead.model_envelope_mm)
 }
 
 fn link_summary(clearance: &MachineLinkClearance) -> String {
@@ -674,6 +724,7 @@ fn obstacle_role(kind: MachineLinkObstacle) -> &'static str {
         MachineLinkObstacle::FixedFixture => "fixed fixture",
         MachineLinkObstacle::CarriedFixture => "carried fixture",
         MachineLinkObstacle::Stock => "stock",
+        MachineLinkObstacle::DepositedBead => "deposited bead",
         MachineLinkObstacle::MachineLink => "non-adjacent arm link",
     }
 }
@@ -702,11 +753,17 @@ fn finding_reason(finding: &Finding) -> String {
             required,
             maximum,
         } => format!("{axis} requires {required:.2} per second · limit {maximum:.2}"),
-        FindingKind::Collision { link, obstacle, .. } => format!("{link} overlaps {obstacle}"),
-        FindingKind::ClearanceUnverified { link, obstacle } => {
-            format!("Clearance unresolved for {link} near {obstacle}")
+        FindingKind::ClearanceBreach { link, obstacle, obstacle_kind, gap_mm, overlap_mm3, .. } => {
+            format!("{link} and {obstacle} ({}) · {}",
+                obstacle_role(*obstacle_kind), measured_clearance(*gap_mm, *overlap_mm3))
+        }
+        FindingKind::ClearanceUnverified { link, obstacle, obstacle_kind, reason } => {
+            format!("{link} and {obstacle} ({}) · {reason}", obstacle_role(*obstacle_kind))
         }
         FindingKind::MissingGeometry { name } => format!("Missing geometry · {name}"),
+        FindingKind::DepositedBeadUnverified { pass, name, reason } => {
+            format!("Deposited bead {} · {reason}", name.as_deref().unwrap_or(pass))
+        }
         FindingKind::MissingTiming => "Motion timing required for axis speed checks".into(),
         FindingKind::EarlierMotionUnresolved => {
             "Earlier motion prevented checking this weld".into()
@@ -767,7 +824,19 @@ fn finding_reason(finding: &Finding) -> String {
     }
 }
 
-fn witness(doc: &CamDocument, report: &Report, setup: &str, finding: &Finding) -> Option<Value> {
+fn display_registration(binding: &SetupBinding, finding: Option<&Finding>) -> RigidTransform {
+    if finding.is_some_and(|finding| matches!(
+        finding.detail,
+        FindingKind::ClearanceBreach { obstacle_kind: MachineLinkObstacle::FixedFixture, .. }
+            | FindingKind::ClearanceUnverified { obstacle_kind: MachineLinkObstacle::FixedFixture, .. }
+    )) {
+        binding.model_in_base
+    } else {
+        binding.indexed_model_in_base.unwrap_or(binding.model_in_base)
+    }
+}
+
+fn witness(report: &Report, setup: &str, finding: &Finding) -> Option<Value> {
     let binding = report.binding.setups.iter().find(|b| b.setup == setup)?;
     let positioner_witness = match &finding.detail {
         FindingKind::RotatingStockCollision { point_at_zero_in_base, .. } => Some(*point_at_zero_in_base),
@@ -785,15 +854,12 @@ fn witness(doc: &CamDocument, report: &Report, setup: &str, finding: &Finding) -
     {
         (finding.tip_in_base.map(|tip| binding.model_in_base.inverse().apply_point(tip)), None)
     } else {
-        let indexed_model = binding.indexed_model_in_base?;
-        let tip = finding.tip_in_base.map(|p| indexed_model.inverse().apply_point(p));
+        binding.indexed_model_in_base?;
+        let in_model = display_registration(binding, Some(finding)).inverse();
+        let tip = finding.tip_in_base.map(|point| in_model.apply_point(point));
         let contact = match &finding.detail {
-            FindingKind::Collision { point_in_base, obstacle, .. } => {
-                let fixed = doc.setup(setup).is_some_and(|setup| {
-                    setup.protected.iter().any(|target| target.solid.as_str() == obstacle)
-                });
-                let frame = if fixed { binding.model_in_base } else { indexed_model };
-                Some(frame.inverse().apply_point(*point_in_base))
+            FindingKind::ClearanceBreach { point_in_base, .. } => {
+                point_in_base.map(|point| in_model.apply_point(point))
             }
             _ => None,
         };

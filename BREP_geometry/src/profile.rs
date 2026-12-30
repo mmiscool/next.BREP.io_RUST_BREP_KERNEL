@@ -3,8 +3,7 @@
 //!
 //! - [`profile_enabled`]: whether `BREP_PROFILE` is set, read once per process
 //!   (no test toggles it; never on in the browser).
-//! - [`profile_emit`] / `profile_line!` and [`ProfileSink`] (lane P3b row 3,
-//!   2026-10-26): the profile lines of one operation are gathered in a
+//! - [`profile_emit`] / `profile_line!` and [`ProfileSink`]: the profile lines of one operation are gathered in a
 //!   thread-local buffer and written to stderr ONCE when the outermost sink
 //!   closes, instead of one unbuffered write per line (a bench
 //!   comparator timed our driver with `BREP_PROFILE=1` until row 5, and an

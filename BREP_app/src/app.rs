@@ -208,6 +208,8 @@ pub struct BrepApp {
     /// row per interfering pair (click = select both components), a green
     /// all-clear pass line, and a Re-run button.
     interference: crate::panels::interference::InterferenceWindow,
+    /// What imports could not carry over, listed until dismissed.
+    import_warnings: crate::panels::import_warnings::ImportWarningsWindow,
     /// The Draft Analysis window (its state is the engine's: per document).
     draft_analysis: crate::panels::draft_analysis::DraftAnalysisWindow,
     /// The developer gallery of the UI refresh and its whole-app preview
@@ -618,15 +620,16 @@ impl BrepApp {
     }
 
     /// An OpenSCAD program, with files it includes given by name, into a new
-    /// tab as a feature history: the automation's `doc_import_scad`.
-    pub(crate) fn import_scad_into_new_tab(
-        &mut self,
-        name: &str,
-        text: &str,
-        files: &std::collections::BTreeMap<String, String>,
-    ) -> Result<crate::panels::file::openscad_import::ScadImported, String> {
+    /// tab as a feature history: the automation's `doc_import_scad`. The tab's
+    /// id; how the import ends is asked with [`Self::scad_result`].
+    pub(crate) fn import_scad_into_new_tab(&mut self, name: &str, text: &str, files: &std::collections::BTreeMap<String, String>) -> u64 {
         let Self { file, docs, model_store, .. } = self;
-        file.import_scad_into_new_tab(docs, model_store.as_ref(), name, text, files)
+        file.start_scad_import(docs, model_store.as_ref(), name, text.as_bytes().to_vec(), files, true)
+    }
+
+    /// How the import into tab `owner` ended, once it has.
+    pub(crate) fn scad_result(&mut self, owner: u64) -> Option<Result<crate::panels::file::openscad_import::ScadImported, String>> {
+        self.file.take_scad_result(owner)
     }
 
     /// Say why a command-line path was not opened: the status line and a
@@ -1068,6 +1071,7 @@ impl BrepApp {
             plm: crate::panels::plm_host::PlmHost::new(),
             info_windows: InfoWindows::new(),
             interference: crate::panels::interference::InterferenceWindow::new(),
+            import_warnings: Default::default(),
             draft_analysis: crate::panels::draft_analysis::DraftAnalysisWindow::new(),
             ui_gallery: crate::ui_kit::gallery::Gallery::from_launch(),
             links: Default::default(),
@@ -1726,6 +1730,23 @@ impl BrepApp {
         raised
     }
 
+    /// The cards of the active document's imports not shown yet, one each,
+    /// mirrored to the `notices` drain like every other card.
+    fn gather_import_cards(&mut self) -> Vec<String> {
+        let cards = self.docs.engine_mut().take_import_cards();
+        #[cfg(feature = "automation")]
+        for text in &cards {
+            self.automation.push_notice(crate::automation::command::NoticeKind::Toast, text.clone());
+        }
+        cards
+    }
+
+    fn raise_import_cards(&mut self, cards: Vec<String>, now: f64) {
+        for text in cards {
+            self.toasts.raise_import(text, self.docs.active_id(), now);
+        }
+    }
+
     /// Application-command dispatch without a frame (the desktop loop's
     /// service step; see `automation::queue`): the PLM/store tasks that
     /// answered, the queue's frame-free head, the background runs it started,
@@ -1739,14 +1760,14 @@ impl BrepApp {
         let polled = queue.drain_frameless(&mut crate::automation::command::Ctx { app: self, egui: ctx });
         let running = self.docs.pump_all();
         let raised = self.gather_notices();
-        if polled || running || !raised.is_empty() {
+        let cards = self.gather_import_cards();
+        if polled || running || !raised.is_empty() || !cards.is_empty() {
             // Work in flight or landing moves what a pass would show.
             queue.mark_layout_dirty();
         }
-        if !raised.is_empty() {
-            let now = ctx.input(|i| i.time);
-            self.toasts.extend(raised, now);
-        }
+        let now = ctx.input(|i| i.time);
+        self.toasts.extend(raised, now);
+        self.raise_import_cards(cards, now);
         // A window that IS drawn shows the effect on its next frame.
         ctx.request_repaint();
         polled || running || queue.has_frameless_work()
@@ -1883,6 +1904,7 @@ impl BrepApp {
             // as a transient card (e.g. a constraint the strip could not add).
             "__brepNotices" => self.toasts.texts_json(),
             "__brepToasts" => self.toasts.state_json(),
+            "__brepImportWarnings" => self.import_warnings.state_json(engine),
             "__brepBug" => self.bug_report.state_json(),
             "__brepDiagnostics" => self.diagnostics.json().to_string(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3068,6 +3090,7 @@ impl eframe::App for BrepApp {
             // The pick bar carries the filter button; nothing of the bar
             // stays published.
             self.busy.clear_hits();
+            self.import_warnings.clear_hits();
             self.selection.clear_hits();
             ui.max_rect().bottom()
         } else { egui::containers::panel::Panel::bottom("brep-status-bar")
@@ -3081,6 +3104,7 @@ impl eframe::App for BrepApp {
                 // a row of its own.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     self.busy.show_status_bar(ui);
+                    self.import_warnings.show_status_bar(ui, self.docs.engine());
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         if self.docs.engine().sketch_mode() {
                             // Sketch context: the status row (title / DOF / N selected /
@@ -3116,7 +3140,9 @@ impl eframe::App for BrepApp {
         // Cancel on the working indicator: sent to the document whose run it
         // named, which a background tab's run need not be the active one.
         if let Some(activity) = self.busy.take_cancel() {
-            if let Some(doc) = self.docs.iter_mut().find(|doc| Some(doc.id()) == activity.document) {
+            if let (Some(owner), "scadImport") = (activity.document, activity.kind) {
+                self.file.cancel_scad_import(&mut self.docs, owner);
+            } else if let Some(doc) = self.docs.iter_mut().find(|doc| Some(doc.id()) == activity.document) {
                 doc.engine.cancel_run();
             }
         }
@@ -3756,6 +3782,10 @@ impl eframe::App for BrepApp {
         // its Re-run button re-drives the engine check.
         self.interference.show(&ctx, self.docs.engine_mut());
 
+        // --- import warnings window: opened from an import's card or the
+        // status bar's count.
+        self.import_warnings.show(&ctx, self.docs.engine_mut());
+
         // --- Draft Analysis window: shown while the engine's analysis is on.
         self.draft_analysis.show(&ctx, self.docs.engine_mut());
 
@@ -3777,11 +3807,22 @@ impl eframe::App for BrepApp {
         // and a message dropped for space is exactly the one a host wants told.
         use brep_render::engine_state::NoticeSeverity;
         let raised = self.gather_notices();
+        let cards = self.gather_import_cards();
         self.toasts.extend(raised, now);
+        // One card for one fault, whichever of the two came first.
+        if self.docs.active().ecad_sheet_refused() {
+            self.toasts.withdraw(brep_render::engine_state::UNREADABLE_BOARD_NOTICE);
+        }
+        self.raise_import_cards(cards, now);
         // An edit after a card was raised supersedes it (`Toasts::note_document`).
         self.toasts
             .note_document(self.docs.active_id(), self.docs.engine().history.undo_top(), now);
         self.toasts.show(&ctx, self.viewport.last_rect(), status_bar_top);
+        // An import's card was clicked: its document's list, whichever tab is up.
+        if let Some(index) = self.toasts.take_show_import().and_then(|id| self.docs.index_of_id(id)) {
+            self.docs.activate(index);
+            self.import_warnings.open();
+        }
 
         // The state registry (`automation::registry`): the live app + engine
         // state, published by name with a one-line doc so a host can read it
@@ -3821,7 +3862,8 @@ impl eframe::App for BrepApp {
             // `plm/section:<id>` and `plm/<section>:<widget>`, and the active
             // document's access and revision.
             crate::automation::registry::publish("__brepPlmHit", "PLM pane rects: section:lifecycle, lifecycle:revision:<label>, lifecycle:verb:check-out, save:<yes|no|remember>, web:<summary|revisions|attachments|structure|history|parts|workspace|reviews>", &self.plm.hits_json());
-            crate::automation::registry::publish("__brepToastsHit", "toast card rects (toast:<i> top to bottom, toast:more)", &self.toasts.hits_json());
+            crate::automation::registry::publish("__brepToastsHit", "toast card rects (toast:<i> top to bottom, toast:import:<i> for an import's card, toast:more)", &self.toasts.hits_json());
+            crate::automation::registry::publish("__brepImportWarningsHit", "import warnings rects (importwarnings:count in the status bar, the window's dismiss-all and dismiss:<i>)", &self.import_warnings.hits_json());
             crate::automation::registry::publish("__brepBugHit", "bug report panel widget rects", &self.bug_report.hits_json());
             // The JavaScript editor window: its outer rect against the surface
             // it may fill, and its widget rects (`javascript/panel:clip`,

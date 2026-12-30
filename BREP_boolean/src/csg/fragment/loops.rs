@@ -518,7 +518,7 @@ pub(super) fn region_topology_key(outer: &[crate::CycleUse], holes: &[Vec<crate:
     (outer_key, hole_keys)
 }
 
-fn chain_index(usage: &crate::CycleUse) -> Result<usize, KernelRefusal> {
+pub(super) fn chain_index(usage: &crate::CycleUse) -> Result<usize, KernelRefusal> {
     tag_chain(&usage.piece.parent.tag)
         .map(|value| value as usize)
         .ok_or_else(|| KernelRefusal::internal(KernelStage::Fragment, "fragment.loops", "fragment_face: arrangement lost chain tag"))
@@ -617,12 +617,27 @@ pub fn build_loop(
     chains: &[Chain],
     tolerance: f64,
     surface: &NurbsSurface,
+    solved: &crossing_on_trims::Solved,
 ) -> Result<Option<FragmentLoop>, KernelRefusal> {
+    build_loop_runs(cycle, reverse, chains, tolerance, surface, solved).map(|built| built.map(|(ring, _)| ring))
+}
+
+/// [`build_loop`], and how the loop came by each of its trims.
+#[allow(clippy::type_complexity)]
+pub(super) fn build_loop_runs(
+    cycle: &[crate::CycleUse],
+    reverse: bool,
+    chains: &[Chain],
+    tolerance: f64,
+    surface: &NurbsSurface,
+    solved: &crossing_on_trims::Solved,
+) -> Result<Option<(FragmentLoop, Vec<crossing_on_trims::Run>)>, KernelRefusal> {
     let views = cycle
         .iter()
         .map(|usage| Ok(UseView { a: usage.piece.a, b: usage.piece.b, forward: usage.forward, chain: chain_index(usage)? }))
         .collect::<Result<Vec<_>, KernelRefusal>>()?;
-    build_loop_uses(views, reverse, chains, tolerance, surface)
+    let mut runs = Vec::new();
+    Ok(build_loop_uses(views, reverse, chains, tolerance, surface, solved, &mut runs)?.map(|ring| (ring, runs)))
 }
 
 /// What [`build_loop_uses`] reads of one arrangement use: its ends, its
@@ -659,6 +674,8 @@ fn build_loop_uses<U: LoopUse>(
     chains: &[Chain],
     tolerance: f64,
     surface: &NurbsSurface,
+    solved: &crossing_on_trims::Solved,
+    runs: &mut Vec<crossing_on_trims::Run>,
 ) -> Result<Option<FragmentLoop>, KernelRefusal> {
     if reverse {
         uses.reverse();
@@ -698,6 +715,9 @@ fn build_loop_uses<U: LoopUse>(
         } else {
             last.a()
         };
+        runs.push(crossing_on_trims::Run { chain: chain_id, ends: [run_start, run_end], cut: false });
+        let run_record = runs.len() - 1;
+        let [solved_start, solved_end] = [run_start, run_end].map(|node| solved.at(node, chain_id));
         let epsilon = tolerance * 20.0;
         let chain_closed = chain.start.sub(chain.end).length() <= epsilon;
         let complete = if chain_closed {
@@ -726,8 +746,8 @@ fn build_loop_uses<U: LoopUse>(
                     project_point_to_curve(carrier_pcurve, Vec3::new(run_end.x, run_end.y, 0.0)).or_refuse(KernelStage::Fragment, "project_point_to_curve")?;
                 let [p0, p1] = carrier_pcurve.domain().or_refuse(KernelStage::Fragment, "domain")?;
                 let parameter_span = p1 - p0;
-                let start_fraction = (start_projection.u - p0) / parameter_span;
-                let end_fraction = (end_projection.u - p0) / parameter_span;
+                let start_fraction = solved_start.unwrap_or((start_projection.u - p0) / parameter_span);
+                let end_fraction = solved_end.unwrap_or((end_projection.u - p0) / parameter_span);
                 let chord_tolerance = |point: Vec2| {
                     chain
                         .segments
@@ -780,6 +800,7 @@ fn build_loop_uses<U: LoopUse>(
                                 .sub(surface.evaluate(desired_high.x, desired_high.y).or_refuse(KernelStage::Fragment, "evaluate")?)
                                 .length(),
                         );
+                    runs[run_record].cut = endpoint_gap <= crossing_on_trims::NEAR;
                     if endpoint_gap > 2e-3 {
                         let parameters = (0..=32)
                             .map(|sample| sample as f64 / 32.0)
@@ -840,7 +861,7 @@ fn build_loop_uses<U: LoopUse>(
                 let span = p1 - p0;
                 let band = epsilon * 20.0;
                 if span > 1e-12 && first.distance <= band && last.distance <= band {
-                    let (f_start, f_end) = ((first.u - p0) / span, (last.u - p0) / span);
+                    let (f_start, f_end) = (solved_start.unwrap_or((first.u - p0) / span), solved_end.unwrap_or((last.u - p0) / span));
                     let forward = run[0].forward();
                     // The arcs in the run's direction, each as (low, high).
                     let arcs: Vec<(f64, f64)> = match (forward, f_end > f_start) {
@@ -894,6 +915,7 @@ fn build_loop_uses<U: LoopUse>(
                         built.reverse();
                     }
                     if !built.is_empty() {
+                        runs[run_record].cut = true;
                         if env_read!("BREP_DEBUG_FRAG").is_some() {
                             eprintln!("closed partial: chain {chain_id} arc f={f_start:.9}..{f_end:.9} forward={forward} as {} coedge(s)", built.len());
                         }

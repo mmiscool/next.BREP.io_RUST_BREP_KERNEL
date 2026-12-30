@@ -947,6 +947,7 @@ fn all_on_sheet_metal(sel: &Selection, state: &EngineState) -> bool {
         && names.iter().all(|name| state.is_sheet_metal_object(name))
 }
 
+
 /// The feature actions to offer: every catalogue feature whose OWN
 /// `context_applicable` predicate (kernel-defined, next to its schema —
 /// `feature_pipeline::context_offer`) accepts the current selection probe. The
@@ -958,7 +959,6 @@ fn all_on_sheet_metal(sel: &Selection, state: &EngineState) -> bool {
 /// `References`-group `reference_selection` field whose `selectionFilter`
 /// intersects a selected kind (schema order), and the create consumes the
 /// selection into them ([`prefill_references`]).
-
 fn feature_offers_scoped(probe: &SelectionProbe, sel: &Selection, workbench: &str, engine: Option<&EngineState>) -> Vec<Offer> {
     let kinds = sel.kinds_present();
     if kinds.is_empty() {

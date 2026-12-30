@@ -253,12 +253,24 @@ pub struct Approximation {
     /// documents written before 0.39.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_tolerance: Option<f64>,
+    /// The part of an assembly file the body is a placed copy of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<ApproximatedPart>,
     /// The human text, verbatim.
     pub message: String,
 }
 
 /// The spent budget of an unmet construction request, typed: why refinement
 /// stopped, and the rounds and stations it used against their limits.
+/// The part an [`Approximation`] is about, stated once for all its alike copies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApproximatedPart {
+    /// The part's name in the file.
+    pub name: String,
+    /// How many placed copies carry the same approximation; it names the first.
+    pub copies: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ApproximationBudget {
     pub reason: BudgetReason,

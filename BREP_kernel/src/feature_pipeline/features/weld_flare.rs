@@ -18,6 +18,7 @@
 use super::common;
 use super::fit::{self, Seam, Side, Trim};
 use super::{arc_flat, slab, slab_depth, Flat, Region};
+use crate::feature_pipeline::features::{frame_sides::Sides, weld_names as names};
 use crate::feature_pipeline::{FeatureContext, FeatureResult, ScenePoint};
 use crate::Vec3;
 
@@ -320,12 +321,17 @@ pub(super) fn build(ctx: &FeatureContext, settings: Settings) -> Result<FeatureR
         for (n, (region, sign)) in regions.iter().enumerate() {
             let w = upward.scale(*sign);
             let at = |x: f64, y: f64| origin.add(u.scale(x)).add(w.scale(y));
-            let name = if n == 0 { ctx.id.clone() } else { format!("{}:Bead{}", ctx.id, n + 1) };
+            let name = names::bead_name(&ctx.id, n);
             let outline: Vec<Side> = region.outline.iter().map(|side| side.place(&at)).collect();
             let mut bead = fit::sweep_outline(&seam, &outline, &Trim::default())?;
-            for (i, face) in bead.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
-                face.name = Some(format!("{name}:BeadFace{}", i + 1));
-            }
+            // The outline of `Section::regions`: both flares' flanks and the cap
+            // between them, then the root or, through an opening, the same below.
+            let sides: &[&str] = if outline.len() == 6 {
+                &["BackFlank2", "Flank2", "Cap", "Flank1", "BackFlank1", "BackCap"]
+            } else {
+                &["Flank2", "Cap", "Flank1", "Root"]
+            };
+            names::name_bead(&mut bead, &name, &Sides::plain(sides.iter().map(|side| side.to_string()).collect()), None);
             if let Err(reason) = fit::clear(ctx.scene, &bead, &ctx.id, 1e-6_f64.max(size * 1e-12))? {
                 return Err(reason);
             }

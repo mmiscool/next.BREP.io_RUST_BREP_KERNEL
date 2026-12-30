@@ -4,6 +4,8 @@
 //! footprint says whether it is in the position file. A footprint that
 //! disagrees with its symbol is named in one counted warning, never refused:
 //! KiCad loads such a board and only its schematic parity check reports it.
+//! On a board opened without its schematic the footprint's word is all there
+//! is, and KiCad 9 and 10 go by it.
 
 use super::super::Expr;
 use std::collections::BTreeSet;
@@ -99,15 +101,20 @@ pub(super) fn footprint(node: &Expr, reference: &str) -> Result<FootprintAttribu
 }
 
 impl FittingWarnings {
-    /// The part's fitting, the symbol's word for the bill of materials and
+    /// The part's fitting: the symbol's word for the bill of materials and
     /// fitting and the footprint's for the position file, noting where the
-    /// footprint says otherwise.
+    /// footprint says otherwise. With no `symbol`, the footprint's for all three.
     pub(super) fn settle(
         &mut self,
         name: &str,
-        symbol: crate::Fitting,
+        symbol: Option<crate::Fitting>,
         footprint: &FootprintAttributes,
     ) -> crate::Fitting {
+        let symbol = symbol.unwrap_or(crate::Fitting {
+            exclude_from_bom: footprint.exclude_from_bom,
+            do_not_populate: footprint.dnp,
+            exclude_from_position_files: false,
+        });
         if footprint.exclude_from_bom != symbol.exclude_from_bom {
             self.bom.insert(name.to_owned());
         }
@@ -141,7 +148,7 @@ impl FittingWarnings {
                 kinds.push(format!("{} on do-not-populate", self.dnp.len()));
             }
             warnings.push(format!(
-                "{} KiCad footprints do not match their symbol's bill-of-materials or do-not-populate setting ({}); the symbol's setting was taken, as KiCad's bill of materials takes it: {}",
+                "{} KiCad footprints do not match their symbol's bill-of-materials or do-not-populate setting ({}); the symbol's setting was taken, as KiCad's bill of materials takes it, and the placement file marks parts not fitted by it too, where KiCad's position export goes by the footprint: {}",
                 disagree.len(),
                 kinds.join(", "),
                 list(&disagree)

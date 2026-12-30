@@ -11,7 +11,7 @@
 //! is empty, instead of a reference refused by name.
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureResult};
 use crate::{transform_brep, AffineTransform, BrepSolid};
 
 /// The `pivot` dropdown: absent or null is its stated default `ORIGIN`;
@@ -55,6 +55,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         // No source resolved: return without a solid; `unresolved` signals repair.
         return Ok(result);
     }
+    result.note_partial_resolution(&names);
 
     // TRS params (each component may be a literal or an expression string).
     let translate = vec3_param(ctx, "position", [0.0, 0.0, 0.0])?;
@@ -89,8 +90,8 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         // `replace = !copy`: replace keeps the SOURCE name (in-place
         // supersession — the source is removed, so its names carry through with no
         // collision); copy adds `${sourceName}_${inputParams.id}` and KEEPS the
-        // source, so the copy's names must be namespaced `::${id}` (faces +
-        // authored edges retagged, topology edges re-derived) or its edges would
+        // source, so the copy's names must be namespaced `::${id}` (faces
+        // retagged, edges named from them) or its edges would
         // share the source's exact names — the same bug mirror/pattern had.
         let name = if copy {
             common::namespace_copy_names(&mut transformed, &ctx.id);
@@ -98,16 +99,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         } else {
             source_name.clone()
         };
-        let face_names = common::collect_face_names(&transformed);
-        let edge_names = common::collect_edge_names(&transformed);
-        let new_handle = crate::register_solid_value(transformed);
-        result.added.push(AddedSolid {
-            handle: new_handle,
-            name,
-            face_names,
-            edge_names,
-            ..AddedSolid::default()
-        });
+        result.added.push(common::register_added(transformed, &name));
     }
 
     // The default (`copy == false`) REPLACES: the consumed sources are removed and

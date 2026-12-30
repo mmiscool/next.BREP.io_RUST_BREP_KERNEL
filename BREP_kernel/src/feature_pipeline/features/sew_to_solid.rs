@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureResult};
 use crate::topology::{EdgeRecord, ShellRecord, VertexRecord};
 use crate::{BodyKind, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, Vec3};
 
@@ -156,23 +156,13 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, Failure> {
 
     let closed = close_volume(&bodies, tolerance, unite, &ctx.id)?;
     result.notes.extend(closed.notes);
-    let mut solid = closed.solid;
-    common::stamp_derived_edge_names(&mut solid);
     for consumed in closed.consumed {
         if !result.removed.contains(&consumed) {
             result.removed.push(consumed);
         }
     }
-    let face_names = common::collect_face_names(&solid);
-    let edge_names = common::collect_edge_names(&solid);
-    let handle = crate::register_solid_value(solid);
-    result.added.push(AddedSolid {
-        handle,
-        name: if ctx.id.is_empty() { ctx.feature_type.clone() } else { ctx.id.clone() },
-        face_names,
-        edge_names,
-        ..AddedSolid::default()
-    });
+    let name = if ctx.id.is_empty() { &ctx.feature_type } else { &ctx.id };
+    result.added.push(common::register_added(closed.solid, name));
     Ok(result)
 }
 
@@ -609,7 +599,8 @@ fn components(solid: &BrepSolid, cut: &HashSet<u64>) -> Vec<BTreeSet<u64>> {
         }
         at
     }
-    let mut by_edge: HashMap<u64, Vec<usize>> = HashMap::new();
+    // Ordered: the groups, and so which cap is tried first, follow it.
+    let mut by_edge: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
         for coedge in face.loops.iter().flat_map(|record| &record.coedges) {
             if !cut.contains(&coedge.edge_id) {

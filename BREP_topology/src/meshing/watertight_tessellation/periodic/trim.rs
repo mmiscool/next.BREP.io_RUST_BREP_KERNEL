@@ -250,6 +250,25 @@ fn unaligned_rim_wall(
     chord_tolerance: f64,
     clear_cut: bool,
 ) -> Result<Option<Vec<FaceVertex>>, String> {
+    let rims = [&rings[0].raw[..], &rings[1].raw[..]];
+    Ok(unaligned_rim_outline(face, rims, holes, p_is_u, p0, period, chord_tolerance, clear_cut)?
+        .map(|(polygon, moved)| if moved.is_empty() { polygon } else { bridge_holes(polygon, moved) }))
+}
+
+/// [`unaligned_rim_wall`] before its holes are bridged in: the outline, and the
+/// holes moved into its period. `rims` are the lower and the upper rim's chains.
+/// The cut starts at each rim's sample nearest `p0`, which may be any value of the
+/// periodic parameter.
+pub(super) fn unaligned_rim_outline(
+    face: &FaceRecord,
+    rims: [&[FaceVertex]; 2],
+    holes: &[Vec<FaceVertex>],
+    p_is_u: bool,
+    p0: f64,
+    period: f64,
+    chord_tolerance: f64,
+    clear_cut: bool,
+) -> Result<Option<(Vec<FaceVertex>, Vec<Vec<FaceVertex>>)>, String> {
     let p_of = |v: &FaceVertex| if p_is_u { v.uv[0] } else { v.uv[1] };
     let set_p = |v: &mut FaceVertex, p: f64| if p_is_u { v.uv[0] = p } else { v.uv[1] = p };
     // One period of a rim, ascending in p, from its sample nearest p0 back to that sample a period on.
@@ -291,7 +310,7 @@ fn unaligned_rim_wall(
         }
         Some(seq)
     };
-    let (Some(lower), Some(upper)) = (unwrap(&rings[0].raw), unwrap(&rings[1].raw)) else {
+    let (Some(lower), Some(upper)) = (unwrap(rims[0]), unwrap(rims[1])) else {
         return Ok(None);
     };
     let (a, b) = (lower[0], upper[0]);
@@ -366,10 +385,7 @@ fn unaligned_rim_wall(
         }
         moved.push(hole);
     }
-    if !moved.is_empty() {
-        polygon = bridge_holes(polygon, moved);
-    }
-    Ok(Some(polygon))
+    Ok(Some((polygon, moved)))
 }
 
 /// Default off. A loop that is a pole, the seam and one rim at once is read as

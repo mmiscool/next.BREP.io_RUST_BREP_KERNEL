@@ -112,6 +112,11 @@ pub fn signed_area(chain: &[FaceVertex]) -> f64 {
     crate::polygon::signed_area_2d(chain.len(), |i| chain[i].uv)
 }
 
+/// The same point in space: finite, every coordinate equal, no tolerance.
+pub(in crate::watertight_tessellation) fn same_point(a: Vec3, b: Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z && a.x.is_finite() && a.y.is_finite() && a.z.is_finite()
+}
+
 /// Diagonal of the 3D bounding box of a chain's vertex positions. ~0 for a pole
 /// loop (every vertex collapses onto one point).
 pub(in crate::watertight_tessellation) fn chain_extent(chain: &[FaceVertex]) -> f64 {

@@ -9,7 +9,7 @@ use crate::store::ModelStore;
 use brep_ecad_core::{PartSource, board::Model, kicad::project};
 use brep_render::{
     brep_kernel,
-    engine_state::{ComponentInsert, NoticeSeverity},
+    engine_state::ComponentInsert,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -133,10 +133,7 @@ pub(super) fn open(
     let result = staged_assembly(docs, title, project, folder.as_deref(), &library, &DiskFiles, &mut warnings);
     brep_kernel::install_parts_library(&previous_library);
     docs.open_document(result?);
-    for warning in warnings {
-        docs.engine_mut()
-            .push_notice_as(NoticeSeverity::Warning, format!("{file_name}: {warning}"));
-    }
+    docs.engine_mut().report_import(super::base_name(file_name), None, warnings);
     Ok(())
 }
 

@@ -195,6 +195,7 @@ impl EngineState {
     /// LF endings. A cut length is written to three decimals; a wire without
     /// one leaves `mfQty` empty and names the reason in `status`.
     pub fn export_bom_csv(&mut self) -> Result<String, String> {
+        self.list_readable()?;
         let mut out = String::from(BOM_CSV_HEADER);
         for row in self.bom_rows()? {
             let (connection, mf_qty, status) = match &row.wire {
@@ -239,6 +240,7 @@ impl EngineState {
     /// Export the BOM as a JSON array of the same records — the CSV sibling of
     /// [`Self::export_bom_csv`], with the cut length at full precision.
     pub fn export_bom_json(&mut self) -> Result<String, String> {
+        self.list_readable()?;
         serde_json::to_string(&self.bom_rows()?)
             .map_err(|error| format!("BOM serialize: {error}"))
     }
@@ -469,6 +471,11 @@ impl EngineState {
         if key == crate::attribute_locks::LOCKS || self.history.part_attribute_locks().iter().any(|k| k == key) {
             return Err(crate::attribute_locks::refusal(key));
         }
+        for block in [PART_ATTRIBUTES, crate::attribute_locks::LOCKS] {
+            if !self.history.block_writable(block) {
+                return Err(crate::unreadable::sentence(block));
+            }
+        }
         // Rebuild the record through the SHARED writer by handing it an owner
         // shaped like the document, so create / clear / drop-empty behave
         // identically on both doors rather than being written twice.
@@ -672,12 +679,12 @@ fn write_attribute(
     let record = object
         .entry(record_key.to_string())
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if !record.is_object() {
+    if record.is_null() {
         *record = Value::Object(serde_json::Map::new());
     }
     record
         .as_object_mut()
-        .expect("just normalized to an object")
+        .ok_or_else(|| crate::unreadable::sentence(PART_ATTRIBUTES))?
         .insert(key.to_string(), value);
     Ok(())
 }

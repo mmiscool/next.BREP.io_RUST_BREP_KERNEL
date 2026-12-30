@@ -20,6 +20,9 @@ pub(super) struct NoteWarnings {
     font: BTreeSet<String>,
     /// Texts with nothing in them, which KiCad keeps and draws as nothing.
     empty: usize,
+    /// Shapes drawn without their fill, and texts without their link.
+    fills: usize,
+    links: BTreeSet<String>,
 }
 
 impl NoteWarnings {
@@ -48,6 +51,18 @@ impl NoteWarnings {
             warnings.push(format!(
                 "{} KiCad text notes hold no text and are left out (KiCad draws nothing for them)",
                 self.empty
+            ));
+        }
+        if self.fills > 0 {
+            warnings.push(format!(
+                "{} KiCad schematic lines or rectangles are drawn without their fill, and an exported project is without it",
+                self.fills
+            ));
+        }
+        if !self.links.is_empty() {
+            warnings.push(format!(
+                "KiCad text notes are kept without their hyperlink, and an exported project is without it: {}",
+                list(self.links)
             ));
         }
         warnings
@@ -164,7 +179,9 @@ pub(super) fn text(item: &Expr, warnings: &mut NoteWarnings) -> Result<Option<No
                     }
                 }
             }
-            "href" => return Err(format!("KiCad text '{}' is a hyperlink; a note does not link", short(&text))),
+            "href" => {
+                warnings.links.insert(short(&text));
+            }
             other => return Err(format!("KiCad text '{}' has an unsupported effect '{other}'", short(&text))),
         }
     }
@@ -184,18 +201,14 @@ pub(super) fn text(item: &Expr, warnings: &mut NoteWarnings) -> Result<Option<No
 }
 
 /// A sheet `(polyline ...)`.
-pub(super) fn polyline(item: &Expr) -> Result<Note, String> {
+pub(super) fn polyline(item: &Expr, warnings: &mut NoteWarnings) -> Result<Note, String> {
     for child in item.list().iter().skip(1) {
         match child.head() {
             "pts" | "stroke" | "fill" | "uuid" => {}
             other => return Err(format!("KiCad polyline has an unsupported '{other}'")),
         }
     }
-    if let Some(fill) = item.child("fill")
-        && fill.child("type").is_some_and(|kind| kind.arg(1) != "none")
-    {
-        return Err("KiCad polyline is filled; a line note is not filled yet".into());
-    }
+    note_fill(item, warnings);
     let points = item
         .required("pts")?
         .list()
@@ -206,6 +219,28 @@ pub(super) fn polyline(item: &Expr) -> Result<Note, String> {
             other => Err(format!("KiCad polyline point '{other}' is not an xy point")),
         })
         .collect::<Result<Vec<_>, _>>()?;
+    line_note(item, points)
+}
+
+/// A sheet `(rectangle ...)`, drawn as its four sides.
+pub(super) fn rectangle(item: &Expr, warnings: &mut NoteWarnings) -> Result<Note, String> {
+    for child in item.list().iter().skip(1) {
+        match child.head() {
+            "start" | "end" | "stroke" | "fill" | "uuid" => {}
+            other => return Err(format!("KiCad rectangle has an unsupported '{other}'")),
+        }
+    }
+    note_fill(item, warnings);
+    let (a, b) = (xy(item.required("start")?)?, xy(item.required("end")?)?);
+    line_note(item, vec![a, crate::Point::new(b.x, a.y), b, crate::Point::new(a.x, b.y), a])
+}
+
+fn note_fill(item: &Expr, warnings: &mut NoteWarnings) {
+    let filled = item.child("fill").and_then(|fill| fill.child("type")).is_some_and(|kind| kind.arg(1) != "none");
+    warnings.fills += usize::from(filled);
+}
+
+fn line_note(item: &Expr, points: Vec<crate::Point>) -> Result<Note, String> {
     let (mut width, mut style, mut line_colour) = (0, LineStyle::Default, None);
     if let Some(stroke) = item.child("stroke") {
         width = stroke.child("width").map_or(Ok(0.), |w| w.number(1)).map(um)?;

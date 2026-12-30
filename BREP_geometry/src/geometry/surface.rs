@@ -265,6 +265,75 @@ impl NurbsSurface {
         Ok(*self.closed_directions.get_or_init(|| value))
     }
 
+    /// The largest distance between the two ends of the parameter range, taken
+    /// at the same place along them: for `across_u` the rails `u = u0` and
+    /// `u = u1` as functions of `v`, otherwise the rails `v0` and `v1`.
+    ///
+    /// [`Self::closed_directions`] asks this at three places; here it is a
+    /// bound for the WHOLE rail. The two rails share their knots, so with the
+    /// same positive weights their difference is, everywhere, a weighted mean
+    /// of the differences of their control points and never longer than the
+    /// longest of them. That length is taken as the sum of its three parts,
+    /// which is never shorter and does not vanish by squaring, rounded outward.
+    ///
+    /// `Some(0.0)` is kept for rails whose stored control points are equal
+    /// number for number; any other pair answers more than zero. `None` where
+    /// the argument does not hold: weights that differ or are not positive,
+    /// knots that run back, a size beyond the number range, or an end knot repeated so that a rail is not its
+    /// row of control points.
+    pub fn seam_rail_gap(&self, across_u: bool) -> Option<f64> {
+        self.ensure_valid().ok()?;
+        let (knots, degree) =
+            if across_u { (&self.knots_u, self.degree_u) } else { (&self.knots_v, self.degree_v) };
+        let controls = knots.len() - degree - 1;
+        let (low, high) = (knots[0], knots[knots.len() - 1]);
+        let clamped = knots[..=degree].iter().all(|knot| *knot == low)
+            && knots[controls..].iter().all(|knot| *knot == high);
+        let forward = |knots: &[f64]| knots.windows(2).all(|pair| pair[0] <= pair[1]);
+        if !clamped
+            || knots[degree + 1] <= low
+            || knots[controls - 1] >= high
+            || !forward(&self.knots_u)
+            || !forward(&self.knots_v)
+        {
+            return None;
+        }
+        let rails: Vec<(Vec4, Vec4)> = if across_u {
+            let (first, last) = (self.control_points.first()?, self.control_points.last()?);
+            first.iter().copied().zip(last.iter().copied()).collect()
+        } else {
+            self.control_points.iter().map(|row| Some((*row.first()?, *row.last()?))).collect::<Option<_>>()?
+        };
+        if !rails.iter().all(|(a, b)| {
+            [a.x, a.y, a.z, a.w, b.x, b.y, b.z].iter().all(|value| value.is_finite()) && a.w == b.w && a.w > 0.0
+        }) {
+            return None;
+        }
+        // Read from the stored numbers alone, never from a gap that came out 0.
+        if rails.iter().all(|(a, b)| a.x == b.x && a.y == b.y && a.z == b.z) {
+            return Some(0.0);
+        }
+        let mut gap = 0.0f64;
+        for (a, b) in rails {
+            let (a, b) = (a.point().ok()?, b.point().ok()?);
+            let mut apart = 0.0f64;
+            let mut size = 0.0f64;
+            for (a, b) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+                apart += (a - b).abs();
+                size += a.abs() + b.abs();
+            }
+            // Each part was divided by its weight and rounded, then subtracted.
+            let rounding = 8.0 * f64::EPSILON * size + 8.0 * f64::MIN_POSITIVE;
+            let bound = apart * (1.0 + 8.0 * f64::EPSILON) + rounding;
+            // A quotient that overflowed; `max` would pass over a NaN in silence.
+            if !bound.is_finite() {
+                return None;
+            }
+            gap = gap.max(bound);
+        }
+        Some(gap)
+    }
+
     /// The full construction-time checks, run at most once per instance.
     fn ensure_valid(&self) -> Result<(), String> {
         if self.validated.get() {
@@ -1747,7 +1816,7 @@ pub fn revolve_angle_clear_of_axis(
 /// leaves it as x ~ h^(3/4) may be turned (off by default).
 #[doc(hidden)]
 pub fn tangent_pole_on() -> bool {
-    crate::switch!("BREP_REVOLVE_TANGENT_POLE", false)
+    crate::switch!("BREP_REVOLVE_TANGENT_POLE", true)
 }
 
 /// Full revolution of a meridian that ends on the axis, some of whose control

@@ -125,10 +125,14 @@ pub(super) fn read_assignments(settings: &Value) -> Result<BTreeMap<String, Stri
 
 /// Refuse a net class field the native model cannot hold; return a warning
 /// for each field it leaves out without changing the board.
-pub(super) fn check_class_fields(name: &str, class: &Value) -> Result<Vec<String>, String> {
+pub(super) fn check_class_fields(name: &str, class: &Value, kept: &mut crate::board::kept::Kept) -> Result<Vec<String>, String> {
     let fields = class.as_object().ok_or("Invalid KiCad net class")?;
     let mut warnings = Vec::new();
     for (key, value) in fields {
+        if super::project::kept::class_field(key, value) {
+            kept.classes.entry(name.to_owned()).or_default().insert(key.clone(), value.clone());
+            continue;
+        }
         let supported = match key.as_str() {
             "name" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "priority" => {
                 true

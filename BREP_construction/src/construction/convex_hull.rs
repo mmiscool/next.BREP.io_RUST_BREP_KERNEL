@@ -12,6 +12,9 @@
 use crate::{make_polyhedron_brep, BrepSolid, KernelRefusal, KernelStage, Vec3};
 use std::collections::{BTreeSet, HashMap};
 
+#[path = "convex_hull_exact.rs"]
+mod exact;
+
 /// The prefix of every refusal of this module.
 pub const CONVEX_HULL_REFUSAL: &str = "convex_hull";
 
@@ -23,7 +26,17 @@ fn input(what: &'static str, message: String) -> KernelRefusal {
 /// points that span no volume (all on one plane or line), by name
 /// (`convex_hull_points`, `convex_hull_flat`).
 pub fn convex_hull_brep(points: &[Vec3]) -> Result<BrepSolid, KernelRefusal> {
-    let (corners, faces) = convex_hull_polyhedron(points)?;
+    let (pts, first, eps) = spanned(points)?;
+    let loops = swept(&pts, first, eps);
+    if exact::enabled() {
+        if let Some(answer) = exact::Mesh::new(&pts, first, eps).and_then(|mesh| mesh.first_taken(loops.clone())) {
+            return answer;
+        }
+        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+            eprintln!("convex_hull: the exact check failed on {} points, the hull is given unchecked", pts.len());
+        }
+    }
+    let (corners, faces) = numbered(&pts, loops);
     make_polyhedron_brep(&corners, &faces)
 }
 
@@ -52,6 +65,25 @@ impl Facet {
 /// there (so faces meet edge to edge). The corners are the extreme points of
 /// `points`, in no particular order.
 pub fn convex_hull_polyhedron(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<usize>>), KernelRefusal> {
+    let (pts, first, eps) = spanned(points)?;
+    Ok(numbered(&pts, swept(&pts, first, eps)))
+}
+
+/// The points of `points` their hull needs, in no particular order. The swept hull can lose a corner where points stand nearly in one
+/// plane; with `BREP_HULL_EXACT` its corners are held to the exact hull's volume, and where they fall short that hull's are given.
+pub fn convex_hull_corners(points: &[Vec3]) -> Result<Vec<Vec3>, KernelRefusal> {
+    let (pts, first, eps) = spanned(points)?;
+    let (kept, _) = numbered(&pts, swept(&pts, first, eps));
+    if exact::enabled() {
+        if let Some(corners) = exact::Mesh::new(&pts, first, eps).and_then(|mesh| mesh.corners_beyond(&kept)) {
+            return Ok(corners);
+        }
+    }
+    Ok(kept)
+}
+
+/// The points, one of each cluster closer than the tolerance, four of them that span a volume, and the tolerance.
+fn spanned(points: &[Vec3]) -> Result<(Vec<Vec3>, [usize; 4], f64), KernelRefusal> {
     if let Some(p) = points.iter().find(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())) {
         return Err(input("convex_hull_points", format!("a point is not finite ({p:?})")));
     }
@@ -86,11 +118,16 @@ pub fn convex_hull_polyhedron(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<usi
     if base.height(pts[d]).abs() <= eps {
         return Err(flat());
     }
+    Ok((pts, [a, b, c, d], eps))
+}
+
+/// The hull's faces grown from the four corners `first`, everything within `eps` of a plane or a line counted as on it.
+fn swept(pts: &[Vec3], [a, b, c, d]: [usize; 4], eps: f64) -> Vec<Vec<usize>> {
     let mut facets = Vec::new();
     let centre = pts[a].add(pts[b]).add(pts[c]).add(pts[d]).scale(0.25);
     for v in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
-        let f = Facet::new(&pts, v);
-        facets.push(if f.height(centre) > 0.0 { Facet::new(&pts, [v[0], v[2], v[1]]) } else { f });
+        let f = Facet::new(pts, v);
+        facets.push(if f.height(centre) > 0.0 { Facet::new(pts, [v[0], v[2], v[1]]) } else { f });
     }
 
     // Grow it point by point: the facets a point sees go, and new ones join
@@ -111,7 +148,7 @@ pub fn convex_hull_polyhedron(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<usi
         }
         for &(i, j) in &edges {
             if !edges.contains(&(j, i)) {
-                facets.push(Facet::new(&pts, [i, j, p]));
+                facets.push(Facet::new(pts, [i, j, p]));
             }
         }
     }
@@ -165,7 +202,7 @@ pub fn convex_hull_polyhedron(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<usi
         corners.sort_unstable();
         corners.dedup();
         let normal = normal.scale(1.0 / normal.length().max(f64::MIN_POSITIVE));
-        loops.push(polygon(&pts, &corners, normal, eps));
+        loops.push(polygon(pts, &corners, normal, eps));
     }
 
     // A corner in the middle of a neighbour's edge joins that edge.
@@ -192,7 +229,11 @@ pub fn convex_hull_polyhedron(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<usi
         *face = out;
     }
 
-    // Number the corners used.
+    loops
+}
+
+/// The corners `loops` use, and the loops over them.
+fn numbered(pts: &[Vec3], mut loops: Vec<Vec<usize>>) -> (Vec<Vec3>, Vec<Vec<usize>>) {
     let mut index: HashMap<usize, usize> = HashMap::new();
     let mut corners = Vec::new();
     for face in &mut loops {
@@ -203,7 +244,7 @@ pub fn convex_hull_polyhedron(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<usi
             });
         }
     }
-    Ok((corners, loops))
+    (corners, loops)
 }
 
 /// The points, one of each cluster closer than `eps`.

@@ -618,6 +618,41 @@ pub(in crate::blend) struct PendingTaper {
     ball_outside: bool,
 }
 
+thread_local! {
+    /// The names of the stripes planned to taper, while someone asks ([`with_planned_tapers`]).
+    static PLANNED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `action`, and the stripe behind every end its networks planned as a taper to a cusp, built or not: whoever needs
+/// rounds of one radius to their ends asks the plans, not the names of the finished faces.
+pub(crate) fn with_planned_tapers<T>(action: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Outer(Option<Vec<String>>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            PLANNED.with(|planned| *planned.borrow_mut() = self.0.take());
+        }
+    }
+    let mut outer = Outer(PLANNED.with(|planned| planned.borrow_mut().replace(Vec::new())));
+    let result = action();
+    let own = PLANNED.with(|planned| planned.borrow_mut().take()).unwrap_or_default();
+    if let Some(outer) = &mut outer.0 {
+        outer.extend(own.iter().cloned());
+    }
+    (result, own)
+}
+
+/// A taper the network has just taken into its plan of a stripe's end: whatever refuses after it, it was planned.
+fn note_planned(taper: &PendingTaper) {
+    PLANNED.with(|planned| {
+        if let Some(planned) = planned.borrow_mut().as_mut() {
+            planned.push(match &taper.name {
+                Some(name) => format!("`{name}` at vertex {}", taper.vertex),
+                None => format!("the round at vertex {}", taper.vertex),
+            });
+        }
+    });
+}
+
 /// Plan the tapered runout at a stripe end, or `None` (switch off, a
 /// chamfer, a tapered law, or not this class): the stripe stops at the
 /// taper's first section and the runout is sewn by [`sew_taper_ends`].
@@ -871,6 +906,9 @@ pub(in crate::blend) fn plan_taper_end(
         // flipped where its sense is: the ball is outside where they agree.
         ball_outside: (first.rho > 0.0) == first.face.same_sense,
     });
+    if let Some(taper) = pending.last() {
+        note_planned(taper);
+    }
     Ok(Some(CapEnd {
         cr_parameter: station,
         cs_parameter: station,

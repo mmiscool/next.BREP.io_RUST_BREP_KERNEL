@@ -77,7 +77,10 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     if let Some(name) = common::first_reference_name(ctx.param("directionRef")) {
         match ports::resolve_direction(ctx.scene, &name)? {
             Some(resolved) => direction = resolved,
-            None => result.unresolved.push(name),
+            None => {
+                result.unresolved.push(name.clone());
+                result.note_lost_references(&[name.clone()], &[name], ", so the waypoint keeps its own direction");
+            }
         }
     }
     let mut direction = direction

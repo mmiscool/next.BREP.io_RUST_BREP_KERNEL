@@ -1,5 +1,5 @@
-//! Drawn geometry on the non-copper layers of a footprint: silkscreen,
-//! fabrication drawing and courtyard, on either side.
+//! Drawn geometry of a footprint besides its pads: silkscreen, fabrication
+//! drawing, courtyard, solder paste, solder mask and outer copper, on either side.
 //!
 //! A footprint's older `silk` polylines are front silkscreen at
 //! [`crate::fabrication::SILK_WIDTH`]; [`crate::board::Footprint::drawing`] reads
@@ -25,15 +25,44 @@ pub enum GraphicLayer {
     FrontCourtyard,
     #[serde(rename = "B.CrtYd")]
     BackCourtyard,
+    /// An opening in the paste stencil, as drawn: no paste margin grows it.
+    #[serde(rename = "F.Paste")]
+    FrontPaste,
+    #[serde(rename = "B.Paste")]
+    BackPaste,
+    /// An opening in the solder mask, as drawn: no mask expansion grows it.
+    #[serde(rename = "F.Mask")]
+    FrontMask,
+    #[serde(rename = "B.Mask")]
+    BackMask,
+    /// Copper with no net: it joins nothing it touches, not even its own
+    /// part's pad, and all other copper keeps clear of it.
+    #[serde(rename = "F.Cu")]
+    FrontCopper,
+    #[serde(rename = "B.Cu")]
+    BackCopper,
 }
+/// The format version of a document with a drawing on solder paste: an earlier
+/// build knows no such layer.
+pub const PASTE_DRAWINGS_DOCUMENT_VERSION: u32 = 32;
+/// The format version of a document with a drawing on the solder mask.
+pub const MASK_DRAWINGS_DOCUMENT_VERSION: u32 = 33;
+/// The format version of a document with a drawing on copper.
+pub const COPPER_DRAWINGS_DOCUMENT_VERSION: u32 = 34;
 impl GraphicLayer {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::FrontSilk,
         Self::BackSilk,
         Self::FrontFab,
         Self::BackFab,
         Self::FrontCourtyard,
         Self::BackCourtyard,
+        Self::FrontPaste,
+        Self::BackPaste,
+        Self::FrontMask,
+        Self::BackMask,
+        Self::FrontCopper,
+        Self::BackCopper,
     ];
     /// KiCad's name, which is also the stored one.
     pub fn name(self) -> &'static str {
@@ -44,6 +73,12 @@ impl GraphicLayer {
             Self::BackFab => "B.Fab",
             Self::FrontCourtyard => "F.CrtYd",
             Self::BackCourtyard => "B.CrtYd",
+            Self::FrontPaste => "F.Paste",
+            Self::BackPaste => "B.Paste",
+            Self::FrontMask => "F.Mask",
+            Self::BackMask => "B.Mask",
+            Self::FrontCopper => "F.Cu",
+            Self::BackCopper => "B.Cu",
         }
     }
     pub fn from_name(name: &str) -> Option<Self> {
@@ -54,11 +89,17 @@ impl GraphicLayer {
             "B.Fab" => Self::BackFab,
             "F.CrtYd" | "F.Courtyard" => Self::FrontCourtyard,
             "B.CrtYd" | "B.Courtyard" => Self::BackCourtyard,
+            "F.Paste" => Self::FrontPaste,
+            "B.Paste" => Self::BackPaste,
+            "F.Mask" => Self::FrontMask,
+            "B.Mask" => Self::BackMask,
+            "F.Cu" => Self::FrontCopper,
+            "B.Cu" => Self::BackCopper,
             _ => return None,
         })
     }
     pub fn front(self) -> bool {
-        matches!(self, Self::FrontSilk | Self::FrontFab | Self::FrontCourtyard)
+        matches!(self, Self::FrontSilk | Self::FrontFab | Self::FrontCourtyard | Self::FrontPaste | Self::FrontMask | Self::FrontCopper)
     }
     /// The same layer on the other side.
     pub fn flipped(self) -> Self {
@@ -69,6 +110,12 @@ impl GraphicLayer {
             Self::BackFab => Self::FrontFab,
             Self::FrontCourtyard => Self::BackCourtyard,
             Self::BackCourtyard => Self::FrontCourtyard,
+            Self::FrontPaste => Self::BackPaste,
+            Self::BackPaste => Self::FrontPaste,
+            Self::FrontMask => Self::BackMask,
+            Self::BackMask => Self::FrontMask,
+            Self::FrontCopper => Self::BackCopper,
+            Self::BackCopper => Self::FrontCopper,
         }
     }
     pub fn is_silk(self) -> bool {
@@ -77,12 +124,20 @@ impl GraphicLayer {
     pub fn is_courtyard(self) -> bool {
         matches!(self, Self::FrontCourtyard | Self::BackCourtyard)
     }
+    /// Whether it cuts a manufacturing film other than the legend.
+    pub fn is_film(self) -> bool {
+        matches!(self, Self::FrontPaste | Self::BackPaste | Self::FrontMask | Self::BackMask) || self.is_copper()
+    }
+    pub fn is_copper(self) -> bool {
+        matches!(self, Self::FrontCopper | Self::BackCopper)
+    }
     /// The line width a graphic takes when it names none: KiCad's defaults.
     pub fn default_width(self) -> i32 {
         match self {
             Self::FrontSilk | Self::BackSilk => crate::fabrication::SILK_WIDTH,
-            Self::FrontFab | Self::BackFab => 100,
+            Self::FrontFab | Self::BackFab | Self::FrontPaste | Self::BackPaste | Self::FrontMask | Self::BackMask => 100,
             Self::FrontCourtyard | Self::BackCourtyard => 50,
+            Self::FrontCopper | Self::BackCopper => 200,
         }
     }
 }
@@ -144,7 +199,16 @@ pub fn text_up(degrees: i32) -> (f64, f64) {
     (-sin, -cos)
 }
 
-/// One drawn item on a non-copper layer.
+/// The solder mask opened over a copper drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaskOpening {
+    /// How far the opening reaches past the copper; none takes the board's
+    /// [`crate::board::DesignRules::mask_expansion`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<i32>,
+}
+
+/// One drawn item of a footprint or of the board.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerGraphic {
     pub layer: GraphicLayer,
@@ -154,6 +218,9 @@ pub struct LayerGraphic {
     /// A closed polyline or a circle is filled, not only outlined.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub filled: bool,
+    /// Copper only: the solder mask is open over it. None leaves it covered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MaskOpening>,
     #[serde(flatten)]
     pub shape: GraphicShape,
 }
@@ -169,7 +236,7 @@ const CIRCLE_FACETS: i32 = 64;
 
 impl LayerGraphic {
     pub fn new(layer: GraphicLayer, shape: GraphicShape) -> Self {
-        Self { layer, width: None, filled: false, shape }
+        Self { layer, width: None, filled: false, mask: None, shape }
     }
     pub fn width(&self) -> i32 {
         self.width.unwrap_or(self.layer.default_width())
@@ -189,6 +256,14 @@ impl LayerGraphic {
         // A filled shape may have no outline pen (KiCad's `(width 0)`).
         if !(1..=10_000).contains(&self.width()) && !(self.filled && self.width() == 0) {
             return Some("needs a line width between 0.001 and 10 mm");
+        }
+        if let Some(mask) = self.mask {
+            if !self.layer.is_copper() {
+                return Some("opens the solder mask but is not on copper");
+            }
+            if mask.margin.is_some_and(|m| m.unsigned_abs() > 10_000) {
+                return Some("needs a solder mask margin of at most 10 mm");
+            }
         }
         match &self.shape {
             GraphicShape::Polyline { points } => {

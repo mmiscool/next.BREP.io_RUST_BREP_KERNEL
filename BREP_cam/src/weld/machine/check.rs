@@ -1,13 +1,14 @@
 use super::{
-    clearance::{Clearance, Contact, MeshClearance},
     crown,
     fixed_timeline::{FixedMotionPose, FixedMotionRow, FixedTrace},
     kinematics::{interpolate, rotation_delta},
-    positioner, Frame, KinematicError, PoseTolerance, PositionerPass, PositionerReview, WeldMachine,
+    positioner, DepositedBeadReport, Frame, KinematicError, PoseTolerance, PositionerPass, PositionerReview, WeldMachine,
 };
 use crate::cancel::Cancelled;
 use crate::model::{Link, LinkSolid, Point3, RigidTransform};
-use crate::{MeshSnapshot, Runner, TreeIndex, TreeOptions};
+use crate::{MeshSnapshot, Runner};
+#[cfg(feature = "kernel")]
+use super::{fixed_clearance::{FixedClearance, FixedObstacle}, DepositedBead};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -155,17 +156,28 @@ pub enum FindingKind {
         required: f64,
         maximum: f64,
     },
-    Collision {
+    ClearanceBreach {
         link: String,
         obstacle: String,
-        point_in_base: Point3,
+        obstacle_kind: super::MachineLinkObstacle,
+        gap_mm: f64,
+        overlap_mm3: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        point_in_base: Option<Point3>,
     },
     ClearanceUnverified {
         link: String,
         obstacle: String,
+        obstacle_kind: super::MachineLinkObstacle,
+        reason: String,
     },
     MissingGeometry {
         name: String,
+    },
+    DepositedBeadUnverified {
+        pass: String,
+        name: Option<String>,
+        reason: String,
     },
     MissingTiming,
     EarlierMotionUnresolved,
@@ -290,6 +302,7 @@ impl Finding {
         matches!(
             self.detail,
             FindingKind::MissingGeometry { .. }
+                | FindingKind::DepositedBeadUnverified { .. }
                 | FindingKind::MissingTiming
                 | FindingKind::EarlierMotionUnresolved
                 | FindingKind::ClearanceUnverified { .. }
@@ -320,6 +333,32 @@ pub enum Status {
     Unverified,
 }
 
+pub enum PhaseGeometry<'a> {
+    Rotary {
+        mesh: &'a MeshSnapshot,
+        missing: &'a [String],
+    },
+    Fixed {
+        missing: &'a [String],
+        #[cfg(feature = "kernel")]
+        obstacles: &'a [FixedObstacle],
+        #[cfg(feature = "kernel")]
+        beads: &'a [DepositedBead<'a>],
+        #[cfg(feature = "kernel")]
+        beads_in_base: RigidTransform,
+    },
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FixedClearanceReport {
+    pub coverage: super::MachineLinkCoverage,
+    pub pairs_tested: usize,
+    pub exact_checks: usize,
+    pub exact_check_budget: usize,
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,12 +373,16 @@ pub struct PhaseReport {
     pub declaration: String,
     pub available_links: Vec<String>,
     pub available_obstacles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deposited_beads: Vec<DepositedBeadReport>,
     pub intervals_clear: usize,
     pub intervals_tested: usize,
     pub findings: Vec<Finding>,
     pub resolved: Vec<Resolved>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub motion_timeline: Vec<FixedMotionRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_clearance: Option<FixedClearanceReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub positioner: Option<PositionerReview>,
 }
@@ -359,7 +402,12 @@ struct Segment<'a> {
 }
 
 struct Check<'a, 'b, 'c> {
-    clearance: Clearance<'a>,
+    machine: &'a WeldMachine,
+    part_in_base: RigidTransform,
+    #[cfg(feature = "kernel")]
+    clearance: FixedClearance,
+    #[cfg(feature = "kernel")]
+    reported_beads: BTreeSet<usize>,
     report: &'b mut PhaseReport,
     runner: &'b mut Runner<'c>,
     trace: FixedTrace,
@@ -391,14 +439,12 @@ fn ik_finding(error: KinematicError, source: &MotionSource, fraction: f64, tip: 
     }
 }
 
-/// Check the given phase in base coordinates. The obstacle snapshot is the
-/// declared model and fixture tessellation after registration and indexing.
-/// Use an additional name in `missing` for each unavailable declared body.
+/// Check the phase using either a rotary crown snapshot or registered fixed solids.
+/// List any unavailable declared bodies in the phase geometry's `missing` field.
 pub fn check_phase(
     machine: &WeldMachine,
     solids: &[LinkSolid],
-    mesh: &MeshSnapshot,
-    missing: &[String],
+    geometry: PhaseGeometry<'_>,
     phase: &Phase,
     options: CheckOptions,
     runner: &mut Runner<'_>,
@@ -409,14 +455,6 @@ pub fn check_phase(
         0,
         (phase.events.len() + phase.positioner_passes.len()) as u64,
     )?;
-    let available_obstacles = mesh
-        .triangles
-        .iter()
-        .filter_map(|t| mesh.faces.get(t.face as usize))
-        .map(|face| face.solid.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
     let mut report = PhaseReport {
         setup: phase.setup.clone(),
         index_deg: phase.index_deg,
@@ -432,16 +470,31 @@ pub fn check_phase(
             .collect(),
         clearance_mm: machine.clearance_mm,
         declaration: NOTICE.to_owned(),
-        available_obstacles,
+        available_obstacles: Vec::new(),
+        deposited_beads: Vec::new(),
         available_links: solids.iter().map(|s| s.name.clone()).collect(),
         intervals_clear: 0,
         intervals_tested: 0,
         findings: Vec::new(),
         resolved: Vec::new(),
         motion_timeline: Vec::new(),
+        fixed_clearance: None,
         positioner: None,
     };
+    let invalid_geometry = || location(FindingKind::InvalidInput {
+        reason: "Declared clearance geometry does not match the phase motion".into(),
+    }, None, None);
     if !phase.positioner_passes.is_empty() {
+        let PhaseGeometry::Rotary { mesh, missing } = geometry else {
+            report.findings.push(invalid_geometry());
+            return Ok(report);
+        };
+        report.available_obstacles = mesh.triangles.iter()
+            .filter_map(|t| mesh.faces.get(t.face as usize))
+            .map(|face| face.solid.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         positioner::check(machine, phase, &mut report, runner)?;
         if report.positioner.is_some() && report.findings.iter().all(Finding::is_unverified) {
             crown::check(machine, solids, mesh, missing, &phase.positioner_passes, &mut report, runner)?;
@@ -465,16 +518,18 @@ pub fn check_phase(
             return Ok(report);
         }
     };
-    if invalid_obstacles(mesh) {
-        report.findings.push(location(
-            FindingKind::InvalidInput {
-                reason: "invalid obstacle tessellation".into(),
-            },
-            None,
-            None,
-        ));
+    let PhaseGeometry::Fixed {
+        missing,
+        #[cfg(feature = "kernel")]
+        obstacles,
+        #[cfg(feature = "kernel")]
+        beads,
+        #[cfg(feature = "kernel")]
+        beads_in_base,
+    } = geometry else {
+        report.findings.push(invalid_geometry());
         return Ok(report);
-    }
+    };
     for name in missing {
         report.findings.push(location(
             FindingKind::MissingGeometry { name: name.clone() },
@@ -501,31 +556,63 @@ pub fn check_phase(
                 .push(location(FindingKind::MissingGeometry { name }, None, None));
         }
     }
-    let open = open_obstacles(mesh, runner)?;
-    for name in &open {
-        report.findings.push(location(
-            FindingKind::MissingGeometry {
-                name: format!("{name}: obstacle tessellation is open"),
-            },
-            None,
-            None,
-        ));
+    #[cfg(feature = "kernel")]
+    let mut clearance = FixedClearance::new(machine, solids, obstacles, part_in_base, options.max_intervals, runner)?;
+    #[cfg(feature = "kernel")]
+    {
+        report.declaration = format!(
+            "{NOTICE} Fixed-stock clearance uses exact solids and conservative motion bounds. It covers declared moving solids against stock and fixtures and non-adjacent articulated links."
+        );
+        report.available_obstacles.clone_from(&clearance.available_obstacles);
+        if !beads.is_empty() {
+            report.declaration.push(' ');
+            report.declaration.push_str(super::deposited::EXCLUSION);
+            for bead in beads {
+                runner.token().check()?;
+                report.deposited_beads.push(clearance.add_bead(bead, beads_in_base));
+            }
+        }
+        for name in &clearance.missing {
+            report.findings.push(location(FindingKind::MissingGeometry { name: name.clone() }, None, None));
+        }
     }
-    let index = TreeIndex::build_with_runner(mesh, TreeOptions::default(), runner)?;
-    let clearance = Clearance {
-        machine,
-        solids,
-        obstacles: MeshClearance { mesh, index, open },
-        part_in_base,
-    };
-    let trace = FixedTrace::new(phase, !report.findings.is_empty());
+    #[cfg(not(feature = "kernel"))]
+    {
+        report.declaration = "Offline kinematic assessment. Exact fixed-stock clearance requires the kernel feature.".into();
+        report.findings.push(location(FindingKind::MissingGeometry {
+            name: "exact fixed-stock clearance is unavailable without the kernel feature".into(),
+        }, None, None));
+    }
+    let geometry_reason = report.findings.iter().find_map(|finding| match &finding.detail {
+        FindingKind::MissingGeometry { name } => Some(format!("Missing clearance geometry · {name}")),
+        _ => None,
+    });
+    let trace = FixedTrace::new(phase, geometry_reason);
     let mut check = Check {
+        machine,
+        part_in_base,
+        #[cfg(feature = "kernel")]
         clearance,
+        #[cfg(feature = "kernel")]
+        reported_beads: BTreeSet::new(),
         report: &mut report,
         runner,
         trace,
     };
-    check.phase(phase)?;
+    check.phase(phase, #[cfg(feature = "kernel")] beads)?;
+    #[cfg(feature = "kernel")]
+    {
+        let missing = check.report.findings.iter().filter_map(|finding| match &finding.detail {
+            FindingKind::MissingGeometry { name } => Some(name.clone()),
+            _ => None,
+        }).collect();
+        check.report.fixed_clearance = Some(FixedClearanceReport {
+            coverage: check.clearance.coverage(missing),
+            pairs_tested: check.clearance.pairs_tested,
+            exact_checks: check.clearance.exact_budget - check.clearance.exact_remaining,
+            exact_check_budget: check.clearance.exact_budget,
+        });
+    }
     report.motion_timeline = check.trace.finish();
     let completed = matches!(report.resolved.last(),
         Some(Resolved::Move { source, fraction, .. }) if source.role == Role::Exit && *fraction == 1.0);
@@ -667,8 +754,32 @@ impl Check<'_, '_, '_> {
         self.issue(location(kind, Some(source), sample), sample);
     }
 
-    fn phase(&mut self, phase: &Phase) -> Result<(), Cancelled> {
-        let machine = self.clearance.machine;
+    #[cfg(feature = "kernel")]
+    fn bead_coverage(&mut self, beads: &[DepositedBead<'_>], station: usize, source: &MotionSource, sample: &Sample) {
+        for (i, bead) in beads.iter().enumerate() {
+            let revisits = bead.revisits_at == Some(station)
+                && (bead.motion.is_none() || self.report.deposited_beads[i].reason.is_some());
+            let reason = if revisits {
+                Some(super::deposited::OWN_BEAD_UNKNOWN.into())
+            } else if bead.active.contains(&station) {
+                self.report.deposited_beads[i].reason.clone()
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                if revisits || self.reported_beads.insert(i) {
+                    self.flag(FindingKind::DepositedBeadUnverified {
+                        pass: bead.pass.into(), name: bead.name.map(str::to_owned), reason,
+                    }, source, Some(sample));
+                } else {
+                    self.trace.missing_bead(format!("{} · {reason}", bead.name.unwrap_or(bead.pass)));
+                }
+            }
+        }
+    }
+
+    fn phase(&mut self, phase: &Phase, #[cfg(feature = "kernel")] beads: &[DepositedBead<'_>]) -> Result<(), Cancelled> {
+        let machine = self.machine;
         let tol = self.report.limits.pose;
         let first = match &phase.events[0] {
             Event::Move(leg) => leg,
@@ -692,7 +803,9 @@ impl Check<'_, '_, '_> {
         self.report.resolved.push(Resolved::Start {
             axes: start.axes.clone(),
         });
-        let target = first.target.then(&self.clearance.part_in_base);
+        #[cfg(feature = "kernel")]
+        self.bead_coverage(beads, 0, &entry, &start);
+        let target = first.target.then(&self.part_in_base);
         let Some(entry_end) = self.solve(target, &start.axes, 1.0, &entry) else {
             return Ok(());
         };
@@ -716,9 +829,14 @@ impl Check<'_, '_, '_> {
             match event {
                 Event::Move(leg) => {
                     self.trace.begin();
-                    let target = leg.target.then(&self.clearance.part_in_base);
+                    let target = leg.target.then(&self.part_in_base);
                     let count = self.initial_steps(last_target, target);
                     last.fraction = 0.0;
+                    #[cfg(feature = "kernel")]
+                    let newly_completed = {
+                        self.bead_coverage(beads, i, &leg.source, &last);
+                        self.clearance.advance(i)
+                    };
                     if count
                         > self
                             .report
@@ -737,6 +855,19 @@ impl Check<'_, '_, '_> {
                     // A pose-only repeat consumes no process time or axis travel.
                     if last_target == target {
                         self.trace.still();
+                        #[cfg(feature = "kernel")]
+                        if newly_completed || self.clearance.is_depositing() {
+                            self.report.intervals_tested += 1;
+                            let findings = self.clearance.sample(machine, &last.frame, [&last.axes, &last.axes], [1., 1.], self.runner)?;
+                            self.report.intervals_clear += usize::from(findings.is_empty());
+                            let blocked = matches!(findings.first(), Some(FindingKind::ClearanceBreach { .. }));
+                            for detail in findings {
+                                self.flag(detail, &leg.source, Some(&last));
+                            }
+                            if blocked {
+                                return Ok(());
+                            }
+                        }
                         self.trace.checked(last.fraction, &last.axes, last.frame.tcp);
                         continue;
                     }
@@ -785,6 +916,11 @@ impl Check<'_, '_, '_> {
             frame,
         };
         last.fraction = 0.0;
+        #[cfg(feature = "kernel")]
+        {
+            self.bead_coverage(beads, phase.events.len(), &exit, &last);
+            self.clearance.advance(phase.events.len());
+        }
         let segment = Segment {
             source: &exit,
             seconds: checked_duration(phase.exit_seconds),
@@ -801,7 +937,7 @@ impl Check<'_, '_, '_> {
         fraction: f64,
         source: &MotionSource,
     ) -> Option<Sample> {
-        let machine = self.clearance.machine;
+        let machine = self.machine;
         match machine.inverse_checked(target, seed, self.report.limits.pose) {
             Ok(axes) => {
                 let frame = machine
@@ -851,7 +987,7 @@ impl Check<'_, '_, '_> {
         end: &Sample,
         depth: usize,
     ) -> Result<bool, Cancelled> {
-        let machine = self.clearance.machine;
+        let machine = self.machine;
         let options = self.report.limits;
         if self.report.intervals_tested >= options.max_intervals {
             self.flag(FindingKind::BudgetExceeded, segment.source, Some(start));
@@ -874,7 +1010,7 @@ impl Check<'_, '_, '_> {
         let frame = machine
             .forward_checked(&axes)
             .expect("interpolation of limited axis values");
-        let mut mid = Sample {
+        let mid = Sample {
             fraction,
             axes,
             frame,
@@ -895,38 +1031,57 @@ impl Check<'_, '_, '_> {
         let desired = segment.desired.map(|(a, b)| interpolate(a, b, fraction));
         let pose_exceeded =
             desired.is_some_and(|target| !options.pose.matches(mid.frame.tcp, target));
-        let contact = self
-            .clearance
-            .check(&mid.frame, &start.axes, &end.axes, self.runner)?;
-        let may_touch = contact
-            .as_ref()
-            .is_some_and(|contact| contact.point.is_none());
-        let subdivision_needed = pose_exceeded || max_step_exceeded || may_touch;
-        // Keep bounded work and a declared spatial resolution for clearance
-        // cases where the midpoint has no definite witness.
         let moving = start.axes != end.axes;
-        if subdivision_needed && depth < 10 && (moving || pose_exceeded) {
-            if let Some(target) = desired {
-                let Some(refined) = self.solve(target, &start.axes, fraction, segment.source)
-                else {
+        if pose_exceeded || max_step_exceeded {
+            if depth == 10 {
+                self.issue(location(FindingKind::UnresolvedMotion, Some(segment.source), Some(&mid)), None);
+                return Ok(false);
+            }
+            let mid = if let Some(target) = desired {
+                let Some(refined) = self.solve(target, &start.axes, fraction, segment.source) else {
                     return Ok(false);
                 };
-                mid = refined;
-            }
+                refined
+            } else {
+                mid
+            };
             return Ok(self.interval(segment, start, &mid, depth + 1)?
                 && self.interval(segment, &mid, end, depth + 1)?);
         }
-        if let Some(contact) = contact {
-            let blocked = self.contact(segment, &mid, contact);
-            if blocked {
-                return Ok(false);
+
+        #[cfg(feature = "kernel")]
+        let findings = self.clearance.sample(
+            machine, &mid.frame, [&start.axes, &end.axes], [start.fraction, end.fraction], self.runner,
+        )?;
+        #[cfg(not(feature = "kernel"))]
+        let findings: Vec<FindingKind> = Vec::new();
+        if matches!(findings.first(), Some(FindingKind::ClearanceBreach { .. })) {
+            for finding in findings {
+                self.flag(finding, segment.source, Some(&mid));
             }
-        } else {
-            self.report.intervals_clear += 1;
-        }
-        if pose_exceeded || max_step_exceeded {
-            self.issue(location(FindingKind::UnresolvedMotion, Some(segment.source), Some(&mid)), None);
             return Ok(false);
+        }
+        if !findings.is_empty() {
+            let can_refine = moving && depth < 10;
+            let has_intervals = options.max_intervals - self.report.intervals_tested >= 2;
+            if can_refine && has_intervals {
+                // Subdivide the same axis interpolation that passed the pose check.
+                let first_finding = self.report.findings.len();
+                let complete = self.interval(segment, start, &mid, depth + 1)?
+                    && self.interval(segment, &mid, end, depth + 1)?;
+                if !complete && self.report.findings[first_finding..].iter().any(|finding| {
+                    matches!(finding.detail, FindingKind::BudgetExceeded)
+                }) {
+                    self.clearance_unverified(segment, &mid, findings, true);
+                }
+                return Ok(complete);
+            }
+            self.clearance_unverified(segment, &mid, findings, can_refine && !has_intervals);
+        } else {
+            #[cfg(feature = "kernel")]
+            {
+                self.report.intervals_clear += 1;
+            }
         }
         if let Err(error) = machine.check_singularity(&mid.frame, options.pose) {
             self.flag(FindingKind::Kinematics { error }, segment.source, Some(&mid));
@@ -967,29 +1122,25 @@ impl Check<'_, '_, '_> {
         Ok(true)
     }
 
-    fn contact(&mut self, segment: &Segment<'_>, mid: &Sample, contact: Contact) -> bool {
-        let blocked = contact.point.is_some();
-        let kind = match contact.point {
-            Some(point_in_base) => FindingKind::Collision {
-                link: contact.link,
-                obstacle: contact.obstacle,
-                point_in_base,
-            },
-            None => FindingKind::ClearanceUnverified {
-                link: contact.link,
-                obstacle: contact.obstacle,
-            },
-        };
-        // Keep the first unresolved interval of a named pair on each leg.
-        if blocked
-            || !self
-                .report
-                .findings
-                .iter()
-                .any(|f| f.source.as_ref() == Some(segment.source) && f.detail == kind)
-        {
-            self.flag(kind, segment.source, Some(mid));
+    fn clearance_unverified(
+        &mut self, segment: &Segment<'_>, mid: &Sample, details: Vec<FindingKind>, interval_budget: bool,
+    ) {
+        for mut detail in details {
+            // Retain one unresolved interval per named pair and motion source.
+            let recorded = self.report.findings.iter().any(|finding| {
+                finding.source.as_ref() == Some(segment.source) && matches!((&finding.detail, &detail),
+                    (FindingKind::ClearanceUnverified { link: a, obstacle: b, obstacle_kind: kind, .. },
+                     FindingKind::ClearanceUnverified { link, obstacle, obstacle_kind, .. })
+                    if a == link && b == obstacle && kind == obstacle_kind)
+            });
+            if !recorded {
+                if interval_budget {
+                    if let FindingKind::ClearanceUnverified { reason, .. } = &mut detail {
+                        reason.push_str(" · clearance interval budget exhausted");
+                    }
+                }
+                self.flag(detail, segment.source, Some(mid));
+            }
         }
-        blocked
     }
 }

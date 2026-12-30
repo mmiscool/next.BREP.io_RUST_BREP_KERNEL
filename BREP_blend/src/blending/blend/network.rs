@@ -6977,6 +6977,17 @@ pub fn with_wrap_sharp_corners<T>(action: impl FnOnce() -> T) -> (T, WrapOutcome
     (result, outcome)
 }
 
+/// What the running [`with_wrap_sharp_corners`] has seen so far, to be given
+/// back by [`restore_wrap_state`] when a speculative build is dropped.
+pub(crate) fn wrap_state() -> (WrapOutcome, usize) {
+    (WRAP_OUTCOME.with(|cell| cell.borrow().clone()), LAST_NETWORK_WRAPPED.with(|cell| cell.get()))
+}
+
+pub(crate) fn restore_wrap_state((outcome, last): (WrapOutcome, usize)) {
+    WRAP_OUTCOME.with(|cell| *cell.borrow_mut() = outcome);
+    LAST_NETWORK_WRAPPED.with(|cell| cell.set(last));
+}
+
 fn bump_wrap_outcome(change: impl FnOnce(&mut WrapOutcome)) {
     WRAP_OUTCOME.with(|cell| change(&mut cell.borrow_mut()));
 }

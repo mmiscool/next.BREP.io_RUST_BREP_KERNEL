@@ -42,12 +42,13 @@ pub fn tessellate_brep_watertight_face_stride_keyed(
     stride: usize,
     offset: usize,
 ) -> Result<(Mesh, Vec<[u64; 2]>), String> {
-    tessellate_face_stride_with_uv(solid, chord_tolerance, stride, offset, None)
+    tessellate_face_stride_with_uv(solid, chord_tolerance, MeshPurpose::Question, stride, offset, None)
 }
 
 pub(super) fn tessellate_face_stride_with_uv(
     solid: &BrepSolid,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     stride: usize,
     offset: usize,
     captured: Option<&mut CapturedUvs>,
@@ -62,7 +63,7 @@ pub(super) fn tessellate_face_stride_with_uv(
     tess_profile(|p| p.edge_sampling_ms += sampling_ms);
     let mut keys = Vec::new();
     let mesh = tessellate_faces_stride_with_chords(
-        solid, &samples, chord_tolerance, stride, offset, Some(&mut keys), None, captured,
+        solid, &samples, chord_tolerance, purpose, stride, offset, Some(&mut keys), None, captured,
     )?;
     profile::end(armed_here, chord_tolerance, mesh.indices.len() / 3);
     Ok((mesh, keys))
@@ -86,7 +87,7 @@ pub fn tessellate_brep_watertight_face_stride_with_samples(
     }
     let armed_here = arm_for_face_lines();
     let samples = decode_edge_samples(encoded_samples)?;
-    let mesh = tessellate_faces_stride(solid, &samples, chord_tolerance, stride, offset)?;
+    let mesh = tessellate_faces_stride(solid, &samples, chord_tolerance, MeshPurpose::Question, stride, offset)?;
     profile::end(armed_here, chord_tolerance, mesh.indices.len() / 3);
     Ok(mesh)
 }
@@ -120,10 +121,11 @@ pub(super) fn tessellate_faces_stride(
     solid: &BrepSolid,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     stride: usize,
     offset: usize,
 ) -> Result<Mesh, String> {
-    tessellate_faces_stride_keyed(solid, samples, chord_tolerance, stride, offset, None)
+    tessellate_faces_stride_keyed(solid, samples, chord_tolerance, purpose, stride, offset, None)
 }
 
 /// [`tessellate_faces_stride`], filling `keys` (when asked) with each meshed
@@ -132,17 +134,19 @@ pub(super) fn tessellate_faces_stride_keyed(
     solid: &BrepSolid,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     stride: usize,
     offset: usize,
     keys: Option<&mut Vec<[u64; 2]>>,
 ) -> Result<Mesh, String> {
-    tessellate_faces_stride_with_chords(solid, samples, chord_tolerance, stride, offset, keys, None, None)
+    tessellate_faces_stride_with_chords(solid, samples, chord_tolerance, purpose, stride, offset, keys, None, None)
 }
 
 pub(super) fn tessellate_faces_stride_with_chords(
     solid: &BrepSolid,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     stride: usize,
     offset: usize,
     keys: Option<&mut Vec<[u64; 2]>>,
@@ -150,7 +154,7 @@ pub(super) fn tessellate_faces_stride_with_chords(
     captured: Option<&mut CapturedUvs>,
 ) -> Result<Mesh, String> {
     tessellate_faces_stride_with_parts(
-        solid, samples, chord_tolerance, stride, offset, keys, display_chords, captured, None,
+        solid, samples, chord_tolerance, purpose, stride, offset, keys, display_chords, captured, None,
     ).map(|(mesh, _)| mesh)
 }
 
@@ -170,6 +174,7 @@ pub(super) fn tessellate_faces_stride_with_parts(
     solid: &BrepSolid,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     stride: usize,
     offset: usize,
     keys: Option<&mut Vec<[u64; 2]>>,
@@ -202,23 +207,23 @@ pub(super) fn tessellate_faces_stride_with_parts(
         let budget = display_chords.and_then(|chords| chords[face_id as usize]);
         let build = |fragment: &mut Mesh| match budget {
             Some(DisplayFaceBudget::Cylinder { chord, ruled_band: true }) => {
-                tessellate_partial_cylinder_display(face, samples, *chord, face_id, fragment)
+                tessellate_partial_cylinder_display(face, samples, *chord, purpose, face_id, fragment)
             }
             Some(DisplayFaceBudget::Cylinder { chord, ruled_band: false }) => {
-                tessellate_face_watertight(face, samples, *chord, face_id, fragment, uv)
+                tessellate_face_watertight(face, samples, *chord, purpose, face_id, fragment, uv)
             }
             Some(DisplayFaceBudget::Sector(directions)) => {
                 if tessellate_sector_rectangle(face, samples, chord_tolerance, face_id, fragment, directions)? {
                     Ok(())
                 } else {
-                    tessellate_face_watertight(face, samples, chord_tolerance, face_id, fragment, uv)
+                    tessellate_face_watertight(face, samples, chord_tolerance, purpose, face_id, fragment, uv)
                 }
             }
             Some(DisplayFaceBudget::Spline(cap)) => {
                 let _azimuth = super::triangulate::AzimuthCapScope::set(*cap);
-                tessellate_face_watertight(face, samples, chord_tolerance, face_id, fragment, uv)
+                tessellate_face_watertight(face, samples, chord_tolerance, purpose, face_id, fragment, uv)
             }
-            None => tessellate_face_watertight(face, samples, chord_tolerance, face_id, fragment, uv),
+            None => tessellate_face_watertight(face, samples, chord_tolerance, purpose, face_id, fragment, uv),
         };
         if face_lines {
             let before = snapshot();
@@ -253,7 +258,7 @@ pub(super) fn tessellate_faces_stride_with_parts(
     // wants them (the key is a hash of the face and its samples, cheap next to
     // a mesh).
     let face_keys: Option<Vec<[u64; 2]>> = (memo || keys.is_some())
-        .then(|| work.iter().map(|&(_, face)| super::face_memo::key(face, samples, chord_tolerance)).collect());
+        .then(|| work.iter().map(|&(_, face)| super::face_memo::key(face, samples, chord_tolerance, purpose)).collect());
     if let Some(keys) = keys {
         *keys = face_keys.clone().unwrap_or_default();
     }
@@ -291,7 +296,7 @@ pub(super) fn tessellate_faces_stride_with_parts(
         if let (Some((context, mode)), Some(DisplayFaceBudget::Cylinder { chord, ruled_band: true })) =
             (cylinder_context, budget)
         {
-            if let Some(key) = super::display_cylinder_memo::key(context, face, samples, *chord) {
+            if let Some(key) = super::display_cylinder_memo::key(context, face, samples, *chord, purpose) {
                 return super::display_cylinder_memo::read_face(key, mode, face_id, face.id, || {
                     mesh_fresh(face_id, face, None)
                 }).map(Cow::Owned);
@@ -509,6 +514,8 @@ pub(super) fn decode_edge_samples(data: &[f64]) -> Result<HashMap<u64, EdgeSampl
                 fractions,
                 positions,
                 worst_sag,
+                // Not in the buffer: only a picture asks it, and this is a question's.
+                one_vertex: false,
             },
         );
     }

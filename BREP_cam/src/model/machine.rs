@@ -26,7 +26,7 @@ pub struct Machine {
     /// Seconds a tool change takes, for cycle-time estimates.
     #[serde(default = "default_tool_change_seconds")]
     pub tool_change_seconds: f64,
-    /// Collision geometry: solids attached to the chain's links (lane C10c/C17).
+    /// Collision geometry: solids attached to the chain's links.
     #[serde(default, skip_serializing_if = "MachineModel::is_empty")]
     pub collision: MachineModel,
 }
@@ -150,7 +150,7 @@ pub enum MachineKind {
     Mill5 { kinematics: Kinematics },
     /// Two-axis lathe (X/Z), optional C and live tooling later.
     Lathe,
-    /// Lathe with a C axis (and optionally Y) for live-tool milling (lane C11b).
+    /// Lathe with a C axis (and optionally Y) for live-tool milling.
     /// `c_axis` must be named `C`, point along +Z and sit on the spindle axis.
     MillTurn { c_axis: RotaryAxis, y_axis: bool },
     /// Controller-neutral welding machine. It uses the offline weld checker.

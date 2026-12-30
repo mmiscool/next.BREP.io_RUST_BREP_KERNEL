@@ -1,5 +1,6 @@
 //! One independent, stock member between two layout planes along a directed line.
 use super::common;
+use super::frame_sides::{self,Sides};
 use crate::feature_pipeline::frame_corner::{evaluated_ends,solve_corner,CornerKind};
 use crate::feature_pipeline::{FeatureContext, FeatureResult, Frame};
 use crate::{make_circle, make_line, NurbsCurve, Vec3};
@@ -238,12 +239,21 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     };
     let mut body = crate::extrude_profile_with_holes(&outer,&holes,axis,length+allowance(0)+allowance(1))
         .map_err(|e| e.to_string())?;
+    let sides = match &first.stock {
+        Some(stock) if profile=="COMPANY" => Sides::of_section(&stock.resolved.shape,false),
+        _ => Sides::of_profile(profile),
+    };
+    sides.name(&mut body,&ctx.id,None,&ctx.id);
     for i in 0..2 {
         if slopes[i]==[0.,0.] { continue; }
         let normal = axis.sub(x.scale(slopes[i][0])).sub(y.scale(slopes[i][1])).normalized()?;
         let (behind,ahead) = crate::split_solid_by_plane(&body,origin.add(axis.scale(stations[i])),normal)
             .map_err(|e| format!("end cut {} failed: {e}",i+1))?;
         body = if i==0 { ahead } else { behind };
+        // The cut takes the square end's place; it is the only unnamed face.
+        for face in body.shells.iter_mut().flat_map(|s|&mut s.faces).filter(|f|f.name.is_none()) {
+            face.name = Some(format!("{}_{}",ctx.id,["START","END"][i]));
+        }
     }
     if body.shells.len() != 1 || !body.validate().is_empty() {
         return Err("invalid member topology".into());
@@ -293,7 +303,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 cope_profile::from_face(ctx, name, depth, clearance)?
             } else {
                 let handle = ctx.scene.resolve_solid(name).ok_or_else(|| format!("missing cope tool {name}"))?;
-                crate::registered_solid_clone(handle)?
+                let mut tool = crate::registered_solid_clone(handle)?;
+                frame_sides::name_cope(&mut tool,&ctx.id);
+                tool
             };
             let before = brep_topology::solid_mass_properties(&body)?.volume.abs();
             let removed = common::intersect_solid(body.clone(),tool.clone())
@@ -313,9 +325,6 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         }
     }
     super::weld::member_clear(ctx.scene, &body, &ctx.id)?;
-    for (i,face) in body.shells[0].faces.iter_mut().enumerate() {
-        face.name = Some(format!("{}:Face{}",ctx.id,i+1));
-    }
     let mut result = FeatureResult::empty(&ctx.id,&ctx.feature_type);
     let company=first.stock.as_ref().map(|s|s.section.clone());
     let section = match profile {
@@ -331,4 +340,5 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     result.added.push(common::register_added(body,&ctx.id));
     Ok(result)
 }
+
 

@@ -22,16 +22,17 @@
 //!
 //! # Name fidelity (contract rule 2)
 //!
-//! `loft_profile_brep` emits faces UNNAMED, in order `[side faces (INPUT curve
-//! order — the builder reverses them back after winding normalization), START cap
-//! (= first section), END cap (= last section)]`. We stamp the naming convention
-//! byte-for-byte:
-//!   - side `i`  → `${edgeName[i]}_LF` from the FIRST section's edge names
-//!                 (missing → the `"EDGE"` falsy fallback);
-//!   - START cap → `${base}_START`, END cap → `${base}_END`, where
-//!                 `base = featureID || "Loft"` (headless-world choice, consistent
-//!                 with extrude/revolve `{id}_START/_END`).
-//! Loft face names carry NO feature-id prefix on the sides (unlike sweep).
+//! `loft_profile_brep` emits faces UNNAMED, in order `[side faces (INPUT curve order —
+//! the builder reverses them back after winding normalization), START cap (= first
+//! section), END cap (= last section)]`. We stamp the naming convention by the sweep
+//! standard, the FIRST section standing for the profile, with `id = featureID ||
+//! "Loft"`:
+//!   - side `i`  → `{id}:{edgeName[i]}_SW` from the FIRST section's edge names
+//!                 (missing → the `"EDGE"` fallback);
+//!   - START cap → `{cap_base}:L{loopId}_START`, END cap → `{cap_base}:L{loopId}_END`,
+//!                 where `cap_base` is `{id}:{sketch}:PROFILE` for a first section
+//!                 that is a sketch and `{id}:{face}` for a face, and the un-keyed
+//!                 `{cap_base}_START/_END` are the containers.
 //!
 //! # Deferred paths (loud errors, never a silent geometry drop)
 //!
@@ -43,8 +44,8 @@
 //! through each corner of the sections, lofted by
 //! `loft_profile_brep_on_loose_guide_chains`, whose walls follow the guides
 //! exactly and are cut where the guides have corners. A side then has several
-//! faces, `${edgeName}:${guide segment}_LF`, with `${edgeName}_LF` as their
-//! container.
+//! faces, `{id}:{edgeName}:{guide segment}_SW`, with `{id}:{edgeName}_SW` as
+//! their container.
 //!
 //! A resolvable `guide` runs the §5.8 guided loft: `loft_profile_brep_guided`,
 //! or `loft_profile_brep_guided_frame` when `rotateToGuide` is set. Both
@@ -193,13 +194,33 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         }
     }
 
-    // Base name: `featureID || "Loft"`.
+    // A round of one closed edge has no start of its own (`loft_round_starts`).
+    if matches!((&guide, &rails), (None, None)) {
+        let one_edge = |section: &crate::feature_pipeline::ProfileLoop| matches!(&section.edge_names[..], [Some(a), Some(b)] if a == b);
+        for index in 1..section_profiles.len() {
+            let (done, rest) = section_profiles.split_at_mut(index);
+            for (before, section) in done[index - 1].regions.iter().flatten().zip(rest[0].regions.iter_mut().flatten()) {
+                if one_edge(before) && one_edge(section) {
+                    if let Some(curves) = super::loft_round_starts::turned(&before.curves, &section.curves) {
+                        section.curves = curves;
+                    }
+                }
+            }
+        }
+    }
+
+    // The sweep standard, the FIRST section standing for the profile (its edges
+    // name the walls): walls `{id}:{edge}_SW`, caps under `cap_base` =
+    // `{id}:{sketch}:PROFILE` for a sketch and `{id}:{face}` for a face, with
+    // `id = featureID || "Loft"`.
     let base = if ctx.id.is_empty() { "Loft" } else { ctx.id.as_str() };
+    let tag = format!("{base}:");
+    let cap_base = if from_face[0] { format!("{tag}{}", names[0]) } else { format!("{tag}{}:PROFILE", names[0]) };
 
     // Per-loop cap names keyed off each region's STABLE loop identity (taken from
     // the FIRST section, the one whose loops the walls are named from), with the
-    // un-keyed `{base}_START/_END` as the containers (see `common::CapNames`).
-    let caps = common::CapNames::new(base, &section_profiles[0].regions);
+    // un-keyed `{cap_base}_START/_END` as the containers (see `common::CapNames`).
+    let caps = common::CapNames::new(&cap_base, &section_profiles[0].regions);
 
     // One lofted solid per REGION (railed across every section), unioned below.
     let mut region_solids = Vec::with_capacity(region_count);
@@ -226,7 +247,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             // kernel matches rails to corners and turns the later sections onto
             // them, and tells which wall each side face is: a side cut by the
             // rails' joints or by a middle section is several faces, each named
-            // for the rail segment it runs along, with the un-keyed `{edge}_LF`
+            // for the rail segment it runs along, with the un-keyed `{id}:{edge}_SW`
             // as their container (the mitred Path Sweep's convention).
             if region_count != 1 || first_region.len() != 1 {
                 return Err("loft: corner guides (several separate guide chains) loft sections of ONE \
@@ -257,12 +278,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
                 let of_segment = walls.iter().filter(|other| key(other) == key(wall)).count();
                 let (side, segment) = key(wall);
                 face_names.push(if of_side == 1 {
-                    format!("{}_LF", edge(side))
+                    common::WallNames::wall(&tag, &edge(side))
                 } else if of_segment == 1 {
-                    format!("{}:{segment}_LF", edge(side))
+                    common::WallNames::segment_wall(&tag, &edge(side), &segment)
                 } else {
                     // one rail segment crossed by a middle section: a wall on each side of it
-                    format!("{}:{segment}:{}_LF", edge(side), wall.span)
+                    common::WallNames::segment_wall(&tag, &edge(side), &format!("{segment}:{}", wall.span))
                 });
             }
             for side in 0..side_count {
@@ -273,7 +294,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
                     .map(|(_, name)| name.clone())
                     .collect();
                 if members.len() > 1 {
-                    wall_containers.push((format!("{}_LF", edge(side)), members));
+                    wall_containers.push((common::WallNames::wall(&tag, &edge(side)), members));
                 }
             }
             solid
@@ -282,7 +303,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             let solid = loft_sections(&sections, guide.as_deref(), rotate_to_guide)?;
             // Author the established name convention onto the emitted faces.
             for index in 0..side_count {
-                face_names.push(format!("{}_LF", edge(index)));
+                face_names.push(common::WallNames::wall(&tag, &edge(index)));
             }
             solid
         };
@@ -334,7 +355,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         .map_err(|error| format!("loft: {error}"))?;
 
     // Role metadata: sidewall/cap convention, from the actual named faces.
-    common::stamp_sweep_roles_multi(&solid, "_LF", &caps.starts(), &caps.ends());
+    common::stamp_sweep_roles_multi(&solid, common::WallNames::SUFFIX, &caps.starts(), &caps.ends());
 
     // Optional boolean fold + result.
     let mut containers = caps.containers();

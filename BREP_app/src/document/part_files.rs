@@ -372,6 +372,8 @@ impl Pass<'_> {
     /// puts it in through the library refresh (the link, when kept, is set here).
     fn embedded(&mut self, entry: &mut Value, chain: &str, part: &str) -> Option<Value> {
         let hash = content_hash(&entry["document"]);
+        // The hash an older version left in the file, of the copy as it is saved here.
+        let older = super::owned_save::stored_hash(&entry["document"]);
         if let Some((_, key, text)) = self.by_content.iter().find(|(h, ..)| *h == hash).cloned() {
             let file: Option<Value> = serde_json::from_str(&text).ok();
             if let Some(file) = file.filter(|file| content_hash(file) != hash) {
@@ -397,7 +399,7 @@ impl Pass<'_> {
                     let ours = !self.assembly.is_empty()
                         && file[STAMP]["assembly"].as_str() == Some(self.assembly)
                         && (file[STAMP]["part"].as_str() == Some(chain)
-                            || file[STAMP]["snapshot"].as_str() == Some(format!("{hash:016x}").as_str()));
+                            || [hash, older].iter().any(|hash| file[STAMP]["snapshot"].as_str() == Some(format!("{hash:016x}").as_str())));
                     if ours || content_hash(&file) == hash {
                         if !self.writable {
                             // Read from it all the same (rule 1); no link kept.

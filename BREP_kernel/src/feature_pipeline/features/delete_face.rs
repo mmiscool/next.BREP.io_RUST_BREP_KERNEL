@@ -20,11 +20,10 @@
 //! FACE names — each resolves against the live scene-map to `(handle, face_id)`.
 //! A miss is an `unresolved` entry (the caller repairs + re-dispatches), never a panic.
 //!
-//! Behaviour mapping — a SOFT
-//! no-op (a warn, `{ added: [], removed: [] }`) for an empty selection or
-//! faces spanning multiple solids, and only THROWS when the kernel heal itself
-//! fails. Matched here: multi-solid / empty selection → an empty result (no
-//! error, loop continues); a `delete_faces_and_heal` `Err` → `ctx.fail` (halt).
+//! Several bodies: the faces are deleted body by body, all or nothing — when
+//! one body refuses, the refusal names it and no body changes. An empty
+//! selection is a SOFT no-op (an empty result, no error, the loop continues); a
+//! `delete_faces_and_heal` `Err` → `ctx.fail` (halt).
 //!
 //! Name fidelity (contract rule 2): the result
 //! reuses the TARGET solid's name (`result.name = targetSolid.name`) and the
@@ -32,8 +31,6 @@
 //! the deleted face's name disappears). `delete_faces_and_heal` preserves the
 //! survivors' face ids and names. Edge names are derived again from the healed
 //! adjacency, including newly created edges and edges whose neighbours changed.
-
-use std::collections::HashSet;
 
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult};
@@ -67,51 +64,33 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         return Ok(result); // Only unresolved names — the caller repairs + re-dispatches.
     }
 
-    // All selected faces must live on ONE solid (the caller aborts with a warn otherwise).
-    let handles: HashSet<u32> = resolved.iter().map(|(handle, _)| *handle).collect();
-    if handles.len() > 1 {
-        return Ok(result); // Soft no-op — faces from multiple solids.
-    }
-    let target_handle = resolved[0].0;
     // The feature proceeds on the faces that resolved: a miss is reported as
     // a typed partial fulfilment beside `unresolved`, never silently.
     result.note_partial_resolution(&names);
 
-    // Dedup the face ids (a name listed twice, or two names for one id) preserving
-    // order — the chain heals each id once.
-    let mut seen: HashSet<u64> = HashSet::new();
-    let face_ids: Vec<u64> = resolved
-        .iter()
-        .map(|(_, face_id)| *face_id)
-        .filter(|face_id| seen.insert(*face_id))
-        .collect();
-
-    // The result reuses the TARGET solid's name;
-    // find it by reversing the scene-map (one name per resident handle).
-    let target_name = ctx
-        .scene
-        .solids
-        .iter()
-        .find(|(_, handle)| **handle == target_handle)
-        .map(|(name, _)| name.clone())
-        .ok_or("delete_face: target solid has no scene-map name")?;
-
-    // Heal off a clone of the resident target (short borrow → owned). The whole
-    // selection goes in one call: a pocket's walls and floor are ONE patch and
-    // only cap together, and the kernel needs to see them together to say so.
-    let solid = crate::with_registered_solid_str(target_handle, |solid| Ok(solid.clone()))?;
-    let solid = delete_faces_and_heal(&solid, &face_ids)?;
-
-    // Healing creates unnamed edges and can change a surviving edge's face
-    // pair. Publish through the usual naming path so every topology edge gets
-    // its current derived name and the scene can resolve those names/groups.
-    result.added.push(common::register_added(solid, &target_name));
-    // The target is consumed; the loop reuses its name for the result.
-    result.removed.push(target_name);
+    // Body by body, each with its whole selection in one call: a pocket's
+    // walls and floor are ONE patch and only cap together, and the kernel
+    // needs to see them together to say so. Every body is healed before the
+    // first is published, so one that refuses leaves them all as they were.
+    let bodies = common::picked_faces_by_body(ctx.scene, &resolved)?;
+    let mut healed = Vec::with_capacity(bodies.len());
+    for body in &bodies {
+        let solid = crate::with_registered_solid_str(body.handle, |solid| Ok(solid.clone()))?;
+        healed.push(
+            delete_faces_and_heal(&solid, &body.face_ids)
+                .map_err(|refusal| body.refused(refusal.into(), bodies.len()))?,
+        );
+    }
+    for (body, solid) in bodies.into_iter().zip(healed) {
+        // Healing creates unnamed edges and can change a surviving edge's face
+        // pair. Publish through the usual naming path so every topology edge
+        // gets its current derived name and the scene can resolve them.
+        result.added.push(common::register_added(solid, &body.name));
+        // The target is consumed; the loop reuses its name for the result.
+        result.removed.push(body.name);
+    }
     Ok(result)
 }
-
-
 
 /// Context-bar applicability ([`crate::feature_pipeline::context_offer`]):
 /// selected faces drive `faces`.

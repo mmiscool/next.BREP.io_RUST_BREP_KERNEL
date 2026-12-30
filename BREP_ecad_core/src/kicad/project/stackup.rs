@@ -10,6 +10,7 @@ pub(super) fn read(
     setup: &Expr,
     thickness: f64,
     copper_count: u8,
+    colours: &mut std::collections::BTreeMap<String, String>,
 ) -> Result<(Option<Stackup>, Settings, Vec<String>), String> {
     let Some(stackup) = setup.child("stackup") else {
         if super::um(thickness) != SUBSTRATE_THICKNESS || copper_count != 2 {
@@ -117,7 +118,11 @@ pub(super) fn read(
                 "epsilon_r" if mask && field.number(1)? == 3.3 => {}
                 "loss_tangent" if mask && field.number(1)? == 0. => {}
                 "color"
-                    if field.arg(1) == "Not specified" && (mask || name.ends_with(".SilkS")) => {}
+                    if field.arg(1) == "Not specified"
+                        && (mask || dielectric.is_some() || name.ends_with(".SilkS")) => {}
+                "color" if (mask || dielectric.is_some() || name.ends_with(".SilkS")) && !field.arg(1).is_empty() => {
+                    colours.insert(name.to_owned(), field.arg(1).to_owned());
+                }
                 _ => {
                     return Err(format!(
                         "unsupported '{name_field}' ({}) on stackup layer '{name}'",

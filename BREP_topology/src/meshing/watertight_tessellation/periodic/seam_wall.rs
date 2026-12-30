@@ -35,6 +35,30 @@ pub fn unwrap_seam_crossing_trim(
     closed_v: bool,
     chord_tolerance: f64,
 ) -> Result<Option<(Vec<FaceVertex>, bool)>, String> {
+    let Some((mut unwrapped, needs_periodic_interior)) =
+        unwrapped_trim(face, chains, domains, closed_u, closed_v, chord_tolerance)?
+    else {
+        return Ok(None);
+    };
+    if needs_periodic_interior && !polygon_is_simple(&unwrapped) {
+        return Ok(None);
+    }
+    if signed_area(&unwrapped) < 0.0 {
+        unwrapped.reverse();
+    }
+    Ok(Some((unwrapped, needs_periodic_interior)))
+}
+
+/// The one chain that [`unwrap_seam_crossing_trim`] unrolls, in its own direction and not yet tested for crossings, and
+/// whether its inside needs points.
+fn unwrapped_trim(
+    face: &FaceRecord,
+    chains: &[Vec<FaceVertex>],
+    domains: [f64; 4],
+    closed_u: bool,
+    closed_v: bool,
+    chord_tolerance: f64,
+) -> Result<Option<(Vec<FaceVertex>, bool)>, String> {
     if closed_u == closed_v || chains.len() != 1 {
         return Ok(None);
     }
@@ -160,13 +184,133 @@ pub fn unwrap_seam_crossing_trim(
     let span = pmax - pmin;
     let periodic_sag_exceeds = periodic_second * span * span > 8.0 * chord_tolerance;
     let needs_periodic_interior = span > 1.5 * period || periodic_sag_exceeds;
-    if needs_periodic_interior && !polygon_is_simple(&unwrapped) {
-        return Ok(None);
-    }
-    if signed_area(&unwrapped) < 0.0 {
-        unwrapped.reverse();
-    }
     Ok(Some((unwrapped, needs_periodic_interior)))
+}
+
+/// A trim that [`unwrap_seam_crossing_trim`] declined, unrolled without one station at one of its `gaps`
+/// ([`closed_gaps`]). The raw outline leaps a whole period at the seam, so the general path would draw round the wall.
+/// Only an outline narrower than ONE period is taken: from there on two of its points are one place of the wall, and an
+/// outline that is simple unrolled can still lie on itself.
+pub(in crate::watertight_tessellation) fn unwrap_seam_patch_with_gap(
+    face: &FaceRecord,
+    chains: &[Vec<FaceVertex>],
+    domains: [f64; 4],
+    closed_u: bool,
+    closed_v: bool,
+    chord_tolerance: f64,
+    gaps: &[usize],
+) -> Option<(Vec<FaceVertex>, bool)> {
+    if gaps.is_empty() {
+        return None;
+    }
+    let (outline, needs_periodic_interior) =
+        unwrapped_trim(face, chains, domains, closed_u, closed_v, chord_tolerance).ok()??;
+    let mut outline = without_closed_gap(face, &outline, gaps, chord_tolerance)?;
+    let (axis, period) = if closed_u { (0, domains[1] - domains[0]) } else { (1, domains[3] - domains[2]) };
+    let (low, high) = outline.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), vertex| {
+        (low.min(vertex.uv[axis]), high.max(vertex.uv[axis]))
+    });
+    if !(high - low < period * (1.0 - 1e-9)) {
+        return None;
+    }
+    if signed_area(&outline) < 0.0 {
+        outline.reverse();
+    }
+    Some((outline, needs_periodic_interior))
+}
+
+/// A patch across the seam of a cylinder whose unrolled outline crosses itself only at a closed gap
+/// is drawn. Off by default; `BREP_SEAM_PATCH_ONE_POINT=1` turns it on, for a picture only.
+pub(in crate::watertight_tessellation) fn seam_patch_one_point_enabled(purpose: MeshPurpose) -> bool {
+    purpose == MeshPurpose::Picture && crate::switch!("BREP_SEAM_PATCH_ONE_POINT", false)
+}
+
+/// Where in a face's one chain an edge of no length begins: degenerate and from a vertex to itself by its own record,
+/// sampled at two equal points. An importer closes with such an edge a corner whose two curves miss each other in uv.
+/// The edge's other end is the next station. Empty while the switch is off, and for a mesh that is not a picture.
+pub(in crate::watertight_tessellation) fn closed_gaps(
+    face: &FaceRecord,
+    samples: &HashMap<u64, EdgeSamples>,
+    chains: &[Vec<FaceVertex>],
+    purpose: MeshPurpose,
+) -> Vec<usize> {
+    let ([rim], [chain]) = (face.loops.as_slice(), chains) else {
+        return Vec::new();
+    };
+    if !seam_patch_one_point_enabled(purpose) {
+        return Vec::new();
+    }
+    let (mut gaps, mut station) = (Vec::new(), 0);
+    for coedge in &rim.coedges {
+        let Some(edge) = samples.get(&coedge.edge_id) else {
+            return Vec::new();
+        };
+        if let [start, end] = edge.positions.as_slice() {
+            if edge.one_vertex && same_point(*start, *end) {
+                gaps.push(station);
+            }
+        }
+        station += edge.positions.len().saturating_sub(1);
+    }
+    if station == chain.len() { gaps } else { Vec::new() }
+}
+
+/// `outline`, a cylinder's, less ONE station at one of its closed `gaps`, where that alone makes it simple.
+///
+/// The step between a gap's two uv points can run back over the edge before or after it. Both are one
+/// point in space, so without either of them the boundary in space is the same chain of points. On a
+/// cylinder, which has no pole, one point in space needs no second uv point. `None` unless the outline
+/// then neither crosses nor touches itself and an ear clip of it, before any refinement, covers its area exactly once.
+fn without_closed_gap(
+    face: &FaceRecord,
+    outline: &[FaceVertex],
+    gaps: &[usize],
+    chord_tolerance: f64,
+) -> Option<Vec<FaceVertex>> {
+    let n = outline.len();
+    if gaps.is_empty() || n < 5 {
+        return None;
+    }
+    match face.surface.analytic()? {
+        crate::AnalyticSurface::RuledRevolution { rho0, rho1, .. }
+            if *rho0 > 0.0 && (rho0 - rho1).abs() <= 1e-9 * rho0 => {}
+        _ => return None,
+    }
+    let (u, v) = (face.surface.domain_u().ok()?, face.surface.domain_v().ok()?);
+    let scale = face_metric_scale(face, [u[0], u[1], v[0], v[1]]).ok()?;
+    for &start in gaps.iter().filter(|&&gap| gap < n) {
+        let (before, end, after) = ((start + n - 1) % n, (start + 1) % n, (start + 2) % n);
+        let same = |a: usize, b: usize| same_point(outline[a].position, outline[b].position);
+        // The trims must agree with the edge that the gap is none.
+        let step = ((outline[end].uv[0] - outline[start].uv[0]) * scale[0])
+            .hypot((outline[end].uv[1] - outline[start].uv[1]) * scale[1]);
+        if !same(start, end) || same(before, start) || same(end, after) || !(step <= chord_tolerance) {
+            continue;
+        }
+        for left_out in [end, start] {
+            let mut kept = outline.to_vec();
+            kept.remove(left_out);
+            let mut clip = kept.clone();
+            if signed_area(&clip) < 0.0 {
+                clip.reverse();
+            }
+            // Two lobes that only touch cross nowhere, and an ear clip covers both: a touch is refused too.
+            if !valid_planar_pslg(&clip, &[]) {
+                continue;
+            }
+            let ring: Vec<usize> = (0..clip.len()).collect();
+            let guard = RegionGuard { vertices: &clip, ring: &ring, max_split_span: None };
+            let covered: f64 = ear_clip(&clip, &mut ring.clone(), &guard)
+                .iter()
+                .map(|t| triangle_area(clip[t[0]].uv, clip[t[1]].uv, clip[t[2]].uv).abs())
+                .sum();
+            let area = signed_area(&clip);
+            if area > 0.0 && (covered - area).abs() <= 1e-10 * area {
+                return Some(kept);
+            }
+        }
+    }
+    None
 }
 
 /// True when the closed polygon (uv) has no pair of non-adjacent edges that

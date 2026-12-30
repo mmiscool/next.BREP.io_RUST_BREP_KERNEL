@@ -7,7 +7,7 @@
 use crate::csv_field;
 use crate::board::{Board, Placement, Shape, layer_name};
 use crate::graphic::GraphicLayer;
-use crate::{Document, Point};
+use crate::{Document, Point, part_fields};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -40,9 +40,45 @@ impl Fabrication {
     }
 }
 
+/// What the parts BOM and the pick and place file, always both alike, do with
+/// a part not to be fitted ([`crate::Fitting::do_not_populate`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unfitted {
+    /// Not in the file: an assembler that does not read a mark fits no part
+    /// that should stay off.
+    #[default]
+    LeftOut,
+    /// In the file, with `DNP` in a last column.
+    Marked,
+}
+
 impl Document {
+    /// Which parts are not to be fitted and what the two assembly files do
+    /// with them, for whoever orders. Nothing when every part is fitted.
+    pub fn unfitted_note(&self, unfitted: Unfitted) -> Option<String> {
+        let mut names: Vec<&str> = self
+            .components
+            .iter()
+            .filter(|c| self.on_board(c) && c.symbol.power_net.is_none() && c.fitting.do_not_populate)
+            .filter(|c| !(c.fitting.exclude_from_bom && c.fitting.exclude_from_position_files))
+            .map(|c| c.reference.as_str())
+            .collect();
+        names.sort_by_key(|r| natural(r));
+        let what = match unfitted {
+            Unfitted::LeftOut => "left out of the parts BOM and the pick and place file",
+            Unfitted::Marked => "in the parts BOM and the pick and place file, marked DNP in the last column; check that your assembler reads that column",
+        };
+        (!names.is_empty()).then(|| format!("Parts not to be fitted are {what}: {}", names.join(", ")))
+    }
+
     /// Gerber and drill files for the board. `name` prefixes every file name.
+    /// Parts not to be fitted are left out of its two assembly files.
     pub fn fabrication(&self, name: &str) -> Result<Fabrication, String> {
+        self.fabrication_with(name, Unfitted::LeftOut)
+    }
+
+    /// [`Self::fabrication`], with parts not to be fitted as `unfitted` says.
+    pub fn fabrication_with(&self, name: &str, unfitted: Unfitted) -> Result<Fabrication, String> {
         self.validate()?;
         // A one-layer board has no bottom copper to put a back-side pad on, and
         // drawing it on the top would make a board that is not the design. The
@@ -212,8 +248,10 @@ impl Document {
                 unsupported.iter().collect::<String>()
             ));
         }
-        add("pos.csv", self.pick_and_place_csv());
-        add("bom.csv", self.electronics_bom_csv());
+        warnings.extend(self.unsettled_notes(unfitted));
+        warnings.extend(self.unfitted_note(unfitted));
+        add("pos.csv", self.pick_and_place_csv(unfitted));
+        add("bom.csv", self.electronics_bom_csv(unfitted));
         let readme = readme(self, &files, &warnings);
         files.push(FabricationFile {
             name: format!("{base}-README.txt"),
@@ -239,15 +277,16 @@ impl Document {
     /// Rows are in reference order (`R2` before `R10`). Power symbols have no
     /// part to place and do not appear, nor does a part left out of the
     /// position file ([`crate::Fitting::exclude_from_position_files`]). A part
-    /// not fitted stays, as KiCad's position export keeps it by default.
-    pub fn pick_and_place_csv(&self) -> String {
+    /// not fitted is left out too, or marked in an eighth column, `DNP`, as
+    /// `unfitted` says; a file with none has the seven alone.
+    pub fn pick_and_place_csv(&self, unfitted: Unfitted) -> String {
         let origin = Origin::new(&self.board);
-        let mut rows: Vec<(&str, String)> = vec![];
+        let mut rows: Vec<(&str, String, bool)> = vec![];
         for placement in &self.board.placements {
             let Some(component) = self.placed_part(placement) else {
                 continue;
             };
-            if component.fitting.exclude_from_position_files {
+            if component.fitting.exclude_from_position_files || left_out(component, unfitted) {
                 continue;
             }
             let (x, y) = origin.point(placement.at);
@@ -264,39 +303,50 @@ impl Document {
                     if placement.bottom { "Bottom" } else { "Top" }.into(),
                 ]
                 .join(","),
+                component.fitting.do_not_populate,
             ));
         }
         rows.sort_by(|a, b| natural(a.0).cmp(&natural(b.0)));
-        let mut out = String::from("Designator,Val,Package,Mid X,Mid Y,Rotation,Layer\n");
-        for (_, row) in rows {
+        let marked = rows.iter().any(|(_, _, dnp)| *dnp);
+        let mut out = String::from("Designator,Val,Package,Mid X,Mid Y,Rotation,Layer");
+        out.push_str(if marked { ",DNP\n" } else { "\n" });
+        for (_, row, dnp) in rows {
             out.push_str(&row);
-            out.push('\n');
+            out.push_str(match (marked, dnp) {
+                (false, _) => "\n",
+                (true, false) => ",\n",
+                (true, true) => ",DNP\n",
+            });
         }
         out
     }
 
-    /// The electronics bill of materials: one line per value and footprint,
-    /// with every reference that uses it, in the column convention of JLCPCB's
-    /// BOM template: `Comment,Designator,Footprint,Quantity`. `Comment` is the
+    /// The electronics bill of materials: one line per part to buy, with every
+    /// reference that uses it, in the column convention of JLCPCB's BOM
+    /// template: `Comment,Designator,Footprint,Quantity`. `Comment` is the
     /// part's value, as JLCPCB names it; `Designator` lists the references in
     /// order (`R1,R2,R10`), quoted because it holds commas.
+    ///
+    /// The parts' own fields follow ([`Self::part_fields`]), a column for each
+    /// one that any listed part fills in: manufacturer, manufacturer part
+    /// number, supplier, supplier part number and LCSC part number under one
+    /// name each however the field spells it, then every other field under its
+    /// own name. Parts share a line only when their value, footprint and all
+    /// of these agree, so a part with a number is never listed with one that
+    /// has another number or none. A document with no such field writes the
+    /// four columns alone.
     ///
     /// Every component on the schematic is listed, placed on the board or not:
     /// a part not yet on the board still has to be bought. Its footprint is the
     /// one it would be placed with. Power symbols are not parts and are left out,
     /// and so is a part left out of the bill of materials
-    /// ([`crate::Fitting::exclude_from_bom`]). When a part is not to be fitted
-    /// ([`crate::Fitting::do_not_populate`]), a fifth column, `DNP`, marks the
-    /// lines of such parts, which are never grouped with fitted ones; a
-    /// document with none writes the four columns alone.
-    /// Lines are in the order of their first reference.
-    pub fn electronics_bom_csv(&self) -> String {
-        let mut groups: BTreeMap<(String, String, bool), Vec<&str>> = BTreeMap::new();
-        // The board's parts: a sheet's parts off the board are on the assembly BOM.
-        for component in self.components.iter().filter(|c| self.on_board(c)) {
-            if component.symbol.power_net.is_some() || component.fitting.exclude_from_bom {
-                continue;
-            }
+    /// ([`crate::Fitting::exclude_from_bom`]). A part not to be fitted is left
+    /// out too, or listed on a line marked in a last column, `DNP`, as
+    /// `unfitted` says. Lines are in the order of their first reference.
+    pub fn electronics_bom_csv(&self, unfitted: Unfitted) -> String {
+        type Line = (String, String, bool, BTreeMap<String, String>);
+        let mut groups: BTreeMap<Line, Vec<&str>> = BTreeMap::new();
+        for component in self.bom_parts(unfitted) {
             let footprint = self
                 .board
                 .placements
@@ -307,25 +357,23 @@ impl Document {
                 .or_else(|| component.symbol.properties.get("Footprint").cloned())
                 .unwrap_or_default();
             groups
-                .entry((component.value.clone(), footprint, component.fitting.do_not_populate))
+                .entry((component.value.clone(), footprint, component.fitting.do_not_populate, self.bom_fields(component)))
                 .or_default()
                 .push(&component.reference);
         }
-        let marked = groups.keys().any(|(_, _, dnp)| *dnp);
-        let mut lines: Vec<_> = groups
-            .into_iter()
-            .map(|((value, footprint, dnp), mut references)| {
-                references.sort_by(|a, b| natural(a).cmp(&natural(b)));
-                (value, footprint, dnp, references)
-            })
-            .collect();
-        lines.sort_by(|a, b| natural(a.3[0]).cmp(&natural(b.3[0])));
-        let mut out = String::from(if marked {
-            "Comment,Designator,Footprint,Quantity,DNP\n"
-        } else {
-            "Comment,Designator,Footprint,Quantity\n"
-        });
-        for (value, footprint, dnp, references) in lines {
+        let marked = groups.keys().any(|(_, _, dnp, _)| *dnp);
+        let headers = part_fields::headers(groups.keys().map(|(_, _, _, fields)| fields));
+        let mut lines: Vec<_> = groups.into_iter().collect();
+        for (_, references) in &mut lines {
+            references.sort_by_key(|r| natural(r));
+        }
+        lines.sort_by_key(|(_, references)| natural(references[0]));
+        let mut out = String::from("Comment,Designator,Footprint,Quantity");
+        for header in &headers {
+            let _ = write!(out, ",{}", csv_field(header));
+        }
+        out.push_str(if marked { ",DNP\n" } else { "\n" });
+        for ((value, footprint, dnp, fields), references) in lines {
             let _ = write!(
                 out,
                 "{},{},{},{}",
@@ -334,6 +382,9 @@ impl Document {
                 csv_field(&footprint),
                 references.len()
             );
+            for header in &headers {
+                let _ = write!(out, ",{}", csv_field(fields.get(header).map_or("", String::as_str)));
+            }
             out.push_str(match (marked, dnp) {
                 (false, _) => "\n",
                 (true, false) => ",\n",
@@ -341,6 +392,25 @@ impl Document {
             });
         }
         out
+    }
+
+    /// The parts the bill of materials lists: the board's, as a sheet's parts
+    /// off the board are on the assembly BOM.
+    pub(crate) fn bom_parts(&self, unfitted: Unfitted) -> impl Iterator<Item = &crate::Component> {
+        self.components.iter().filter(move |c| {
+            self.on_board(c) && c.symbol.power_net.is_none() && !c.fitting.exclude_from_bom && !left_out(c, unfitted)
+        })
+    }
+
+    /// What a part's fields say, by bill-of-materials column.
+    pub(crate) fn bom_fields(&self, component: &crate::Component) -> BTreeMap<String, String> {
+        // One line of text each: a line break would split the row.
+        let said: BTreeMap<String, String> = self
+            .part_fields(component.id)
+            .iter()
+            .filter_map(|(name, value)| Some((one_line(name), one_line(part_fields::said(value)?))))
+            .collect();
+        part_fields::columns(&said)
     }
 
     /// The component a board placement mounts, unless it is a power symbol.
@@ -448,8 +518,16 @@ fn profile_dimensions(text: &str) -> (f64, f64) {
     }
 }
 
+fn left_out(component: &crate::Component, unfitted: Unfitted) -> bool {
+    unfitted == Unfitted::LeftOut && component.fitting.do_not_populate
+}
+
+fn one_line(text: &str) -> String {
+    text.split(char::is_control).map(str::trim).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// A sort key that orders the digits in a reference by value: `R2` before `R10`.
-fn natural(text: &str) -> Vec<(String, u64)> {
+pub(crate) fn natural(text: &str) -> Vec<(String, u64)> {
     let mut key = vec![];
     let mut letters = String::new();
     let mut digits = String::new();
@@ -507,6 +585,25 @@ fn readme(document: &Document, files: &[FabricationFile], warnings: &[String]) -
         }
         let _ = writeln!(out, "  B.Mask {:.6} mm\n", mm(layers.mask_nm[1]));
     }
+    // What a board house asks for with the order, and no film says.
+    let settings = &board.stackup_settings;
+    match &settings.copper_finish {
+        Some(finish) => { let _ = writeln!(out, "Surface finish: {finish}."); }
+        None => out.push_str("Surface finish: not set in the design. Name the one you want when you order.\n"),
+    }
+    use crate::board::stackup::EdgeConnector;
+    for (set, line) in [
+        (settings.edge_plating, "Board edge: plated."),
+        (settings.castellated_pads, "Castellated pads: yes, plated half holes on the board edge."),
+        (settings.edge_connector == EdgeConnector::Yes, "Edge connector: yes."),
+        (settings.edge_connector == EdgeConnector::Bevelled, "Edge connector: yes, bevelled."),
+        (settings.dielectric_constraints, "Impedance: controlled."),
+    ] {
+        if set {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out.push('\n');
     let defaults = board.rules.via_protection;
     if !defaults.is_unspecified() || board.vias.iter().any(|via| !via.protection.is_unspecified()) {
         let origin = Origin::new(board);
@@ -551,7 +648,11 @@ fn readme(document: &Document, files: &[FabricationFile], warnings: &[String]) -
             }
             "NPTH" => "Excellon, non-plated holes".into(),
             "pos" => "pick and place (centroid), JLCPCB CPL columns".into(),
-            "bom" => "bill of materials, JLCPCB BOM columns, grouped by value and footprint".into(),
+            "bom" => {
+                let has_fields = file.contents.lines().next().is_some_and(|h| h.split(',').any(|c| !["Comment", "Designator", "Footprint", "Quantity", "DNP"].contains(&c)));
+                let by = if has_fields { "one line per value, footprint and set of part numbers and fields" } else { "grouped by value and footprint" };
+                format!("bill of materials, JLCPCB BOM columns, {by}")
+            },
             _ => continue,
         };
         let _ = writeln!(out, "{:<32} {what}", file.name);
@@ -861,6 +962,12 @@ fn copper(board: &Board, origin: &Origin, layer: u8) -> Result<Gerber, String> {
             Some("ViaPad"),
         );
     }
+    let side = if layer == 0 { GraphicLayer::FrontCopper } else { GraphicLayer::BackCopper };
+    if layer == 0 || layer + 1 == board.layer_count {
+        for drawn in board.placements.iter().flat_map(|p| p.drawing_on(side)) {
+            ink(&mut gerber, origin, &drawn);
+        }
+    }
     Ok(gerber)
 }
 
@@ -870,37 +977,91 @@ fn copper(board: &Board, origin: &Origin, layer: u8) -> Result<Gerber, String> {
 /// rules say otherwise, when each via's ring opens on both sides.
 fn mask(board: &Board, origin: &Origin, top: bool) -> Gerber {
     let mut gerber = Gerber::default();
+    for (shape, grow, _) in mask_openings(board, top) {
+        gerber.shape(origin, shape, grow, None);
+    }
+    // What is drawn on the mask opens it as drawn: KiCad 9 and 10 expand it by
+    // no margin.
+    let layer = if top { GraphicLayer::FrontMask } else { GraphicLayer::BackMask };
+    for drawn in board.drawing_on(layer).into_iter().chain(board.placements.iter().flat_map(|p| p.drawing_on(layer))) {
+        ink(&mut gerber, origin, &drawn);
+    }
+    gerber
+}
+
+/// What a solder mask opening uncovers: a board via by its index, a via a pad
+/// carries, a pad, or copper a footprint draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Opening {
+    Via(usize),
+    PadVia { placement: usize, pad: usize },
+    Pad { placement: usize, pad: usize },
+    Drawing { placement: usize, graphic: usize },
+}
+
+/// The solder mask openings on one side, in the order the mask film draws
+/// them: each shape, the margin it is grown by, and what it uncovers.
+pub(crate) fn mask_openings(board: &Board, top: bool) -> Vec<(Shape, i32, Opening)> {
+    let mut openings = vec![];
     if !board.rules.tent_vias {
         // Only on a side the via reaches: a blind via opens on its outer side,
         // a buried one on neither.
         let last = board.layer_count - 1;
-        for via in board.vias.iter().filter(|v| {
-            let (from, to) = v.layers(board.layer_count);
-            if top { from == 0 } else { to == last }
-        }) {
-            gerber.shape(origin, Shape::circle(via.at, via.diameter / 2), board.rules.mask_expansion, None);
+        for (index, via) in board.vias.iter().enumerate() {
+            let (from, to) = via.layers(board.layer_count);
+            if if top { from == 0 } else { to == last } {
+                openings.push((Shape::circle(via.at, via.diameter / 2), board.rules.mask_expansion, Opening::Via(index)));
+            }
         }
     }
     // A pad's vias open on the side away from the pad unless tented there; on
     // the pad's own side its opening exposes them.
-    for (via, tented, far_is_bottom) in board.pad_vias() {
-        if !tented && far_is_bottom != top {
-            gerber.shape(origin, Shape::circle(via.at, via.diameter / 2), board.rules.mask_expansion, None);
-        }
-    }
-    for placement in &board.placements {
-        for pad in &placement.footprint.pads {
-            if pad_mask_open(board, placement, pad, top) {
-                gerber.shape(
-                    origin,
-                    placement.pad_shape(pad),
-                    pad.layers.mask_margin.unwrap_or(board.rules.mask_expansion),
-                    None,
-                );
+    for (p, placement) in board.placements.iter().enumerate() {
+        for (index, pad) in placement.footprint.pads.iter().enumerate() {
+            let Some(grid) = pad.vias else { continue };
+            let (layer, _) = placement.pad_layers(pad, board.layer_count);
+            if !grid.tented && (layer == 0) != top {
+                for via in placement.pad_vias(index) {
+                    openings.push((
+                        Shape::circle(via.at, via.diameter / 2),
+                        board.rules.mask_expansion,
+                        Opening::PadVia { placement: p, pad: index },
+                    ));
+                }
             }
         }
     }
-    gerber
+    for (p, placement) in board.placements.iter().enumerate() {
+        for (index, pad) in placement.footprint.pads.iter().enumerate() {
+            if pad_mask_open(board, placement, pad, top) {
+                openings.push((
+                    placement.pad_shape(pad),
+                    pad.layers.mask_margin.unwrap_or(board.rules.mask_expansion),
+                    Opening::Pad { placement: p, pad: index },
+                ));
+            }
+        }
+    }
+    let side = if top { GraphicLayer::FrontCopper } else { GraphicLayer::BackCopper };
+    for (p, placement) in board.placements.iter().enumerate() {
+        for (graphic, drawn) in placement.copper_drawings().filter(|(_, d)| d.layer == side) {
+            let Some(mask) = drawn.mask else { continue };
+            let margin = mask.margin.unwrap_or(board.rules.mask_expansion);
+            openings.extend(drawn.shapes().into_iter().map(|shape| (shape, margin, Opening::Drawing { placement: p, graphic })));
+        }
+    }
+    openings
+}
+
+/// The solder mask openings footprints and the board draw on one side, pads
+/// apart: what is on the mask as drawn, then drawn copper left open, grown by
+/// its margin.
+pub fn drawn_mask_openings(board: &Board, top: bool) -> Vec<Shape> {
+    let (mask, copper) = if top { (GraphicLayer::FrontMask, GraphicLayer::FrontCopper) } else { (GraphicLayer::BackMask, GraphicLayer::BackCopper) };
+    let parts = |layer| board.placements.iter().flat_map(move |p| p.drawing_on(layer));
+    let drawn = board.drawing_on(mask).into_iter().chain(parts(mask)).flat_map(|d| d.shapes());
+    let open = parts(copper).filter_map(|d| Some((d.shapes(), d.mask?.margin.unwrap_or(board.rules.mask_expansion))));
+    drawn.chain(open.flat_map(|(shapes, margin)| shapes.into_iter().map(move |s| s.grown(margin)))).collect()
 }
 
 /// Whether `pad` of `placement` gets a solder mask opening on the board's top
@@ -917,7 +1078,8 @@ fn covered(pad: &crate::board::Pad, front: bool) -> bool {
 }
 
 /// Stencil apertures for surface-mount pads on one side, grown by each pad's
-/// paste margin (0 unless set; negative shrinks the aperture).
+/// paste margin (0 unless set; negative shrinks the aperture), then what is
+/// drawn on that side's paste, as drawn: KiCad 9 and 10 grow it by no margin.
 fn paste(board: &Board, origin: &Origin, top: bool) -> Gerber {
     let last = board.layer_count - 1;
     let mut gerber = Gerber::default();
@@ -939,10 +1101,15 @@ fn paste(board: &Board, origin: &Origin, top: bool) -> Gerber {
             }
         }
     }
+    let layer = if top { GraphicLayer::FrontPaste } else { GraphicLayer::BackPaste };
+    for drawn in board.drawing_on(layer).into_iter().chain(board.placements.iter().flat_map(|p| p.drawing_on(layer))) {
+        ink(&mut gerber, origin, &drawn);
+    }
     gerber
 }
 
-/// Footprint outlines and reference designators for parts on one side.
+/// Footprint outlines, reference designators and shown values for parts on
+/// one side.
 fn legend(
     document: &Document,
     origin: &Origin,
@@ -952,14 +1119,14 @@ fn legend(
     let mut gerber = Gerber::default();
     let layer = if top { GraphicLayer::FrontSilk } else { GraphicLayer::BackSilk };
     // What is drawn on the board itself, then each part's own.
-    for (width, filled, strokes) in document.board.drawing_on(layer) {
-        ink(&mut gerber, origin, width, filled, &strokes);
+    for drawn in document.board.drawing_on(layer) {
+        ink(&mut gerber, origin, &drawn);
     }
     for placement in &document.board.placements {
         // Every drawn item on this side's silkscreen, the part's own `silk`
         // lines among them: a filled shape is a region, outlined by its pen.
-        for (width, filled, strokes) in placement.drawing_on(layer) {
-            ink(&mut gerber, origin, width, filled, &strokes);
+        for drawn in placement.drawing_on(layer) {
+            ink(&mut gerber, origin, &drawn);
         }
         let Some(component) = document
             .components
@@ -968,12 +1135,20 @@ fn legend(
         else {
             continue;
         };
-        if let Some((on, width, strokes)) = placement.reference_ink(&component.reference, unsupported)
-            && on == layer
-        {
-            for stroke in strokes {
-                gerber.select(Aperture::Circle(width), None);
-                gerber.stroke(stroke.iter().map(|p| origin.point(*p)));
+        // Its reference, and its value when the placement shows it, where
+        // each is printed, then the footprint's own texts and the other fields it shows.
+        let texts = placement.text_inks(&component.reference, &component.value, unsupported);
+        let fields = [
+            placement.reference_ink(&component.reference, unsupported),
+            placement.value_ink(&component.value, unsupported),
+        ];
+        let texts = texts.into_iter().map(|(_, on, width, strokes)| (on, width, strokes));
+        for (on, width, strokes) in fields.into_iter().flatten().chain(texts) {
+            if on == layer {
+                for stroke in strokes {
+                    gerber.select(Aperture::Circle(width), None);
+                    gerber.stroke(stroke.iter().map(|p| origin.point(*p)));
+                }
             }
         }
     }
@@ -981,8 +1156,15 @@ fn legend(
 }
 
 /// One drawn item's centre lines on a legend film: a filled shape is a region
-/// (with no pen, the region alone), outlined by its pen.
-fn ink(gerber: &mut Gerber, origin: &Origin, width: i32, filled: bool, strokes: &[Vec<Point>]) {
+/// (with no pen, the region alone), outlined by its pen. A filled circle is
+/// one round flash as wide as the circle and its pen, the ink KiCad plots.
+fn ink(gerber: &mut Gerber, origin: &Origin, drawn: &crate::board::Drawn) {
+    let crate::board::Drawn { width, filled, ref strokes, disc, .. } = *drawn;
+    if let Some((centre, radius)) = disc {
+        gerber.select(Aperture::Circle(2 * radius + width), None);
+        gerber.flash(origin.point(centre));
+        return;
+    }
     for line in strokes {
         gerber.select(Aperture::Circle(width.max(1)), None);
         if filled && line.len() >= 4 {

@@ -12,10 +12,10 @@
 use crate::Vec3;
 use rustc_hash::FxHashMap as HashMap;
 
-/// `BREP_FILLET_CONVEX_CORE_REDUCED`, default off: accept a core that lost
+/// `BREP_FILLET_CONVEX_CORE_REDUCED`, default on: accept a core that lost
 /// faces or changed its edges.
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_FILLET_CONVEX_CORE_REDUCED", false)
+    crate::switch!("BREP_FILLET_CONVEX_CORE_REDUCED", true)
 }
 
 /// Whether every edge of the core is longer than `clearance`. A face about to

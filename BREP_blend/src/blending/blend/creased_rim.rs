@@ -58,6 +58,23 @@ pub struct CreasedRimSplit {
     /// The two faces each creased mate was split into and the periodic
     /// carrier they came off, to merge back.
     pub wall_pairs: Vec<(u64, u64, NurbsSurface)>,
+    /// Every edge that was split, by its id on the caller's body, and its two
+    /// pieces on this one.
+    pub pieces: Vec<(u64, [u64; 2])>,
+}
+
+/// `curve` over `[t0, t1]` alone, as an open curve of the same parameters.
+pub(crate) fn open_range(curve: &NurbsCurve, t0: f64, t1: f64) -> Result<NurbsCurve, String> {
+    let mut curve = curve.clone();
+    let [c0, c1] = curve.domain()?;
+    let band = 1e-12 * (c1 - c0).abs().max(1.0);
+    if t0 > c0 + band {
+        curve = curve.split(t0)?.1;
+    }
+    if t1 < c1 - band {
+        curve = curve.split(t1)?.0;
+    }
+    Ok(curve)
 }
 
 impl CreasedRimSplit {
@@ -366,16 +383,7 @@ pub fn split_creased_rims(
             // does.  Same parameters, so every pcurve keeps its map.
             for piece in &sub {
                 let Some(record) = result.edges.iter_mut().find(|candidate| candidate.id == *piece) else { continue };
-                let mut curve = record.curve.clone();
-                let [c0, c1] = curve.domain().or_refuse(KernelStage::Refine, "domain")?;
-                let band = 1e-12 * (c1 - c0).abs().max(1.0);
-                if record.t0 > c0 + band {
-                    curve = curve.split(record.t0).or_refuse(KernelStage::Refine, "split")?.1;
-                }
-                if record.t1 < c1 - band {
-                    curve = curve.split(record.t1).or_refuse(KernelStage::Refine, "split")?.0;
-                }
-                record.curve = curve;
+                record.curve = open_range(&record.curve, record.t0, record.t1).or_refuse(KernelStage::Refine, "split")?;
             }
             pieces.push((crossings[index].0, [sub[0], sub[1]]));
         }
@@ -517,5 +525,5 @@ pub fn split_creased_rims(
             points.len()
         );
     }
-    Ok(Some(CreasedRimSplit { solid: result, points, names, wall_pairs }))
+    Ok(Some(CreasedRimSplit { solid: result, points, names, wall_pairs, pieces }))
 }

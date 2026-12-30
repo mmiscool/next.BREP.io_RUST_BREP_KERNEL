@@ -10,10 +10,14 @@ pub mod face_containment;
 mod solid_classifier;
 
 pub use face_containment::{
-    containment_lane, horizon_cross_frame, parameter_point_in_face, parameter_point_in_face_scan,
+    containment_lane, horizon_cross_frame, horizon_turns, parameter_point_in_face, parameter_point_in_face_scan,
     trim_sample_count, trim_station, ContainmentLane, PolygonClass, NO_SPHERE_CHART_TRIM_SWITCH,
 };
 pub use face_containment::{containment_profile_begin, containment_profile_report, forget_prepared_faces};
+pub use face_containment::{read_stored_trims, read_stored_trims_over, trim_chord_reaches, StoredTrims};
 pub use face_containment::{parameter_point_in_face_prepared, prepared_face, PreparedFace};
 pub use solid_classifier::{classify_point, PointClass, PointClassification, SolidClassifier};
-pub use solid_classifier::{classify_profile_begin, classify_profile_report, surface_uv_band};
+pub use solid_classifier::{
+    affine_ray_trim_uv_band_upper, classify_profile_begin, classify_profile_report,
+    ray_trim_uv_band_upper, surface_uv_band,
+};

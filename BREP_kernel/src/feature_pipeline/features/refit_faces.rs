@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureRefusal, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult};
 use crate::{refit_faces_as_one, RefitSurfaceKind};
 
 /// The tolerance when the field is empty: 0.1% of nothing in particular is
@@ -100,16 +100,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         report.tolerance
     ));
 
-    let face_names = common::collect_face_names(&solid);
-    let edge_names = common::collect_edge_names(&solid);
-    let handle = crate::register_solid_value(solid);
-    result.added.push(AddedSolid {
-        handle,
-        name: target_name.clone(),
-        face_names,
-        edge_names,
-        ..AddedSolid::default()
-    });
+    result.added.push(common::register_added(solid, &target_name));
     result.removed.push(target_name);
     Ok(result)
 }

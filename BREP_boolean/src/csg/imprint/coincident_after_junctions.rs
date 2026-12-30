@@ -6,7 +6,7 @@
 //! copies stood on the bush's cap, and its arrangement, given two chains on one path beside a
 //! crossing at 3e-4 rad, came apart into 1,586 regions whose slivers took the caps with them.
 //!
-//! `BREP_COINCIDENT_MERGE_AFTER_JUNCTIONS` (default off): after the junctions are final, two
+//! `BREP_COINCIDENT_MERGE_AFTER_JUNCTIONS` (default on): after the junctions are final, two
 //! pieces between the same two vertices whose trimmed spans lie within the working resolution of
 //! each other, both ways, are one piece: the first keeps its curve and takes the other's pcurves
 //! and face registrations. A piece that reuses a boundary edge is left alone, nothing is merged
@@ -15,7 +15,7 @@
 use super::{ImprintPieceRecord, ImprintResultRecord};
 
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_COINCIDENT_MERGE_AFTER_JUNCTIONS", false)
+    crate::switch!("BREP_COINCIDENT_MERGE_AFTER_JUNCTIONS", true)
 }
 
 /// Whether every one of seventeen stations of `a`'s trimmed span projects onto `b`'s trimmed

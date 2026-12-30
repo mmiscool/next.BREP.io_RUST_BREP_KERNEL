@@ -259,6 +259,8 @@ impl EngineState {
         if current {
             return Ok(study.id);
         }
+        // A motion without one of the components would look finished.
+        self.body_readable()?;
         // Another study's (or a stale bake's) poses go, and an exploded view
         // is put away, so every display sits at its document pose: what the
         // frames' matrices are relative to.
@@ -1039,6 +1041,13 @@ fn pose_display_by_matrix(display: &mut SolidDisplay, m: &[f64; 16]) {
         std::array::from_fn(|i| m[i * 4] * p[0] + m[i * 4 + 1] * p[1] + m[i * 4 + 2] * p[2] + m[i * 4 + 3])
     };
     let vector = |v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| m[i * 4] * v[0] + m[i * 4 + 1] * v[1] + m[i * 4 + 2] * v[2]) };
+    let turned = |normal: [f32; 3]| {
+        let rotated = vector(normal.map(f64::from));
+        let length = rotated.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-20);
+        rotated.map(|v| (v / length) as f32)
+    };
+    // The picture only: the viewport's mesh was let go above.
+    display.transform_viewport(|p| point(p.map(f64::from)).map(|v| v as f32), turned);
     let mut bbox = crate::camera::Aabb::empty();
     for position in &mut display.mesh.positions {
         let posed = point(position.map(f64::from));
@@ -1046,9 +1055,7 @@ fn pose_display_by_matrix(display: &mut SolidDisplay, m: &[f64; 16]) {
         bbox.expand(posed);
     }
     for normal in &mut display.mesh.normals {
-        let rotated = vector(normal.map(f64::from));
-        let length = rotated.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-20);
-        *normal = rotated.map(|v| (v / length) as f32);
+        *normal = turned(*normal);
     }
     for edge in &mut display.edges {
         for p in &mut edge.polyline {

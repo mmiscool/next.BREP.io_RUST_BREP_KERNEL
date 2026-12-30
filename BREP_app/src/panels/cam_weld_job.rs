@@ -630,6 +630,7 @@ fn resolve(
     setup: &str,
     draft: Option<JobSettings>,
 ) -> Result<ResolvedJob, String> {
+    state.body_readable()?;
     let setup_record = doc.setup(setup).ok_or("Select a CAM setup")?;
     let saved = load(doc, setup)?;
     let check_saved = draft.is_none();

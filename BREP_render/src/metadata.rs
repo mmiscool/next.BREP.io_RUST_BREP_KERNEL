@@ -59,6 +59,9 @@ pub struct MetadataStore {
     /// a clone (an undo snapshot) carries its content's number with it, so two
     /// equal stamps always hold equal records.
     stamp: u64,
+    /// Rows of the loaded document that are no records, written back as they
+    /// are. No record is ever made under such a name.
+    kept: serde_json::Map<String, Value>,
 }
 
 static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -70,7 +73,7 @@ impl MetadataStore {
 
     /// Whether the store holds no records at all.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.kept.is_empty()
     }
 
     /// The content stamp: unmoved means unchanged (see the field).
@@ -82,10 +85,16 @@ impl MetadataStore {
         self.stamp = STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether the row of `name` is no record of attributes and is kept as it
+    /// is: nothing can be written there.
+    pub fn keeps(&self, name: &str) -> bool {
+        self.kept.contains_key(name)
+    }
+
     /// Set (or overwrite) one attribute of `name`'s record. An empty object name
-    /// or key is ignored (no phantom records).
+    /// or key is ignored (no phantom records), and so is a kept row's name.
     pub fn set_attribute(&mut self, name: &str, key: &str, value: &str) {
-        if name.is_empty() || key.is_empty() {
+        if name.is_empty() || key.is_empty() || self.keeps(name) {
             return;
         }
         self.touch();
@@ -95,24 +104,32 @@ impl MetadataStore {
             .insert(key.to_string(), value.to_string());
     }
 
+    /// The kept row that a rename of the id `old` to `new` would write a record
+    /// over, if any: the rename is refused.
+    pub fn rename_blocked_by(&self, old: &str, new: &str, namespace: &brep_kernel::ComponentNamespace) -> Option<String> {
+        self.entries.keys().filter_map(|name| brep_kernel::rename_name_in(name, old, new, namespace)).find(|to| self.keeps(to))
+    }
+
     /// Rename every record keyed by a name built from `old` (the id renamed to
     /// `new`, [`brep_kernel::rename_name`]). A renamed record merges over one
-    /// already at the new name.
-    pub fn rename_names(&mut self, old: &str, new: &str, namespace: &brep_kernel::ComponentNamespace) {
-        let moved: Vec<(String, String)> = self
+    /// already at the new name; one whose new name is a kept row's stays where
+    /// it is (an undone rename can lead there), and those new names are given
+    /// back.
+    pub fn rename_names(&mut self, old: &str, new: &str, namespace: &brep_kernel::ComponentNamespace) -> Vec<String> {
+        let (blocked, moved): (Vec<_>, Vec<_>) = self
             .entries
             .keys()
             .filter_map(|name| brep_kernel::rename_name_in(name, old, new, namespace).map(|to| (name.clone(), to)))
-            .collect();
-        if moved.is_empty() {
-            return;
+            .partition(|(_, to)| self.keeps(to));
+        if !moved.is_empty() {
+            self.touch();
         }
-        self.touch();
         for (from, to) in moved {
             if let Some(record) = self.entries.remove(&from) {
                 self.entries.entry(to).or_default().extend(record);
             }
         }
+        blocked.into_iter().map(|(_, to)| to).collect()
     }
 
     /// Remove one attribute of `name`'s record, dropping the record if it becomes
@@ -158,6 +175,7 @@ impl MetadataStore {
     /// Drop every record (a part load replaces the store wholesale).
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.kept.clear();
         self.touch();
     }
 
@@ -176,18 +194,13 @@ impl MetadataStore {
     /// The whole store as a JSON value `{ name: { key: value, ... }, ... }` — the
     /// persisted shape and the whole-store getter.
     pub fn to_json(&self) -> Value {
-        Value::Object(
-            self.entries
-                .iter()
-                .map(|(name, record)| {
-                    let object = record
-                        .iter()
-                        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-                        .collect();
-                    (name.clone(), Value::Object(object))
-                })
-                .collect(),
-        )
+        let mut rows = self.kept.clone();
+        for (name, record) in &self.entries {
+            let object = record.iter().map(|(key, value)| (key.clone(), Value::String(value.clone()))).collect();
+            // No record is ever under a kept row's name; the row would win.
+            rows.entry(name.clone()).or_insert(Value::Object(object));
+        }
+        Value::Object(rows)
     }
 
     /// The whole store as a JSON string (the whole-store getter's string form).
@@ -200,12 +213,14 @@ impl MetadataStore {
     /// coerced to their JSON text so a legacy document never fails the load.
     pub fn load_json(&mut self, value: Option<&Value>) {
         self.entries.clear();
+        self.kept.clear();
         self.touch();
         let Some(Value::Object(objects)) = value else {
             return;
         };
         for (name, record) in objects {
             let Value::Object(attributes) = record else {
+                self.kept.insert(name.clone(), record.clone());
                 continue;
             };
             let map: BTreeMap<String, String> = attributes
@@ -217,6 +232,11 @@ impl MetadataStore {
             }
         }
     }
+}
+
+/// What a user reads who writes attributes where a kept row is.
+pub(crate) fn kept_row_sentence(name: &str) -> String {
+    brep_kernel::unreadable_sentence(&format!("The attributes of '{name}'"), true)
 }
 
 /// Coerce a persisted metadata leaf to a string value (strings verbatim, `null`
@@ -245,11 +265,25 @@ impl EngineState {
         self.metadata.record_json(name)
     }
 
+    /// Why nothing can be written to the attributes of `name`, if so: they, or
+    /// the row stored under that name, cannot be read and are kept.
+    pub fn metadata_kept(&self, name: &str) -> Option<String> {
+        let row = || self.metadata.keeps(name).then(|| kept_row_sentence(name));
+        self.history.block_readable(crate::unreadable::METADATA).err().or_else(row)
+    }
+
     /// Set (or overwrite) one metadata attribute of an object by NAME. String
     /// value; the well-known `density` key drives the object's weight and the
     /// well-known `color` key drives its shaded colour, and the well-known
     /// `transparency` key (0 opaque .. 1 clear) how see-through it is.
     pub fn set_metadata_attribute(&mut self, name: &str, key: &str, value: &str) {
+        if !self.history.block_writable(crate::unreadable::METADATA) {
+            return;
+        }
+        if self.metadata.keeps(name) {
+            self.history.refuse_block(kept_row_sentence(name));
+            return;
+        }
         self.metadata.set_attribute(name, key, value);
         // A metadata edit (notably `density`) feeds the object-info output but does
         // NOT trigger a history rerun, so drop this object's cached info so a
@@ -268,6 +302,13 @@ impl EngineState {
     /// per object (an import colouring many bodies would otherwise walk the
     /// whole scene for each).
     pub fn set_metadata_attributes(&mut self, key: &str, pairs: &[(String, String)]) {
+        if pairs.is_empty() || !self.history.block_writable(crate::unreadable::METADATA) {
+            return;
+        }
+        if let Some((name, _)) = pairs.iter().find(|(name, _)| self.metadata.keeps(name)) {
+            self.history.refuse_block(kept_row_sentence(name));
+            return;
+        }
         for (name, value) in pairs {
             self.metadata.set_attribute(name, key, value);
             self.info_cache.remove(name.as_str());
@@ -279,6 +320,9 @@ impl EngineState {
 
     /// Remove one metadata attribute of an object. Returns whether it existed.
     pub fn remove_metadata_attribute(&mut self, name: &str, key: &str) -> bool {
+        if !self.history.block_writable(crate::unreadable::METADATA) {
+            return false;
+        }
         let existed = self.metadata.remove_attribute(name, key);
         // Same rerun-less invalidation as `set_metadata_attribute`.
         self.info_cache.remove(name);

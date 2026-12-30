@@ -1,4 +1,4 @@
-//! Tri-dexel stock (lane C10c, row 1): three dexel grids, one per axis,
+//! Tri-dexel stock: three dexel grids, one per axis,
 //! seeded from the resolved stock (box and cylinder analytically, a mesh by
 //! parity ray casts, the previous setup's Z-dexel by conversion) and cut by
 //! a revolved tool profile moving with a varying tool axis.

@@ -118,7 +118,7 @@ pub fn design_hint(feature_type: &str) -> Option<&'static str> {
         "H" => "`face` names a sketch: every non-construction point drills one hole; set boolean.targets to the solid.",
         "F" => "Fillet last; pick edges from scene_entities, never guessed; a radius above a neighbouring face's size or curvature is refused.",
         "CH" => "Edges of one solid only; pick them from scene_entities; distance 0 does nothing.",
-        "O.S" => "Positive distance shells inward; run it before curved cuts and rim fillets; too thick for the part is refused.",
+        "O.S" => "Positive distance shells inward; run it before curved cuts and rim fillets; wallGroups gives some walls their own thickness.",
         "B" => "Tools must overlap the target by a real amount; touching or tangent operands are refused or do nothing.",
         "PATTERN" => "Copies solids, not features; circular `count and pitch` takes totalAngleDeg as the angle between copies.",
         "M" => "Adds a separate mirrored solid and keeps the source; union them with a Boolean when they are one part.",

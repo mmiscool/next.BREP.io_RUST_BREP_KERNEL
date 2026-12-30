@@ -68,7 +68,7 @@ fn is_flat(points: &[[f64; 3]], face: &[usize]) -> bool {
     p.iter().all(|q| (dot(n, *q) / len - d0).abs() <= 1e-9 * size)
 }
 
-fn newell(p: &[[f64; 3]]) -> [f64; 3] {
+pub(super) fn newell(p: &[[f64; 3]]) -> [f64; 3] {
     let mut n = [0.0; 3];
     for k in 0..p.len() {
         let (a, b) = (p[k], p[(k + 1) % p.len()]);
@@ -79,7 +79,7 @@ fn newell(p: &[[f64; 3]]) -> [f64; 3] {
     n
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -91,10 +91,14 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
 /// `r` of the line through the other two as a corner on an edge is, lies in
 /// its neighbour's plane), so each piece is a flat face of
 /// the fan's corner and a run of the face's corners. `file` maps each face
-/// to its number in the file and is kept in step. When a triangle of the fan
-/// turns against the face (a fan from that corner across a notch, or a face
-/// crossing itself), the reference's facets overlap and make no valid solid:
-/// the file number of that face is the error.
+/// to its number in the file and is kept in step. A quad's two triangles may
+/// fold back against each other (OpenSCAD builds such faces): out of one
+/// plane they meet only along the fold, each a piece of its own; in one plane
+/// (within `r`: a quad crossing itself) they overlap. A larger face whose fan
+/// has a triangle turned against the face (a fan across a notch the corner
+/// cannot see over, or a face crossing itself) runs its facets over one
+/// another. Either, or a fan with no area at all, makes no valid solid and
+/// is the error (the face's file number).
 pub(super) fn fan_bent_faces(points: &[[f64; 3]], faces: &mut Vec<Vec<usize>>, file: &mut Vec<usize>, r: f64) -> Result<Vec<BentFace>, usize> {
     let mut bent = Vec::new();
     let mut out_faces = Vec::with_capacity(faces.len());
@@ -111,7 +115,6 @@ pub(super) fn fan_bent_faces(points: &[[f64; 3]], faces: &mut Vec<Vec<usize>>, f
         };
         let start = (0..face.len()).min_by(least).expect("a face has corners");
         let ring: Vec<usize> = face[start..].iter().chain(&face[..start]).copied().collect();
-        let normal = newell(&ring.iter().map(|&i| points[i]).collect::<Vec<_>>());
         let o = points[ring[0]];
         let rel = |i: usize| [points[i][0] - o[0], points[i][1] - o[1], points[i][2] - o[2]];
         // Each triangle's normal (zero for one with no area).
@@ -129,11 +132,19 @@ pub(super) fn fan_bent_faces(points: &[[f64; 3]], faces: &mut Vec<Vec<usize>>, f
             let (u, v) = (rel(ring[k + 1]), rel(ring[k + 2]));
             dot(tris[k], tris[k]).sqrt() > r * dot(u, u).sqrt().max(dot(v, v).sqrt())
         };
-        if (0..tris.len()).any(|k| has_area(k) && dot(tris[k], normal) < 0.0) {
+        let overlaps = if let [first, second] = tris[..] {
+            let len = dot(first, first).sqrt();
+            has_area(0) && has_area(1) && dot(first, second) < 0.0 && (dot(first, rel(ring[3])) / len).abs() <= r
+        } else {
+            let normal = newell(&ring.iter().map(|&i| points[i]).collect::<Vec<_>>());
+            (0..tris.len()).any(|k| has_area(k) && dot(tris[k], normal) < 0.0)
+        };
+        if overlaps {
             return Err(number);
         }
         // Runs of triangles in one plane: a triangle joins the run when its far
-        // corner lies in the plane of the run's first triangle with area.
+        // corner lies in the plane of the run's first triangle with area, and
+        // it faces the same way.
         let mut runs: Vec<(usize, usize, Option<[f64; 3]>)> = Vec::new();
         for (k, t) in tris.iter().enumerate() {
             let len = dot(*t, *t).sqrt();
@@ -141,7 +152,7 @@ pub(super) fn fan_bent_faces(points: &[[f64; 3]], faces: &mut Vec<Vec<usize>>, f
             if let Some((_, end, run_plane)) = runs.last_mut() {
                 let joins = match (*run_plane, plane) {
                     (None, _) | (_, None) => true,
-                    (Some(n), Some(_)) => dot(n, rel(ring[k + 2])).abs() <= 1e-9 * size,
+                    (Some(n), Some(p)) => dot(n, p) > 0.0 && dot(n, rel(ring[k + 2])).abs() <= 1e-9 * size,
                 };
                 if joins {
                     *end = k;
@@ -186,7 +197,7 @@ fn runs(face: &[usize], a: usize, b: usize) -> bool {
 
 /// Six times the volume the faces enclose, fanned from each face's first
 /// corner about `centre`.
-fn volume6(points: &[[f64; 3]], faces: &[Vec<usize>], centre: [f64; 3]) -> f64 {
+pub(super) fn volume6(points: &[[f64; 3]], faces: &[Vec<usize>], centre: [f64; 3]) -> f64 {
     let at = |i: usize| [points[i][0] - centre[0], points[i][1] - centre[1], points[i][2] - centre[2]];
     let mut v = 0.0;
     for face in faces {
@@ -199,7 +210,7 @@ fn volume6(points: &[[f64; 3]], faces: &[Vec<usize>], centre: [f64; 3]) -> f64 {
     v
 }
 
-fn centre_of(points: &[[f64; 3]], faces: &[Vec<usize>]) -> [f64; 3] {
+pub(super) fn centre_of(points: &[[f64; 3]], faces: &[Vec<usize>]) -> [f64; 3] {
     let mut s = [0.0; 3];
     let mut n = 0.0;
     for &i in faces.iter().flatten() {
@@ -370,9 +381,7 @@ pub(super) enum PartsMeet {
     /// Every two are apart or meet in whole faces: one solid once joined.
     Join,
     /// Every two are apart, or touch only along an edge or at a point (their
-    /// boxes overlap by at most `r` along some axis, and no face is shared):
-    /// separate solids, which a union would make into a body that meets
-    /// itself.
+    /// boxes overlap by at most `r` along some axis, and no face is shared).
     Touch,
 }
 

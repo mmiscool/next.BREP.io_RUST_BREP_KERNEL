@@ -146,13 +146,13 @@ pub enum MotionKind {
     /// Canned turning thread schedule; the expanded equivalent is one
     /// `ThreadCut` per pass.
     TurnThreadCycle { cycle: TurnThreadCycle },
-    /// Polar interpolation on/off (G12.1 / TRANSMIT): XY programmed as X and C (lane C11b).
+    /// Polar interpolation on/off (G12.1 / TRANSMIT): XY programmed as X and C.
     PolarInterpolation { enabled: bool },
     /// Cylindrical interpolation (G7.1 / TRACYL) on a cylinder of `radius`;
     /// `None` cancels it.
     CylindricalInterpolation { radius: Option<f64> },
     /// Synchronized linear and rotary feed move: the linear axes to `to` while
-    /// the rotary axes reach `axes` (lane C11b).
+    /// the rotary axes reach `axes`.
     LinearRotary { to: Point3, axes: Vec<RotaryWord> },
     /// Program stop (M0) or optional stop (M1).
     Stop { optional: bool },

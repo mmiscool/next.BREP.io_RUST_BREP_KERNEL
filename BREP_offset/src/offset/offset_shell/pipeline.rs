@@ -258,9 +258,15 @@ pub fn offset_shell(
     {
         // An unchanged body keeps the membrane reading taken on it (one mass
         // pass instead of two: ~75 ms of shell/rounded-tray's 0.19 s).
+        let sheets = super::dropped_edges::sheets(&shelled.solid);
         let membranes = match drop_folded_shells_reading(&mut shelled.solid, distance) {
             Some(unchanged) => unchanged,
-            None => membrane_shell_indices(&shelled.solid, distance),
+            None => {
+                if let Some(refusal) = super::dropped_edges::refusal(source, &shelled.solid, sheets) {
+                    return Err(refusal);
+                }
+                membrane_shell_indices(&shelled.solid, distance)
+            }
         };
         let paired = paired_face_ids(&shelled.solid);
         if !membranes.is_empty() || !paired.is_empty() {
@@ -780,7 +786,7 @@ pub(super) fn offset_body(
     profile::reset();
     let full_turn = super::full_turn::full_turn_revolution_source(source)?;
     let source = full_turn.as_ref().unwrap_or(source);
-    // Lane P3b row 3: one stderr write per operation for every profile line
+    // One stderr write per operation for every profile line
     // emitted below (`crate::imprint::ProfileSink`).
     let _profile_sink = crate::imprint::ProfileSink::open();
     let started = web_time::Instant::now();
@@ -2343,7 +2349,7 @@ fn offset_shell_impl(
     let mut imprint = empty_imprint();
     let mut next_piece_id = 1;
     let mut next_vertex_id = 1;
-    // Lane P3b row 2 (2026-10-26): where the IMPRINT phase spends its time
+    // Where the IMPRINT phase spends its time
     // outside `build_imprints`, one `offset_shell.imprint_split` line under
     // BREP_PROFILE: the carrier-pair builds and merges, the wall x source
     // builds, their standalone face copies and merges, the apex ring splits,
@@ -3698,7 +3704,10 @@ fn offset_shell_impl(
                     }
                     let departure = own_offset_departure(fragment.test_point, carrier.source_face_id, &retained_faces_with_edges, distance);
                     os_debug!("  select[{index}] every skin piece: test point ({:.4},{:.4},{:.4}) departs its own face's offset by {departure:?}", fragment.test_point.x, fragment.test_point.y, fragment.test_point.z);
-                    if departure.is_some_and(|departure| departure.abs() <= offset_skin_tolerance) {
+                    if departure.is_some_and(|departure| {
+                        departure.abs() <= offset_skin_tolerance
+                            && super::skin_piece_over_face::over_face(source, departure, distance, offset_skin_tolerance)
+                    }) {
                         region_skins.push(fragment.clone());
                     }
                 }

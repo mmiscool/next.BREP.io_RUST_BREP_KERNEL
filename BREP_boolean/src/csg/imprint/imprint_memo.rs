@@ -74,6 +74,8 @@ struct Effects {
     polyline_fits: crate::fit::PolylineFitLedger,
     rescue_firings: (u64, u64),
     settled_run_end: bool,
+    /// What `boolean/bent_rim_first.rs` asks after.
+    bent_rim: super::bent_rim::Noted,
 }
 
 impl Effects {
@@ -85,6 +87,7 @@ impl Effects {
         if self.settled_run_end {
             super::settled_run_end::acted();
         }
+        super::bent_rim::note(self.bent_rim);
     }
 }
 
@@ -242,6 +245,9 @@ fn memo_key(a: &BrepSolid, b: &BrepSolid, options: &ImprintOptions, open_carrier
     if super::settled_run_end::enabled() {
         hash_bytes(&mut lane, b"settled_run_end");
     }
+    if super::bent_rim::enabled() {
+        hash_bytes(&mut lane, b"bent_rim");
+    }
     if let Some(r) = super::loopback::working_resolution() {
         hash_bytes(&mut lane, b"working_resolution");
         lane.u64(r.to_bits());
@@ -290,10 +296,10 @@ fn record_bytes(record: &ImprintResultRecord) -> usize {
 fn fresh(build: impl FnOnce() -> Result<ImprintResultRecord, KernelRefusal>) -> (Result<ImprintResultRecord, KernelRefusal>, Effects) {
     let pcurve_scope = crate::pcurve::PcurveFitScope::open();
     let polyline_scope = crate::fit::PolylineFitScope::open();
-    let (result, settled_run_end) = super::settled_run_end::noting(build);
+    let ((result, settled_run_end), bent_rim) = super::bent_rim::noting(|| super::settled_run_end::noting(build));
     let polyline_fits = polyline_scope.close();
     let pcurve_fits = pcurve_scope.close();
-    (result, Effects { pcurve_fits, polyline_fits, rescue_firings: super::driver::peek_rescue_firings(), settled_run_end })
+    (result, Effects { pcurve_fits, polyline_fits, rescue_firings: super::driver::peek_rescue_firings(), settled_run_end, bent_rim })
 }
 
 /// The imprint of the ordered pair (`a`, `b`): from this thread's memo when

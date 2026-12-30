@@ -77,12 +77,17 @@
 //! publishes for it — resolved against the OWNING sketch, so a segment pick and a
 //! whole-sketch pick name the same faces):
 //!
-//! - Parallel to Sketch: the two walls `{id}:A` (the sketch normal's negative
-//!   side) and `{id}:B`, the top `{id}:{segment}_TOP` per segment, the ends
-//!   `{id}:START` / `{id}:END` at the chain's start and end;
-//! - Normal to Sketch: the walls `{id}:{segment}_A` / `_B` per segment (`_B` on
-//!   the left of the chain seen from the side the sketch normal points to), the
-//!   top on the sketch plane `{id}:TOP`, the ends `{id}:START` / `{id}:END`.
+//! The rib follows the rule of every sweep-style feature (Extrude's): its
+//! walls are `{id}:{edge}_SW` ([`common::WallNames`]) and its two caps sit under
+//! `{cap} = {id}:{sketch}:PROFILE` (one region, so no loop key):
+//!
+//! - Parallel to Sketch: the top `{id}:{segment}_SW` per segment (the segment
+//!   itself swept), the two sides `{cap}_START` (the sketch normal's negative
+//!   side) and `{cap}_END`, the ends `{id}:{sketch}:START_SW` /
+//!   `{id}:{sketch}:END_SW` at the chain's start and end;
+//! - Normal to Sketch: the sides `{id}:{segment}:A_SW` / `:B_SW` per segment
+//!   (`B` on the left of the chain seen from the side the sketch normal points
+//!   to), the top on the sketch plane `{cap}_START`, the ends as above.
 //!
 //! A part face the rib SPLITS keeps its name on its first fragment in side order
 //! (the rib's A side, straddling, B side) and then along the chain; every other
@@ -165,6 +170,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
 
     let names = RibNames {
         feature: if ctx.id.is_empty() { "RIB".to_string() } else { ctx.id.clone() },
+        profile: common::sketch_base_name(ctx, &profile_name),
         segments: profile_segment_names(ctx, &profile_name, profile.len()),
     };
 

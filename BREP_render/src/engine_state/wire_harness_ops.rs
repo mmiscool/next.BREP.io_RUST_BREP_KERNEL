@@ -76,6 +76,7 @@ impl EngineState {
     pub fn wire_harness_state_value(&self) -> serde_json::Value {
         let state = self.wire_harness_state();
         serde_json::json!({
+            "unreadable": self.history.block_readable(crate::unreadable::WIRE_HARNESS).err(),
             "connections": state.connections,
             "buildBundles": state.build_bundles,
             "cutMargin": state.cut_margin,

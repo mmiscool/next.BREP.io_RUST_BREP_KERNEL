@@ -1,6 +1,6 @@
 [package]
 name = "BREP_kernel"
-version = "0.41.0"
+version = "0.42.0"
 edition = "2021"
 license-file = "LICENSE.md"
 description = "Rust B-rep CAD kernel (next.BREP.io): a boundary representation (B-rep) geometry kernel for building CAD applications, native and WebAssembly."
@@ -41,19 +41,21 @@ overflow-checks = false # no arithmetic overflow checks in hot paths
 
 [dependencies]
 BREP_engineering = { version = "0.1.0", path = "../BREP_engineering" }
-BREP_solvers = { version = "0.41.0", path = "../BREP_solvers" }
-BREP_surface_offset = { version = "0.41.0", path = "../BREP_surface_offset" }
-BREP_boolean = { version = "0.41.0", path = "../BREP_boolean" }
-BREP_construction = { version = "0.41.0", path = "../BREP_construction" }
-BREP_blend = { version = "0.41.0", path = "../BREP_blend" }
-BREP_offset = { version = "0.41.0", path = "../BREP_offset" }
-BREP_direct_edit = { version = "0.41.0", path = "../BREP_direct_edit" }
-BREP_geometry = { version = "0.41.0", path = "../BREP_geometry" }
-BREP_topology = { version = "0.41.0", path = "../BREP_topology" }
+BREP_solvers = { version = "0.42.0", path = "../BREP_solvers" }
+BREP_surface_offset = { version = "0.42.0", path = "../BREP_surface_offset" }
+BREP_boolean = { version = "0.42.0", path = "../BREP_boolean" }
+BREP_construction = { version = "0.42.0", path = "../BREP_construction" }
+BREP_blend = { version = "0.42.0", path = "../BREP_blend" }
+BREP_offset = { version = "0.42.0", path = "../BREP_offset" }
+BREP_direct_edit = { version = "0.42.0", path = "../BREP_direct_edit" }
+BREP_geometry = { version = "0.42.0", path = "../BREP_geometry" }
+BREP_topology = { version = "0.42.0", path = "../BREP_topology" }
 # Robust single-region surface fitting for the Refit Faces edit (the same
 # RANSAC + least-squares pass the mesh import runs). A geometry leaf: no cycle.
-BREP_RANSAC = { version = "0.2.3", path = "../BREP_RANSAC" }
+BREP_RANSAC = { version = "0.2.4", path = "../BREP_RANSAC" }
 serde = { version = "1", features = ["derive"] }
+# Font outlines and kerning for OpenSCAD text() (MIT OR Apache-2.0).
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 slotmap = "1"
 rustc-hash = "2"

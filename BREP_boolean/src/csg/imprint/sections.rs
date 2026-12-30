@@ -990,7 +990,15 @@ pub(super) fn reuse_boundary_section_edges(
                         }
                     }
                 }
-                if span_dev > endpoint_gate && span_dev <= span_band {
+                if span_dev > endpoint_gate && span_dev <= span_band
+                    && !super::section_own_path::is_own_path(
+                        span_dev,
+                        ps.sub(pe).length(),
+                        &arc,
+                        piece.support_faces.iter().filter(|key| *key != face_key).filter_map(&face_surface),
+                        endpoint_gate,
+                    )
+                {
                     if !redundant.contains(face_key) {
                         redundant.push(*face_key);
                     }

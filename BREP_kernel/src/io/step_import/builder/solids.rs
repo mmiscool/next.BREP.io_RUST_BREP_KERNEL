@@ -35,6 +35,7 @@ fn closed_shell_face_refs(resolver: &Resolver, shell_ref: usize) -> Result<Vec<V
 fn build_shell_faces_in_namespace(
     builder: &mut SolidBuilder<'_>,
     face_refs: &[Value],
+    azimuths: &mut seam_azimuth::Azimuths,
 ) -> Result<Vec<FaceRecord>, String> {
     let mut pending = Vec::with_capacity(face_refs.len());
     for face_value in face_refs {
@@ -46,8 +47,10 @@ fn build_shell_faces_in_namespace(
         );
     }
     builder.close_vertex_loop_tori(&mut pending)?;
+    builder.close_vertex_loops_between_poles(&mut pending)?;
     builder.bound_tori_outside_their_loops(&mut pending)?;
     builder.open_tori_at_their_equator(&mut pending)?;
+    builder.turn_walls_with_a_window_on_the_seam(&mut pending, azimuths);
     builder.relocate_periodic_rim_seams(&pending)?;
     builder.split_seam_crossing_edges(&mut pending)?;
     // Phase 1.75: a planar face whose straight boundary sits off its plane
@@ -242,10 +245,21 @@ pub(in crate::step_import) fn certify_brep_with_voids_containment(solid: &BrepSo
             for vertex_id in &outer_ids {
                 let signed_distance = vertex_map[vertex_id].sub(*origin).dot(outward);
                 if signed_distance > tolerance {
-                    return Err(brep_with_voids_input(format!(
+                    let reason = format!(
                         "step_import: BREP_WITH_VOIDS outer shell is not convex at face {} vertex {vertex_id} (outside halfspace by {signed_distance})",
                         face.id
-                    )));
+                    );
+                    if brep_geometry::switch!(live super::void_triangle_cover::SWITCH, false) {
+                        let cap = crate::tolerance::assembler_weld(crate::BooleanOptions::default().tolerance);
+                        return super::void_triangle_cover::certify(
+                            solid,
+                            touch_band.unwrap_or(0.0).max(tolerance),
+                            cap,
+                            tolerance,
+                        )
+                        .map_err(|why| brep_with_voids_input(format!("{reason}; triangle cover: {why}")));
+                    }
+                    return Err(brep_with_voids_input(reason));
                 }
             }
         }
@@ -413,6 +427,15 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
     body_ref: usize,
     capture: bool,
 ) -> Result<(BrepSolid, Option<readings::TrimCapture>, readings::BodyReadings), StepBodyError> {
+    seam_azimuth::settle(|azimuths| build_brep_with_voids_once(resolver, body_ref, capture, azimuths))
+}
+
+fn build_brep_with_voids_once(
+    resolver: &Resolver,
+    body_ref: usize,
+    capture: bool,
+    azimuths: &mut seam_azimuth::Azimuths,
+) -> Result<(BrepSolid, Option<readings::TrimCapture>, readings::BodyReadings), StepBodyError> {
     let args = resolver
         .get(body_ref)?
         .find("BREP_WITH_VOIDS")
@@ -488,8 +511,11 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
         vertex_index: HashMap::default(),
         edge_index: HashMap::default(),
         curve_ref_of_edge: HashMap::default(),
+        edge_ref_of_edge: HashMap::default(),
         supplied_report: SuppliedReport::default(),
         bounded: Vec::new(),
+        crossed_seams: Vec::new(),
+        walls: Default::default(),
         readings: capture.then(readings::TrimCapture::default),
         face_refs: HashMap::default(),
         reconciled_edges: HashSet::default(),
@@ -498,7 +524,7 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
     };
     let mut shells = Vec::with_capacity(face_lists.len());
     for ((_, same_sense), faces) in shell_specs.iter().zip(&face_lists) {
-        let shell_faces = build_shell_faces_in_namespace(&mut builder, faces)?;
+        let shell_faces = build_shell_faces_in_namespace(&mut builder, faces, azimuths)?;
         let mut shell = ShellRecord {
             id: builder.fresh(),
             faces: shell_faces,
@@ -509,9 +535,13 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
         shells.push(shell);
     }
     let solid_id = builder.fresh();
+    let edge_replacements = builder.edge_replacements();
     let captured = builder.readings.take();
     let bounded = std::mem::take(&mut builder.bounded);
+    let crossed_seams = std::mem::take(&mut builder.crossed_seams);
+    azimuths.built(&builder.walls);
     let closure_context = builder.closure_context();
+    let edge_refs = std::mem::take(&mut builder.edge_ref_of_edge);
     let mut solid = BrepSolid {
         mass_properties_cache: Default::default(),
         cells: Default::default(),
@@ -603,7 +633,7 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
     // (`builder/closure.rs`); the capture lane holds the refusal and keeps the
     // body so the residual can be attributed.
     let closure = closure_context.certify_shell_closure(&solid, outer_ref, capture)?;
-    Ok((solid, captured, readings::BodyReadings { bounded, closure }))
+    Ok((solid, captured, readings::BodyReadings { bounded, crossed_seams, closure, edge_refs, edge_replacements, face_refs: closure_context.face_refs }))
 }
 
 pub(in crate::step_import) fn build_solid_inner(
@@ -630,12 +660,14 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     shell_ref: usize,
     capture: bool,
 ) -> Result<(BrepSolid, Option<readings::TrimCapture>, readings::BodyReadings), StepBodyError> {
-    two_face::select(|review| build_shell_once(resolver, shell_ref, capture, review, false))
-        .or_else(|failure| {
-            chord_section::recover(failure, || {
-                build_shell_once(resolver, shell_ref, capture, &mut two_face::Review::Off, true)
+    seam_azimuth::settle(|azimuths| {
+        two_face::select(|review| build_shell_once(resolver, shell_ref, capture, review, azimuths, false))
+            .or_else(|failure| {
+                chord_section::recover(failure, || {
+                    build_shell_once(resolver, shell_ref, capture, &mut two_face::Review::Off, azimuths, true)
+                })
             })
-        })
+    })
 }
 
 fn build_shell_once(
@@ -643,6 +675,7 @@ fn build_shell_once(
     shell_ref: usize,
     capture: bool,
     review: &mut two_face::Review,
+    azimuths: &mut seam_azimuth::Azimuths,
     repair_chords: bool,
 ) -> Result<(BrepSolid, Option<readings::TrimCapture>, readings::BodyReadings), StepBodyError> {
     let shell_entity = resolver.get(shell_ref)?;
@@ -666,8 +699,11 @@ fn build_shell_once(
         vertex_index: HashMap::default(),
         edge_index: HashMap::default(),
         curve_ref_of_edge: HashMap::default(),
+        edge_ref_of_edge: HashMap::default(),
         supplied_report: SuppliedReport::default(),
         bounded: Vec::new(),
+        crossed_seams: Vec::new(),
+        walls: Default::default(),
         readings: capture.then(readings::TrimCapture::default),
         face_refs: HashMap::default(),
         reconciled_edges: HashSet::default(),
@@ -703,8 +739,10 @@ fn build_shell_once(
     }
     lap("collect_faces", &mut lap_started, &mut laps);
     builder.close_vertex_loop_tori(&mut pending)?;
+    builder.close_vertex_loops_between_poles(&mut pending)?;
     builder.bound_tori_outside_their_loops(&mut pending)?;
     builder.open_tori_at_their_equator(&mut pending)?;
+    builder.turn_walls_with_a_window_on_the_seam(&mut pending, azimuths);
     builder.relocate_periodic_rim_seams(&pending)?;
     builder.split_seam_crossing_edges(&mut pending)?;
     lap("seams", &mut lap_started, &mut laps);
@@ -785,9 +823,13 @@ fn build_shell_once(
     builder.report_supplied_pcurves();
     let shell_id = builder.fresh();
     let solid_id = builder.fresh();
+    let edge_replacements = builder.edge_replacements();
     let captured = builder.readings.take();
     let bounded = std::mem::take(&mut builder.bounded);
+    let crossed_seams = std::mem::take(&mut builder.crossed_seams);
+    azimuths.built(&builder.walls);
     let closure_context = builder.closure_context();
+    let edge_refs = std::mem::take(&mut builder.edge_ref_of_edge);
     let mut solid = BrepSolid {
         mass_properties_cache: Default::default(),
         cells: Default::default(),
@@ -829,7 +871,7 @@ fn build_shell_once(
     // A sheet bounds nothing: no material side to restore, and no closure to
     // certify. Its faces keep the senses the file gives them.
     if solid.kind == crate::BodyKind::Sheet {
-        return Ok((solid, captured, readings::BodyReadings { bounded, closure: ClosureNote::Unjudged }));
+        return Ok((solid, captured, readings::BodyReadings { bounded, crossed_seams, closure: ClosureNote::Unjudged, edge_refs, edge_replacements, face_refs: closure_context.face_refs }));
     }
     // A face whose outer loop winds against the sense the file gives it
     // takes its loop's: the loop's edges agree with its neighbours' (the shell
@@ -865,7 +907,7 @@ fn build_shell_once(
         let line: Vec<String> = laps.iter().map(|(name, ms)| format!("{name}={ms:.2}")).collect();
         profile_line!("step_import.profile shell=#{shell_ref} faces={} {}", face_refs.len(), line.join(" "));
     }
-    Ok((solid, captured, readings::BodyReadings { bounded, closure }))
+    Ok((solid, captured, readings::BodyReadings { bounded, crossed_seams, closure, edge_refs, edge_replacements, face_refs: closure_context.face_refs }))
 }
 
 /// Debug escape hatch shared by BOTH validation gates: dump the invalid solid

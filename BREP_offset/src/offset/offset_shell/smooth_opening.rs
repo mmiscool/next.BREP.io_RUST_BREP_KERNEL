@@ -1,5 +1,5 @@
 //! OUTWARD shells of a body open at flat faces that run on smoothly into their
-//! neighbours (`BREP_SHELL_SMOOTH_OPENING`, default off): a box rounded on every
+//! neighbours (`BREP_SHELL_SMOOTH_OPENING`, default on): a box rounded on every
 //! edge, open at its flat top.
 //!
 //! The neighbours' offsets end straight above the opening's rim, on the same
@@ -26,7 +26,7 @@ use crate::{
 };
 
 pub(super) fn switch_on() -> bool {
-    crate::switch!("BREP_SHELL_SMOOTH_OPENING", false)
+    crate::switch!("BREP_SHELL_SMOOTH_OPENING", true)
 }
 
 /// Places read along each edge of an opening.

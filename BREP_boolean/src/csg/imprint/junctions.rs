@@ -8,6 +8,8 @@ mod settled_junction;
 mod plane_residual;
 #[path = "residual_merge_resolution.rs"]
 pub(super) mod residual_merge_resolution;
+#[path = "residual_merge_whole_way.rs"]
+mod residual_merge_whole_way;
 
 /// Canonical vertex placement need not move a certified section that still
 /// meets those vertices within model identity. Keep its pcurves with it;
@@ -1130,6 +1132,38 @@ pub(super) fn merge_residual_coincident_vertices(
             HashSet::default()
         };
 
+    if residual_merge_whole_way::enabled() {
+        let groups = residual_merge_whole_way::plan(&residual_merge_whole_way::Reading {
+            result: &*result,
+            face_map,
+            incident_faces,
+            edge_curves,
+            operand_vertices: if operand_guard { operand_vertices } else { &[] },
+            evidence,
+            cosurface: cosurface_classes.as_ref(),
+            feature_scale,
+            piece_connected: &piece_connected,
+            apart: &must_stay_apart,
+            on_edges: &|id, point| on_edges(id, point, radius_of(id)),
+            band,
+            sep_cap,
+            tolerance,
+        });
+        if groups.is_empty() {
+            return Ok(false);
+        }
+        let mut moved: HashMap<u64, Vec3> = HashMap::default();
+        for group in &groups {
+            let name = group.members.iter().map(|member| member.0).min().unwrap_or_default();
+            for (id, _) in &group.members {
+                parent.insert(*id, name);
+            }
+            moved.insert(name, group.place);
+        }
+        retract_splits(result, edge_curves, groups.into_iter().flat_map(|group| group.retract).collect());
+        relocate_junctions(result, &mut parent, &moved, face_map, charts, emitted_pcurves, tolerance, (4.0 * sep_cap).max(1e-3), true)?;
+        return Ok(true);
+    }
     for a in 0..verts.len() {
         for b in (a + 1)..verts.len() {
             let (id_a, p_a) = verts[a];
@@ -1634,6 +1668,33 @@ fn split_edges_of(
         .collect()
 }
 
+/// The operand-edge splits an imprint records, as points: the chains of split edges, every split and
+/// joint under its chain, and each recorded split under its own edge.
+#[allow(clippy::type_complexity)]
+fn recorded_splits(
+    result: &ImprintResultRecord,
+    edge_curves: &HashMap<(u8, u64), &EdgeRecord>,
+) -> Result<(SplitChains, Vec<((u8, u64), Vec3)>, Vec<((u8, u64), Vec3)>), KernelRefusal> {
+    // Splits are read per CHAIN (`SplitChains`): the halves of an edge that
+    // already carries a vertex are one edge, and that vertex is a split of
+    // it. `own_splits` keeps each recorded split under the edge that holds
+    // its parameter, for the retraction.
+    let chains = SplitChains::new(edge_curves)?;
+    let mut split_points: Vec<((u8, u64), Vec3)> = chains.joints.clone();
+    let mut own_splits: Vec<((u8, u64), Vec3)> = Vec::new();
+    for record in &result.edge_splits {
+        let Some(edge) = edge_curves.get(&(record.operand, record.edge_id)) else {
+            continue;
+        };
+        for &parameter in &record.parameters {
+            let point = edge.curve.evaluate(parameter).or_refuse(KernelStage::Intersect, "evaluate")?;
+            split_points.push((chains.chain((record.operand, record.edge_id)), point));
+            own_splits.push(((record.operand, record.edge_id), point));
+        }
+    }
+    Ok((chains, split_points, own_splits))
+}
+
 /// Give every merged group the position its operand evidence pins (see the
 /// POSITION paragraph on [`merge_residual_coincident_vertices`]): a member on
 /// an operand VERTEX (within its evidence radius) holds the group at that
@@ -1659,23 +1720,7 @@ fn place_merged_groups_on_operand_edges(
 ) -> Result<usize, KernelRefusal> {
     let weld = assembler_weld(tolerance);
     let radius_of = |id: u64| evidence.radii.get(&id).copied().unwrap_or(0.0).max(weld);
-    // Splits are read per CHAIN (`SplitChains`): the halves of an edge that
-    // already carries a vertex are one edge, and that vertex is a split of
-    // it. `own_splits` keeps each recorded split under the edge that holds
-    // its parameter, for the retraction.
-    let chains = SplitChains::new(edge_curves)?;
-    let mut split_points: Vec<((u8, u64), Vec3)> = chains.joints.clone();
-    let mut own_splits: Vec<((u8, u64), Vec3)> = Vec::new();
-    for record in &result.edge_splits {
-        let Some(edge) = edge_curves.get(&(record.operand, record.edge_id)) else {
-            continue;
-        };
-        for &parameter in &record.parameters {
-            let point = edge.curve.evaluate(parameter).or_refuse(KernelStage::Intersect, "evaluate")?;
-            split_points.push((chains.chain((record.operand, record.edge_id)), point));
-            own_splits.push(((record.operand, record.edge_id), point));
-        }
-    }
+    let (chains, split_points, own_splits) = recorded_splits(result, edge_curves)?;
     let mut groups: HashMap<u64, Vec<(u64, Vec3)>> = HashMap::default();
     for &(id, point) in verts {
         let rep = junction_find(parent, id);
@@ -1765,6 +1810,15 @@ fn place_merged_groups_on_operand_edges(
             }
         }
     }
+    Ok(retract_splits(result, edge_curves, retract))
+}
+
+/// Take back the splits of `retract` (edge, point, radius); returns how many parameters went.
+fn retract_splits(
+    result: &mut ImprintResultRecord,
+    edge_curves: &HashMap<(u8, u64), &EdgeRecord>,
+    retract: Vec<((u8, u64), Vec3, f64)>,
+) -> usize {
     let mut retracted = 0usize;
     for (key, point, radius) in retract {
         let Some(edge) = edge_curves.get(&key) else {
@@ -1786,7 +1840,7 @@ fn place_merged_groups_on_operand_edges(
         });
         retracted += before - record.parameters.len();
     }
-    Ok(retracted)
+    retracted
 }
 
 /// Apply a set of junction merges and moves: every vertex takes its

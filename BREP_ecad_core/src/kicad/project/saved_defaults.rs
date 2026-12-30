@@ -94,7 +94,6 @@ fn edition_board_rule(edition: u8, rule: &str, value: &Value) -> bool {
         "max_error" => 0.005,
         "min_connection"
         | "min_groove_width"
-        | "min_silk_clearance"
         | "solder_mask_to_copper_clearance" => 0.,
         "min_track_width" if edition == 9 => 0.,
         "min_microvia_diameter" | "min_track_width" => 0.2,

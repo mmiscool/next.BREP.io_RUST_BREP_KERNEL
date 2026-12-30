@@ -392,6 +392,7 @@ pub fn build_session(
     machine: Option<&Machine>,
     toolpaths: &BTreeMap<String, brep_cam::model::Toolpath>,
 ) -> Result<SimSession, String> {
+    state.bodies_settled()?;
     let toolpath_of = |id: &str| -> Option<brep_cam::model::Toolpath> {
         toolpaths.get(id).cloned().or_else(|| state.cam.results.get(id).and_then(|r| r.toolpath.clone()))
     };
@@ -1030,7 +1031,9 @@ impl CamSimPanel {
                     self.hits.insert("cam:sim:remaining".into(), remaining.rect);
                     let export = ui.add(ui_kit::Button::new("Export stock (STL)"));
                     self.hits.insert("cam:sim:export".into(), export.rect);
-                    if export.clicked() {
+                    if let Some(reason) = export.clicked().then(|| state.body_readable().err()).flatten() {
+                        self.notice = Some(reason);
+                    } else if export.clicked() {
                         let name = format!("stock-{}.stl", s.setup);
                         let solid = format!("stock-{}", s.setup);
                         let to_model = s.to_model;

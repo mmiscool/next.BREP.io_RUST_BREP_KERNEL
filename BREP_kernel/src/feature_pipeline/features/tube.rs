@@ -190,7 +190,7 @@ use std::collections::{HashMap, HashSet};
 
 /// The rectangular section's lane (`section: "Rectangle"`).
 #[path = "tube_rect.rs"]
-mod rect;
+pub(crate) mod rect;
 
 #[path = "tube_graph.rs"]
 mod graph;
@@ -440,7 +440,7 @@ fn assemble_component(
                 return Ok(outer);
             }
             let cutter = build_assembly(
-                segments, component, nodes, edge_nodes, inner, name, "_Inner", clearance,
+                segments, component, nodes, edge_nodes, inner, name, INNER, clearance,
                 exact_only, bend,
             )?;
             common::subtract_solid(outer, cutter)
@@ -632,10 +632,10 @@ fn assemble_component_by_joints(
                         named_cylinder((mid, segment.end), r, name, suffix, local)?
                     };
                     // The cap on the midpoint is the one the stitch drops.
-                    let dropped = format!("{name}{suffix}_Seg{local}_{}", if a == node { "T" } else { "B" });
+                    let dropped = segment_face_name(name, suffix, local, if a == node { SegmentFace::End } else { SegmentFace::Start });
                     for face in half.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
                         if face.name.as_deref() == Some(dropped.as_str()) {
-                            face.name = Some(format!("{name}{suffix}_Seg{local}_M"));
+                            face.name = Some(segment_face_name(name, suffix, local, SegmentFace::Middle));
                         }
                     }
                     half
@@ -656,7 +656,7 @@ fn assemble_component_by_joints(
             let _ = take_sweep_reports();
             let Ok(outer) = joint_body(node, radius, "", clearance, exact_only) else { continue };
             let cutter = if inner > 0.0 {
-                match joint_body(node, inner, "_Inner", clearance, exact_only) {
+                match joint_body(node, inner, INNER, clearance, exact_only) {
                     Ok(cutter) => Some(cutter),
                     Err(_) => continue,
                 }
@@ -675,7 +675,7 @@ fn assemble_component_by_joints(
     }
 
     // Stitch the joint bodies at the dropped mid caps and sew the rims.
-    let is_mid_cap = |_: &BrepSolid, face: &crate::FaceRecord| face.name.as_deref().is_some_and(|n| n.ends_with("_M"));
+    let is_mid_cap = |_: &BrepSolid, face: &crate::FaceRecord| face.name.as_deref().is_some_and(|n| n.ends_with(SegmentFace::Middle.ending()));
     let sew = |bodies: &[BrepSolid]| -> Option<BrepSolid> {
         if bodies.len() == 1 {
             return Some(bodies[0].clone());
@@ -1413,7 +1413,7 @@ fn sewn_chain(
     if report.open_edges_after != 0 || !report.oriented_outward || !sewn.validate().is_empty() {
         return None;
     }
-    let side = format!("{name}{suffix}_Seg{local}_S");
+    let side = segment_face_name(name, suffix, local, SegmentFace::Wall);
     let names: Vec<String> = sewn
         .shells
         .first()?
@@ -1437,9 +1437,9 @@ fn sewn_chain(
             }
             cap += 1;
             if cap == 1 {
-                format!("{name}{suffix}_Seg{local}_B")
+                segment_face_name(name, suffix, local, SegmentFace::Start)
             } else {
-                format!("{name}{suffix}_Seg{local}_T")
+                segment_face_name(name, suffix, local, SegmentFace::End)
             }
         })
         .collect();
@@ -1487,7 +1487,7 @@ fn named_chain(
         32
     };
     let piece_names: Vec<String> = (0..path.len())
-        .map(|piece| format!("{name}{suffix}_Seg{local} piece {piece}"))
+        .map(|piece| format!("{name}{suffix}:SEG{local} piece {piece}"))
         .collect();
     // Classified where the chain is assembled. A bend run is built to be open and
     // tangent-continuous (the straight pieces meet their torus sectors at exact
@@ -1518,14 +1518,14 @@ fn named_chain(
             profile.len()
         ).into());
     }
-    let side = format!("{name}{suffix}_Seg{local}_S");
+    let side = segment_face_name(name, suffix, local, SegmentFace::Wall);
     name_faces(
         &mut swept,
         &[
             side.clone(),
             side,
-            format!("{name}{suffix}_Seg{local}_B"),
-            format!("{name}{suffix}_Seg{local}_T"),
+            segment_face_name(name, suffix, local, SegmentFace::Start),
+            segment_face_name(name, suffix, local, SegmentFace::End),
         ],
     );
     Ok(swept)
@@ -1873,9 +1873,9 @@ fn named_cylinder(
     name_faces(
         &mut cylinder,
         &[
-            format!("{name}{suffix}_Seg{local}_S"),
-            format!("{name}{suffix}_Seg{local}_B"),
-            format!("{name}{suffix}_Seg{local}_T"),
+            segment_face_name(name, suffix, local, SegmentFace::Wall),
+            segment_face_name(name, suffix, local, SegmentFace::Start),
+            segment_face_name(name, suffix, local, SegmentFace::End),
         ],
     );
     Ok(cylinder)
@@ -1919,14 +1919,14 @@ fn named_swept(
             profile.len()
         ).into());
     }
-    let side = format!("{name}{suffix}_Seg{local}_S");
+    let side = segment_face_name(name, suffix, local, SegmentFace::Wall);
     name_faces(
         &mut swept,
         &[
             side.clone(),
             side,
-            format!("{name}{suffix}_Seg{local}_B"),
-            format!("{name}{suffix}_Seg{local}_T"),
+            segment_face_name(name, suffix, local, SegmentFace::Start),
+            segment_face_name(name, suffix, local, SegmentFace::End),
         ],
     );
     Ok(swept)
@@ -1950,7 +1950,7 @@ fn named_sphere(
         None => (Vec3::new(0.0, 0.0, 1.0), None),
     };
     let mut sphere = make_sphere_brep_framed(center, radius, axis, seam)?;
-    let joint_name = format!("{name}{suffix}_Joint{joint}");
+    let joint_name = joint_face_name(name, suffix, joint);
     let names: Vec<String> = (0..face_count(&sphere)).map(|_| joint_name.clone()).collect();
     name_faces(&mut sphere, &names);
     Ok(sphere)
@@ -1979,7 +1979,7 @@ fn assemble_ring(
     if inner <= 0.0 {
         return Ok(outer);
     }
-    let cutter = named_ring(curve, inner, name, "_Inner")?;
+    let cutter = named_ring(curve, inner, name, INNER)?;
     common::subtract_solid(outer, cutter).map_err(|error| {
         FeatureRefusal::from(error.with_message(|error| {
             format!("tube: hollow subtract (outer − inner) of a closed-path ring failed: {error}")
@@ -1995,7 +1995,7 @@ fn assemble_ring(
 /// same edge would have. Face order out of the closed loft is `[side per profile
 /// curve…]` and nothing else — a ring has no caps — which is ASSERTED for the
 /// same reason [`named_swept`] asserts its own count. Both sides carry the
-/// `_Seg0_S` name an open segment's sides do.
+/// `:SEG0_SW` name an open segment's sides do.
 ///
 /// The path classification and the sweep refuse with a typed
 /// [`crate::KernelRefusal`]; both are passed on with the tube's prefix on the
@@ -2015,7 +2015,7 @@ fn named_ring(
         make_arc(origin, x, y, radius, 0.0, PI)?,
         make_arc(origin, x, y, radius, PI, TAU)?,
     ];
-    let segment_name = format!("{name}{suffix}_Seg0");
+    let segment_name = format!("{name}{suffix}:SEG0");
     let classified = crate::SweepPath::from_curves(std::slice::from_ref(curve), &[segment_name])
         .map_err(|refusal| {
             refusal.with_message(|message| {
@@ -2055,7 +2055,7 @@ fn named_ring(
         )
         .into());
     }
-    let side = format!("{name}{suffix}_Seg0_S");
+    let side = segment_face_name(name, suffix, 0, SegmentFace::Wall);
     name_faces(&mut swept, &[side.clone(), side]);
     Ok(swept)
 }
@@ -2079,10 +2079,46 @@ fn trace_enabled() -> bool {
 }
 
 
-/// Whether `name` is a tube segment's wall, `<id>_Seg<n>_S` (as minted) or a
-/// boolean's piece of one, `<id>_Seg<n>_S_<k>`.
+/// The suffix a hollow tube's bore puts between the body's name and its faces.
+pub(crate) const INNER: &str = ":INNER";
+
+/// The faces one tube segment has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentFace {
+    Wall,
+    Start,
+    End,
+    /// The cap in the middle of a segment built in two halves: the stitch
+    /// drops it.
+    Middle,
+}
+
+impl SegmentFace {
+    fn ending(self) -> &'static str {
+        match self {
+            SegmentFace::Wall => common::WallNames::SUFFIX,
+            SegmentFace::Start => "_START",
+            SegmentFace::End => "_END",
+            SegmentFace::Middle => "_MIDDLE",
+        }
+    }
+}
+
+/// A round tube's face name: `{body}:SEG{k}_SW`, `_START` or `_END`, with
+/// [`INNER`] after the body for the bore.
+pub(crate) fn segment_face_name(body: &str, suffix: &str, segment: usize, face: SegmentFace) -> String {
+    format!("{body}{suffix}:SEG{segment}{}", face.ending())
+}
+
+/// The ball at a round tube's joint: `{body}:JOINT{j}`.
+pub(crate) fn joint_face_name(body: &str, suffix: &str, joint: usize) -> String {
+    format!("{body}{suffix}:JOINT{joint}")
+}
+
+/// Whether `name` is a tube segment's wall, `<body>:SEG<n>_SW` (as minted) or
+/// a boolean's piece of one, `<body>:SEG<n>_SW_<k>`.
 fn is_segment_wall_name(name: &str) -> bool {
-    let Some(at) = name.rfind("_Seg") else {
+    let Some(at) = name.rfind(":SEG") else {
         return false;
     };
     let rest = &name[at + 4..];
@@ -2090,8 +2126,7 @@ fn is_segment_wall_name(name: &str) -> bool {
     if digits == 0 {
         return false;
     }
-    let rest = &rest[digits..];
-    match rest.strip_prefix("_S") {
+    match rest[digits..].strip_prefix(common::WallNames::SUFFIX) {
         Some("") => true,
         Some(tail) => tail
             .strip_prefix('_')
@@ -2108,8 +2143,8 @@ fn union_solid(a: BrepSolid, b: BrepSolid, exact_only: bool) -> Result<BrepSolid
     // -X arm's wall into the +X leg's, master's battery of 2026-10-13), so
     // what a downstream fillet resolves to would depend on face order and
     // move when the path is edited. The exact wall names of both operands
-    // are the needles; a piece the boolean names `…_S_2` still contains its
-    // wall's name, and the caps (`_T`, `_B`, `_M`) do not match.
+    // are the needles; a piece the boolean names `…_SW_2` still contains its
+    // wall's name, and the caps (`_START`, `_END`, `_MIDDLE`) do not match.
     let keep_unmerged_name_substrs: Vec<String> = {
         let mut names: Vec<String> = [&a, &b]
             .iter()
@@ -2596,4 +2631,5 @@ pub fn schema() -> serde_json::Value {
     }
 })
 }
+
 

@@ -58,6 +58,17 @@ pub struct StepPmi<'a> {
     pub report: &'a PmiReport,
 }
 
+/// Every name the annotations of `reports` look geometry up by, so the geometry
+/// pass, which runs first, writes what they name.
+pub(crate) fn referenced_names<'a>(reports: impl IntoIterator<Item = &'a PmiReport>) -> Vec<&'a str> {
+    reports
+        .into_iter()
+        .flat_map(|report| &report.views)
+        .flat_map(|view| &view.annotations)
+        .flat_map(|annotation| annotation.references.iter().map(String::as_str))
+        .collect()
+}
+
 /// What the geometry pass left for the PMI writer.
 pub(crate) struct StepContext<'a> {
     pub product_shape: usize,

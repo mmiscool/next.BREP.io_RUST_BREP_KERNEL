@@ -21,6 +21,7 @@
 //! the other flange's face). The section's root then moves across the gap onto
 //! the picked face's plane, along the other joint face's plane, and the leg
 //! that crosses the gap is backed only where its face begins.
+use crate::feature_pipeline::features::{frame_sides::Sides, weld_names as names};
 use crate::feature_pipeline::SceneMap;
 use crate::{FaceRecord, NurbsCurve, PointClass, PolygonClass, Vec2, Vec3};
 
@@ -331,7 +332,8 @@ impl Side {
 }
 
 /// The closed outline `sides` carried along the seam: extruded along a
-/// straight run (and mitred where `trim` says), revolved along an arc.
+/// straight run (and mitred where `trim` says), revolved along an arc. Its
+/// faces are labelled `W{i}` for side `i`, `B` and `T` for the run's two ends.
 pub(super) fn sweep_outline(seam: &Seam, sides: &[Side], trim: &Trim) -> Result<crate::BrepSolid, String> {
     match seam.run {
         Run::Line => {
@@ -341,12 +343,17 @@ pub(super) fn sweep_outline(seam: &Seam, sides: &[Side], trim: &Trim) -> Result<
             let profile = sides.iter().map(|side| side.moved(shift).curve()).collect::<Result<Vec<_>, _>>()?;
             let mut solid = crate::extrude_profile_brep_per_curve(&profile, seam.tangent, seam.length + before + after)
                 .map_err(|error| error.to_string())?;
+            names::label_prism(&mut solid, sides.len())?;
             for (end, cut) in trim.ends.iter().enumerate() {
                 let Some((point, normal, _)) = cut else { continue };
                 let (below, above) = crate::split_solid_by_plane(&solid, *point, *normal)
                     .map_err(|error| format!("could not mitre the bead: {error}"))?;
                 // The start cut keeps what lies ahead of it, the end cut what lies behind.
                 solid = if end == 0 { above } else { below };
+                // The cut takes the square end's place; it is the only unnamed face.
+                for face in solid.shells.iter_mut().flat_map(|shell| &mut shell.faces).filter(|face| face.name.is_none()) {
+                    face.name = Some(["B", "T"][end].to_string());
+                }
             }
             Ok(solid)
         }
@@ -355,7 +362,8 @@ pub(super) fn sweep_outline(seam: &Seam, sides: &[Side], trim: &Trim) -> Result<
                 return Err("an arc is never mitred".into());
             }
             let profile = sides.iter().map(|side| side.curve()).collect::<Result<Vec<_>, _>>()?;
-            crate::revolve_profile_brep_seamed(&profile, centre, axis, angle)
+            let (walls, ends) = names::revolved_labels(sides.len());
+            crate::revolve_profile_brep_labelled(&profile, centre, axis, angle, &walls, &ends, true)
         }
     }
 }
@@ -433,7 +441,7 @@ fn solid_bounds_contain(solid: &crate::BrepSolid, points: &[Vec3], tolerance: f6
 /// body, beads included, is an obstacle to the bead.
 pub(super) fn is_weld_bead(solid: &crate::BrepSolid) -> bool {
     solid.shells.iter().flat_map(|shell| &shell.faces)
-        .all(|face| face.name.as_deref().is_some_and(|name| name.contains(":BeadFace")))
+        .all(|face| face.name.as_deref().is_some_and(names::is_bead_face))
 }
 
 /// Whether scene solid `name` is one of weld `weld`'s own beads (`{weld}`,
@@ -1588,15 +1596,20 @@ pub(super) struct Piece {
 }
 
 /// The pieces swept and united into one body, its faces named
-/// `{id}:BeadFace{n}`; each face between the toes is the circular arc of
-/// `contour` height when one is given.
+/// by [`names::name_bead`]: `Leg1` and `Leg2` on the two joint faces, `Cap`
+/// between the toes, `Root` across a root opening; each cap is the circular
+/// arc of `contour` height when one is given.
 pub(super) fn build_bead(id: &str, pieces: &[Piece], contour: Option<f64>) -> Result<crate::BrepSolid, String> {
     let mut bead: Option<crate::BrepSolid> = None;
-    for Piece { run, section: [root, a, b], trim, bridge, .. } in pieces {
+    for Piece { run, section: [root, a, b], trim, bridge, index, .. } in pieces {
         // Keep the section counter-clockwise about the seam.
-        let ((a, b), [skip_a, skip_b]) = if a.cross(*b).dot(run.tangent) >= 0.0 { ((*a, *b), *bridge) } else { ((*b, *a), [bridge[1], bridge[0]]) };
+        let forward = a.cross(*b).dot(run.tangent) >= 0.0;
+        let ((a, b), [skip_a, skip_b]) = if forward { ((*a, *b), *bridge) } else { ((*b, *a), [bridge[1], bridge[0]]) };
+        let legs = if forward { ["Leg1", "Leg2"] } else { ["Leg2", "Leg1"] };
+        // The sides from the root round; the last only across a root opening.
+        let sides = Sides::plain([legs[0], "Cap", legs[1], "Root"].map(str::to_string).to_vec());
         let start = run.start.add(*root);
-        let piece = if skip_a > 0.0 && skip_b > 0.0 {
+        let mut piece = if skip_a > 0.0 && skip_b > 0.0 {
             // Across a root opening: from one face's first point, through the
             // toes, to the other's (the contour stays between the toes).
             let first = |leg: Vec3, skip: f64| start.add(leg.scale(skip / leg.length()));
@@ -1604,17 +1617,14 @@ pub(super) fn build_bead(id: &str, pieces: &[Piece], contour: Option<f64>) -> Re
         } else {
             sweep_section(run, &[start, start.add(a), start.add(b)], contour, trim)?
         };
+        names::name_bead(&mut piece, id, &sides, Some(*index));
         bead = Some(match bead {
             None => piece,
             Some(sum) => crate::boolean_operation(&sum, &piece, crate::BooleanOperation::Union, &crate::BooleanOptions::default())
                 .map_err(|refusal| format!("could not join the bead's segments: {refusal}"))?,
         });
     }
-    let mut bead = bead.ok_or("the seam is empty")?;
-    for (i, face) in bead.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
-        face.name = Some(format!("{id}:BeadFace{}", i + 1));
-    }
-    Ok(bead)
+    bead.ok_or_else(|| "the seam is empty".to_string())
 }
 
 impl Chain {

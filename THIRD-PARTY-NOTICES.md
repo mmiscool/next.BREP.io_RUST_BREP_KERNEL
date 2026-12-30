@@ -47,6 +47,8 @@ are linked into every native binary and every wasm module built from
 
 Sketch text in `BREP_render` also uses the bundled Ubuntu Light and Hack fonts
 to generate saved vector outlines, parsed by `ttf-parser` (MIT OR Apache-2.0).
+The kernel's OpenSCAD import reads `text()` glyph outlines and kerning with the
+same `ttf-parser` (MIT OR Apache-2.0).
 
 `epaint_default_fonts` declares its terms as
 `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`. The `AND` is the part
@@ -288,6 +290,10 @@ The 0.41.0 resolution (2026-12-23, wasm only, through `uuid` 1.30) added
 `uuid-rng-internal` (Apache-2.0 OR MIT, the same terms as `uuid`, from the same
 authors). The app's own lock file keeps an earlier `uuid` without it. No `AND`
 expression.
+
+The 0.42.0 resolution (2026-12-30, through `flate2` 1.2.0) lists `sirocco` and
+`adler32furious` (both MIT OR Apache-2.0). They belong to an option of `flate2`
+that is switched off and are compiled into no build. No `AND` expression.
 
 To regenerate the inventory after a dependency change:
 

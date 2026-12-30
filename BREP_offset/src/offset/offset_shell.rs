@@ -107,6 +107,8 @@ mod profile;
 pub mod solid;
 #[path = "offset_shell/joint_offset.rs"]
 mod joint_offset;
+#[path = "offset_shell/wall_offsets.rs"]
+mod wall_offsets;
 #[path = "offset_shell/refusals.rs"]
 pub mod refusals;
 #[path = "offset_shell/torus_body.rs"]
@@ -141,6 +143,10 @@ mod rim_witness;
 mod tangent_rim_cuts;
 #[path = "offset_shell/smooth_opening.rs"]
 mod smooth_opening;
+#[path = "offset_shell/dropped_edges.rs"]
+mod dropped_edges;
+#[path = "offset_shell/skin_piece_over_face.rs"]
+mod skin_piece_over_face;
 #[path = "offset_shell/opening_surface_cut.rs"]
 mod opening_surface_cut;
 #[path = "offset_shell/outward_side_widen.rs"]
@@ -164,6 +170,7 @@ pub use rim_welds::*;
 pub use smooth_sync::*;
 
 pub use pipeline::{offset_shell, offset_shell_with_diagnostics, offset_shell_with_options, ShellOptions};
+pub use wall_offsets::offset_shell_walls;
 pub use solid::{offset_shell_by_boolean, offset_shell_closed, offset_solid, OffsetCorners};
 pub use refusals::{is_offset_shell_no_retained_face, is_offset_shell_open_curved_rim};
 pub use orientation::{flip_all_faces, flip_shell_faces, orient_open_solid_faces};

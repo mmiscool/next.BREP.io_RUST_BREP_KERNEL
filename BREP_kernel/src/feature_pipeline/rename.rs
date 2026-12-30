@@ -39,6 +39,7 @@
 //! and an id another feature's id extends (`E4` when `E4_B` exists: its
 //! references could not be told apart).
 
+use super::aside::{Aside, Readable};
 use serde_json::Value;
 
 /// What a rename changed.
@@ -64,6 +65,38 @@ const NAMED_BLOCKS: &[&str] = &["features", "assembly", "pmi", "sheets", "cam", 
 /// `ports` holds its own port and point names beside the entity names its
 /// points are placed on: only these keys of it are entity names.
 const PORT_NAME_KEYS: &[&str] = &["pointRef", "directionRef", "contactBody"];
+
+/// `spotPointSets` holds the points' own ids and values beside the body and
+/// face each point sits on.
+const SPOT_NAME_KEYS: &[&str] = &["attachment"];
+
+/// The parts of a drawing's saved anchor `{view}:{kind}:{solid}#{entity}`, an
+/// edge's with `@{fraction}` behind it: the one reading of that text, for the
+/// drawings and for the face-naming updater.
+pub struct SheetAnchorParts<'a> {
+    pub view: &'a str,
+    /// `vertex`, `edge` or `circle`.
+    pub kind: &'a str,
+    pub solid: &'a str,
+    /// The edge's name, or a vertex's number.
+    pub entity: &'a str,
+    pub fraction: Option<&'a str>,
+}
+
+/// `text` read as a drawing's anchor; `None` when it is none.
+pub fn sheet_anchor_parts(text: &str) -> Option<SheetAnchorParts<'_>> {
+    let mut parts = text.splitn(3, ':');
+    let (view, kind, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    let (solid, entity) = rest.split_once('#')?;
+    if view.trim().is_empty() || solid.is_empty() || entity.is_empty() || !["vertex", "edge", "circle"].contains(&kind) {
+        return None;
+    }
+    let (entity, fraction) = match entity.rsplit_once('@').filter(|_| kind == "edge") {
+        Some((entity, fraction)) => (entity, Some(fraction)),
+        None => (entity, None),
+    };
+    Some(SheetAnchorParts { view, kind, solid, entity, fraction })
+}
 
 /// Keys whose values are free text or codes, never entity names.
 const TEXT_KEYS: &[&str] = &[
@@ -184,12 +217,23 @@ fn rename_token(token: &str, old: &str, new: &str) -> Option<String> {
     }
 }
 
+/// Move the record under `old` to `new`. False, and both stay, when another
+/// record that differs is there already; two equal ones become one.
+pub(crate) fn move_key(map: &mut serde_json::Map<String, Value>, old: &str, new: &str) -> bool {
+    if map.get(new).is_some_and(|there| Some(there) != map.get(old)) {
+        return false;
+    }
+    if let Some(record) = map.remove(old) {
+        map.insert(new.to_string(), record);
+    }
+    true
+}
+
 /// Every string and map key the walk would rewrite: `(path, text)`.
-fn walk(value: &mut Value, path: &mut Vec<String>, r: &Rename<'_>, apply: bool, hits: &mut Vec<String>) {
-    let (old, new) = (r.old, r.new);
+fn walk(value: &mut Value, path: &mut Vec<String>, w: &Walk<'_>, apply: bool, hits: &mut Vec<String>) {
     match value {
         Value::String(text) => {
-            if let Some(renamed) = rename_name_in(text, old, new, r.namespace) {
+            if let Some(renamed) = (w.rewrite)(text) {
                 hits.push(path.join("/"));
                 if apply {
                     *text = renamed;
@@ -199,7 +243,7 @@ fn walk(value: &mut Value, path: &mut Vec<String>, r: &Rename<'_>, apply: bool, 
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
                 path.push(index.to_string());
-                walk(item, path, r, apply, hits);
+                walk(item, path, w, apply, hits);
                 path.pop();
             }
         }
@@ -209,18 +253,18 @@ fn walk(value: &mut Value, path: &mut Vec<String>, r: &Rename<'_>, apply: bool, 
                 if TEXT_KEYS.contains(&key.as_str()) {
                     continue;
                 }
-                let renamed_key = rename_name_in(&key, old, new, r.namespace);
+                let renamed_key = (w.rewrite)(&key);
                 path.push(key.clone());
                 if renamed_key.is_some() {
                     hits.push(path.join("/"));
                 }
                 if let Some(child) = map.get_mut(&key) {
-                    walk(child, path, r, apply, hits);
+                    walk(child, path, w, apply, hits);
                 }
                 path.pop();
                 if let (true, Some(renamed)) = (apply, renamed_key) {
-                    if let Some(child) = map.remove(&key) {
-                        map.insert(renamed, child);
+                    if !move_key(map, &key, &renamed) {
+                        w.clashes.borrow_mut().push((key, renamed));
                     }
                 }
             }
@@ -235,18 +279,30 @@ pub fn name_uses(document: &Value, name: &str) -> Vec<String> {
     let mut probe = document.clone();
     let mut hits = Vec::new();
     let namespace = crate::component_namespace(document);
-    let r = Rename { old: name, new: name, namespace: &namespace, component: namespace.inner(name).is_some() };
-    walk_document(&mut probe, &r, false, &mut hits);
+    let rewrite = |text: &str| rename_name_in(text, name, name, &namespace);
+    let w = Walk { rewrite: &rewrite, occurrences: namespace.inner(name).is_some(), clashes: Default::default() };
+    walk_document(&mut probe, &w, false, &mut hits);
     hits
 }
 
-/// One rename: the id, its new name, the document's components (with both
-/// ids for a component), and whether a component is renamed.
-struct Rename<'a> {
-    old: &'a str,
-    new: &'a str,
-    namespace: &'a crate::ComponentNamespace,
-    component: bool,
+/// One walk over a document's names: what each name becomes (`None`: it
+/// stays), and whether the eCAD blocks' occurrence keys are walked too (a
+/// component rename).
+struct Walk<'a> {
+    rewrite: &'a dyn Fn(&str) -> Option<String>,
+    occurrences: bool,
+    /// The keys that stayed because another record stands under the new one.
+    clashes: std::cell::RefCell<Vec<(String, String)>>,
+}
+
+/// Rewrite every model entity name of `document` that `rewrite` maps, in the
+/// blocks a rename walks (free text left alone), and collect the `/`-joined
+/// paths it changed. The face-naming updater's walk (`naming_update`). Returns
+/// the keys, old and new, whose records differ: both stay ([`move_key`]).
+pub(crate) fn walk_names(document: &mut Value, rewrite: &dyn Fn(&str) -> Option<String>, hits: &mut Vec<String>) -> Vec<(String, String)> {
+    let w = Walk { rewrite, occurrences: false, clashes: Default::default() };
+    walk_document(document, &w, true, hits);
+    w.clashes.into_inner()
 }
 
 /// The keys of the eCAD blocks that hold an assembly OCCURRENCE (a component
@@ -254,29 +310,39 @@ struct Rename<'a> {
 /// component rename reaches them.
 const OCCURRENCE_KEYS: &[&str] = &["instance", "occurrence"];
 
-fn walk_document(document: &mut Value, r: &Rename<'_>, apply: bool, hits: &mut Vec<String>) {
+fn walk_document(document: &mut Value, w: &Walk<'_>, apply: bool, hits: &mut Vec<String>) {
     let Some(map) = document.as_object_mut() else {
         return;
     };
     for (key, value) in map.iter_mut() {
         let mut path = vec![key.clone()];
         if NAMED_BLOCKS.contains(&key.as_str()) {
-            walk(value, &mut path, r, apply, hits);
+            walk(value, &mut path, w, apply, hits);
+        } else if key == super::hold_later::HELD_LATER_KEY && apply {
+            // What once followed a feature is renamed with the names, but it is
+            // no use of one: it neither counts as a hit nor keeps a name taken.
+            walk(value, &mut path, w, apply, &mut Vec::new());
+            // As a table is written: in the order of the texts, each once.
+            if let Some(table) = super::later_features::HeldLater::read(value) {
+                *value = serde_json::json!(table.in_order());
+            }
         } else if key == "ports" {
-            walk_keys(value, &mut path, PORT_NAME_KEYS, r, apply, hits);
-        } else if r.component && ["pcb", "diagram", "symbol", "pads"].contains(&key.as_str()) {
-            walk_keys(value, &mut path, OCCURRENCE_KEYS, r, apply, hits);
+            walk_keys(value, &mut path, PORT_NAME_KEYS, w, apply, hits);
+        } else if key == "spotPointSets" {
+            walk_keys(value, &mut path, SPOT_NAME_KEYS, w, apply, hits);
+        } else if w.occurrences && ["pcb", "diagram", "symbol", "pads"].contains(&key.as_str()) {
+            walk_keys(value, &mut path, OCCURRENCE_KEYS, w, apply, hits);
         }
     }
 }
 
 /// Walk `value` rewriting only the values under `keys`, wherever they sit.
-fn walk_keys(value: &mut Value, path: &mut Vec<String>, keys: &[&str], r: &Rename<'_>, apply: bool, hits: &mut Vec<String>) {
+fn walk_keys(value: &mut Value, path: &mut Vec<String>, keys: &[&str], w: &Walk<'_>, apply: bool, hits: &mut Vec<String>) {
     match value {
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
                 path.push(index.to_string());
-                walk_keys(item, path, keys, r, apply, hits);
+                walk_keys(item, path, keys, w, apply, hits);
                 path.pop();
             }
         }
@@ -284,9 +350,9 @@ fn walk_keys(value: &mut Value, path: &mut Vec<String>, keys: &[&str], r: &Renam
             for (key, child) in map.iter_mut() {
                 path.push(key.clone());
                 if keys.contains(&key.as_str()) {
-                    walk(child, path, r, apply, hits);
+                    walk(child, path, w, apply, hits);
                 } else {
-                    walk_keys(child, path, keys, r, apply, hits);
+                    walk_keys(child, path, keys, w, apply, hits);
                 }
                 path.pop();
             }
@@ -313,8 +379,23 @@ fn feature_id(feature: &Value) -> Option<&str> {
 
 /// Rename feature `old` to `new` throughout `document` (a history document:
 /// `features`, `assembly`, `pmi`, `sheets`, ...), in place. On a refusal the
-/// document is unchanged and the error says why.
-pub fn rename_feature_in_document(document: &mut Value, old: &str, new: &str) -> Result<RenameOutcome, String> {
+/// document is unchanged and the error says why. A block that is not
+/// `readable` keeps the old name with everything else in it.
+pub fn rename_feature_in_document(document: &mut Value, old: &str, new: &str, readable: Readable<'_>) -> Result<RenameOutcome, String> {
+    let held: Vec<String> = document
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, block)| *key != "partsLibrary" && !readable(key, block))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let aside = Aside::take_known(document, &held.iter().map(String::as_str).collect::<Vec<_>>());
+    let outcome = rename_readable(document, old, new);
+    aside.put_back(document, |_| String::new());
+    outcome
+}
+
+fn rename_readable(document: &mut Value, old: &str, new: &str) -> Result<RenameOutcome, String> {
     if old == new {
         return Err(format!("`{old}` already has that name"));
     }
@@ -336,7 +417,8 @@ pub fn rename_feature_in_document(document: &mut Value, old: &str, new: &str) ->
     if let Some(inner) = component.clone() {
         namespace.insert(new, inner);
     }
-    let r = Rename { old, new, namespace: &namespace, component: component.is_some() };
+    let rewrite = |text: &str| rename_name_in(text, old, new, &namespace);
+    let w = Walk { rewrite: &rewrite, occurrences: component.is_some(), clashes: Default::default() };
     if let Some(other) = ids.iter().find(|id| **id != old && rename_name_in(id, old, new, &namespace).is_some()) {
         return Err(format!(
             "feature `{other}` has a name that starts with `{old}`: their references could not be told apart; rename `{other}` first"
@@ -354,7 +436,7 @@ pub fn rename_feature_in_document(document: &mut Value, old: &str, new: &str) ->
         return Err(format!("`{new}` is already a name in this document (at {first})"));
     }
     let mut hits = Vec::new();
-    walk_document(document, &r, true, &mut hits);
+    walk_document(document, &w, true, &mut hits);
     let mut outcome = RenameOutcome { rewritten: hits.len(), ..RenameOutcome::default() };
     for hit in &hits {
         let mut parts = hit.split('/');

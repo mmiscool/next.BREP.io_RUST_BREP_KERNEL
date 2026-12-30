@@ -4,9 +4,70 @@
 
 use super::ast::Pos;
 use super::eval::{EResult, Evaluator};
+use super::object;
+use super::random::{seed, MersenneTwister};
 use super::value::{equal, Value};
 
 type Args = [(Option<String>, Value)];
+
+/// `dxf_dim(file, layer, origin, scale, name)` and `dxf_cross(file, layer,
+/// origin, scale)`: a dimension's measure, or the point where two lines of a
+/// DXF drawing meet; undef, with a warning, where the file has none. A file
+/// that OpenSCAD may read and this importer cannot is recorded, so that a
+/// solid built after the call is refused rather than built on undef.
+fn dxf_value(ev: &mut Evaluator, function: &str, args: &Args, pos: Pos) -> Value {
+    const NAMES: [&str; 5] = ["file", "layer", "origin", "scale", "name"];
+    let mut given: [&Value; 5] = [&Value::Undef; 5];
+    let mut next = 0;
+    for (name, value) in args {
+        let slot = match name {
+            Some(name) => NAMES.iter().position(|n| n == name),
+            None => {
+                next += 1;
+                Some(next - 1)
+            }
+        };
+        if let Some(place) = slot.and_then(|k| given.get_mut(k)) {
+            *place = value;
+        }
+    }
+    let [file, layer, origin, scale, name] = given;
+    let word = |v: &Value| if matches!(v, Value::Undef) { String::new() } else { v.str_text() };
+    let Value::Str(path) = file else {
+        ev.warn(pos, format!("{function}() names no DXF file; it is undef"));
+        return Value::Undef;
+    };
+    let at = match (origin, origin.numbers().as_deref()) {
+        (_, Some(&[x, y])) => [x, y],
+        (Value::Undef, _) => [0.0, 0.0],
+        _ => {
+            ev.warn(pos, format!("{function}(): the origin is not two numbers; it is [0, 0]"));
+            [0.0, 0.0]
+        }
+    };
+    let placement = super::dxf::DrawingPlacement { layer: Some(word(layer)).filter(|l| !l.is_empty()), origin: at, scale: scale.num().unwrap_or(1.0) };
+    let Some((_, data)) = ev.load_data(path, pos) else { return Value::Undef };
+    let text = String::from_utf8_lossy(&data);
+    let read = if function == "dxf_dim" {
+        let name = word(name);
+        super::dxf::dxf_dimension(&text, &name, &placement)
+            .map(|d| d.map(Value::Num).map_err(|why| format!("the dimension '{name}' {why}")))
+            .ok_or_else(|| "it is not a DXF drawing that can be read".to_string())
+    } else {
+        super::dxf::dxf_cross(&text, &placement).map(|p| p.map(|p| Value::vec(p.map(Value::Num).to_vec())).ok_or_else(|| "no two lines stand alone and cross".to_string()))
+    };
+    match read {
+        Ok(Ok(value)) => value,
+        Ok(Err(why)) => {
+            ev.warn(pos, format!("{function}() of '{path}': {why}; it is undef"));
+            Value::Undef
+        }
+        Err(why) => {
+            ev.unread_value(pos, format!("{function}() of '{path}': {why}; it reads as undef"));
+            Value::Undef
+        }
+    }
+}
 
 /// Calls built-in `name`, or `None` when there is no such built-in.
 pub fn call(ev: &mut Evaluator, name: &str, args: &Args, pos: Pos) -> EResult<Option<Value>> {
@@ -19,21 +80,19 @@ pub fn call(ev: &mut Evaluator, name: &str, args: &Args, pos: Pos) -> EResult<Op
         }
     };
     let v = match name {
-        // OpenSCAD's own functions that read a DXF drawing's dimension or
-        // crossing: not read yet. Without a file that loads they are undef in
-        // OpenSCAD too; with one, the call is recorded so that a solid built
-        // after it is refused rather than built on undef.
-        "dxf_dim" | "dxf_cross" => {
-            let file = args.iter().find(|(n, _)| n.as_deref() == Some("file")).map(|(_, v)| v);
-            if let Some(Value::Str(path)) = file {
-                if ev.load_data(path, pos).is_some() {
-                    let text = format!("{name}() reads a DXF drawing's dimension or crossing, which is not built yet; it reads as undef");
-                    ev.warn(pos, text.clone());
-                    ev.unread.push(super::OpenScadMessage { kind: super::OpenScadMessageKind::Warning, text, file: pos.file, line: pos.line });
-                }
-            }
-            Value::Undef
+        "dxf_dim" | "dxf_cross" => dxf_value(ev, name, args, pos),
+        "textmetrics" | "fontmetrics" => super::modules::measured(ev, name, args, pos),
+        "object" => {
+            let made = object::object(ev, args, pos);
+            ev.nested(made)?
         }
+        "has_key" => match positional[..] {
+            [Value::Object(o), Value::Str(key)] => Value::Bool(o.has(key)),
+            _ => {
+                ev.warn(pos, "has_key() takes an object and a name");
+                Value::Undef
+            }
+        },
         "abs" => one(f64::abs),
         "sign" => one(|x| if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }),
         "sin" => one(sin_deg),
@@ -56,15 +115,16 @@ pub fn call(ev: &mut Evaluator, name: &str, args: &Args, pos: Pos) -> EResult<Op
         "exp" => one(f64::exp),
         "ln" => one(f64::ln),
         "log" => match (n(0), n(1)) {
-            (Some(b), Some(x)) => Value::Num(x.ln() / b.ln()),
+            (Some(b), Some(x)) if positional.len() == 2 => Value::Num(x.ln() / b.ln()),
             (Some(x), None) if positional.len() == 1 => Value::Num(x.log10()),
             _ => Value::Undef,
         },
         "pow" => match (n(0), n(1)) {
-            (Some(a), Some(b)) => Value::Num(a.powf(b)),
+            (Some(a), Some(b)) if positional.len() == 2 => Value::Num(a.powf(b)),
             _ => Value::Undef,
         },
         "min" | "max" => min_max(name == "max", &positional),
+        "norm" if positional.len() != 1 => Value::Undef,
         "norm" => match positional.first().and_then(|v| v.numbers()) {
             Some(v) => Value::Num(v.iter().map(|x| x * x).sum::<f64>().sqrt()),
             None => Value::Undef,
@@ -75,6 +135,7 @@ pub fn call(ev: &mut Evaluator, name: &str, args: &Args, pos: Pos) -> EResult<Op
         "len" => match positional.first() {
             Some(Value::Vec(v)) => Value::Num(v.len() as f64),
             Some(Value::Str(s)) => Value::Num(s.chars().count() as f64),
+            Some(Value::Object(o)) => Value::Num(o.len() as f64),
             Some(other) => {
                 ev.warn(pos, format!("len() takes a string or a vector, not a {}", other.type_name()));
                 Value::Undef
@@ -107,10 +168,10 @@ pub fn call(ev: &mut Evaluator, name: &str, args: &Args, pos: Pos) -> EResult<Op
             _ => Value::Undef,
         },
         "search" => search(ev, pos, &positional),
-        "version" | "version_num" if !positional.is_empty() => Value::Undef,
+        "version_num" if !positional.is_empty() => Value::Undef,
         "version" => Value::vec(vec![Value::Num(2021.0), Value::Num(1.0), Value::Num(0.0)]),
         "version_num" => Value::Num(20210100.0),
-        "is_undef" | "is_bool" | "is_num" | "is_string" | "is_list" | "is_function" if positional.len() != 1 => {
+        "is_undef" | "is_bool" | "is_num" | "is_string" | "is_list" | "is_function" | "is_object" if positional.len() != 1 => {
             ev.warn(pos, format!("{name}() takes one argument"));
             Value::Undef
         }
@@ -119,8 +180,9 @@ pub fn call(ev: &mut Evaluator, name: &str, args: &Args, pos: Pos) -> EResult<Op
         "is_num" => Value::Bool(matches!(positional[0], Value::Num(x) if !x.is_nan())),
         "is_string" => Value::Bool(matches!(positional[0], Value::Str(_))),
         "is_list" => Value::Bool(matches!(positional[0], Value::Vec(_))),
-        "is_function" => Value::Bool(matches!(positional[0], Value::Function(_))),
-        "rands" => rands(args),
+        "is_function" => Value::Bool(matches!(positional[0], Value::Function(_) | Value::Method(..))),
+        "is_object" => Value::Bool(matches!(positional[0], Value::Object(_))),
+        "rands" => rands(ev, pos, &positional),
         _ => return Ok(None),
     };
     Ok(Some(v))
@@ -221,7 +283,8 @@ pub fn tan_deg(x: f64) -> f64 {
 }
 
 fn min_max(max: bool, args: &[&Value]) -> Value {
-    let pick = |a: f64, b: f64| if max { a.max(b) } else { a.min(b) };
+    // The first stays until another is past it, which nothing is of a NaN.
+    let pick = |a: f64, b: f64| if (max && b > a) || (!max && b < a) { b } else { a };
     let nums: Option<Vec<f64>> = if args.len() == 1 {
         match args[0] {
             Value::Vec(v) => v.iter().map(Value::num).collect(),
@@ -238,15 +301,15 @@ fn min_max(max: bool, args: &[&Value]) -> Value {
 }
 
 fn cross(args: &[&Value]) -> Value {
-    let (Some(a), Some(b)) = (args.first().and_then(|v| v.numbers()), args.get(1).and_then(|v| v.numbers())) else {
-        return Value::Undef;
-    };
-    if a.iter().chain(&b).any(|x| !x.is_finite()) {
-        return Value::Undef;
+    let (Some(Value::Vec(a)), Some(Value::Vec(b))) = (args.first(), args.get(1)) else { return Value::Undef };
+    if a.len() == 2 && b.len() == 2 {
+        // In the plane what is no number counts as 0.
+        let n = |v: &Value| v.num().unwrap_or(0.0);
+        return Value::Num(n(&a[0]) * n(&b[1]) - n(&a[1]) * n(&b[0]));
     }
-    match (a.len(), b.len()) {
-        (2, 2) => Value::Num(a[0] * b[1] - a[1] * b[0]),
-        (3, 3) => Value::vec(vec![
+    let numbers = |v: &[Value]| -> Option<Vec<f64>> { v.iter().map(|x| x.num().filter(|x| x.is_finite())).collect() };
+    match (numbers(a), numbers(b)) {
+        (Some(a), Some(b)) if a.len() == 3 && b.len() == 3 => Value::vec(vec![
             Value::Num(a[1] * b[2] - a[2] * b[1]),
             Value::Num(a[2] * b[0] - a[0] * b[2]),
             Value::Num(a[0] * b[1] - a[1] * b[0]),
@@ -255,51 +318,41 @@ fn cross(args: &[&Value]) -> Value {
     }
 }
 
+/// `lookup(key, table)`: rows of exactly two numbers count, the others are
+/// passed over, but the first has to be one. Of rows with one key the first
+/// found holds.
 fn lookup(args: &[&Value]) -> Value {
     let (Some(Value::Num(key)), Some(Value::Vec(table))) = (args.first(), args.get(1)) else {
         return Value::Undef;
     };
-    let rows: Option<Vec<(f64, f64)>> = table
-        .iter()
-        .map(|r| match r {
-            Value::Vec(p) if p.len() >= 2 => Some((p[0].num()?, p[1].num()?)),
-            _ => None,
-        })
-        .collect();
-    let Some(rows) = rows else { return Value::Undef };
-    if rows.is_empty() {
-        return Value::Undef;
-    }
-    let (lo, hi) = rows.iter().fold((rows[0], rows[0]), |(lo, hi), &r| {
-        (if r.0 < lo.0 { r } else { lo }, if r.0 > hi.0 { r } else { hi })
-    });
-    if *key <= lo.0 {
-        return Value::Num(lo.1);
-    }
-    if *key >= hi.0 {
-        return Value::Num(hi.1);
-    }
-    let mut below = lo;
-    let mut above = hi;
-    for &r in &rows {
-        if r.0 <= *key && r.0 >= below.0 {
+    let row = |r: &Value| match r {
+        Value::Vec(p) if p.len() == 2 => Some((p[0].num()?, p[1].num()?)),
+        _ => None,
+    };
+    let Some(first) = table.first().and_then(row).filter(|_| key.is_finite()) else { return Value::Undef };
+    let (mut below, mut above) = (first, first);
+    for r in table.iter().skip(1).filter_map(row) {
+        if r.0 <= *key && (r.0 > below.0 || below.0 > *key) {
             below = r;
         }
-        if r.0 >= *key && r.0 <= above.0 {
+        if r.0 >= *key && (r.0 < above.0 || above.0 < *key) {
             above = r;
         }
     }
-    if above.0 == below.0 {
+    if *key <= below.0 {
+        return Value::Num(above.1);
+    }
+    if *key >= above.0 {
         return Value::Num(below.1);
     }
     let t = (key - below.0) / (above.0 - below.0);
-    Value::Num(below.1 + t * (above.1 - below.1))
+    Value::Num(above.1 * t + below.1 * (1.0 - t))
 }
 
 fn chr_into(v: &Value, s: &mut String) {
     match v {
         Value::Num(x) => {
-            if *x >= 1.0 && x.fract() == 0.0 {
+            if *x >= 1.0 {
                 if let Some(c) = char::from_u32(*x as u32) {
                     s.push(c);
                 }
@@ -322,12 +375,12 @@ fn chr_into(v: &Value, s: &mut String) {
 /// `search(match, in, num_returns = 1, column = 0)`.
 fn search(ev: &mut Evaluator, pos: Pos, args: &[&Value]) -> Value {
     let (Some(needle), Some(hay)) = (args.first(), args.get(1)) else { return Value::Undef };
-    let num_returns = args.get(2).and_then(|v| v.num()).unwrap_or(1.0).max(0.0) as usize;
+    let num_returns = args.get(2).map_or(1.0, |v| v.num().unwrap_or(0.0)).max(0.0) as usize;
     let column = args.get(3).and_then(|v| v.num()).unwrap_or(0.0).max(0.0) as usize;
     let items: Vec<Value> = match hay {
         Value::Vec(v) => v.iter().cloned().collect(),
         Value::Str(s) => s.chars().map(|c| Value::Str(c.to_string().into())).collect(),
-        _ => return Value::Undef,
+        _ => Vec::new(),
     };
     // A vector target matches a whole row; anything else the row's column.
     let key_of = |item: &Value, target: &Value| -> Value {
@@ -406,28 +459,34 @@ fn search(ev: &mut Evaluator, pos: Pos, args: &[&Value]) -> Value {
     }
 }
 
-/// `rands(min, max, count, seed)` with our own generator (SplitMix64): the
-/// values are uniform in [min, max) but are not the reference program's.
-fn rands(args: &Args) -> Value {
-    let get = |name: &str, i: usize| -> Option<f64> {
-        args.iter()
-            .find(|(n, _)| n.as_deref() == Some(name))
-            .or_else(|| args.iter().filter(|(n, _)| n.is_none()).nth(i))
-            .and_then(|(_, v)| v.num())
+/// `rands(min, max, count, seed)`, by position whatever the names, with the
+/// numbers OpenSCAD draws ([`super::random`]). A call without a seed goes on
+/// from the last seeded one; before any, OpenSCAD's numbers differ from run to
+/// run, and ours are those of a fixed seed.
+fn rands(ev: &mut Evaluator, pos: Pos, args: &[&Value]) -> Value {
+    let numbers: Option<Vec<f64>> = args.iter().map(|v| v.num()).collect();
+    let Some(numbers) = numbers.filter(|n| n.len() == 3 || n.len() == 4) else { return Value::Undef };
+    let mut ends = [numbers[0], numbers[1]];
+    for (end, (sign, which)) in ends.iter_mut().zip([(-1.0, "least"), (1.0, "greatest")]) {
+        if !end.is_finite() {
+            ev.warn(pos, format!("rands(): the {which} value is not a finite number; half the largest number is used"));
+            *end = sign * (f64::MAX / 2.0);
+        }
+    }
+    let [lo, hi] = if ends[0] <= ends[1] { ends } else { [ends[1], ends[0]] };
+    let count = if numbers[2].is_finite() {
+        numbers[2].abs()
+    } else {
+        ev.warn(pos, "rands(): the count is not a finite number; one is made");
+        1.0
     };
-    let (Some(lo), Some(hi), Some(count)) = (get("min_value", 0), get("max_value", 1), get("value_count", 2)) else {
-        return Value::Undef;
-    };
-    if !(count >= 0.0) || count > 1e7 {
+    if count > 1e7 {
+        ev.warn(pos, "rands(): more than ten million numbers; none are made");
         return Value::Undef;
     }
-    let mut state = get("seed_value", 3).map(|s| s.to_bits()).unwrap_or(0x9e37_79b9_7f4a_7c15);
-    let mut next = || {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-    };
-    Value::vec((0..count as usize).map(|_| Value::Num(lo + (hi - lo) * next())).collect())
+    if let Some(value) = numbers.get(3) {
+        ev.random = Some(MersenneTwister::new(seed(*value)));
+    }
+    let generator = ev.random.get_or_insert_with(|| MersenneTwister::new(5489));
+    Value::vec((0..count as usize).map(|_| Value::Num(if lo == hi { lo } else { generator.unit() * (hi - lo) + lo })).collect())
 }

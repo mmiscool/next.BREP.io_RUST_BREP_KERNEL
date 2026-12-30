@@ -112,7 +112,7 @@ pub(super) fn build_step_body(
 /// `build` over `items` on the shared pool, results in `items` order, each run with the
 /// switches a test forced on the caller (a pool thread does not share them).
 #[cfg(feature = "parallel")]
-fn map_on_pool<K: Send, T: Send>(items: Vec<K>, build: impl Fn(K) -> T + Sync + Send) -> Vec<T> {
+pub(super) fn map_on_pool<K: Send, T: Send>(items: Vec<K>, build: impl Fn(K) -> T + Sync + Send) -> Vec<T> {
     use rayon::prelude::*;
     let carried = crate::env_read::Carried::here();
     items.into_par_iter().map(|item| carried.run(|| build(item))).collect()
@@ -334,11 +334,13 @@ pub(super) struct ImportedBodies {
     pub(super) solids: Vec<BrepSolid>,
     pub(super) appearances: Vec<BodyAppearance>,
     /// Parallel to `solids`: the STEP face entity of each built face, shell
-    /// by shell (face `i` of body `b` IS `face_refs[b][i]`); empty for a body
+    /// by shell (face `i` of body `b` IS `sources[b].faces[i]`); empty for a body
     /// whose pairing could not be verified. The PMI reader's anchor map.
-    pub(super) face_refs: Vec<Vec<usize>>,
+    pub(super) sources: Vec<super::pmi::BodySource>,
     pub(super) failed: usize,
     pub(super) first_error: Option<String>,
+    pub(super) missing_bodies: MissingBodies,
+    pub(super) placement_notice: Option<String>,
     /// Every precision the file states, in mm, ascending
     /// (`parse::stated_precisions_mm`). Read by the import report's
     /// stated-precision consistency check; parsed here because the entity
@@ -353,10 +355,18 @@ pub(super) struct ImportedBodies {
     /// carriers. EMPTY on the assembly-occurrence lane, which does not carry
     /// them yet (named in the 2026-09-26 record).
     pub(super) bounded_trims: Vec<Vec<builder::readings::BoundedTrim>>,
+    /// Per body, the faces whose added seam still meets a rim.
+    pub(super) crossed_seams: Vec<Vec<builder::readings::SeamKept>>,
+    /// `(index into solids, warning)` for a body with ball faces known to cover
+    /// the wrong side of their rim ([`super::BallHolds`]).
+    pub(super) ball_sides: Vec<(usize, crate::Approximation)>,
+    /// A face to be held ([`super::BallHolds`]) is in none of the bodies.
+    pub(super) holds_missing: bool,
     /// Parallel to `solids` on the flat lane: what the shell-closure gate read
-    /// on each ACCEPTED body (`builder::ClosureNote`). EMPTY on the
-    /// assembly-occurrence lane, like `bounded_trims`.
+    /// on each ACCEPTED body (`builder::ClosureNote`). Of a part placed more than
+    /// once, alike copies carry one note, on the first.
     pub(super) closure_notes: Vec<builder::ClosureNote>,
+    pub(super) edge_replacements: builder::edge_replacements::EdgeReplacements,
     /// The bodies the closure gate REFUSED, typed, in file order — each is
     /// also counted in `failed` and the first is `first_error`'s text. The
     /// feature lane refuses the whole import on any of these; the report lane
@@ -370,6 +380,49 @@ pub(super) struct ImportedBodies {
     /// Open surface-model sheets skipped at the skip arms below: not solids,
     /// so not in `failed`, but no longer uncounted (`SHEETS_SKIPPED`).
     pub(super) sheets_skipped: usize,
+}
+
+/// Actual body omissions in the chosen import path. A rejected mapping may
+/// stand for a subtree and is only part of the aggregate error count.
+#[derive(Default)]
+pub(super) struct MissingBodies {
+    count: usize,
+    first_reason: Option<String>,
+}
+
+impl MissingBodies {
+    fn record(&mut self, error: impl ToString, first_error: &mut Option<String>) {
+        self.count += 1;
+        if self.first_reason.is_none() {
+            let reason = error.to_string();
+            if first_error.is_none() {
+                *first_error = Some(reason.clone());
+            }
+            self.first_reason = Some(reason);
+        }
+    }
+
+    pub(super) fn notice(&self, imported: usize) -> Option<String> {
+        let reason = self.first_reason.as_deref()?;
+        let count = self.count;
+        let total = imported + count;
+        Some(format!("{count} of {total} bodies in this file could not be read and are missing: {reason}"))
+    }
+}
+
+/// The mapping IDs describe what was lost without guessing how many bodies
+/// each rejected representation might have placed.
+fn refused_placements_notice(refused: &[StepMappedItemError], flat_fallback: bool) -> Option<String> {
+    if refused.is_empty() {
+        return None;
+    }
+    let details = refused.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let summary = if flat_fallback {
+        "Bodies were imported at the positions where the file defines them. The file's placements could not be used:"
+    } else {
+        "The following STEP placements are missing:"
+    };
+    Some(format!("{summary}\n{details}"))
 }
 
 /// [`shell_face_refs`] for the PMI reader (a sibling module).
@@ -402,14 +455,19 @@ pub(super) fn collect_step_solids(text: &str) -> Result<ImportedBodies, String> 
 /// IMPORT3D feature: it keeps the solids, appearances and closure notes, and
 /// has no channel for diagnostics): it builds without them. Nothing a body is
 /// built from changes: the readings only read the chosen trims.
-pub(super) fn collect_step_solids_dropping_readings(text: &str) -> Result<ImportedBodies, String> {
-    collect_step_solids_with(text, false, false)
+pub(super) fn collect_step_solids_dropping_readings(text: &str, balls: super::BallHolds) -> Result<ImportedBodies, String> {
+    collect_step_solids_holding(text, false, false, balls)
 }
 
 /// [`collect_step_solids`], with `sheets` building each OPEN_SHELL as a sheet
 /// body instead of skipping it ([`Resolver::sheets`]), and `readings` off for
 /// a caller that drops the trim readings ([`Resolver::trim_readings`]).
 pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool) -> Result<ImportedBodies, String> {
+    collect_step_solids_holding(text, sheets, readings, super::BallHolds::default())
+}
+
+/// [`collect_step_solids_with`], the ball faces read as `balls` says.
+fn collect_step_solids_holding(text: &str, sheets: bool, readings: bool, balls: super::BallHolds) -> Result<ImportedBodies, String> {
     if !text.contains("ISO-10303-21") {
         return Err("step_import: not an ISO-10303-21 Part 21 file".into());
     }
@@ -421,6 +479,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     }
     let mut resolver = Resolver::new(&entities, derive_length_scale_mm(&entities));
     resolver.sheets = sheets;
+    resolver.balls = std::sync::Arc::new(balls);
     let resolver = if readings { resolver } else { resolver.without_trim_readings() };
     // The file's presentation entities, read ONCE. An uncoloured file leaves the
     // table empty and every appearance lookup short-circuits.
@@ -460,14 +519,20 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
             }
             return Ok(ImportedBodies {
                 bounded_trims: Vec::new(),
-                closure_notes: Vec::new(),
+                crossed_seams: occurrences.crossed_seams,
+                ball_sides: Vec::new(),
+                holds_missing: !resolver.balls.all_in(&[]),
+                closure_notes: occurrences.closure_notes,
+                edge_replacements: occurrences.edge_replacements,
                 refused_bodies: occurrences.refused_bodies,
                 failed_refusals: occurrences.failed_refusals,
                 solids: occurrences.solids,
                 appearances: occurrences.appearances,
-                face_refs: occurrences.face_refs,
+                sources: occurrences.sources,
                 failed: occurrences.failed,
                 first_error: occurrences.first_error,
+                missing_bodies: occurrences.missing_bodies,
+                placement_notice: refused_placements_notice(&occurrences.refusals, false),
                 stated_precisions_mm,
                 unstated_identity_band_mm,
                 sheets_skipped: occurrences.sheets_skipped,
@@ -529,14 +594,14 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
             matches!(body, StepBody::SurfaceModelShell { .. }),
             build_step_body(resolver, body).map(|(solid, readings)| {
                 let appearance = step_body_appearance(resolver, &styles, body, &solid);
-                let face_refs = super::pmi::body_face_refs(resolver, body, &solid);
-                (solid, appearance, face_refs, readings)
+                let source = super::pmi::BodySource::of(resolver, body, &solid, &readings);
+                (solid, appearance, source, readings)
             }),
         )
     };
     type BuiltBody = (
         bool,
-        Result<(BrepSolid, BodyAppearance, Vec<usize>, builder::readings::BodyReadings), StepBodyError>,
+        Result<(BrepSolid, BodyAppearance, super::pmi::BodySource, builder::readings::BodyReadings), StepBodyError>,
     );
     #[cfg(feature = "parallel")]
     let results: Vec<BuiltBody> = {
@@ -549,9 +614,13 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     }
     let mut solids = Vec::new();
     let mut appearances = Vec::new();
-    let mut face_refs = Vec::new();
+    let mut sources = Vec::new();
     let mut bounded_trims = Vec::new();
+    let mut crossed_seams = Vec::new();
+    let mut ball_sides = Vec::new();
+    let mut held = Vec::new();
     let mut closure_notes = Vec::new();
+    let mut edge_replacements = builder::edge_replacements::EdgeReplacements::default();
     let mut refused_bodies = Vec::new();
     let mut failed_refusals = Vec::new();
     // A mapping the structure lane refused, on a file whose structure yielded no
@@ -559,6 +628,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     // is what says why one of them is not where the file put it.
     let mut failed = refused.len();
     let mut first_error = refused.first().map(ToString::to_string);
+    let mut missing_bodies = MissingBodies::default();
     for (opportunistic, result) in results {
         match result {
             // An OPPORTUNISTIC (SHELL_BASED_SURFACE_MODEL) body that closes into a
@@ -576,11 +646,15 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
             // together — the vectors are parallel by construction, through
             // every skip arm below.
             Ok((solid, appearance, refs, readings)) => {
+                held.extend(readings.face_refs.values().map(|(face, _)| *face).filter(|&face| resolver.balls.holds(face)));
+                ball_sides.extend(resolver.balls.warning(&readings).map(|warning| (solids.len(), warning)));
                 solids.push(solid);
                 appearances.push(appearance);
-                face_refs.push(refs);
+                sources.push(refs);
                 bounded_trims.push(readings.bounded);
+                crossed_seams.push(readings.crossed_seams);
                 closure_notes.push(readings.closure);
+                edge_replacements.add(readings.edge_replacements);
             }
             // An open surface-model sheet is not a solid: skip it, whether its
             // builder said so in text or, since 2026-10-03, in a typed class;
@@ -592,9 +666,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
                 // reached the gate, so it closed topologically and built as a
                 // solid; what it is not is sound.
                 failed += 1;
-                if first_error.is_none() {
-                    first_error = Some(error.to_string());
-                }
+                missing_bodies.record(&error, &mut first_error);
                 let closure = error.closure_refusal();
                 if let StepBodyError::Refused(refusal) = error {
                     if closure {
@@ -609,13 +681,19 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     Ok(ImportedBodies {
         solids,
         appearances,
-        face_refs,
+        sources,
         failed,
         first_error,
+        missing_bodies,
+        placement_notice: refused_placements_notice(&refused, true),
         stated_precisions_mm,
         unstated_identity_band_mm,
         bounded_trims,
+        crossed_seams,
+        ball_sides,
+        holds_missing: !resolver.balls.all_in(&held),
         closure_notes,
+        edge_replacements,
         refused_bodies,
         failed_refusals,
         sheets_skipped,
@@ -1354,13 +1432,20 @@ fn resolve_rep_rel_transform(
 pub(super) struct AssemblyResult {
     pub(super) solids: Vec<BrepSolid>,
     /// Parallel to `solids`: each occurrence's STEP face refs (the part's).
-    pub(super) face_refs: Vec<Vec<usize>>,
+    pub(super) sources: Vec<super::pmi::BodySource>,
     /// Parallel to `solids`: the styled colour of the PART each occurrence
     /// instantiates. An occurrence is a placed copy of one part body, so every
     /// instance of a re-used part carries that part's colour.
     pub(super) appearances: Vec<BodyAppearance>,
+    /// Parallel to `solids`: what the shell-closure gate read, once for alike copies.
+    closure_notes: Vec<builder::ClosureNote>,
+    /// Parallel to `solids`: the faces whose added seam still meets a rim, on
+    /// the first copy of a part.
+    crossed_seams: Vec<Vec<builder::readings::SeamKept>>,
+    edge_replacements: builder::edge_replacements::EdgeReplacements,
     failed: usize,
     first_error: Option<String>,
+    missing_bodies: MissingBodies,
     /// Part bodies the shell-closure gate refused, typed, once per part; each
     /// occurrence of such a part is also counted in `failed`.
     refused_bodies: Vec<KernelRefusal>,
@@ -1502,10 +1587,14 @@ pub(super) fn resolve_assembly(
 
     let mut result = AssemblyResult {
         solids: Vec::new(),
-        face_refs: Vec::new(),
+        sources: Vec::new(),
         appearances: Vec::new(),
+        closure_notes: Vec::new(),
+        crossed_seams: Vec::new(),
+        edge_replacements: Default::default(),
         failed: 0,
         first_error: None,
+        missing_bodies: MissingBodies::default(),
         refusals: refusals.clone(),
         refused_bodies: Vec::new(),
         failed_refusals: Vec::new(),
@@ -1527,14 +1616,14 @@ pub(super) fn resolve_assembly(
     // occurrence. A build is keyed by (body, scale bits): two products share a
     // body only by sharing a representation, hence a context, so the scale is
     // redundant there, but a body reached at two units gets a build for each.
-    // The readings are dropped below, so the builds do not take them.
+    // The trim readings are dropped, so the builds do not take them.
     let build_part = |(body, scale_key): (StepBody, u64)| {
         let scaled = resolver.with_length_scale(f64::from_bits(scale_key));
         build_step_body(&scaled.without_trim_readings(), body)
-            .map(|(solid, _readings)| {
+            .map(|(solid, readings)| {
                 let appearance = step_body_appearance(&scaled, styles, body, &solid);
-                let face_refs = super::pmi::body_face_refs(&scaled, body, &solid);
-                (solid, appearance, face_refs)
+                let source = super::pmi::BodySource::of(&scaled, body, &solid, &readings);
+                (solid, appearance, source, readings.closure, readings.crossed_seams, readings.edge_replacements)
             })
             .map_err(|error| {
                 error.with_context(|text| format!("step_import: part body {body:?} failed to build: {text}"))
@@ -1560,7 +1649,7 @@ pub(super) fn resolve_assembly(
             }
         });
     }
-    let mut solid_cache: HashMap<(StepBody, u64), Result<(BrepSolid, BodyAppearance, Vec<usize>), StepBodyError>> =
+    let mut solid_cache: HashMap<_, _> =
         build_distinct_bodies(part_bodies, |(body, _)| step_body_face_count(resolver, body), &build_part)
             .into_iter()
             .collect();
@@ -1568,6 +1657,9 @@ pub(super) fn resolve_assembly(
     // Sheet part bodies already counted as skipped: once per part, like the
     // refusal lists below, not once per placement.
     let mut skipped_sheets: HashSet<StepBody> = HashSet::default();
+    // Where in `closure_notes` each part body's notes are.
+    let mut noted: HashMap<(StepBody, u64), Vec<usize>> = HashMap::default();
+    let mut counted_replacements = HashSet::default();
 
     walk_occurrences(resolver, edges, &transforms, |node| {
         // An instance styled on its own takes that colour over its part's body
@@ -1582,8 +1674,9 @@ pub(super) fn resolve_assembly(
             let items = body_style_items(resolver, body);
             let occurrence_color = node.path.iter().find_map(|&edge| styles.occurrence_item_color(edge, &items));
             let base = solid_cache.entry((body, scale_key)).or_insert_with(|| build_part((body, scale_key)));
-            let (base_solid, base_appearance, base_refs) = match base {
-                Ok((solid, appearance, refs)) => (solid.clone(), appearance.clone(), refs.clone()),
+            let (base_solid, base_appearance, base_source, base_note, base_seams, edge_replacements) = match base {
+                Ok((solid, appearance, source, note, seams, replacements)) =>
+                    (solid.clone(), appearance.clone(), source.clone(), note.clone(), seams.clone(), *replacements),
                 // An OPEN SHELL_BASED_SURFACE_MODEL sheet is not a solid body, so
                 // (as in the flat path) its build failure is skipped rather than
                 // counted against the genuine solid bodies — in text or typed,
@@ -1599,9 +1692,7 @@ pub(super) fn resolve_assembly(
                 }
                 Err(error) => {
                     result.failed += 1;
-                    if result.first_error.is_none() {
-                        result.first_error = Some(error.to_string());
-                    }
+                    result.missing_bodies.record(&error, &mut result.first_error);
                     let closure = error.closure_refusal();
                     if let StepBodyError::Refused(refusal) = error {
                         // Once per PART, not per occurrence: the cache hands
@@ -1622,14 +1713,17 @@ pub(super) fn resolve_assembly(
             // placement with `rigid: false` and its caller bakes a distinct part
             // (`BREP_render`'s `split_rigid`). Same answer, two shapes of it.
             match AffineTransform::new(node.world).and_then(|transform| {
-                transform_brep(&base_solid, transform, transform.determinant3() < 0.0)
+                Ok((transform_brep(&base_solid, transform, transform.determinant3() < 0.0)?, transform))
             }) {
-                Ok(positioned) => {
+                Ok((positioned, transform)) => {
                     if debug_on {
                         result.debug.push(format!(
                             "{} body{body:?} @ ({:.1}, {:.1}, {:.1})",
                             node.name, node.world[3], node.world[7], node.world[11]
                         ));
+                    }
+                    if counted_replacements.insert((body, scale_key)) {
+                        result.edge_replacements.add(edge_replacements);
                     }
                     result.solids.push(positioned);
                     // `transform_brep` clones and mutates faces IN PLACE, so the
@@ -1640,13 +1734,20 @@ pub(super) fn resolve_assembly(
                         appearance.body = occurrence_color;
                     }
                     result.appearances.push(appearance);
-                    result.face_refs.push(base_refs);
+                    result.sources.push(base_source);
+                    let note = base_note.placed(&transform, &product_name(resolver, node.pd));
+                    let earlier = noted.entry((body, scale_key)).or_default();
+                    result.crossed_seams.push(if earlier.is_empty() { base_seams } else { Vec::new() });
+                    if earlier.iter().any(|&at| result.closure_notes[at].counts(&note)) {
+                        result.closure_notes.push(builder::ClosureNote::AsAnEarlierCopy);
+                    } else {
+                        earlier.push(result.closure_notes.len());
+                        result.closure_notes.push(note);
+                    }
                 }
                 Err(error) => {
                     result.failed += 1;
-                    if result.first_error.is_none() {
-                        result.first_error = Some(error);
-                    }
+                    result.missing_bodies.record(error, &mut result.first_error);
                 }
             }
         }

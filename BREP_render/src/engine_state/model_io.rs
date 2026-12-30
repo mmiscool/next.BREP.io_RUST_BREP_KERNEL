@@ -123,21 +123,30 @@ impl EngineState {
     /// build report JSON (imported bodies + any per-feature error). A non-STEP
     /// payload is refused up front so a bad upload never leaves a dead feature.
     pub fn import_step_feature(&mut self, step_text: &str) -> Result<String, String> {
+        self.import_step_feature_as_chosen(step_text, None)
+    }
+
+    /// [`Self::import_step_feature`], keeping with the feature the ball faces
+    /// chosen for this text ([`Self::take_step_probe_of`]).
+    pub fn import_step_feature_as_chosen(&mut self, step_text: &str, holds: Option<brep_kernel::BallHolds>) -> Result<String, String> {
         if !step_text.contains("ISO-10303-21") {
             return Err("not a STEP file (missing the ISO-10303-21 header)".into());
         }
         let id = self.next_feature_id(&crate::features::feature_short_name("IMPORT3D"));
-        let feature = serde_json::json!({
+        let mut feature = serde_json::json!({
             "type": "IMPORT3D",
             "inputParams": { "id": id, "stepText": step_text },
             "persistentData": {},
         });
+        if let Some(holds) = holds {
+            feature["inputParams"][brep_kernel::BALL_HOLDS_PARAM] = serde_json::to_value(holds).map_err(|e| e.to_string())?;
+        }
         // The file's AP242 PMI, lifted ONCE into the document's pmi block with
         // references naming the faces / edges / vertices the feature will stamp
         // (the STEP text is never re-read for it). Read BEFORE the add so the
         // add's undo checkpoint precedes both writes: one undo removes the
         // feature and its PMI together.
-        let lifted = brep_kernel::read_step_pmi(step_text, &id).unwrap_or(None);
+        let (lifted, unplaced) = brep_kernel::read_step_pmi_report(step_text, &id).unwrap_or_default();
         // Frame the imported body once the (possibly async) run lands — see
         // [`EngineState::pending_fit`]. An immediate fit here would frame the still
         // empty scene under a background runner (native thread / wasm worker).
@@ -145,6 +154,9 @@ impl EngineState {
         let report = self.add_feature(&feature.to_string());
         if let Some(lifted) = lifted {
             self.pmi_merge_imported(lifted);
+        }
+        if !unplaced.is_empty() {
+            self.push_notice_as(super::NoticeSeverity::Warning, unplaced.join("\n"));
         }
         report
     }
@@ -177,7 +189,11 @@ impl EngineState {
     /// it, and its PMI is left out, since the annotations may reference
     /// solids the file no longer holds.
     pub fn export_step_text_selected(&mut self, document_name: &str, only: Option<&[String]>) -> Result<String, String> {
-        self.plugin_export_ready()?;
+        self.export_ready()?;
+        // A selection is written without PMI; the whole model with it.
+        if only.is_none() {
+            self.history.block_readable(crate::unreadable::PMI)?;
+        }
         // The component projection the structured lane places instances by is
         // the one the last run shipped (post-solve poses), so nothing has to be
         // synced here; the resident re-run below registers the geometry.
@@ -201,7 +217,7 @@ impl EngineState {
         // solids. The viewport's board is display triangles in no registry, so
         // these are handed to the writer as values, in the ROOT product beside
         // whatever the history made (`step_solids`).
-        let board = if only.is_some() { Default::default() } else { self.board_step_solids().unwrap_or_default() };
+        let board = if only.is_some() { Default::default() } else { self.board_step_solids()?.unwrap_or_default() };
         for notice in &board.notices {
             self.push_notice_as(super::NoticeSeverity::Warning, notice.clone());
         }
@@ -455,7 +471,7 @@ impl EngineState {
     /// auto-target SM.CUTOUT uses). Errs with the exact `"no sheet-metal body in
     /// the part"` when there is none, and loudly when several are ambiguous.
     fn flat_pattern_target_handle(&self) -> Result<u32, String> {
-        self.plugin_export_ready()?;
+        self.export_ready()?;
         let request: HistoryRequest = serde_json::from_value(self.run_request_value())
             .map_err(|e| format!("export flat pattern: history request: {e}"))?;
         let sheet_metal: Vec<(String, u32)> = self.plugin_resident_handles(&request)?
@@ -590,22 +606,15 @@ impl EngineState {
 
     /// Import a FreeCAD document (`.FCStd`): what it shows, placed, in one
     /// IMPORT3D feature carrying the bodies (`nativeBrep`), each named for its
-    /// object. The feature history is not rebuilt, and a warning notice says
-    /// so and names what was left out.
-    pub fn import_fcstd_feature(&mut self, bytes: &[u8]) -> Result<String, String> {
-        /// The left-out objects a notice names; it counts the rest.
-        const MOST_NAMED: usize = 8;
+    /// object. The feature history is not rebuilt: the import's report (as
+    /// `name`) says so and names each object left out.
+    pub fn import_fcstd_feature(&mut self, bytes: &[u8], name: &str) -> Result<String, String> {
         let read = brep_kernel::freecad::import_fcstd(bytes)?;
         let id = self.next_feature_id(&crate::features::feature_short_name("IMPORT3D"));
         let payload = brep_kernel::native_import_payload_named(&id, &read.bodies)?;
-        let mut notice = "Imported the final shapes of the FreeCAD document; its feature history is not rebuilt.".to_string();
-        if !read.left_out.is_empty() {
-            let named = read.left_out.iter().take(MOST_NAMED).cloned().collect::<Vec<_>>().join("; ");
-            let rest = read.left_out.len().saturating_sub(MOST_NAMED);
-            let more = if rest > 0 { format!("; and {rest} more") } else { String::new() };
-            notice.push_str(&format!(" Left out: {named}{more}."));
-        }
-        self.push_notice_as(super::NoticeSeverity::Warning, notice);
+        let mut warnings = vec!["Imported the final shapes of the FreeCAD document; its feature history is not rebuilt.".to_string()];
+        warnings.extend(read.left_out.iter().map(|object| format!("Left out: {object}.")));
+        self.report_import(name, None, warnings);
         let feature = serde_json::json!({
             "type": "IMPORT3D",
             "inputParams": { "id": id, "nativeBrep": payload },
@@ -628,7 +637,7 @@ impl EngineState {
     /// assembly components writes the same product tree the STEP export does,
     /// as subfigure definitions (308) placed by instances (408).
     pub fn export_iges_text_selected(&self, document_name: &str, only: Option<&[String]>) -> Result<String, String> {
-        self.plugin_export_ready()?;
+        self.export_ready()?;
         let request: HistoryRequest = serde_json::from_value(self.run_request_value())
             .map_err(|e| format!("export IGES: history request: {e}"))?;
         let mut named = self.plugin_resident_handles(&request)?;
@@ -680,7 +689,7 @@ impl EngineState {
     /// parts are read from beside `path` on disk (by base name, any case) and
     /// placed as its instances say, all in one IMPORT3D feature carrying the
     /// placed bodies (`nativeBrep`); a component whose file is not there is
-    /// left out with a warning notice naming it. Where there is no folder to
+    /// left out, and the import's report names it. Where there is no folder to
     /// read (the browser), an assembly is refused with a message that says so.
     pub fn import_solidworks_feature(&mut self, bytes: &[u8], path: &str, assembly: bool) -> Result<String, String> {
         if !assembly {
@@ -697,9 +706,10 @@ impl EngineState {
         };
         let report = brep_kernel::solidworks::import_solidworks_assembly_report(bytes, &mut resolve)?;
         // A component file not beside the assembly is left out, and said so.
-        for event in report.diagnostics.events.iter().filter(|e| e.code == brep_kernel::solidworks::MISSING_COMPONENT_FILE) {
-            self.push_notice_as(super::NoticeSeverity::Warning, event.message.clone());
-        }
+        let missing = report.diagnostics.events.iter().filter(|e| e.code == brep_kernel::solidworks::MISSING_COMPONENT_FILE);
+        let missing = missing.map(|e| e.message.clone()).collect();
+        let file = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+        self.report_import(&file, None, missing);
         let id = self.next_feature_id(&crate::features::feature_short_name("IMPORT3D"));
         let payload = brep_kernel::native_import_payload_with_appearance(&id, &report.solids, &report.appearances)?;
         let feature = serde_json::json!({
@@ -772,7 +782,7 @@ impl EngineState {
     /// assembly structure: every resident one that is not a tool body, or
     /// those named in `only`.
     fn part_export_handles(&self, format: &str, only: Option<&[String]>) -> Result<Vec<(String, u32)>, String> {
-        self.plugin_export_ready()?;
+        self.export_ready()?;
         if !self.assembly_components.is_empty() {
             return Err(format!("export {format}: an assembly document is not written as {format} yet; export it as STEP"));
         }
@@ -799,12 +809,18 @@ impl EngineState {
     /// lane a structureless probe, or a structure nothing built out of, falls
     /// back to.
     pub fn import_model_text_feature(&mut self, text: &str) -> Result<String, String> {
+        self.import_model_text_feature_as_chosen(text, None)
+    }
+
+    /// [`Self::import_model_text_feature`], keeping the ball faces the probe
+    /// chose for a STEP text.
+    pub fn import_model_text_feature_as_chosen(&mut self, text: &str, holds: Option<brep_kernel::BallHolds>) -> Result<String, String> {
         if brep_kernel::parasolid::is_xt_text(text) {
             self.import_xt_feature(text)
         } else if is_iges_text(text) {
             self.import_iges_feature(text)
         } else {
-            self.import_step_feature(text)
+            self.import_step_feature_as_chosen(text, holds)
         }
     }
 
@@ -853,16 +869,7 @@ impl EngineState {
     /// Every displayed triangle as `(normal, corners)`, the facets both STL
     /// encodings write. Errs when the scene has no triangles.
     fn stl_facets(&self, quality: MeshExportQuality) -> Result<Vec<StlFacet>, String> {
-        if quality != MeshExportQuality::Current {
-            return Self::stl_facets_from_bodies(self.mesh_export_bodies(quality)?);
-        }
-        let mut facets = Vec::new();
-        self.plugin_export_ready()?;
-        let tools = self.tool_bodies();
-        for solid in self.scene.solids().iter().filter(|s| !tools.contains(&s.name)) {
-            Self::append_stl_facets(&mut facets, &solid.mesh.indices, &|i| solid.mesh.positions[i]);
-        }
-        Self::nonempty_stl_facets(facets)
+        Self::stl_facets_from_bodies(self.mesh_export_bodies(quality, brep_kernel::Numbers::Single)?)
     }
 
     fn stl_facets_from_bodies(bodies: Vec<ExportMeshBody<'_>>) -> Result<Vec<StlFacet>, String> {
@@ -902,7 +909,7 @@ impl EngineState {
     }
 
     pub fn export_obj_text_with_quality(&self, quality: MeshExportQuality) -> Result<String, String> {
-        Self::obj_from_bodies(self.mesh_export_bodies(quality)?)
+        Self::obj_from_bodies(self.mesh_export_bodies(quality, brep_kernel::Numbers::Double)?)
     }
 
     fn obj_from_bodies(bodies: Vec<ExportMeshBody<'_>>) -> Result<String, String> {
@@ -1003,7 +1010,7 @@ impl EngineState {
         document_name: &str,
         quality: MeshExportQuality,
     ) -> Result<Vec<u8>, String> {
-        self.glb_from_bodies(document_name, self.mesh_export_bodies(quality)?)
+        self.glb_from_bodies(document_name, self.mesh_export_bodies(quality, brep_kernel::Numbers::Single)?)
     }
 
     fn glb_from_bodies(
@@ -1089,7 +1096,7 @@ impl EngineState {
     /// The scene's solids as the 3MF writers take them, coloured by the rule
     /// [`Self::export_3mf_bytes`] documents.
     fn three_mf_solids(&self, quality: MeshExportQuality) -> Result<Vec<brep_kernel::ThreeMfSolid>, String> {
-        Ok(self.three_mf_from_bodies(self.mesh_export_bodies(quality)?))
+        Ok(self.three_mf_from_bodies(self.mesh_export_bodies(quality, brep_kernel::Numbers::Single)?))
     }
 
     fn three_mf_from_bodies(&self, bodies: Vec<ExportMeshBody<'_>>) -> Vec<brep_kernel::ThreeMfSolid> {
@@ -1114,9 +1121,35 @@ impl EngineState {
         document_name: &str,
         quality: MeshExportQuality,
     ) -> Result<(MeshExportPayload, MeshExportAccuracy), String> {
-        let (bodies, report) = self.audited_mesh_export_bodies(quality)?;
+        self.export_mesh_with_accuracy_and_notes(kind, document_name, quality)
+            .map(|(payload, report, _)| (payload, report))
+    }
+
+    /// [`Self::export_mesh_with_accuracy`] with the notices of [`Self::export_mesh`].
+    pub fn export_mesh_with_accuracy_and_notes(
+        &self,
+        kind: MeshExportKind,
+        document_name: &str,
+        quality: MeshExportQuality,
+    ) -> Result<(MeshExportPayload, MeshExportAccuracy, Vec<String>), String> {
+        let (bodies, report, notes) = self.audited_mesh_export_bodies(quality, kind.numbers())?;
+        Ok((self.mesh_file(kind, document_name, bodies)?, report, notes))
+    }
+
+    /// The scene as a mesh file of `kind`, with the notices of the faces it does not show with their area.
+    pub fn export_mesh(
+        &self,
+        kind: MeshExportKind,
+        document_name: &str,
+        quality: MeshExportQuality,
+    ) -> Result<(MeshExportPayload, Vec<String>), String> {
+        let (bodies, notes) = self.noted_mesh_export_bodies(quality, kind.numbers())?;
+        Ok((self.mesh_file(kind, document_name, bodies)?, notes))
+    }
+
+    fn mesh_file(&self, kind: MeshExportKind, document_name: &str, bodies: Vec<ExportMeshBody<'_>>) -> Result<MeshExportPayload, String> {
         use MeshExportPayload::{Bytes, Text};
-        let payload = match kind {
+        Ok(match kind {
             MeshExportKind::Stl => Bytes(Self::binary_stl_from_facets(
                 Self::stl_facets_from_bodies(bodies)?,
             )?),
@@ -1133,8 +1166,7 @@ impl EngineState {
                 let (bytes, _) = brep_kernel::write_3mf_bambu(&self.three_mf_from_bodies(bodies), document_name)?;
                 Bytes(bytes)
             }
-        };
-        Ok((payload, report))
+        })
     }
 
     /// The solids a 3D PDF shows ([`crate::sheets::pdf3d::Body`]): every
@@ -1160,13 +1192,13 @@ impl EngineState {
                     .iter()
                     .map(|face| colors.get(&face.name).copied().unwrap_or(body))
                     .collect();
+                let mesh = solid.drawn();
                 crate::sheets::pdf3d::Body {
                     name: solid.name.clone(),
-                    positions: solid.mesh.positions.clone(),
-                    normals: solid.mesh.normals.clone(),
-                    indices: solid.mesh.indices.clone(),
-                    triangle_colors: solid
-                        .mesh
+                    positions: mesh.positions.clone(),
+                    normals: mesh.normals.clone(),
+                    indices: mesh.indices.clone(),
+                    triangle_colors: mesh
                         .face_ids
                         .iter()
                         .map(|face| face_colors.get(*face as usize).copied().unwrap_or(body))
@@ -1175,7 +1207,7 @@ impl EngineState {
                         .edges
                         .iter()
                         .filter(|edge| !edge.aux && !edge.centerline && edge.polyline.len() >= 2)
-                        .map(|edge| edge.polyline.clone())
+                        .map(|edge| solid.drawn_line(edge).to_vec())
                         .collect(),
                 }
             })
@@ -1316,8 +1348,7 @@ pub struct StepAssemblyReport {
     /// graceful-degradation contract, carried up to this altitude. Summed over
     /// every level a nested import built.
     pub failed_products: usize,
-    /// The first thing that went wrong, from the kernel's body-build errors or
-    /// this lane's own encode failures.
+    /// Counted body omissions and the first import issue, when either exists.
     pub first_error: Option<String>,
     /// The structured lane did not run: the file carries no usable structure, or
     /// nothing in it encoded, so the bodies were imported through the flat lane
@@ -1391,8 +1422,8 @@ impl EngineState {
         let id = self.submit_step_probe(step_text);
         // Inline answers inside `submit`'s own pump; a background runner has
         // not answered yet and this call must not pretend it has.
-        match self.take_step_probe() {
-            Some((answered, outcome)) if answered == id => match outcome {
+        match self.take_step_probe_of(id) {
+            Some((outcome, _)) => match outcome {
                 super::StepProbeOutcome::Structure(probe) => Ok(Some(probe)),
                 // Only `submit_step_outline` asks for one; this is the full read.
                 super::StepProbeOutcome::Outline(_) => Ok(None),
@@ -1401,7 +1432,7 @@ impl EngineState {
             },
             _ => Err(
                 "the STEP probe is still running on the background runner — use \
-                 submit_step_probe / take_step_probe"
+                 submit_step_probe / take_step_probe_of"
                     .into(),
             ),
         }
@@ -1410,7 +1441,7 @@ impl EngineState {
     /// SUBMIT a STEP text to be probed for product structure on the runner
     /// (the parse builds every product's bodies: seconds for a real assembly,
     /// which is why it leaves the UI thread). The answer arrives through
-    /// [`Self::take_step_probe`] under the returned id, after a later `pump`;
+    /// [`Self::take_step_probe_of`] under the returned id, after a later `pump`;
     /// a found structure is stashed for [`Self::import_probed_step_assembly`].
     /// Any earlier stash is dropped now — the probe REPLACES it on every
     /// outcome, so a stale parse can never be consumed for the wrong file.
@@ -1430,7 +1461,7 @@ impl EngineState {
     /// product structure on the runner WITHOUT building a body
     /// (`brep_kernel::read_step_assembly_outline`), so the import dialog can
     /// ask its question within the parse time instead of after every
-    /// product's geometry. Answered through [`Self::take_step_probe`] as
+    /// product's geometry. Answered through [`Self::take_step_probe_of`] as
     /// [`super::StepProbeOutcome::Outline`] (nothing stashed: the full read is
     /// [`Self::submit_step_probe`], once the user has chosen), `Flat` or
     /// `Failed`. Drops any earlier stash, as the full probe does. An IGES text
@@ -1439,8 +1470,19 @@ impl EngineState {
         self.submit_step_read(step_text, true)
     }
 
+    /// SUBMIT the choice of a STEP file's ball faces alone, for an import that
+    /// asks nothing: answered as [`Self::submit_step_outline`] is, but the
+    /// structure stashed for the import dialog stays.
+    pub fn submit_ball_choice(&mut self, step_text: &str) -> u64 {
+        self.submit_read(step_text, true)
+    }
+
     fn submit_step_read(&mut self, step_text: &str, outline_only: bool) -> u64 {
         self.pending_step_assembly = None;
+        self.submit_read(step_text, outline_only)
+    }
+
+    fn submit_read(&mut self, step_text: &str, outline_only: bool) -> u64 {
         let id = self.next_step_probe_id;
         self.next_step_probe_id = self.next_step_probe_id.wrapping_add(1);
         // IGES structure is a subfigure instance (408) in the directory; a
@@ -1452,7 +1494,8 @@ impl EngineState {
         } else {
             step_text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE")
         };
-        if !may_have_structure {
+        let choose_balls = outline_only && brep_kernel::may_choose_ball_holds(step_text);
+        if !may_have_structure && !choose_balls {
             self.step_probe_results
                 .push_back((id, super::StepProbeOutcome::Flat));
             return id;
@@ -1462,6 +1505,7 @@ impl EngineState {
             id,
             text: step_text.to_string(),
             outline_only,
+            choose_balls,
         });
         self.pump();
         id
@@ -1473,17 +1517,101 @@ impl EngineState {
     pub fn forget_step_probe(&mut self, id: u64) {
         self.pending_step_probes.remove(&id);
         self.step_probe_results.retain(|(answered, _)| *answered != id);
+        self.chosen_ball_holds.remove(&id);
     }
 
-    /// The oldest answered probe, if any: its submission id and what it found.
-    pub fn take_step_probe(&mut self) -> Option<(u64, super::StepProbeOutcome)> {
-        self.step_probe_results.pop_front()
+    /// The answer to probe `id` and the ball faces chosen for its file, if it
+    /// has answered; the answers to others stay for whoever asked.
+    pub fn take_step_probe_of(&mut self, id: u64) -> Option<(super::StepProbeOutcome, Option<brep_kernel::BallHolds>)> {
+        let at = self.step_probe_results.iter().position(|(answered, _)| *answered == id)?;
+        let (_, outcome) = self.step_probe_results.remove(at)?;
+        Some((outcome, self.chosen_ball_holds.remove(&id)))
+    }
+
+    /// Whether probe `id` has answered: `None` while it runs, `false` where a
+    /// cancelled run or a document switch dropped it.
+    pub fn step_probe_answered(&self, id: u64) -> Option<bool> {
+        (!self.pending_step_probes.contains(&id)).then(|| self.step_probe_results.iter().any(|(answered, _)| *answered == id))
     }
 
     /// Whether a submitted probe has not been answered yet — the app keeps the
     /// frame loop alive (and the panel its "reading…" status) while it is.
     pub fn step_probes_pending(&self) -> bool {
         !self.pending_step_probes.is_empty()
+    }
+
+    /// Submit one round of an OpenSCAD import to this document's runner; its
+    /// outcome comes back through [`Self::take_scad_import`] after a later
+    /// `pump` (an inline runner has it at once). A round replaces the one
+    /// before. Dropping the engine stops the import.
+    pub fn submit_scad_import(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        answers: &[crate::scad_import::ScadAnswer],
+        files: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        use crate::scad_import::{ScadImportJob, ScadImportOutcome, ScadImportStep};
+        let id = self.next_scad_import_id;
+        self.next_scad_import_id += 1;
+        self.revive_runner_if_down();
+        self.scad_import_result = None;
+        self.pending_scad_import = Some((id, name.to_string(), ScadImportStep::Running(name.to_string())));
+        let job = ScadImportJob { id, name: name.to_string(), bytes: bytes.to_vec(), answers: answers.to_vec(), files: files.clone() };
+        if !self.runner.submit_scad_import(job) {
+            self.pending_scad_import = None;
+            self.scad_import_result = Some(ScadImportOutcome::Failed(format!("{name}: the document's background worker does not answer")));
+        }
+        self.pump();
+    }
+
+    /// Puts an imported history after what the document holds, as one undo
+    /// step: its `features`, its `expressions` after the document's own.
+    pub fn add_imported_history(&mut self, features: Vec<serde_json::Value>, expressions: &str) -> Result<(), String> {
+        self.refuse_duplicate_ids(&features)?;
+        let mut imported = serde_json::json!({ "features": features });
+        super::history_ops::stamp_sketch_loop_ids(&mut imported);
+        let features = imported["features"].as_array().cloned().unwrap_or_default();
+        // Inside a group already open (a script's run) it is part of that step.
+        let group = self.history.group_open().is_none().then(|| self.history.group_begin());
+        if !expressions.trim().is_empty() {
+            let own = self.history.expressions();
+            let both = if own.trim().is_empty() { expressions.to_string() } else { format!("{own}\n{expressions}") };
+            self.history.set_expressions(&brep_kernel::format_expressions(&both));
+        }
+        let before = self.history.len();
+        self.pending_fit = true;
+        let report = self.add_features(&features);
+        let added = self.history.len() == before + features.len();
+        if !added {
+            self.pending_fit = false;
+        }
+        if let Some(group) = group {
+            self.history_group_end(group, !added)?;
+        }
+        if added { Ok(()) } else { Err(format!("the document did not take it: {report}")) }
+    }
+
+    /// Stop waiting for the import: its answer, when it comes, is dropped.
+    pub fn forget_scad_import(&mut self) {
+        self.pending_scad_import = None;
+        self.scad_import_result = None;
+    }
+
+    /// The outcome of the round submitted last, once.
+    pub fn take_scad_import(&mut self) -> Option<crate::scad_import::ScadImportOutcome> {
+        self.scad_import_result.take()
+    }
+
+    /// The file of the OpenSCAD import under way and what is being done.
+    pub fn scad_import_step(&self) -> Option<(&str, &crate::scad_import::ScadImportStep)> {
+        self.pending_scad_import.as_ref().map(|(_, name, step)| (name.as_str(), step))
+    }
+
+    /// Whether an OpenSCAD import waits for its runner, or for its outcome to
+    /// be taken.
+    pub fn scad_import_pending(&self) -> bool {
+        self.pending_scad_import.is_some() || self.scad_import_result.is_some()
     }
 
     /// Import the assembly [`Self::probe_step_assembly`] stashed: one
@@ -1505,6 +1633,7 @@ impl EngineState {
         opts: StepAssemblyImport,
         sink: &mut dyn PartSink,
     ) -> Result<StepAssemblyReport, String> {
+        self.history.block_readable(crate::unreadable::PARTS_LIBRARY)?;
         let assembly = self.pending_step_assembly.take().ok_or_else(|| {
             "import STEP assembly: nothing probed (call probe_step_assembly first)".to_string()
         })?;
@@ -1541,6 +1670,7 @@ impl EngineState {
         doc_name: &str,
         opts: StepAssemblyImport,
     ) -> Result<StepAssemblyReport, String> {
+        self.history.block_readable(crate::unreadable::PARTS_LIBRARY)?;
         let structured = self.probe_step_assembly(step_text)?.is_some();
         let outcome = structured.then(|| {
             let assembly = self
@@ -1825,6 +1955,18 @@ impl EngineState {
                      component for; the annotations are kept unresolved"
                 ),
             );
+        }
+        let missing_bodies: usize = assembly.products.iter().map(|product| product.failed_bodies).sum();
+        if missing_bodies > 0 {
+            let imported_bodies: usize = assembly.products.iter().map(|product| product.bodies.len()).sum();
+            let total = imported_bodies + missing_bodies;
+            let count = format!(
+                "{missing_bodies} of {total} body definitions in this assembly could not be read and are missing"
+            );
+            first_error = Some(match first_error {
+                Some(reason) => format!("{count}. First import issue: {reason}"),
+                None => count,
+            });
         }
         Consumed::Imported(StepAssemblyReport {
             // DISTINCT entries, not distinct keys: `add_part_to_library` reuses

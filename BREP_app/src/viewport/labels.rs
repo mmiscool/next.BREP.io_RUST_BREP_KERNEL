@@ -1530,6 +1530,24 @@ impl super::Viewport {
             });
     }
 
+    /// The model's bodies may not be the ones that were saved (its weldment
+    /// settings, or a part, cannot be read): said at the top of the view for as
+    /// long as it is so. Takes no presses.
+    pub(super) fn draw_body_notice(ctx: &egui::Context, rect: egui::Rect, reason: &str) {
+        egui::Area::new(egui::Id::new("brep-body-notice"))
+            .order(egui::Order::Middle)
+            .interactable(false)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(rect.center_top() + egui::vec2(0.0, 8.0))
+            .constrain_to(rect)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width((rect.width() - 32.0).clamp(160.0, 560.0));
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("{reason} The bodies shown may not be the saved ones."));
+                });
+            });
+    }
+
     /// Mark the Transform Face PIVOT when the gizmo has moved off it.
     ///
     /// The feature turns about its stored `pivot`, and the gizmo sits at

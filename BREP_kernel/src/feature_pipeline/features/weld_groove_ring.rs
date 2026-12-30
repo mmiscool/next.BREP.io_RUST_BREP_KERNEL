@@ -1,5 +1,6 @@
 //! Closed-root external V grooves between two straight, coaxial pipe ends.
 use super::{common, fit, rigid_member};
+use crate::feature_pipeline::features::{frame_sides::Sides, weld_names};
 use crate::feature_pipeline::{EdgeRef, FeatureContext, FeatureResult, ScenePoint};
 use crate::{AffineTransform, BrepSolid, Vec3};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
@@ -210,7 +211,7 @@ fn opposite_shoulder(
     let prefix = part
         .rsplit_once(':')
         .map_or("", |(path, _)| &part[..path.len() + 1]);
-    let names = [format!("{prior}:Prep1Face1"), format!("{prior}:Prep2Face1")];
+    let names = [0, 1].map(|part| weld_names::prepared_flank(prior, part));
     let mut matching = shell.faces.iter().filter(|side| {
         let name = side
             .name
@@ -527,7 +528,7 @@ pub(super) fn build(
                 [root, -direction * margin],
             ],
             &[
-                Some(format!("{}:Prep{}Face1", ctx.id, side + 1)),
+                Some(weld_names::prepared_flank(&ctx.id, side)),
                 None,
                 None,
                 None,
@@ -563,12 +564,12 @@ pub(super) fn build(
 
     let seam = crate::make_circle(origin, a.normal, root)?;
     let bead = if generate {
-        let bead = revolved(
+        let mut bead = revolved(
             &[[root, 0.0], [outer, -width], [outer, width]],
-            &(1..=3)
-                .map(|index| Some(format!("{}:BeadFace{index}", ctx.id)))
-                .collect::<Vec<_>>(),
+            &weld_names::revolved_labels(3).0,
         )?;
+        let sides = ["Flank1", "Cap", "Flank2"].map(str::to_string).to_vec();
+        weld_names::name_bead(&mut bead, &ctx.id, &Sides::plain(sides), None);
         let volume = measure(&bead, &ctx.id)?;
         if !close_volume(volume, expected) {
             return Err(format!(

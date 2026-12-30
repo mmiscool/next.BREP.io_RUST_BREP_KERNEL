@@ -111,6 +111,12 @@ fn metadata_set_many(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> 
     if let Some(bad) = a.items.iter().position(|item| item.key.trim().is_empty()) {
         return Err(format!("items[{bad}]: metadata key is empty (nothing was written)"));
     }
+    // Or on an object whose attributes cannot be written.
+    for (index, item) in a.items.iter().enumerate() {
+        if let Some(why) = ctx.app.docs.engine().metadata_kept(&item.name) {
+            return Err(format!("items[{index}]: {why} (nothing was written)"));
+        }
+    }
     for item in &a.items {
         ctx.app.docs.engine_mut().set_metadata_attribute(&item.name, &item.key, &text_of(&item.value));
     }

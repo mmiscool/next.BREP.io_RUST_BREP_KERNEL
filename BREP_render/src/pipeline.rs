@@ -497,6 +497,21 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
     SceneLayout { order, handles, reused, creators, entity_origin }
 }
 
+/// The notice for a solid whose mesh disagrees with the computed area of some faces (`drawn_area.rs`). Which of the two
+/// is right it does not know. `face_name` answers by the face's place in the solid.
+pub(crate) fn drawn_off_note<'a>(
+    solid: &str,
+    off: &[brep_kernel::FaceDrawnOff],
+    face_name: impl Fn(usize) -> Option<&'a str>,
+) -> Option<String> {
+    let first = face_name(off.first()?.face).filter(|name| !name.is_empty()).unwrap_or("without a name");
+    let faces = match off.len() - 1 {
+        0 => format!("Face {first} of {solid}: the drawn mesh of this face and its"),
+        more => format!("Face {first} of {solid} and {more} more: the drawn mesh of these faces and their"),
+    };
+    Some(format!("{faces} computed area disagree; the part was not changed by this."))
+}
+
 /// Executes history without accessing the render scene and emits display deltas.
 /// Tracks resident handles so unchanged solids retain their meshes and GPU
 /// buffers when the main thread applies the resulting [`RunOutput`].
@@ -507,6 +522,9 @@ pub struct SceneRunner {
     /// Last emitted handle per solid name. Handles are never recycled, so a
     /// matching handle identifies a cache replay whose display can be reused.
     last_sent: HashMap<String, u32>,
+    /// What the last mesh of a solid was told not to show rightly, with the handle it was made from: a solid that is not
+    /// meshed again keeps its notice.
+    drawn_off: HashMap<String, (u32, String)>,
     /// Baseline tessellation LOD. A change clears `last_sent` so even unchanged
     /// handles receive meshes built with the new chord tolerance.
     last_lod: f64,
@@ -802,6 +820,7 @@ impl SceneRunner {
             plugins: None,
             plugin_error: None,
             last_sent: HashMap::new(),
+            drawn_off: HashMap::new(),
             last_lod: 1.0,
             parts_library_revision: None,
             parts_library_names: std::collections::BTreeSet::new(),
@@ -1037,6 +1056,10 @@ impl SceneRunner {
             let payload = payloads.next().expect("one payload per fresh solid");
             match payload {
                 Ok(payload) => {
+                    match drawn_off_note(name, &payload.drawn_off, |at| payload.faces.get(at)?.1.as_deref()) {
+                        Some(note) => self.drawn_off.insert(name.clone(), (handle, note)),
+                        None => self.drawn_off.remove(name),
+                    };
                     let mut solid = solid_display_from_payload(name, payload);
                     solid.source_handle = handle;
                     // Runner thread → the SheetTree thread-local is warm here; stamp
@@ -1054,6 +1077,14 @@ impl SceneRunner {
         }
 
         self.last_sent = next_sent;
+        self.drawn_off.retain(|name, (handle, _)| self.last_sent.get(name) == Some(handle));
+        // In the order of the solids, on the feature that made each. A solid without one has no place for a notice here;
+        // its mesh files still tell it.
+        for name in &layout.order {
+            if let (Some((_, note)), Some(feature)) = (self.drawn_off.get(name), layout.creators.get(name)) {
+                report.feature_notes.push(format!("{feature}: {note}"));
+            }
+        }
         // Eager provenance for the run's final resident solids (the applier stores
         // this map main-side so per-frame provenance queries never re-run history).
         let provenance: Vec<(String, String)> = layout

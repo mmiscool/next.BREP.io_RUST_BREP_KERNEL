@@ -1,6 +1,6 @@
 //! Shared memo of raw faces built by the partial-cylinder display band route.
 
-use super::{face_memo, EdgeSamples, FaceRecord, HashMap, Mesh};
+use super::{face_memo, EdgeSamples, FaceRecord, HashMap, Mesh, MeshPurpose};
 use crate::env_read::Mode;
 use crate::mass_properties::TwoLane;
 use std::mem::size_of;
@@ -123,13 +123,14 @@ pub(super) fn key(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord: f64,
+    purpose: MeshPurpose,
 ) -> Option<Key> {
     // The ordinary content key hashes the stored surface and pcurve bits
     // and shared samples. This cache is used only for the forced cylinder
     // band route, so it cannot serve a fragment from a different route.
     let mut lane = TwoLane::new();
     lane.bool(crate::env_read::read_once_enabled());
-    for word in context.into_iter().chain(face_memo::key(face, samples, chord)) {
+    for word in context.into_iter().chain(face_memo::key(face, samples, chord, purpose)) {
         lane.u64(word);
     }
     Some(lane.finish())

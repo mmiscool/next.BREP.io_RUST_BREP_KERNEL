@@ -7,7 +7,7 @@ mod earclip;
 pub mod zero_area_fan;
 mod interior;
 mod station_index;
-mod box_index;
+pub(crate) mod box_index;
 mod host_index;
 
 pub use chains::*;

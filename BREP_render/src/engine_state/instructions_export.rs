@@ -74,8 +74,16 @@ impl InstructionsPdfExport {
 }
 
 impl EngineState {
+    /// Whether the instructions can be written whole: the model's content and
+    /// the saved views their pictures are drawn from can be read.
+    fn instructions_readable(&self) -> Result<(), String> {
+        self.list_readable()?;
+        self.history.block_readable(crate::unreadable::PMI)
+    }
+
     /// Begin without waiting for topology or projecting any picture.
     pub fn begin_instructions_pdf(&mut self) -> Result<InstructionsPdfExport, String> {
+        self.instructions_readable()?;
         if self.run_pending() { return Err("wait for the model to finish rebuilding before exporting".into()); }
         let block = self.instructions_required()?;
         let layout = print::layout(&block)?;
@@ -275,6 +283,7 @@ impl EngineState {
     /// the exact pass ([`Self::instructions_topology_ready`]). Returns the
     /// bytes and the page count.
     pub fn instructions_pdf(&mut self) -> Result<(Vec<u8>, usize), String> {
+        self.instructions_readable()?;
         let block = self.instructions_required()?;
         self.instructions_topology_ready();
         let layout = print::layout(&block)?;
@@ -296,6 +305,7 @@ impl EngineState {
     /// One step's picture as SVG: its number and title over its view, hidden
     /// lines removed by the exact pass ([`Self::instructions_topology_ready`]).
     pub fn instructions_step_svg(&mut self, step_id: &str) -> Result<String, String> {
+        self.instructions_readable()?;
         let block = self.instructions_required()?;
         let step = block.step(step_id).ok_or_else(|| format!("no step '{step_id}'"))?;
         self.instructions_topology_ready();
@@ -312,6 +322,7 @@ impl EngineState {
     /// placed in grey, what comes later left out, each part where the view's
     /// explode rows put it.
     pub fn instructions_step_png(&self, step_id: &str, size: u32) -> Result<Vec<u8>, String> {
+        self.instructions_readable()?;
         let block = self.instructions_required()?;
         let step = block.step(step_id).ok_or_else(|| format!("no step '{step_id}'"))?;
         let view_id = step.view.as_deref().ok_or_else(|| format!("step '{step_id}' has no view: run the wizard or pick one"))?;
@@ -374,6 +385,7 @@ impl EngineState {
     /// step's camera from its view, its picture and its view's PMI, and the
     /// assembly's tree with each part's thumbnail. What PLM serves per revision and the offline copy inlines.
     pub fn instructions_player_data(&self) -> Result<PlayerData, String> {
+        self.instructions_readable()?;
         let block = self.instructions_required()?;
         let unposed = self.instructions_export_displays();
         let mut scene = player::Scene::default();

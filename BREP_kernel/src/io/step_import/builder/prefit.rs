@@ -70,6 +70,8 @@ struct Job {
     /// The face's loops as the aliasing scan reads them; empty under the
     /// joint pass's trace.
     loops: Vec<Vec<super::alias_verdicts::ScanCoedge>>,
+    /// The face's trims are held at the poles ([`crate::pcurve::HeldPoleEnds`]).
+    held: bool,
 }
 
 /// The pending fits of one body; dropping it cancels the jobs not yet started.
@@ -87,7 +89,8 @@ impl Prefits {
 }
 
 fn fit_job(job: Job) -> FaceFits {
-    let Job { surface, tolerance, coedges, readings, loops } = job;
+    let Job { surface, tolerance, coedges, readings, loops, held } = job;
+    let _held = crate::pcurve::HeldPoleEnds::open(held);
     let fits = coedges
         .into_iter()
         .map(|(edge_id, forward, curve, t0, t1)| {
@@ -168,7 +171,7 @@ impl<'a> SolidBuilder<'a> {
                     );
                 }
             }
-            jobs.push(Job { surface: face.surface.clone(), tolerance: loop_pcurve_tolerance(&face.surface)?, coedges, readings, loops });
+            jobs.push(Job { surface: face.surface.clone(), tolerance: loop_pcurve_tolerance(&face.surface)?, coedges, readings, loops, held: self.resolver.balls.holds(face.face_ref) });
         }
         let Some(slots) = crate::claim_slots::ClaimSlots::spawn(jobs, fit_job) else {
             return Ok(None);

@@ -1,3 +1,4 @@
+use super::null_space::{null_space, NullSpace};
 use crate::solver_linear_algebra::{row_reduce, solve_spd};
 use super::*;
 
@@ -517,12 +518,6 @@ impl Engine {
         // Constraint Jacobian J (m x n) by central finite differences.
         let jac = finite_diff_jacobian(&residuals, &coords, &free_global, scale, m);
 
-        // Jᵀ (n x m), taken before `rank_and_nullspace` consumes `jac`: its
-        // null space is J's LEFT null space, which is what names a conflict.
-        let jac_t: Vec<Vec<f64>> = (0..n)
-            .map(|col| (0..m).map(|row| jac[row][col]).collect())
-            .collect();
-
         // Per-row residual in LENGTH units. The raw residuals are a mix of
         // lengths (distance, coincident), areas (parallel, perpendicular) and
         // angles, so no single tolerance can read them as authored. Dividing a
@@ -545,9 +540,9 @@ impl Engine {
             .map(|(&v, &norm)| v / norm.max(norm_floor))
             .collect();
 
-        // The rows again for the freedom report below (the rank pass consumes them).
-        let jac_rows = jac.clone();
-        let (rank, basis) = rank_and_nullspace(jac, m, n);
+        // By the groups of coordinates the rows tie together, so a sketch of many
+        // loose pieces costs what its pieces cost (`null_space.rs`).
+        let NullSpace { groups, rank, directions: basis } = null_space(&jac, n, DOF_RANK_REL_TOL);
         let dof = n - rank;
         let redundant = m.saturating_sub(rank);
 
@@ -593,6 +588,7 @@ impl Engine {
             // is `{0}` — there is no certificate to look for, so skip the second
             // elimination entirely and go straight to naming the violated rows.
             let left_basis = if redundant > 0 {
+                let jac_t: Vec<Vec<f64>> = (0..n).map(|col| (0..m).map(|row| jac[row][col]).collect()).collect();
                 rank_and_nullspace(jac_t, n, m).1
             } else {
                 Vec::new()
@@ -670,23 +666,25 @@ impl Engine {
         // component at its x or y column. Fixed points are always locked.
         let basis_maxabs: Vec<f64> = basis
             .iter()
-            .map(|v| v.iter().fold(0.0f64, |a, &x| a.max(x.abs())).max(1e-300))
+            .map(|v| v.values.iter().fold(0.0f64, |a, &x| a.max(x.abs())).max(1e-300))
             .collect();
+        // Each group's directions, in the basis' order.
+        let mut of_group: Vec<Vec<usize>> = vec![Vec::new(); groups.columns.len()];
+        for (k, v) in basis.iter().enumerate() {
+            of_group[v.group].push(k);
+        }
         let mut point_mobility = Map::new();
         for i in 0..npts {
             let key = fmt_id(&self.points[i].id);
             let locked = match point_cols[i] {
                 None => true,
                 Some((cx, cy)) => {
-                    let mut movable = false;
-                    for (k, v) in basis.iter().enumerate() {
-                        let comp = (v[cx] / basis_maxabs[k]).hypot(v[cy] / basis_maxabs[k]);
-                        if comp > DOF_MOBILITY_TOL {
-                            movable = true;
-                            break;
-                        }
-                    }
-                    !movable
+                    let (gx, gy) = (groups.of[cx].0, groups.of[cy].0);
+                    let movable = |k: &usize| {
+                        let (x, y) = (basis[*k].at(&groups, cx), basis[*k].at(&groups, cy));
+                        (x / basis_maxabs[*k]).hypot(y / basis_maxabs[*k]) > DOF_MOBILITY_TOL
+                    };
+                    !(of_group[gx].iter().any(movable) || (gy != gx && of_group[gy].iter().any(movable)))
                 }
             };
             point_mobility.insert(
@@ -697,14 +695,17 @@ impl Engine {
 
         // A geometry is locked iff all of its defining points are locked.
         let mut geometry_mobility = Map::new();
+        let mut first_of: HashMap<PointKey, usize> = HashMap::default();
+        for (i, p) in self.points.iter().enumerate() {
+            first_of.entry(point_key(&p.id)).or_insert(i);
+        }
         for geo in &self.geometries {
             let Some(obj) = geo.as_object() else { continue };
             let key = fmt_id(obj.get("id").unwrap_or(&Value::Null));
             let mut locked = true;
             if let Some(pts) = obj.get("points").and_then(Value::as_array) {
                 for pid in pts {
-                    let pk = point_key(pid);
-                    if let Some(idx) = self.points.iter().position(|p| point_key(&p.id) == pk) {
+                    if let Some(&idx) = first_of.get(&point_key(pid)) {
                         let mk = fmt_id(&self.points[idx].id);
                         if point_mobility.get(&mk).and_then(Value::as_str) == Some("movable") {
                             locked = false;
@@ -721,7 +722,7 @@ impl Engine {
 
         // Which way each point can still move, each geometry's remaining freedoms,
         // and the constraints that repeat earlier ones (sketch_solver/freedom.rs).
-        let freedom = self.freedom_report(&basis, &point_cols, &jac_rows, &row_owner, &conflicting_ids);
+        let freedom = self.freedom_report(&basis, &of_group, &groups, &point_cols, &jac, &row_owner, &conflicting_ids);
 
         let mut diag = Map::new();
         diag.insert("dof".into(), Value::Number(dof.into()));
@@ -835,7 +836,7 @@ impl Engine {
 
 /// Relative pivot tolerance for the numerical rank. Comfortably above the
 /// central-difference noise floor yet below any genuine constraint derivative.
-const DOF_RANK_REL_TOL: f64 = 1e-9;
+pub(super) const DOF_RANK_REL_TOL: f64 = 1e-9;
 /// A null-space component below this (per basis vector, L-inf normalized) is
 /// treated as zero when deciding whether a point can still move.
 pub(super) const DOF_MOBILITY_TOL: f64 = 1e-6;

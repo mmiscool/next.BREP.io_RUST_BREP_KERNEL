@@ -34,6 +34,7 @@ pub mod kicad;
 pub mod kicad_git;
 pub mod netlist;
 pub mod note;
+pub mod part_fields;
 pub mod sheet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -361,6 +362,14 @@ pub struct Component {
     /// both, as every part was before.
     #[serde(default, skip_serializing_if = "Fitting::is_fitted")]
     pub fitting: Fitting,
+    /// The part's own fields as its schematic symbol holds them, by name: a
+    /// manufacturer, a part number, a rating. One left blank says nothing,
+    /// whatever its library definition ([`Symbol::properties`]) says. What a
+    /// part's fields come to is [`Document::part_fields`]. A document holding
+    /// one is version [`part_fields::PART_FIELDS_DOCUMENT_VERSION`]. Omitted
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
 }
 /// What the outputs do with a part that stays on the board, as KiCad's
 /// symbol and footprint attributes say it: left out of the bill of materials
@@ -804,6 +813,9 @@ pub struct Document {
 pub const GENERATED_SHEET_DOCUMENT_VERSION: u32 = 22;
 /// Current document format version.
 pub const DOCUMENT_VERSION: u32 = 4;
+/// The newest document version this build reads. A version added later is
+/// returned first by [`Document::expected_version`], under this name.
+pub const NEWEST_DOCUMENT_VERSION: u32 = board::kept::KEPT_DOCUMENT_VERSION;
 /// Format version of wiring diagrams. It is newer than a schematic's so that earlier
 /// builds refuse a wiring diagram instead of opening it as a schematic.
 pub const WIRING_DOCUMENT_VERSION: u32 = 5;
@@ -902,6 +914,7 @@ impl Document {
             rotation: rotation % 4,
             mirror: false,
             fitting: Default::default(),
+            fields: Default::default(),
             part: None,
             pads: None,
             gates: vec![],
@@ -2009,7 +2022,17 @@ impl Document {
             board::PAD_ZONE_CONNECTION_DOCUMENT_VERSION,
             board::RULE_CONDITIONS_DOCUMENT_VERSION,
             board::CLEARANCE_RULES_DOCUMENT_VERSION,
-            board::reference::REFERENCE_TEXT_DOCUMENT_VERSION,
+            board::field_text::REFERENCE_TEXT_DOCUMENT_VERSION,
+            board::field_text::VALUE_TEXT_DOCUMENT_VERSION,
+            board::SILK_CLEARANCE_DOCUMENT_VERSION,
+            board::footprint_texts::FOOTPRINT_TEXTS_DOCUMENT_VERSION,
+            board::field_text::VERTICAL_JUSTIFY_DOCUMENT_VERSION,
+            graphic::PASTE_DRAWINGS_DOCUMENT_VERSION,
+            graphic::MASK_DRAWINGS_DOCUMENT_VERSION,
+            graphic::COPPER_DRAWINGS_DOCUMENT_VERSION,
+            part_fields::PART_FIELDS_DOCUMENT_VERSION,
+            board::net_ties::NET_TIES_DOCUMENT_VERSION,
+            board::kept::KEPT_DOCUMENT_VERSION,
         ]
         .contains(&self.version)
             && self.version > self.expected_version()
@@ -2027,11 +2050,42 @@ impl Document {
         self.board.placements.iter().any(|p| !p.footprint.apertures.is_empty())
             || self.components.iter().any(|c| c.pads.as_ref().is_some_and(|f| !f.apertures.is_empty()))
     }
+    /// Whether something here, on the board, in a footprint or in a part's own
+    /// pads, is drawn on one of `layers`.
+    pub fn has_drawings_on(&self, layers: [graphic::GraphicLayer; 2]) -> bool {
+        let own = |f: &board::Footprint| f.graphics.iter().any(|g| layers.contains(&g.layer));
+        self.board.graphics.iter().any(|g| layers.contains(&g.graphic.layer))
+            || self.board.placements.iter().any(|p| own(&p.footprint))
+            || self.components.iter().any(|c| c.pads.as_ref().is_some_and(own))
+    }
+    /// Whether a footprint here, on the board or in a part's own pads, has net
+    /// tie groups.
+    pub fn has_net_ties(&self) -> bool {
+        self.board.placements.iter().any(|p| !p.footprint.net_ties.is_empty())
+            || self.components.iter().any(|c| c.pads.as_ref().is_some_and(|f| !f.net_ties.is_empty()))
+    }
     /// Whether a pad here, on the board or in a part's own pads, sets its own
     /// zone connection ([`board::Pad::zone_connection`]).
     pub fn has_pad_zone_connections(&self) -> bool {
         let own = |f: &board::Footprint| f.pads.iter().any(|pad| pad.zone_connection.is_some());
         self.board.placements.iter().any(|p| own(&p.footprint)) || self.components.iter().any(|c| c.pads.as_ref().is_some_and(own))
+    }
+    /// Whether a footprint here, on the board or in a part's own pads,
+    /// carries texts of its own, or a placement fields besides its reference
+    /// and value.
+    pub fn has_footprint_texts(&self) -> bool {
+        self.board.placements.iter().any(|p| !p.footprint.texts.is_empty() || !p.fields.is_empty())
+            || self.components.iter().any(|c| c.pads.as_ref().is_some_and(|f| !f.texts.is_empty()))
+    }
+    /// Whether a text here, a placement's reference, value, field or
+    /// footprint text or a part's own footprint text, is justified to its top
+    /// or bottom.
+    pub fn has_vertical_justify(&self) -> bool {
+        let off = |t: &board::field_text::FieldText| t.vertical != board::field_text::Vertical::Centre;
+        let own = |f: &board::Footprint| f.texts.iter().any(|t| off(&t.look));
+        self.board.placements.iter().any(|p| {
+            p.reference_text.as_ref().is_some_and(off) || p.value_text.as_ref().is_some_and(off) || p.fields.iter().any(|f| off(&f.look)) || own(&p.footprint)
+        }) || self.components.iter().any(|c| c.pads.as_ref().is_some_and(own))
     }
     /// Set the version to the one this document's content needs.
     pub fn refresh_version(&mut self) {
@@ -2041,6 +2095,16 @@ impl Document {
     /// checks as [`Document::from_json`].
     pub fn from_value(value: serde_json::Value) -> Result<Self, String> {
         Self::migrated(serde_json::from_value(value).map_err(|e| e.to_string())?)
+    }
+    /// [`Self::from_value`] for a place that holds one kind of document, such
+    /// as a host's board, which is a [`DocumentKind::Schematic`]: any other
+    /// kind there is refused, not taken for one with nothing on it.
+    pub fn from_value_of(value: serde_json::Value, kind: DocumentKind) -> Result<Self, String> {
+        let document = Self::from_value(value)?;
+        if document.kind != kind {
+            return Err(format!("it holds a {:?} document, not a {kind:?} one", document.kind));
+        }
+        Ok(document)
     }
     /// The document as a JSON value for a host's own file, checked as
     /// [`Document::to_json`] checks it.
@@ -2067,8 +2131,38 @@ impl Document {
         Ok(doc)
     }
     fn expected_version(&self) -> u32 {
+        if self.kind != DocumentKind::Wiring && !self.board.kept.is_empty() {
+            return NEWEST_DOCUMENT_VERSION;
+        }
+        if self.has_net_ties() {
+            return board::net_ties::NET_TIES_DOCUMENT_VERSION;
+        }
+        if self.components.iter().any(|c| !c.fields.is_empty()) {
+            return part_fields::PART_FIELDS_DOCUMENT_VERSION;
+        }
+        if self.has_drawings_on([graphic::GraphicLayer::FrontCopper, graphic::GraphicLayer::BackCopper]) {
+            return graphic::COPPER_DRAWINGS_DOCUMENT_VERSION;
+        }
+        if self.has_drawings_on([graphic::GraphicLayer::FrontMask, graphic::GraphicLayer::BackMask]) {
+            return graphic::MASK_DRAWINGS_DOCUMENT_VERSION;
+        }
+        if self.has_drawings_on([graphic::GraphicLayer::FrontPaste, graphic::GraphicLayer::BackPaste]) {
+            return graphic::PASTE_DRAWINGS_DOCUMENT_VERSION;
+        }
+        if self.has_vertical_justify() {
+            return board::field_text::VERTICAL_JUSTIFY_DOCUMENT_VERSION;
+        }
+        if self.has_footprint_texts() {
+            return board::footprint_texts::FOOTPRINT_TEXTS_DOCUMENT_VERSION;
+        }
+        if self.kind != DocumentKind::Wiring && self.board.rules.silk_clearance != 0 {
+            return board::SILK_CLEARANCE_DOCUMENT_VERSION;
+        }
+        if self.kind != DocumentKind::Wiring && self.board.placements.iter().any(|p| p.value_text.is_some()) {
+            return board::field_text::VALUE_TEXT_DOCUMENT_VERSION;
+        }
         if self.kind != DocumentKind::Wiring && self.board.placements.iter().any(|p| p.reference_text.is_some()) {
-            return board::reference::REFERENCE_TEXT_DOCUMENT_VERSION;
+            return board::field_text::REFERENCE_TEXT_DOCUMENT_VERSION;
         }
         if self.kind != DocumentKind::Wiring && self.board.rules.custom.iter().any(board::CustomRule::is_clearance) {
             return board::CLEARANCE_RULES_DOCUMENT_VERSION;
@@ -2184,6 +2278,7 @@ impl Document {
         if self.kind == DocumentKind::Wiring && self.hierarchy.is_some() {
             return Err("A wiring diagram cannot carry schematic hierarchy".into());
         }
+        kicad::project::kept::check(&self.board.kept)?;
         if self.kind == DocumentKind::Wiring && self.board.stackup.is_some() {
             return Err("A wiring diagram cannot carry a physical stack".into());
         }
@@ -2468,6 +2563,7 @@ impl Document {
             nets,
             diagnostics,
             references: self.components.iter().map(|c| (c.id, c.reference.clone())).collect(),
+            values: self.components.iter().map(|c| (c.id, c.value.clone())).collect(),
         }
     }
 }
@@ -2542,6 +2638,10 @@ pub struct Netlist {
     /// none of whose pins is wired.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub references: BTreeMap<Uuid, String>,
+    /// Every part's value, by component, so a check can draw a value the
+    /// board shows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<Uuid, String>,
 }
 
 /// Snapshot history: one transaction per gesture; no filesystem or UI dependency.

@@ -1714,7 +1714,7 @@ fn split_at_kinks(profile: &[NurbsCurve], names: &RibNames) -> Result<(Vec<Nurbs
         curves.push(rest);
         segments.push(if piece == 1 { name.clone() } else { format!("{name}.{piece}") });
     }
-    Ok((curves, RibNames { feature: names.feature.clone(), segments }))
+    Ok((curves, RibNames { feature: names.feature.clone(), profile: names.profile.clone(), segments }))
 }
 
 /// Twice the part's bounding diagonal, measured from the chain too so a sketch
@@ -2046,16 +2046,23 @@ fn solid_from_shell(source: &BrepSolid, shell: &ShellRecord) -> BrepSolid {
 // Face names
 // ===========================================================================
 
-/// What a rib calls its faces: the feature id every name starts with, and the
-/// source name of each profile curve (`{sketchId}:G{gid}` for a sketch segment),
-/// index-aligned with the profile.
+/// What a rib calls its faces: the feature id every name starts with, the
+/// profile's own name (the sketch, `{sketchId}`), and the source name of each
+/// profile curve (`{sketchId}:G{gid}` for a sketch segment), index-aligned with
+/// the profile.
+///
+/// The rib is a slab, the chain thickened into one region and grown: as for
+/// every sweep-style feature, its walls are the region's edges swept
+/// ([`WallNames`](super::WallNames)) and its two caps the region's ends, under
+/// `{cap} = {id}:{profile}:PROFILE`. One region, so the caps carry no loop key.
 ///
 /// | face | Parallel to Sketch | Normal to Sketch |
 /// |---|---|---|
-/// | the rib's two walls | `{id}:A` (−thickness axis), `{id}:B` (+) | `{id}:{segment}_A`, `{id}:{segment}_B` per segment |
-/// | the rib's top (on the sketch) | `{id}:{segment}_TOP` per segment | `{id}:TOP` |
-/// | its ends, at the chain's start and end | `{id}:START`, `{id}:END` | `{id}:START`, `{id}:END` |
-/// | the far end (cut away by Up To Next) | `{id}:{segment}_FAR` | `{id}:FAR` |
+/// | the side the segment itself sweeps | `{id}:{segment}_SW` (the rib's top) | — |
+/// | the rib's two sides along a segment | — | `{id}:{segment}:A_SW`, `{id}:{segment}:B_SW` |
+/// | the far side (cut away by Up To Next) | `{id}:{segment}:FAR_SW` | — |
+/// | its ends, at the chain's start and end | `{id}:{profile}:START_SW`, `{id}:{profile}:END_SW` | the same |
+/// | the two caps | `{cap}_START` (−thickness axis), `{cap}_END` (+) | `{cap}_START` (on the sketch), `{cap}_END` (far, cut away) |
 ///
 /// The thickness axis is the sketch plane's authored normal for a Parallel rib,
 /// and for a Normal rib the in-plane normal `plane normal × segment direction` —
@@ -2066,14 +2073,17 @@ fn solid_from_shell(source: &BrepSolid, shell: &ShellRecord) -> BrepSolid {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RibNames {
     pub feature: String,
+    pub profile: String,
     pub segments: Vec<String>,
 }
 
 impl RibNames {
-    /// Names for a caller with no segment identity to offer: `SEG{i}`.
+    /// Names for a caller with no profile or segment identity to offer: the
+    /// profile `Profile`, the segments `SEG{i}`.
     pub fn positional(feature: &str, count: usize) -> Self {
         Self {
             feature: feature.to_string(),
+            profile: "Profile".to_string(),
             segments: (0..count).map(|index| format!("SEG{index}")).collect(),
         }
     }
@@ -2087,19 +2097,26 @@ impl RibNames {
 /// segments…, end cap, −offset segments reversed…, start cap]`, base cap on the
 /// sketch plane.
 fn slab_face_names(names: &RibNames, extrusion: RibExtrusion, count: usize) -> Vec<String> {
-    let id = &names.feature;
-    let segment = |index: usize, role: &str| format!("{id}:{}_{role}", names.segments[index]);
-    let mut faces = Vec::with_capacity(2 * count + 4);
-    let (near, far, base, top) = match extrusion {
-        RibExtrusion::ParallelToSketch => ("TOP", "FAR", format!("{id}:A"), format!("{id}:B")),
-        RibExtrusion::NormalToSketch => ("B", "A", format!("{id}:TOP"), format!("{id}:FAR")),
+    use super::WallNames;
+    let tag = format!("{}:", names.feature);
+    let cap = format!("{tag}{}:PROFILE", names.profile);
+    // The side a segment sweeps: Parallel's top is the segment itself swept;
+    // every other side is named after its segment and which side it is.
+    let side = |index: usize, role: Option<&str>| match role {
+        None => WallNames::wall(&tag, &names.segments[index]),
+        Some(role) => WallNames::segment_wall(&tag, &names.segments[index], role),
     };
-    faces.extend((0..count).map(|index| segment(index, near)));
-    faces.push(format!("{id}:END"));
-    faces.extend((0..count).rev().map(|index| segment(index, far)));
-    faces.push(format!("{id}:START"));
-    faces.push(base);
-    faces.push(top);
+    let (near, far) = match extrusion {
+        RibExtrusion::ParallelToSketch => (None, Some("FAR")),
+        RibExtrusion::NormalToSketch => (Some("B"), Some("A")),
+    };
+    let mut faces = Vec::with_capacity(2 * count + 4);
+    faces.extend((0..count).map(|index| side(index, near)));
+    faces.push(WallNames::segment_wall(&tag, &names.profile, "END"));
+    faces.extend((0..count).rev().map(|index| side(index, far)));
+    faces.push(WallNames::segment_wall(&tag, &names.profile, "START"));
+    faces.push(format!("{cap}_START"));
+    faces.push(format!("{cap}_END"));
     faces
 }
 

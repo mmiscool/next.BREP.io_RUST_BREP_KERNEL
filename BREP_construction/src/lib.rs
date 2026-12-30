@@ -127,10 +127,13 @@ pub mod slab;
 pub use slab::{make_slab_brep, SLAB_REFUSAL};
 #[path = "construction/polyhedron.rs"]
 pub mod polyhedron;
-pub use polyhedron::{make_polyhedron_brep, POLYHEDRON_REFUSAL};
+pub use polyhedron::{make_pierced_polyhedron_brep, make_polyhedron_brep, POLYHEDRON_REFUSAL};
 #[path = "construction/convex_hull.rs"]
 pub mod convex_hull;
-pub use convex_hull::{convex_hull_brep, convex_hull_polyhedron, CONVEX_HULL_REFUSAL};
+pub use convex_hull::{convex_hull_brep, convex_hull_corners, convex_hull_polyhedron, CONVEX_HULL_REFUSAL};
+#[path = "construction/grown_convex.rs"]
+pub mod grown_convex;
+pub use grown_convex::{grown_convex_brep, GROWN_CONVEX_REFUSAL};
 #[path = "construction/polygon_solids.rs"]
 #[doc(hidden)]
 pub mod polygon_solids;
@@ -163,7 +166,7 @@ pub use sweep_topology::{
     extrude_profile_brep, extrude_profile_brep_draft, extrude_profile_brep_per_curve, fit_helix_curve, helix_sample_points,
     profile_anchor, rib_from_profile, sweep_bend_profile, sweep_closure, BendStation,
     JointContinuity, PathJoint, SweepClosure,
-    RibExtrusion, RibNames, SweepPath, MAX_JOINT_TANGENT_BREAK, SWEEP_TIGHT_BEND_REFUSAL,
+    RibExtrusion, RibNames, SweepPath, WallNames, MAX_JOINT_TANGENT_BREAK, SWEEP_TIGHT_BEND_REFUSAL,
     SWEEP_TWIST_CLOSURE_REFUSAL,
     build_swept_envelope, recognize_swept_envelope, swept_envelope_volume, SweptEnvelope,
     SWEEP_ENVELOPE_REFUSAL, sweep_envelope_bodies,
@@ -191,7 +194,7 @@ pub use gears::{spur_sector_solid, lobed_section, lobed_sizes, lobed_solid, beve
 #[path = "construction/revolve_topology.rs"]
 #[doc(hidden)]
 pub mod revolve_topology;
-pub use revolve_topology::{revolve_profile_brep, revolve_profile_brep_named, revolve_profile_brep_named_seamed, revolve_profile_brep_seamed};
+pub use revolve_topology::{revolve_profile_brep, revolve_profile_brep_labelled, revolve_profile_brep_named, revolve_profile_brep_named_seamed, revolve_profile_brep_seamed};
 #[path = "construction/screw_volume.rs"]
 mod screw_volume;
 #[path = "construction/star_stack.rs"]

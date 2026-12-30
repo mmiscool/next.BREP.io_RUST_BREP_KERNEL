@@ -4,7 +4,7 @@ Part of the [next.BREP.io](https://next.brep.io) Rust B-rep kernel: `cargo add B
 
 A native/WASM B-rep geometry kernel for building CAD applications, written in
 Rust. Published on crates.io as **`BREP_kernel`** with library name
-`brep_kernel`; this is version **0.41.0**.
+`brep_kernel`; this is version **0.42.0**.
 It is the authoritative geometry engine behind the BREP CAD application
 (`BREP_app` + `BREP_render` in this repository, re-exported as `brep::kernel` by
 the umbrella `BREP` crate), and is usable standalone as a
@@ -133,7 +133,9 @@ Current port coverage is intentionally capability-gated:
 - surface area and volume integration for planar, untrimmed curved, and
   trimmed curved faces, plus full mass properties (volume centroid and the
   unit-density inertia tensor about the centroid) via divergence-theorem
-  moment integrals with an exact Green-boundary path for affine faces;
+  moment integrals with an exact Green-boundary path for affine faces. Volume is read about a point of
+  each shell's first face: where a shell does not quite close, the order of its
+  faces alone moves the reading a little, so compare such bodies about one point;
 
 ### Tessellation and meshing
 
@@ -192,7 +194,7 @@ is `BREP_kernel`, the Rust library is the idiomatic lowercase `brep_kernel`:
 
 ```toml
 [dependencies]
-brep_kernel = { package = "BREP_kernel", version = "0.41" }
+brep_kernel = { package = "BREP_kernel", version = "0.42" }
 ```
 
 ```rust

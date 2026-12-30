@@ -68,11 +68,42 @@ pub fn surface_uv_band(surface: &crate::NurbsSurface, u: f64, v: f64, spatial: f
         derivatives[1][0].length(),
         derivatives[0][1].length(),
     );
-    let cap = match (surface.domain_u(), surface.domain_v()) {
+    band.min(surface_uv_band_cap(surface))
+}
+
+fn surface_uv_band_cap(surface: &crate::NurbsSurface) -> f64 {
+    match (surface.domain_u(), surface.domain_v()) {
         (Ok([u0, u1]), Ok([v0, v1])) => ((u1 - u0).min(v1 - v0) * 0.05).max(1e-12),
         _ => f64::INFINITY,
-    };
-    band.min(cap)
+    }
+}
+
+/// Upper bound for the face trim band of either ray path. Also covers the
+/// spatial fallback when the local derivative evaluation fails.
+#[doc(hidden)]
+pub fn ray_trim_uv_band_upper(surface: &crate::NurbsSurface, tolerance: f64) -> f64 {
+    surface_uv_band_cap(surface).max((tolerance * 10.0) * SINGLE_RAY_TRIM_MARGIN)
+}
+
+/// Upper band for the first centre read with a proved lower bound on the
+/// smaller rounded partial length. A clear centre read never takes the
+/// optional metric trim samples. A failed derivative read returns spatial
+/// directly, so include that fallback separately from the chart cap.
+#[doc(hidden)]
+pub fn affine_ray_trim_uv_band_upper(
+    surface: &crate::NurbsSurface,
+    tolerance: f64,
+    partial_length_lower: f64,
+) -> f64 {
+    let former = ray_trim_uv_band_upper(surface, tolerance);
+    let spatial = ((tolerance * 10.0).next_up() * SINGLE_RAY_TRIM_MARGIN).next_up();
+    let band = crate::tolerance::parametric_tolerance(spatial, partial_length_lower).next_up();
+    if !spatial.is_finite() || !band.is_finite() || !partial_length_lower.is_finite()
+        || partial_length_lower < 0.0
+    {
+        return former;
+    }
+    former.min(band.min(surface_uv_band_cap(surface)).max(spatial))
 }
 
 /// `BREP_CLASSIFY_METRIC_TRIM_CHECK` (default off): compute the old read and

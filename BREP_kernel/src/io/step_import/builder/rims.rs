@@ -177,6 +177,8 @@ impl<'a> SolidBuilder<'a> {
     pub(super) fn stitch_seam_circle_loops(
         &mut self,
         surface: &NurbsSurface,
+        face_ref: usize,
+        surface_ref: usize,
         bounds: &mut Vec<(Vec<(u64, bool)>, bool)>,
     ) -> Result<(), String> {
         let (closed_u, closed_v) = surface.closed_directions()?;
@@ -375,6 +377,22 @@ impl<'a> SolidBuilder<'a> {
         // meets its vertices, so a clean stitch is left byte-identical.
         let snap_tol = 1e-6 * (1.0 + surface_scale(surface)?);
         let seam_curve = snap_curve_endpoints(&seam_curve, p1, p2, snap_tol)?;
+        let (specs1, v1, specs2, v2, seam_curve) = if rim_infos.len() == 2 {
+            let edges: Vec<u64> = bounds.iter().flat_map(|(specs, _)| specs.iter().map(|spec| spec.0)).collect();
+            // What cannot be read here never costs the import: today's seam stays, and it is said.
+            let clear = self.clear_seam(surface, &edges, [&specs1, &specs2], [v1, v2], &seam_curve);
+            match clear.unwrap_or(clear_seam::Seam::Unproven) {
+                clear_seam::Seam::AsItIs => (specs1, v1, specs2, v2, seam_curve),
+                clear_seam::Seam::Unproven => {
+                    self.crossed_seams.push(readings::SeamKept::MeetsRim(face_ref));
+                    (specs1, v1, specs2, v2, seam_curve)
+                }
+                clear_seam::Seam::Moved { rims: [r1, r2], ends: [a, b], curve } => (r1, a, r2, b, curve),
+            }
+        } else {
+            (specs1, v1, specs2, v2, seam_curve)
+        };
+        self.judge_seam(surface, face_ref, surface_ref, bounds, [index1, index2], [v1, v2], &seam_curve);
         let [t0, t1] = seam_curve.domain()?;
         let seam_id = self.fresh();
         self.push_edge(EdgeRecord {

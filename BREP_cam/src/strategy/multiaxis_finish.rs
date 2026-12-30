@@ -1,4 +1,4 @@
-//! Multi-axis finishing (lane C10b, rows 1-3): any 3-axis finishing
+//! Multi-axis finishing: any 3-axis finishing
 //! toolpath (parallel, scallop, contour, flow, ...) re-run with a per-CL
 //! tool axis.
 //!

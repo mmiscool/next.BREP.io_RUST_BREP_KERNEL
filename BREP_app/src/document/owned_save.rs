@@ -350,8 +350,16 @@ pub(super) fn text_hash(text: &str) -> u64 {
 /// ([`super::without_run_record`]) and without which constraint dialog is
 /// open (the saved form leaves it out, the live document carries it). A
 /// part's own tab and its copy in an assembly differ in exactly those, and are
-/// still the same part.
+/// still the same part. Nor does what opening an assembly writes into its
+/// copies and their files do not have yet: today's face names, and marks that
+/// say nothing new ([`brep_render::brep_kernel::to_compare`]).
 pub(crate) fn source_hash(document: &Value) -> u64 {
+    stored_hash(&brep_render::brep_kernel::to_compare(document))
+}
+
+/// [`source_hash`] of `document` as it stands, under the names and marks it
+/// has: the one a file from before those were left out holds.
+pub(crate) fn stored_hash(document: &Value) -> u64 {
     let Some(object) = document.as_object() else {
         return stable_json_hash(document);
     };
@@ -727,7 +735,8 @@ pub const UNSAVED_EDITS_BLOCK: &str = "unsavedEdits";
 
 /// The document block naming each source a copy was inserted from since the
 /// last Save, with the signature that copy had at the insert: `{ "<sourceKey>":
-/// "<signature>" }`. `sourceSignature` cannot stand in, as every in-app edit
+/// "<signature>" }`, followed by a space and the copy's own [`source_hash`] where the
+/// insert changed the file's text. `sourceSignature` cannot stand in, as every in-app edit
 /// re-stamps it with the edited copy's own signature, and the undo history
 /// loses the insert past `MAX_UNDO` steps or after a crash recovery. Kept up to
 /// date per frame (`note_inserted_copies`), without undo; it never makes a
@@ -755,7 +764,14 @@ pub(crate) fn note_inserted_copies(doc: &mut super::Document) {
                 continue;
             }
             let noted = old.as_ref().and_then(|old| old.get(key)).cloned().or_else(|| {
-                entry["sourceSignature"].as_str().filter(|s| !s.is_empty()).map(|s| Value::String(s.to_string()))
+                let signature = entry["sourceSignature"].as_str().filter(|s| !s.is_empty())?;
+                // The insert may have brought the file's old face names over: then the
+                // signature says nothing of the copy, and the copy's own hash is noted too.
+                let copy = brep_render::brep_kernel::before_held(&entry["document"]);
+                Some(Value::String(match document_signature(&copy.to_string()) == signature {
+                    true => signature.to_string(),
+                    false => format!("{signature} {:016x}", source_hash(&entry["document"])),
+                }))
             });
             if let Some(signature) = noted {
                 block.insert(key.to_string(), signature);
@@ -777,6 +793,7 @@ pub(crate) fn note_inserted_copies(doc: &mut super::Document) {
 fn noted_baseline(entry: &Value, block: &Value, store: Option<&dyn ModelStore>) -> Option<Value> {
     let key = entry["sourceKey"].as_str()?;
     let noted = block.get(key)?.as_str()?;
+    let (noted, copy) = noted.split_once(' ').map_or((noted, None), |(noted, copy)| (noted, Some(copy)));
     if let Some(ReadNow::Ready(text)) = store.map(|store| crate::store::read_now(store, key)) {
         if document_signature(&text) == noted {
             let mut base = entry.clone();
@@ -785,7 +802,12 @@ fn noted_baseline(entry: &Value, block: &Value, store: Option<&dyn ModelStore>) 
             return Some(base);
         }
     }
-    if document_signature(&entry["document"].to_string()) == noted {
+    // As the file was when it was inserted: held already, or not yet.
+    let document = &entry["document"];
+    if document_signature(&document.to_string()) == noted
+        || document_signature(&brep_render::brep_kernel::before_held(document).to_string()) == noted
+        || copy.is_some_and(|copy| format!("{:016x}", source_hash(document)) == copy)
+    {
         return Some(entry.clone());
     }
     let mut base = entry.clone();

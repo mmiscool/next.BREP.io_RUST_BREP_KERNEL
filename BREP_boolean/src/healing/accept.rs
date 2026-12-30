@@ -3718,9 +3718,10 @@ pub fn take_crossing_repairs() -> Vec<CrossingRepairRecord> {
 /// The migration route TRIES candidate faces, and a trial that builds records
 /// itself on the way past. Only the candidate whose body is returned may keep
 /// its record, and a caller's own entries must survive the trials, so the
-/// ledger is taken before and written back after. Nothing else may use this:
-/// a repair reports itself once, where it happened.
-fn restore_repairs(records: Vec<CrossingRepairRecord>) {
+/// ledger is taken before and written back after. So it is for a boolean made
+/// again without a rule (`boolean/bent_rim_first.rs`). Nothing else may use
+/// this: a repair reports itself once, where it happened.
+pub(crate) fn restore_repairs(records: Vec<CrossingRepairRecord>) {
     CROSSING_REPAIRS.with(|repairs| *repairs.borrow_mut() = records);
 }
 

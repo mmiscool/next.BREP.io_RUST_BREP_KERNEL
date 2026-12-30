@@ -122,7 +122,9 @@ fn blend(a: Vec4, b: Vec4, t: f64) -> Vec4 {
 }
 
 fn spans(knots: &[f64], points: &[Vec4], degree: usize) -> Option<Vec<Vec<Vec4>>> {
-    crate::curve::bezier_decompose_raw(knots, points, degree, Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, blend)
+    // It hands over the upper of two points first, with the share of the upper.
+    let zero = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
+    crate::curve::bezier_decompose_raw(knots, points, degree, zero, |upper, lower, share| blend(lower, upper, share))
 }
 
 fn transposed(net: &Net) -> Net {

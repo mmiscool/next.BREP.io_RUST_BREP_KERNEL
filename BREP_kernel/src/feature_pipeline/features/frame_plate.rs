@@ -1,5 +1,5 @@
 //! Separate end caps, drilled foot blanks and triangular gussets with exact planar seats.
-use super::{common,face_profile,member::MemberCut,weld};
+use super::{common,face_profile,frame_sides::Sides,member::MemberCut,weld};
 use crate::feature_pipeline::{FeatureContext,FeatureResult,SketchProfile};
 use crate::{make_line,NurbsCurve,Vec3};
 use serde_json::{json,Value};
@@ -43,7 +43,7 @@ fn seat(ctx:&FeatureContext,name:&str) -> Result<SketchProfile,String> {
         if !record.surface.is_affine()? { return Err("choose a planar seat".into()); }
         Ok(())
     })?;
-    face_profile::face_profile(face)
+    face_profile::whole_face_profile(face)
 }
 
 fn polygon(curves:&[NurbsCurve]) -> Result<Vec<Vec3>,String> {
@@ -140,12 +140,19 @@ fn build(ctx:&FeatureContext) -> Result<FeatureResult,String> {
     let names = common::reference_names(ctx.param("faces"));
     let kind = ctx.param("kind").map_or(Some("CAP"),Value::as_str).ok_or("invalid plate type")?;
     let mut result = FeatureResult::empty(&ctx.id,&ctx.feature_type);
-    let (curves,axis,area,section) = match (kind,names.as_slice()) {
-        ("FOOT",[a]) => foot(ctx,&mut result,a,t,[number("width",80.)?,number("height",60.)?],
-            [number("pitchX",60.)?,number("pitchY",40.)?],number("clearance",1.)?)?,
+    let named = |sides:&[&str]| sides.iter().map(|s|s.to_string()).collect::<Vec<_>>();
+    let ((curves,axis,area,section),sides) = match (kind,names.as_slice()) {
+        ("FOOT",[a]) => (foot(ctx,&mut result,a,t,[number("width",80.)?,number("height",60.)?],
+            [number("pitchX",60.)?,number("pitchY",40.)?],number("clearance",1.)?)?,named(&["Bottom","Right","Top","Left"])),
         ("FOOT",_) => return Err("select one rectangular seat for the foot".into()),
-        ("CAP",[a]) => cap(seat(ctx,a)?,a)?,
-        ("GUSSET",[a,b]) => gusset([seat(ctx,a)?,seat(ctx,b)?],[number("leg1",20.)?,number("leg2",20.)?],t,number("offset",0.)?)?,
+        ("CAP",[a]) => {
+            let face = seat(ctx,a)?;
+            let sides = face.regions[0][0].edge_names.iter().enumerate()
+                .map(|(i,name)| name.clone().unwrap_or_else(||common::WallNames::unnamed_edge(i))).collect();
+            (cap(face,a)?,sides)
+        }
+        // The outline runs up the second leg, across the open side and back down the first.
+        ("GUSSET",[a,b]) => (gusset([seat(ctx,a)?,seat(ctx,b)?],[number("leg1",20.)?,number("leg2",20.)?],t,number("offset",0.)?)?,named(&["Leg2","Open","Leg1"])),
         _=>return Err("choose one end face for a cap or two seat faces for a gusset".into()),
     };
     let mut body = crate::extrude_profile_with_holes(&curves,&[],axis,t).map_err(|e|e.to_string())?;
@@ -154,7 +161,7 @@ fn build(ctx:&FeatureContext) -> Result<FeatureResult,String> {
     if !(expected>0. && expected.is_finite() && volume.is_finite()) || (volume-expected).abs()>1e-7*expected
         || body.shells.len()!=1 || !body.validate().is_empty() { return Err("invalid plate solid or volume".into()); }
     weld::member_clear(ctx.scene,&body,&ctx.id)?;
-    for (i,f) in body.shells[0].faces.iter_mut().enumerate() { f.name = Some(format!("{}:Face{}",ctx.id,i+1)); }
+    Sides::plain(sides).name(&mut body,&ctx.id,None,&ctx.id);
     result.member_cut = Some(MemberCut { id:ctx.id.clone(),section,company:None,length:t,slopes:[[0.;2];2],volume:expected });
     result.added.push(common::register_added(body,&ctx.id));
     Ok(result)

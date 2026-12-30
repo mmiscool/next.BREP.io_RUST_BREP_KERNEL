@@ -824,7 +824,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         .map_err(|error| format!("sweep: {error}"))?;
 
     // Role metadata: sidewall/cap convention, from the actual named faces.
-    common::stamp_sweep_roles_multi(&solid, "_SW", &start_names, &end_names);
+    common::stamp_sweep_roles_multi(&solid, common::WallNames::SUFFIX, &start_names, &end_names);
 
     // Solid name: `featureID || sweeps[0].name` → `${id}` or "Sweep".
     let base_name = sweep_body_name(&ctx.id);
@@ -870,7 +870,7 @@ fn normalize_feature_tag(id: &str) -> String {
 fn profile_edge_token(edge_names: &[Option<String>], index: usize) -> String {
     match edge_names.get(index) {
         Some(Some(name)) if !name.trim().is_empty() => name.trim().to_string(),
-        _ => format!("EDGE_{index}"),
+        _ => common::WallNames::unnamed_edge(index),
     }
 }
 
@@ -882,13 +882,13 @@ fn side_face_name(
     index: usize,
     segment: &str,
 ) -> String {
-    format!("{tag}{}:{segment}_SW", profile_edge_token(edge_names, index))
+    common::WallNames::segment_wall(tag, &profile_edge_token(edge_names, index), segment)
 }
 
 /// The CONTAINER standing for one profile edge's wall along every path segment,
 /// `${tag}${edge}_SW` — the spelling a single-segment sweep has always used.
 fn wall_container_name(tag: &str, edge_names: &[Option<String>], index: usize) -> String {
-    format!("{tag}{}_SW", profile_edge_token(edge_names, index))
+    common::WallNames::wall(tag, &profile_edge_token(edge_names, index))
 }
 
 /// Source-profile base name: `${tag}${faceName}`. The `:PROFILE`

@@ -1553,6 +1553,7 @@ fn rollback_bar(ui: &mut egui::Ui) -> egui::Rect {
     rect
 }
 
+
 /// Build one [`PaletteItem`] per registered feature from the kernel catalogue:
 /// `id` = the feature TYPE CODE (e.g. `P.CU`), `label` = its long name (e.g.
 /// `Primitive Cube`), `keywords` = the type code + short name (aliases the user
@@ -1563,7 +1564,6 @@ fn rollback_bar(ui: &mut egui::Ui) -> egui::Rect {
 /// pure UI filter over CREATION — it does not touch the existing history, so a
 /// document with sheet-metal features still shows and edits them in Modeling; only
 /// the "Add new feature" list is trimmed.
-
 fn feature_palette_items_scoped(workbench: &str, engine: Option<&EngineState>) -> Vec<PaletteItem> {
     let catalogue = engine.map_or_else(features::feature_catalogue, |e| e.feature_catalogue());
     let mut items = Vec::new();

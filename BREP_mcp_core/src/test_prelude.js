@@ -245,8 +245,15 @@ const test = (() => {
     }
     near(b, tol = 1e-6) {
       if (!this.present()) return;
+      if (!(tol < 0.5)) return this.fail(`near's tolerance is relative, and ${tol} allows ${tol * Math.max(Math.abs(b), 1)} either way of ${b}: use within(${b}, distance)`);
       const a = this.num();
       if (!(a !== null && Math.abs(a - b) <= tol * Math.max(Math.abs(b), 1))) this.fail(`expected within ${tol} (relative) of ${b}`);
+    }
+    within(b, distance) {
+      if (!this.present()) return;
+      if (!(distance >= 0)) return this.fail(`within(${b}, distance) needs a distance`);
+      const a = this.num();
+      if (!(a !== null && Math.abs(a - b) <= distance)) this.fail(`expected within ${distance} of ${b}`);
     }
     contains(needle) {
       if (!this.present()) return;

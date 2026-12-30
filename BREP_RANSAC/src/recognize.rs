@@ -299,7 +299,7 @@ pub struct ExtractionProfile {
     pub abandoned_with_piece: usize,
     /// Triangles in such pieces.
     pub abandoned_piece_triangles: usize,
-    /// Inside the sample fits (lane U row 1).
+    /// Inside the sample fits.
     pub sample_fitter: FitProfile,
     /// Inside the whole-component fits: model selection per kind.
     pub whole_fitter: FitProfile,

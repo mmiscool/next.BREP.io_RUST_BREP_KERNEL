@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use super::ast::{BinOp, FunctionLiteral, UnOp};
 use super::eval::Env;
+use super::object::Object;
 use super::print::expr_text;
 
 #[derive(Clone, Debug)]
@@ -16,6 +17,9 @@ pub enum Value {
     Vec(Rc<List>),
     Range(Range),
     Function(Rc<Closure>),
+    /// A function read from an object, which its parameter `this` is given.
+    Method(Rc<Closure>, Rc<Object>),
+    Object(Rc<Object>),
 }
 
 /// A vector's elements and how deeply vectors nest inside it (a vector of
@@ -111,7 +115,8 @@ impl Value {
             Value::Num(v) => *v != 0.0,
             Value::Str(s) => !s.is_empty(),
             Value::Vec(v) => !v.is_empty(),
-            Value::Range(_) | Value::Function(_) => true,
+            Value::Object(o) => o.len() > 0,
+            Value::Range(_) | Value::Function(_) | Value::Method(..) => true,
         }
     }
 
@@ -123,7 +128,8 @@ impl Value {
             Value::Str(_) => "string",
             Value::Vec(_) => "vector",
             Value::Range(_) => "range",
-            Value::Function(_) => "function",
+            Value::Function(_) | Value::Method(..) => "function",
+            Value::Object(_) => "object",
         }
     }
 
@@ -132,10 +138,11 @@ impl Value {
         Value::Vec(Rc::new(List { items, depth }))
     }
 
-    /// How deeply vectors nest in this value (0 for a non-vector).
+    /// How deeply vectors and objects nest in this value (0 for any other).
     pub fn depth(&self) -> u32 {
         match self {
             Value::Vec(l) => l.depth,
+            Value::Object(o) => o.depth,
             _ => 0,
         }
     }
@@ -194,7 +201,8 @@ impl Value {
             Value::Range(r) => {
                 let _ = write!(out, "[{} : {} : {}]", format_number(r.begin), format_number(r.step), format_number(r.end));
             }
-            Value::Function(f) => {
+            Value::Object(o) => o.write(out),
+            Value::Function(f) | Value::Method(f, _) => {
                 out.push_str("function(");
                 for (i, p) in f.literal.params.iter().enumerate() {
                     if i > 0 {
@@ -257,6 +265,8 @@ pub fn equal(a: &Value, b: &Value) -> bool {
         // Two empty ranges are the same (empty) sequence.
         (Value::Range(x), Value::Range(y)) => x == y || (x.count() == Ok(0) && y.count() == Ok(0)),
         (Value::Function(x), Value::Function(y)) => Rc::ptr_eq(x, y),
+        (Value::Method(x, a), Value::Method(y, b)) => Rc::ptr_eq(x, y) && Rc::ptr_eq(a, b),
+        (Value::Object(x), Value::Object(y)) => x.equals(y),
         _ => false,
     }
 }

@@ -252,6 +252,10 @@ impl NestedCache {
 
 fn process_view(ui: &mut egui::Ui, state: &mut EngineState) {
     use brep_render::brep_kernel::feature_pipeline::weldment::View;
+    if let Err(reason) = state.history.block_readable(brep_render::unreadable::WELDMENT) {
+        ui.label(reason);
+        return;
+    }
     let current = state.weldment_state();
     let last = (0..state.history_len()).rfind(|&i|
         state.feature_type_at(i).is_some_and(|kind| brep_render::brep_kernel::is_weld_type(&kind)));

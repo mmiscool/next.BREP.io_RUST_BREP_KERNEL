@@ -457,7 +457,8 @@ fn item_hole(board: &Board, vias: &[board::Via], owner: &CopperRef) -> Option<Ho
                 _ => Some(Hole::round(xy(placement.transform(pad.at)), mm(hole.x.min(hole.y)))),
             }
         }
-        CopperRef::Track { .. } => None,
+        // A pad's drill under drawn copper bores it as it does a track.
+        CopperRef::Track { .. } | CopperRef::Drawing { .. } => None,
     }
 }
 
@@ -519,7 +520,7 @@ pub(crate) fn board_step_solids(board: &Board, netlist: Option<&Netlist>) -> Opt
         board
     } else {
         let mut copy = board.clone();
-        let empty = Netlist { version: 1, nets: vec![], diagnostics: vec![], references: Default::default() };
+        let empty = Netlist { version: 1, nets: vec![], diagnostics: vec![], references: Default::default(), values: Default::default() };
         if let Err(error) = copy.try_fill_zones(netlist.unwrap_or(&empty)) {
             out.skipped.push(error);
             return Some(out);

@@ -540,6 +540,7 @@ impl Review {
 }
 
 pub fn export_csv(state: &EngineState, job: &str) -> Result<(String, usize), String> {
+    state.body_readable()?;
     read(state, Some(job), None)?.csv()
 }
 

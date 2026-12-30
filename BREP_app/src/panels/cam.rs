@@ -420,6 +420,7 @@ pub fn begin_operation_pick(state: &mut EngineState, id: &str, key: &str) -> Res
 /// `None`): the jobs the engine's runner takes, one operation each. Returns
 /// the ids queued and, per operation that could not be queued, why.
 pub fn generate(state: &mut EngineState, ops: Option<&[String]>) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    state.body_readable()?;
     let doc = cam_document(state)?;
     let ids: Vec<String> = match ops {
         Some(ids) => ids.to_vec(),
@@ -1567,7 +1568,7 @@ impl CamPanel {
             self.sim.show(ui, state, &doc, setup_hint.as_deref());
         }
         // --- the NC program post preview (contract C19-27) ---------------------
-        if let Some((id, patch)) = self.post.show(ui, &doc) {
+        if let Some((id, patch)) = self.post.show(ui, state, &doc) {
             match set_program_properties(state, &id, &patch) {
                 Ok(()) => match cam_document(state) {
                     Ok(doc) => {

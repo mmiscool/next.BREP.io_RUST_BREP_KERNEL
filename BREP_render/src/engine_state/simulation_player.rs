@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 /// saved form leaves out: it is left out here too, so the live document and
 /// a saved copy of it sign alike.
 pub fn assembly_signature(document: &Value) -> String {
-    let mut stripped = document.clone();
+    let mut stripped = brep_kernel::before_held(document).into_owned();
     super::history_ops::strip_constraint_open_flags(&mut stripped);
     if let Some(studies) = stripped.get_mut(BLOCK_KEY).and_then(|block| block.get_mut("studies")).and_then(Value::as_array_mut) {
         for study in studies {

@@ -38,7 +38,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::feature_pipeline::features::common::{collect_edge_names, collect_face_names};
+use crate::feature_pipeline::features::common::added_as_named;
 use crate::feature_pipeline::{AddedSolid, FeatureDescriptor, PortRecord, SceneMap};
 use crate::{transform_brep, AffineTransform, BrepSolid};
 
@@ -287,9 +287,9 @@ fn namespace_solid_names(solid: &mut BrepSolid, component_id: &str) {
 /// Register a member body a weld prepared in context (an assembly-level
 /// result replacing the member under its own name). Its names follow the
 /// component's convention as if the part had been cut in its own document and
-/// then placed: every face and edge name is read without the member's
+/// then placed: every face name is read without the member's
 /// namespace path (`ACOMP2:` for `ACOMP2:Part`), the faces made unique, the
-/// topology edges re-derived from them, and the path put back on all of them.
+/// edges named from them, and the path put back on all of them.
 /// So the member's untouched faces and edges keep the names references hold,
 /// and the faces the cut leaves (named for the weld) live under the component,
 /// where the reference fence still sees them as component geometry.
@@ -303,18 +303,13 @@ pub(crate) fn register_context_member(mut body: BrepSolid, member: &str) -> Adde
     for face in body.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
         strip(&mut face.name);
     }
-    for edge in &mut body.edges {
-        strip(&mut edge.name);
-    }
     crate::feature_pipeline::features::common::ensure_unique_face_names(&mut body);
     crate::feature_pipeline::features::common::stamp_derived_edge_names(&mut body);
     if let Some(prefix) = path.strip_suffix(':') {
         namespace_solid_names(&mut body, prefix);
     }
-    let face_names = collect_face_names(&body);
-    let edge_names = collect_edge_names(&body);
-    let handle = crate::register_solid_value(body);
-    AddedSolid { handle, name: member.to_string(), face_names, edge_names, ..AddedSolid::default() }
+    let named = added_as_named(&body, member);
+    AddedSolid { handle: crate::register_solid_value(body), ..named }
 }
 
 /// A component id must be a plain feature id: non-empty, no `:` (the namespace
@@ -390,17 +385,9 @@ pub fn create_component(
     let mut added = Vec::with_capacity(posed.len());
     let mut solids = Vec::with_capacity(posed.len());
     for (name, body) in posed {
-        let face_names = collect_face_names(&body);
-        let edge_names = collect_edge_names(&body);
-        let handle = crate::register_solid_value(body);
-        solids.push(name.clone());
-        added.push(AddedSolid {
-            handle,
-            name,
-            face_names,
-            edge_names,
-            ..AddedSolid::default()
-        });
+        let named = added_as_named(&body, &name);
+        added.push(AddedSolid { handle: crate::register_solid_value(body), ..named });
+        solids.push(name);
     }
 
     Ok((
@@ -604,29 +591,9 @@ pub fn enforce_reference_fence(
     if scene.components.is_empty() {
         return Ok(());
     }
-    // Verbatim dispatch alias strings (the dispatch matches exact spellings;
-    // "ASSEMBLY COMPONENT" is ACOMP's long dispatch alias in assembly_component.rs).
     if matches!(
-        feature_type,
-        "S" | "SKETCH"
-            | "S3D"
-            | "SKETCH3D"
-            | "3D SKETCH"
-            | "D"
-            | "DATUM"
-            | "DATIUM"
-            | "P"
-            | "PLANE"
-            | "LINK"
-            | "ACOMP"
-            | "ASSEMBLY COMPONENT"
-            | "APAT"
-            | "PATTERN COMPONENT"
-            | "WP"
-            | "WAYPOINT"
-            | "SP"
-            | "SPLINE"
-            | "WELDMENT.CUT"
+        super::canonical_type(feature_type),
+        "S" | "S3D" | "D" | "P" | "LINK" | "ACOMP" | "APAT" | "WP" | "SP" | "WELDMENT.CUT"
     ) || super::features::weld::is_weld_type(feature_type)
     {
         return Ok(());

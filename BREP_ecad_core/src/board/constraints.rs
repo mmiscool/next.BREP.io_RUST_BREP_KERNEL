@@ -218,6 +218,8 @@ pub(super) enum RuleSubject<'a> {
     Via(&'a Via, Option<&'a str>),
     Pad(Option<&'a str>),
     Zone(&'a str),
+    /// Copper a footprint draws: no net, and none of the types a rule names.
+    Drawing,
 }
 
 impl RuleSubject<'_> {
@@ -225,16 +227,18 @@ impl RuleSubject<'_> {
         match self {
             Self::Track(_, net) | Self::Via(_, net) | Self::Pad(net) => *net,
             Self::Zone(net) => Some(net),
+            Self::Drawing => None,
         }
     }
 
-    fn object(&self) -> RuleObject {
-        match self {
+    fn object(&self) -> Option<RuleObject> {
+        Some(match self {
             Self::Track(..) => RuleObject::Track,
             Self::Via(..) => RuleObject::Via,
             Self::Pad(..) => RuleObject::Pad,
             Self::Zone(_) => RuleObject::Zone,
-        }
+            Self::Drawing => return None,
+        })
     }
 }
 
@@ -316,7 +320,7 @@ impl RuleExpression {
                 };
                 let net = subject.net();
                 match (test, subject) {
-                    (RuleTest::Type { object }, _) => *object == subject.object(),
+                    (RuleTest::Type { object }, _) => Some(*object) == subject.object(),
                     (RuleTest::NetName { net: name }, _) => {
                         net.is_some_and(|net| glob_matches(&name.to_lowercase(), &net.to_lowercase()))
                     }
@@ -345,7 +349,7 @@ impl RuleExpression {
                         | RuleTest::ThroughVia
                         | RuleTest::HoleAtMost { .. }
                         | RuleTest::InCourtyard { .. },
-                        RuleSubject::Pad(..) | RuleSubject::Zone(_),
+                        RuleSubject::Pad(..) | RuleSubject::Zone(_) | RuleSubject::Drawing,
                     ) => false,
                 }
             }
@@ -579,6 +583,7 @@ impl Board {
             CopperRef::Track { track, .. } => RuleSubject::Track(&self.tracks[track], net),
             CopperRef::Via(via) => self.vias.get(via).map_or(RuleSubject::Pad(net), |via| RuleSubject::Via(via, net)),
             CopperRef::Pad { .. } => RuleSubject::Pad(net),
+            CopperRef::Drawing { .. } => RuleSubject::Drawing,
         }
     }
 
@@ -669,6 +674,8 @@ impl Board {
                     }
                     CopperRef::Via(_) => (flags.vias, item.owner),
                     CopperRef::Pad { .. } => (flags.pads, item.owner),
+                    // KiCad 9 and 10 hold no keepout against drawn copper.
+                    CopperRef::Drawing { .. } => continue,
                 };
                 if forbidden
                     && area

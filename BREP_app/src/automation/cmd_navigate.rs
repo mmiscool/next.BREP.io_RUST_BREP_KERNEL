@@ -13,8 +13,9 @@
 //! - the PRESS (the path's first sample) routes the gesture: on the ViewCube
 //!   the cube snaps the camera, as a drag or click starting there does;
 //! - a drag starts at the first sample farther than egui's click radius
-//!   (`InputOptions::max_click_dist`) from the press, and the camera anchors
-//!   THERE (`pointer_down` at that sample), not at the press;
+//!   (`InputOptions::max_click_dist`) from the press, and the camera makes
+//!   up the way from the press there (`pointer_down` at the press, then a
+//!   `pointer_move` to that sample);
 //! - primary (and the extra buttons) orbit, secondary and middle pan;
 //! - every later sample is a `pointer_move`, the release a `pointer_up`;
 //! - a path that never leaves the click radius is a click: on the ViewCube it
@@ -154,9 +155,10 @@ pub fn replay(state: &mut EngineState, path: &[(f64, f64)], button: Button, clic
                 out.gesture = Gesture::ViewCube;
             } else {
                 let code = engine_button(button);
-                // The viewport anchors at the current sample: the camera's
-                // first delta runs from here, not from the press.
-                state.pointer_down(x, y, code);
+                // As the viewport: the camera starts at the press, and this
+                // sample makes up the way since.
+                state.pointer_down(px, py, code);
+                state.pointer_move(x, y);
                 dragging = true;
                 out.gesture = if code == BUTTON_LEFT { Gesture::Orbit } else { Gesture::Pan };
             }

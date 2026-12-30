@@ -19,6 +19,12 @@ pub(super) fn extend_ruled_neighbour_over(
     extend_ruled_carrier(&mut solid.shells[shell].faces[face_pos], points, tolerance)
 }
 
+/// Whether a station along the axis lies on a ruled patch of this `height`,
+/// which is negative when the patch runs down its axis (a mirrored one does).
+pub(super) fn on_ruled_span(axial: f64, height: f64, tolerance: f64) -> bool {
+    (height.min(0.0) - tolerance..=height.max(0.0) + tolerance).contains(&axial)
+}
+
 /// The face-local half of [`extend_ruled_neighbour_over`]: everything it does
 /// happens inside one `FaceRecord`, and the rejoin in `delete_faces.rs` grows a
 /// candidate face it has not put into a solid yet.
@@ -36,30 +42,34 @@ pub(super) fn extend_ruled_carrier(
     else {
         return Ok(());
     };
-    let mut low = 0.0f64;
-    let mut high = height;
+    let (span_low, span_high) = if height < 0.0 { (height, 0.0) } else { (0.0, height) };
+    let mut low = span_low;
+    let mut high = span_high;
     for point in points {
         let axial = point.sub(frame.origin).dot(frame.axis);
         low = low.min(axial - tolerance);
         high = high.max(axial + tolerance);
     }
-    if low >= -tolerance && high <= height + tolerance {
+    if low >= span_low - tolerance && high <= span_high + tolerance {
         return Ok(());
     }
     census_push("ruled_extension", || serde_json::json!({ "low": low, "high": high, "height": height }));
     let rho_at = |z: f64| rho0 + (rho1 - rho0) * z / height;
-    let base = frame.origin.add(frame.axis.scale(low));
-    let start = base.add(frame.x_axis.scale(rho_at(low)));
+    // The patch keeps the way it runs along the axis: a mirrored one runs down
+    // it (`height` < 0), and rebuilt upwards it would face the other way.
+    let (from, to) = if height < 0.0 { (high, low) } else { (low, high) };
+    let base = frame.origin.add(frame.axis.scale(from));
+    let start = base.add(frame.x_axis.scale(rho_at(from)));
     let end = frame
         .origin
-        .add(frame.axis.scale(high))
-        .add(frame.x_axis.scale(rho_at(high)));
+        .add(frame.axis.scale(to))
+        .add(frame.x_axis.scale(rho_at(to)));
     let generatrix = make_line(start, end).or_refuse(KernelStage::Sew, "make_line")?;
     let extended = make_revolution(base, frame.axis, &generatrix, std::f64::consts::TAU)
         .or_refuse(KernelStage::Sew, "make_revolution")?;
-    // v remap old -> new: z = old_v * height; new_v = (z - low)/(high - low).
-    let v_scale = height / (high - low);
-    let v_offset = -low / (high - low);
+    // v remap old -> new: z = old_v * height; new_v = (z - from)/(to - from).
+    let v_scale = height / (to - from);
+    let v_offset = -from / (to - from);
     face.surface = extended;
     for coedge in face
         .loops

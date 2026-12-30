@@ -154,12 +154,13 @@ fn prepare(
         for key in object.keys() {
             // Programmatic payloads a feature's form never shows but its
             // builder reads: ACOMP's occurrence attributes, and IMPORT3D's
-            // `stepText` (the STEP document an import bakes in — undeclared
-            // so no form renders it, kernel `import3d::schema`).
+            // `stepText` (the STEP document an import bakes in) and the ball
+            // faces chosen for it (undeclared so no form renders them, kernel
+            // `import3d::schema`).
             if params.get(key).is_none()
                 && !(super::components::is_acomp_feature_type(ty)
                     && (key == "occurrenceAttributes" || key == super::bom::OCCURRENCE_ATTRIBUTES))
-                && !(ty == "IMPORT3D" && key == "stepText")
+                && !(ty == "IMPORT3D" && (key == "stepText" || key == brep_kernel::BALL_HOLDS_PARAM))
             {
                 return Err(format!("features[{i}].params.{key}: unknown field"));
             }
@@ -386,6 +387,16 @@ fn failed(report: &Value) -> bool {
         })
 }
 
+/// Why the agent's feature `id` is taken back: its errors, else what it could
+/// not do of what it was asked (which picks are gone, and what followed).
+fn failure_text(report: &Value, id: &str, errors: &[String]) -> String {
+    match report["featureFulfilment"][id]["summary"].as_str() {
+        _ if !errors.is_empty() => errors.join("; "),
+        Some(summary) => summary.to_string(),
+        None => "the feature did not evaluate".to_string(),
+    }
+}
+
 fn refusal_category(refusal: &Value) -> &'static str {
     match refusal["class"].as_str() {
         Some("degenerate_arrangement" | "non_integral_genus" | "invalid_result_topology") => {
@@ -442,6 +453,8 @@ impl EngineState {
         let id = feature["inputParams"]["id"].as_str().ok_or("the staged feature has no id")?.to_string();
         let mut validation: Value = serde_json::from_str(&before.request_json()).map_err(|e| e.to_string())?;
         validation["features"].as_array_mut().ok_or("document features missing")?.push(feature.clone());
+        self.placeable(std::slice::from_ref(&feature))?;
+        crate::unreadable::strip_all(&mut validation);
         serde_json::from_value::<HistoryRequest>(validation).map_err(|e| format!("stage validation: {e}"))?;
         self.add_features(&[feature]);
         // The user may keep editing while the run evaluates (the frame is
@@ -496,7 +509,7 @@ impl EngineState {
                 self.history.remove_feature(index);
             }
             self.rerun_history();
-            let why = if errors.is_empty() { "the feature did not evaluate".to_string() } else { errors.join("; ") };
+            let why = failure_text(&report, &id, &errors);
             self.busy_refused_seen = self.history.busy_refused();
             return Some(Ok(json!({ "id": id, "committed": false, "status": "failed", "generatedSolids": [], "error": why, "rolledBack": true, "interleavedEdit": true })));
         }
@@ -507,7 +520,7 @@ impl EngineState {
             brep_kernel::install_parts_library(&Default::default());
             brep_kernel::install_parts_library(&st.library);
             self.rerun_history();
-            let why = if errors.is_empty() { "the feature did not evaluate".to_string() } else { errors.join("; ") };
+            let why = failure_text(&report, &id, &errors);
             self.busy_refused_seen = self.history.busy_refused();
             return Some(Ok(json!({ "id": id, "committed": false, "status": "failed", "generatedSolids": [], "error": why, "rolledBack": true })));
         }
@@ -638,6 +651,7 @@ impl EngineState {
         let mut part_work = Vec::new();
         let mut constraint_ids = Vec::new();
         if let Some(parts) = args.get("parts") {
+            self.history.block_readable(crate::unreadable::PARTS_LIBRARY)?;
             for (i, part) in parts
                 .as_array()
                 .ok_or("parts must be an array")?
@@ -834,6 +848,8 @@ impl EngineState {
             .as_array_mut()
             .ok_or("document features missing")?
             .extend(features.clone());
+        self.placeable(&features)?;
+        crate::unreadable::strip_all(&mut validation);
         serde_json::from_value::<HistoryRequest>(validation)
             .map_err(|e| format!("batch validation: {e}"))?;
         self.geometry_diagnostics.clear();
@@ -1030,11 +1046,12 @@ impl EngineState {
             }
             result["generatedSolids"] = json!(names);
             self.geometry_diagnostics.insert(id.clone(), json!({"errors":errors,"refusal":report["featureRefusals"][&id],"unresolved":report["unresolved"],"fulfilment":report["featureFulfilment"][&id],"approximations":report["featureApproximations"][&id],"operation":job.features[i]["type"],"operands":job.features[i]["inputParams"],"dependencies":job.deps[i]}));
-            result["error"] = json!(errors
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.chars().take(240).collect::<String>())
-                .collect::<Vec<_>>());
+            let mut why: Vec<String> =
+                errors.iter().filter_map(Value::as_str).map(|s| s.chars().take(240).collect()).collect();
+            if why.is_empty() && has_error {
+                why.push(failure_text(&report, &id, &[]));
+            }
+            result["error"] = json!(why);
             let mut references = Vec::new();
             for name in &names {
                 if let Some(solid) = self.scene.solid(name) {
@@ -1146,11 +1163,16 @@ impl EngineState {
     /// Metadata, then the batch's result rows.
     fn batch_finish(&mut self, job: &mut BatchJob) -> Result<Value, String> {
         if let Some(patch) = job.args.get("metadata").and_then(Value::as_object) {
+            self.history.block_readable(crate::unreadable::METADATA)?;
             let mut merged = self.metadata.to_json();
             for (key, record) in patch {
                 let mut name = json!(key);
                 resolve(&mut name, &job.aliases, &job.outputs)?;
-                merge(&mut merged[name.as_str().unwrap()], record);
+                let name = name.as_str().unwrap();
+                if self.metadata.keeps(name) {
+                    return Err(crate::metadata::kept_row_sentence(name));
+                }
+                merge(&mut merged[name], record);
             }
             self.metadata.load_json(Some(&merged));
             self.sync_colors_from_metadata();

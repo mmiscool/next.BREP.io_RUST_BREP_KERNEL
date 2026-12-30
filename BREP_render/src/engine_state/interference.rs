@@ -814,6 +814,7 @@ impl EngineState {
     pub fn interference_page(&mut self, scope: Option<Vec<String>>, budget: usize, token: Option<String>, clearance: Option<f64>) -> Result<serde_json::Value, String> {
         use serde_json::json;
         if self.run_pending() { return Err("model rebuild is pending; wait before checking interference".into()); }
+        self.body_readable()?;
         if !(1..=4096).contains(&budget) { return Err("budget must be in 1..=4096 component pairs".into()); }
         let clearance = clearance.unwrap_or(0.0);
         if !clearance.is_finite() || clearance < 0.0 { return Err("clearanceMm must be a finite distance >= 0".into()); }

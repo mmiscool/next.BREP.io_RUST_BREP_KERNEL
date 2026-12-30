@@ -345,6 +345,7 @@ impl EngineState {
                 "Finish the active model build or preview before checking weld clashes.".into(),
             );
         }
+        self.body_readable()?;
 
         let rows = self.weld_clash_joints();
         let occurrence_owners = self.weld_occurrence_owners();

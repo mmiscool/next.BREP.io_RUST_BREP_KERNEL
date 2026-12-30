@@ -80,6 +80,14 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     // Naming: `featureId = inputParams?.featureID ? String(...) : "Spline"`.
     let base = if ctx.id.is_empty() { "Spline" } else { ctx.id.as_str() };
     let (anchors, unresolved) = parse_spline_points(ctx.persistent, ctx.scene);
+    let attached: Vec<String> = ctx.persistent["spline"]["points"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|point| Attachment::parse(point.get("attachment")))
+        .map(|attachment| attachment.port_ref)
+        .collect();
+    result.note_lost_references(&attached, &unresolved, ", so the spline uses the stored position there");
     result.unresolved = unresolved;
     match build_chain(&anchors, bend_radius(ctx)) {
         Ok(chain) if !chain.is_empty() => {

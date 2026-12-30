@@ -17,22 +17,11 @@ pub use tree::{Bend, Edge, Flat, Hole, HoleBend, HoleBendKind, PlaneCut, SheetTr
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// Evaluate and register a folded tree, retaining the evaluator's face and edge
-/// names. Generic solid registration also restamps names and is unsuitable here.
+/// Evaluate a folded tree, publish it as every body is, and keep the tree with it.
 pub(crate) fn register_folded(tree: SheetTree, name: &str) -> Result<super::AddedSolid, String> {
-    use super::features::common::{collect_edge_names, collect_face_names};
-    let solid = evaluate(&tree, 1.0)?;
-    let face_names = collect_face_names(&solid);
-    let edge_names = collect_edge_names(&solid);
-    let handle = crate::register_solid_value(solid);
-    put_tree(handle, tree);
-    Ok(super::AddedSolid {
-        handle,
-        name: name.to_string(),
-        face_names,
-        edge_names,
-        ..super::AddedSolid::default()
-    })
+    let added = super::features::common::register_added(evaluate(&tree, 1.0)?, name);
+    put_tree(added.handle, tree);
+    Ok(added)
 }
 
 thread_local! {

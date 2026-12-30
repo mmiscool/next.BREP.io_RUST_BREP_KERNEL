@@ -59,6 +59,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         names.push(id.to_string());
     }
     if !result.unresolved.is_empty() {
+        result.note_did_nothing(&picks);
         return Ok(result);
     }
     let handle = handle.ok_or("missing sheet-metal body")?;

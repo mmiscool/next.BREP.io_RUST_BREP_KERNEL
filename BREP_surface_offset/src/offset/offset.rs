@@ -448,25 +448,14 @@ pub fn offset_surface_for_import(face: &FaceRecord, distance: f64) -> Result<Nur
         return offset_surface(face, distance, 0.0);
     }
     let source = &face.surface;
-    let mut rows = Vec::new();
-    let mut knots_v = source.knots_v.clone();
-    for row in &source.control_points {
-        let curve = NurbsCurve::new(source.degree_v, source.knots_v.clone(), row.clone()).or_refuse(KernelStage::Refine, "new")?;
-        let raised = crate::coons::compat::elevate_degree(&curve, source.degree_v.max(5)).or_refuse(KernelStage::Refine, "elevate_degree")?;
-        knots_v = raised.knots.clone();
-        rows.push(raised.control_points);
-    }
-    let mut columns = Vec::new();
-    let mut knots_u = source.knots_u.clone();
-    for column in 0..rows[0].len() {
-        let curve = NurbsCurve::new(source.degree_u, source.knots_u.clone(), rows.iter().map(|row| row[column]).collect()).or_refuse(KernelStage::Refine, "new")?;
-        let raised = crate::coons::compat::elevate_degree(&curve, source.degree_u.max(5)).or_refuse(KernelStage::Refine, "elevate_degree")?;
-        knots_u = raised.knots.clone();
-        columns.push(raised.control_points);
-    }
-    let controls = (0..columns[0].len()).map(|row| columns.iter().map(|column| column[row]).collect()).collect();
+    // Individual lines can retain different redundant knots after elevation.
+    // Require one tensor-product basis before transposing the net.
+    let raised = source
+        .elevate_degree(crate::KnotDirection::V, source.degree_v.max(5))
+        .and_then(|surface| surface.elevate_degree(crate::KnotDirection::U, source.degree_u.max(5)))
+        .or_refuse(KernelStage::Refine, "elevate_degree")?;
     let mut elevated = face.clone();
-    elevated.surface = NurbsSurface::new(source.degree_u.max(5), source.degree_v.max(5), knots_u, knots_v, controls).or_refuse(KernelStage::Refine, "new")?;
+    elevated.surface = raised;
     // The normal differentiates the carrier once: a C^k source generally
     // has a C^(k-1) offset field. Exact knot insertion leaves the source
     // unchanged but lets collocation represent that lower continuity.
@@ -2198,6 +2187,31 @@ pub fn refine_offset_fit(
     distance: f64,
     fitted: NurbsSurface,
 ) -> Result<NurbsSurface, KernelRefusal> {
+    // The fit as it has always been comes first. A body's own bar is tried only
+    // where that fit stopped under its own bar and over the body's, and is kept
+    // only when it is measured nearer: a fit that ran out of rounds, or one
+    // already inside the body's bar, is today's and costs nothing more.
+    let (surface, worst, limited) = refine_offset_fit_to(source, evaluator, distance, fitted.clone(), None)?;
+    if let Some(held) = fit_bar::held().filter(|held| !limited && worst > *held) {
+        if let Ok((nearer, now, _)) = refine_offset_fit_to(source, evaluator, distance, fitted, Some(held)) {
+            if now < worst {
+                return Ok(nearer);
+            }
+        }
+    }
+    Ok(surface)
+}
+
+/// [`refine_offset_fit`] to its own bar, or to `held` where that is under it:
+/// the surface, how far it is measured off the pointwise offset, and whether
+/// the rounds ran out.
+fn refine_offset_fit_to(
+    source: &NurbsSurface,
+    evaluator: &OffsetEvaluator,
+    distance: f64,
+    fitted: NurbsSurface,
+    held: Option<f64>,
+) -> Result<(NurbsSurface, f64, bool), KernelRefusal> {
     let scale = crate::model_scale(
         source
             .control_points
@@ -2207,11 +2221,12 @@ pub fn refine_offset_fit(
     );
     let bar = crate::KernelTolerances::for_scale(scale, 1e-7).intersection_fit;
     let bar = if IMPORT_OFFSET_PRECISION.with(std::cell::Cell::get) { bar.min(1e-9) } else { bar };
+    let bar = held.map_or(bar, |held| bar.min(held));
     let trace = brep_geometry::env_read::var("BREP_OFFSET_FIT_TRACE").ok();
     let started = web_time::Instant::now();
     let enabled = brep_geometry::env_read::var("BREP_OFFSET_FIT_REFINE").as_deref() != Ok("0");
     let Ok(initial) = offset_fit_deviation(&fitted, evaluator, distance) else {
-        return Ok(fitted);
+        return Ok((fitted, f64::INFINITY, true));
     };
     let mut best = fitted;
     let mut best_deviation = initial.clone();
@@ -2333,7 +2348,8 @@ pub fn refine_offset_fit(
             best_deviation.worst()
         )));
     }
-    Ok(best)
+    let worst = best_deviation.worst();
+    Ok((best, worst, stop == "refinement limit"))
 }
 
 /// Two offset sheets of one source, re-expressed on ONE basis without moving
@@ -2973,6 +2989,8 @@ fn measure_carrier(
 
 #[path = "fitted_pole.rs"]
 mod fitted_pole;
+#[path = "fit_bar.rs"]
+mod fit_bar;
 
 fn offset_face_carrier_impl(
     solid: &BrepSolid,
@@ -3003,6 +3021,7 @@ fn offset_face_carrier_impl(
     // what a later imprint mistakes for a crossing (see `carrier_edge_curve`).
     let fit_tolerance =
         crate::KernelTolerances::for_scale(solid_model_scale(solid), 1e-7).intersection_fit;
+    let _body = fit_bar::hold(solid);
     let (surface, lane, surface_fit) = if measure {
         let measured = offset_surface_measured_sided(source, distance, extension, band)?;
         (measured.surface, measured.lane, measured.fit)
@@ -3258,6 +3277,7 @@ fn offset_face_carrier_impl(
         lane,
     })
 }
+
 
 
 

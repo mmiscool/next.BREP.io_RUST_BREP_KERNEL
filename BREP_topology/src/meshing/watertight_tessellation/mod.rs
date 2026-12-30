@@ -19,6 +19,8 @@ pub use std::collections::{HashMap, HashSet};
 
 
 mod profile;
+mod purpose;
+pub use purpose::*;
 pub mod triangulate;
 mod periodic;
 mod edge_sampling;
@@ -50,6 +52,7 @@ mod sphere_lattice;
 pub mod pole_patch;
 pub mod rectangle;
 mod stride_encode;
+pub mod drawn_area;
 pub mod face_memo;
 pub mod scan_mesh;
 

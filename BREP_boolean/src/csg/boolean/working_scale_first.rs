@@ -165,7 +165,7 @@ pub(super) fn try_union(
         }
         let _units = crate::imprint::loopback::scaled(scaled.factor);
         let solid =
-            super::boolean_operation_nary_arranged(&scaled.solids, operation, &scaled.options)?;
+            crate::imprint::bent_rim::attempted(|| super::boolean_operation_nary_arranged(&scaled.solids, operation, &scaled.options))?;
         scaled.back(&solid)
     })?;
     let (mut sum, mut largest, mut smallest) = (0.0, 0.0_f64, f64::INFINITY);

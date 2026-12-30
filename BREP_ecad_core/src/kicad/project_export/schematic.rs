@@ -56,7 +56,7 @@ pub(super) fn check_part(part: &Component) -> Result<(), String> {
         return error("an annotated reference designator");
     }
     if part.value.chars().any(char::is_control)
-        || symbol.properties.iter().any(|(key, value)| {
+        || symbol.properties.iter().chain(&part.fields).any(|(key, value)| {
             key.chars().any(char::is_control) || value.chars().any(char::is_control)
         })
     {
@@ -450,6 +450,9 @@ pub(super) fn write(project: &Project<'_>, root: Uuid, is_child: bool, ids: &mut
                 false,
             );
             property(&mut out, "Footprint", &definition.library_id(), at, true);
+            for (name, value) in component.symbol_fields() {
+                property(&mut out, &name, &value, at, true);
+            }
             for pin in component.symbol.pins.iter().filter(|pin| pin.gate == gate_number) {
                 writeln!(
                     out,

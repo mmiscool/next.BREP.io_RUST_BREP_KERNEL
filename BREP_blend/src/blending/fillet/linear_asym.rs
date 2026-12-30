@@ -53,7 +53,7 @@ pub fn chamfer_edges_asymmetric_linear(
     }
     let mut result = solid.clone();
     for point in edge_points {
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        let edge_id = super::picked_rim::find_again(solid, *point, &result, *point, "chamfer_edges_asymmetric_linear")?;
         result = chamfer_one(&result, edge_id, start_at, start, end, name)?;
     }
     if let Some(first) = result.validate_memoised().into_iter().find(|issue| issue.severity == "error") {

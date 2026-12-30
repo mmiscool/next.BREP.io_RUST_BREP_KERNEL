@@ -99,12 +99,16 @@ pub struct DisplayMesh {
     pub face_ids: Vec<u32>,
 }
 
-/// Mesh and boundary stations used only for the interactive viewport.
-#[derive(Debug, Clone, PartialEq)]
+/// Mesh and boundary stations drawn in place of the display's own.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ViewportGeometry {
     pub mesh: DisplayMesh,
     pub face_ranges: Vec<[u32; 2]>,
     pub edges: std::collections::BTreeMap<u64, Vec<[f32; 3]>>,
+    /// Of a picture: how many different points it and the body's own mesh had before they were narrowed, so that a file
+    /// can tell what narrowing and moving took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<[usize; 2]>,
 }
 
 /// A displayed solid: mesh + named faces/edges/vertices + visibility.
@@ -158,8 +162,19 @@ pub struct SolidDisplay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pose: Option<[f32; 16]>,
     pub mesh: DisplayMesh,
+    /// The notice of a mesh that does not show the solid rightly; a mesh file of this display says it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn_off: Option<String>,
     #[serde(skip)]
     pub(crate) viewport: Option<ViewportGeometry>,
+    /// The body drawn as a picture where a cure changes `mesh` (`DisplaySolidPayload::picture`): read by mesh files,
+    /// sheets and the 3D PDF, and by the screen where there is no `viewport`. Bounds, clearances, clashes and tool paths
+    /// read `mesh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) picture: Option<ViewportGeometry>,
+    /// The cures changed the mesh, but it did not hold: a mesh file says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picture_refused: bool,
     pub faces: Vec<FaceDisplay>,
     pub edges: Vec<EdgeDisplay>,
     pub vertices: Vec<VertexDisplay>,
@@ -254,16 +269,27 @@ impl SolidDisplay {
         position: impl Fn([f32; 3]) -> [f32; 3],
         normal: impl Fn([f32; 3]) -> [f32; 3],
     ) {
-        let Some(view) = &mut self.viewport else { return };
-        for p in &mut view.mesh.positions {
-            *p = position(*p);
+        for view in [&mut self.viewport, &mut self.picture].into_iter().flatten() {
+            for p in &mut view.mesh.positions {
+                *p = position(*p);
+            }
+            for n in &mut view.mesh.normals {
+                *n = normal(*n);
+            }
+            for p in view.edges.values_mut().flatten() {
+                *p = position(*p);
+            }
         }
-        for n in &mut view.mesh.normals {
-            *n = normal(*n);
-        }
-        for p in view.edges.values_mut().flatten() {
-            *p = position(*p);
-        }
+    }
+
+    /// The mesh a file or a sheet shows.
+    pub(crate) fn drawn(&self) -> &DisplayMesh {
+        self.picture.as_ref().map_or(&self.mesh, |view| &view.mesh)
+    }
+
+    /// The line of `edge` on [`Self::drawn`].
+    pub(crate) fn drawn_line<'a>(&'a self, edge: &'a EdgeDisplay) -> &'a [[f32; 3]] {
+        self.picture.as_ref().filter(|_| !edge.aux).and_then(|view| view.edges.get(&edge.topo_id)).unwrap_or(&edge.polyline)
     }
 
     /// The opacity the solid's own faces draw at (0 clear .. 1 opaque): a
@@ -722,6 +748,25 @@ impl RenderScene {
         None
     }
 
+    /// The display edges a stored name stands for, each with its solid: the edge of exactly that name, else every edge of
+    /// the pair of faces a name without a number is ([`brep_kernel::edge_name_pair`]), as the kernel's scene answers it.
+    /// An edge a section view draws in pieces is one edge.
+    pub fn edges_of_name(&self, name: &str) -> Vec<(&str, &str)> {
+        let edges = || self.solids.iter().flat_map(|solid| solid.edges.iter().map(move |edge| (solid.name.as_str(), edge.name.as_str())));
+        if name.is_empty() {
+            return Vec::new();
+        }
+        match edges().find(|(_, edge)| *edge == name) {
+            Some(exact) => vec![exact],
+            None => {
+                let mut pair: Vec<(&str, &str)> = edges().filter(|(_, edge)| brep_kernel::edge_name_pair(edge) == Some(name)).collect();
+                pair.sort_unstable();
+                pair.dedup();
+                pair
+            }
+        }
+    }
+
     /// The name of the solid owning the first display edge named `name`, or `None`
     /// (the companion of [`edge_polyline_world`](Self::edge_polyline_world) — the
     /// pickEdges tool stores it as external-ref metadata).
@@ -927,8 +972,10 @@ pub fn solid_display_from_payload(
     name: &str,
     payload: brep_kernel::DisplaySolidPayload,
 ) -> SolidDisplay {
-    let viewport = payload.viewport.map(|view| {
-        let mut face_ranges = vec![[0, 0]; payload.faces.len()];
+    let drawn_off = crate::pipeline::drawn_off_note(name, &payload.drawn_off, |at| payload.faces.get(at)?.1.as_deref());
+    let face_count = payload.faces.len();
+    let geometry = |view: brep_kernel::PartialRevolutionDisplay| {
+        let mut face_ranges = vec![[0, 0]; face_count];
         for (triangle, &id) in view.mesh.face_ids.iter().enumerate() {
             let [start, count] = &mut face_ranges[id as usize];
             if *count == 0 {
@@ -950,8 +997,14 @@ pub fn solid_display_from_payload(
             edges: view.edges.into_iter().map(|(id, points)| {
                 (id, points.into_iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect())
             }).collect(),
+            points: None,
         }
-    });
+    };
+    let points = payload.picture.as_ref()
+        .map(|view| [&view.mesh, &payload.mesh].map(brep_kernel::distinct_points));
+    let (viewport, picture) = (payload.viewport.map(geometry), payload.picture.map(geometry));
+    let picture = picture.map(|view| ViewportGeometry { points, ..view });
+    let picture_refused = payload.picture_refused;
     let mesh_in = payload.mesh;
     let vertex_count = mesh_in.positions.len() / 3;
     let mut positions = Vec::with_capacity(vertex_count);
@@ -1060,7 +1113,10 @@ pub fn solid_display_from_payload(
             indices: mesh_in.indices,
             face_ids: mesh_in.face_ids,
         },
+        drawn_off,
         viewport,
+        picture,
+        picture_refused,
         faces,
         edges,
         vertices,

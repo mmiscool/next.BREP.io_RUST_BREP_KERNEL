@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 
 /// `BREP_DELETE_ON_WHOLE_TORUS`: the lane, off by default.
 fn whole_torus_on() -> bool {
-    crate::switch!("BREP_DELETE_ON_WHOLE_TORUS", false)
+    crate::switch!("BREP_DELETE_ON_WHOLE_TORUS", true)
 }
 
 /// The torus `face` lies on, if its carrier is one.

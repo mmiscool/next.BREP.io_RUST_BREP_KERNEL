@@ -18,6 +18,8 @@ pub mod loops;
 pub mod face_split;
 #[path = "fragment/snap_resolution.rs"]
 pub(crate) mod snap_resolution;
+#[path = "fragment/crossing_on_trims.rs"]
+mod crossing_on_trims;
 #[path = "fragment/true_point.rs"]
 mod true_point;
 #[path = "fragment/curved_end_snap.rs"]

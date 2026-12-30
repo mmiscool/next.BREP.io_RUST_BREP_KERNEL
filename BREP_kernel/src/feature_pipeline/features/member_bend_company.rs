@@ -1,4 +1,4 @@
-use super::{chain, common, finish_body_checked, named_trim_plane, section_circle, shop_allowance, stock_plan, xyz, CompanyBendFrame, CompanyBendSection, CompanyFrameRule, MemberBend, MemberBendEndTrim, MemberBendProfile, MemberBendStations, NamedTrimPlane};
+use super::{chain, common, finish_body_checked, name_bend, BendFaces, Sides, named_trim_plane, section_circle, shop_allowance, stock_plan, xyz, CompanyBendFrame, CompanyBendSection, CompanyFrameRule, MemberBend, MemberBendEndTrim, MemberBendProfile, MemberBendStations, NamedTrimPlane};
 use crate::feature_pipeline::frame_section::{Resolved, Shape, Stock};
 use crate::feature_pipeline::{FeatureContext, FeatureResult, Frame};
 use crate::step::CircularArc;
@@ -177,13 +177,14 @@ pub(super) fn build(
     let end = curve.evaluate(t1)?;
     let (outer, holes) = stock.contours(start, [x, y])
         .map_err(|error| format!("{label}: {error}"))?;
-    let body = crate::revolve_profile_with_holes(&outer, &holes, arc.center, arc.axis, arc.sweep)
+    let mut body = crate::revolve_profile_with_holes(&outer, &holes, arc.center, arc.axis, arc.sweep)
         .map_err(|error| format!("{label} on '{path_name}': {error}"))?;
     let invalid = format!("{label} on '{path_name}': the bend must form one valid shell with the expected volume and through holes");
     if body.genus != holes.len() as i64 {
         return Err(invalid);
     }
-    let mut result = finish_body_checked(ctx, body, volume_mm3, &invalid, Some(path_name))?;
+    let bends = name_bend(&mut body, &ctx.id, &Sides::of_section(&stock.resolved.shape, true), path_name);
+    let mut result = finish_body_checked(ctx, body, volume_mm3, &invalid, bends)?;
     result.member_bend = Some(MemberBend {
         id: ctx.id.clone(),
         path: path_name.into(),
@@ -233,6 +234,8 @@ fn build_chain(
     let mut trim_offsets = [0.0; 2];
     let mut rows = Vec::new();
     let mut pieces = Vec::with_capacity(spans.len());
+    let sides = Sides::of_section(&stock.resolved.shape, true);
+    let mut bends = BendFaces::new();
     for (index, span) in spans.iter().enumerate() {
         let span_error = |error| format!("{label} on '{}': {error}", span.path);
         let ([x, y], company_frame) = if let Some(frames) = &spatial_frames {
@@ -292,7 +295,7 @@ fn build_chain(
         } else {
             span.mark_caps(&mut piece, None, !first, !last).map_err(span_error)?;
         }
-        span.label_bend_faces(&mut piece);
+        span.name_faces(&mut piece, &ctx.id, &sides, &mut bends);
         pieces.push(piece);
     }
     let chain_error = |error| format!("{label} on '{path_name}': {error}");
@@ -315,7 +318,7 @@ fn build_chain(
         row.end_trim = end_trim;
         row.stock_plan = stock_plan;
     }
-    let mut result = finish_body_checked(ctx, body, expected, &invalid, None)?;
+    let mut result = finish_body_checked(ctx, body, expected, &invalid, bends)?;
     result.member_bend_rows = rows;
     Ok(result)
 }

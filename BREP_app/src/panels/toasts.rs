@@ -23,7 +23,8 @@
 //!   complaint about the new state, and stays.
 //! - **A card eats clicks only inside itself.** Each card is its OWN area, so
 //!   the gap between two cards, and everything around the stack, is the canvas.
-//!   A click on a card dismisses it (the card says so on hover). The cards sit
+//!   A click on a card dismisses it (the card says so on hover); on an
+//!   import's card it also opens the list of its warnings. The cards sit
 //!   in the canvas's bottom-left corner, away from the middle where parts are
 //!   placed, the ViewCube (bottom-right) and the eCAD card (top-right).
 //!   (The old single area was non-interactable and still ate the clicks: egui's
@@ -67,6 +68,8 @@ struct Toast {
     count: u32,
     born: f64,
     superseded: bool,
+    /// The document (`Document::id`) whose import warnings a click opens.
+    import: Option<u64>,
 }
 
 /// A queue of transient messages, oldest first.
@@ -79,6 +82,8 @@ pub struct Toasts {
     /// This frame's card rects (`toast:<i>`, top to bottom, and `toast:more`)
     /// for the `__brepToastsHit` blob.
     hits: HashMap<String, egui::Rect>,
+    /// The document whose import card was clicked.
+    show_import: Option<u64>,
 }
 
 impl Toasts {
@@ -100,12 +105,34 @@ impl Toasts {
     /// becomes the newest and takes the repeat's severity.
     pub fn extend(&mut self, messages: impl IntoIterator<Item = (Severity, String)>, now: f64) {
         for (severity, text) in messages {
-            let count = match self.items.iter().position(|t| t.text == text) {
+            let count = match self.items.iter().position(|t| t.text == text && t.import.is_none()) {
                 Some(at) => self.items.remove(at).count.saturating_add(1),
                 None => 1,
             };
-            self.items.push(Toast { text, severity, count, born: now, superseded: false });
+            self.items.push(Toast { text, severity, count, born: now, superseded: false, import: None });
         }
+        self.keep_newest();
+    }
+
+    /// Take down the cards whose text begins with `start`: another says the
+    /// same better.
+    pub fn withdraw(&mut self, start: &str) {
+        self.items.retain(|t| !t.text.starts_with(start));
+    }
+
+    /// Queue the card of an import into `document`: one card each, never
+    /// counted into another.
+    pub fn raise_import(&mut self, text: String, document: u64, now: f64) {
+        self.items.push(Toast { text, severity: Severity::Warning, count: 1, born: now, superseded: false, import: Some(document) });
+        self.keep_newest();
+    }
+
+    /// The document whose import warnings the user asked for, once.
+    pub fn take_show_import(&mut self) -> Option<u64> {
+        self.show_import.take()
+    }
+
+    fn keep_newest(&mut self) {
         let overflow = self.items.len().saturating_sub(MAX_KEPT);
         if overflow > 0 {
             self.items.drain(0..overflow);
@@ -167,6 +194,7 @@ impl Toasts {
                 "count": t.count,
                 "shown": i >= folded,
                 "superseded": t.superseded,
+                "import": t.import.is_some(),
             })).collect::<Vec<_>>(),
             "shown": self.items.len() - folded,
             "folded": folded,
@@ -219,12 +247,17 @@ impl Toasts {
                 n => format!("{}  ×{n}", toast.text),
             };
             let palette = Palette::of(toast.severity, &crate::theme::current(ctx));
-            let (rect, clicked) = card(ctx, egui::Id::new(("brep-toast", index)), pivot, egui::pos2(x, bottom), palette, |ui| {
+            let hover = if toast.import.is_some() { "Click to show the warnings" } else { "Click to dismiss" };
+            let (rect, clicked) = card(ctx, egui::Id::new(("brep-toast", index)), pivot, egui::pos2(x, bottom), palette, hover, |ui| {
                 ui.set_min_width(CARD_MIN_WIDTH.min(card_width));
                 ui.set_max_width(card_width);
                 ui.add(egui::Label::new(egui::RichText::new(text).color(palette.text)).selectable(false));
+                if toast.import.is_some() {
+                    ui.add(egui::Label::new(egui::RichText::new("Show").color(ui.visuals().hyperlink_color)).selectable(false));
+                }
             });
-            self.hits.insert(format!("toast:{}", index - folded), rect);
+            let key = if toast.import.is_some() { "toast:import" } else { "toast" };
+            self.hits.insert(format!("{key}:{}", index - folded), rect);
             if clicked {
                 dismissed = Some(index);
             }
@@ -234,7 +267,7 @@ impl Toasts {
             let label = format!("+{folded} older");
             // The chip is the folded cards' count, not a message: drawn neutral.
             let palette = Palette::chip(&crate::theme::current(ctx));
-            let (rect, clicked) = card(ctx, egui::Id::new("brep-toast-more"), pivot, egui::pos2(x, bottom), palette, |ui| {
+            let (rect, clicked) = card(ctx, egui::Id::new("brep-toast-more"), pivot, egui::pos2(x, bottom), palette, "Click to dismiss", |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(label).small().color(palette.text)).selectable(false));
             });
             self.hits.insert("toast:more".into(), rect);
@@ -244,7 +277,7 @@ impl Toasts {
             }
         }
         if let Some(index) = dismissed {
-            self.items.remove(index);
+            self.show_import = self.items.remove(index).import;
         }
     }
 }
@@ -252,6 +285,7 @@ impl Toasts {
 /// The `__brepToastsHit` keys.
 pub static HIT_KEYS: &[crate::automation::hit_keys::HitKeyDoc] = &[
     crate::automation::hit_keys::HitKeyDoc { panel: "toasts", prefix: "toast:more", meaning: "the `+N older` chip above the stack; a click dismisses the folded cards", command: None },
+    crate::automation::hit_keys::HitKeyDoc { panel: "toasts", prefix: "toast:import:", meaning: "an import's drawn card, numbered with the others; a click opens the Import warnings window", command: None },
     crate::automation::hit_keys::HitKeyDoc { panel: "toasts", prefix: "toast:", meaning: "a drawn toast card, 0 at the top of the stack; a click dismisses it", command: None },
 ];
 
@@ -300,6 +334,7 @@ fn card(
     pivot: egui::Align2,
     at: egui::Pos2,
     palette: Palette,
+    hover: &str,
     add: impl FnOnce(&mut egui::Ui),
 ) -> (egui::Rect, bool) {
     let theme = crate::theme::current(ctx);
@@ -319,7 +354,7 @@ fn card(
             ui.painter().rect_filled(bar, egui::CornerRadius { nw: r, sw: r, ne: 0, se: 0 }, palette.bar);
         })
         .response;
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to dismiss");
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hover);
     (response.rect, response.clicked())
 }
 

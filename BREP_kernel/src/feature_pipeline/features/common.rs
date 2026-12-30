@@ -87,19 +87,40 @@ pub fn stamp_sweep_roles_multi(
     start_names: &[String],
     end_names: &[String],
 ) {
-    for face in solid.shells.iter().flat_map(|shell| shell.faces.iter()) {
-        let Some(name) = face.name.as_deref() else {
-            continue;
-        };
-        if start_names.iter().any(|start| start == name) {
-            stamp_face_role(name, "start_cap", "STARTCAP");
-        } else if end_names.iter().any(|end| end == name) {
-            stamp_face_role(name, "end_cap", "ENDCAP");
-        } else if name.ends_with(wall_suffix) {
-            stamp_face_role(name, "sidewall", "SIDEWALL");
+    sweep_roles(solid, wall_suffix, start_names, end_names).stamp();
+}
+
+/// The role records of [`stamp_sweep_roles_multi`], read but not written: for a
+/// feature that builds twice, whose first body may not be the one that ships.
+#[must_use = "nothing is recorded before `stamp`"]
+pub struct SweepRoles(Vec<(String, &'static str, &'static str)>);
+
+impl SweepRoles {
+    pub fn stamp(self) {
+        for (name, role, op_type) in &self.0 {
+            stamp_face_role(name, role, op_type);
         }
     }
 }
+
+pub fn sweep_roles(solid: &BrepSolid, wall_suffix: &str, start_names: &[String], end_names: &[String]) -> SweepRoles {
+    let role = |name: &str| {
+        if start_names.iter().any(|start| start == name) {
+            Some(("start_cap", "STARTCAP"))
+        } else if end_names.iter().any(|end| end == name) {
+            Some(("end_cap", "ENDCAP"))
+        } else {
+            name.ends_with(wall_suffix).then_some(("sidewall", "SIDEWALL"))
+        }
+    };
+    let names = solid.shells.iter().flat_map(|shell| &shell.faces).filter_map(|face| face.name.as_deref());
+    SweepRoles(names.filter_map(|name| role(name).map(|(role, op_type)| (name.to_string(), role, op_type))).collect())
+}
+
+/// The wall names of every sweep-style feature, beside [`CapNames`] for the
+/// caps; defined with the construction kernel so Rib's slab spells its walls
+/// through it too.
+pub use crate::WallNames;
 
 /// The per-loop cap names of one profile-swept feature, plus the CONTAINER names
 /// they roll up into — the single place the per-loop cap convention is spelled,
@@ -349,6 +370,13 @@ pub(crate) fn several_targets_fulfilment(operation: &str, solids: &[String]) -> 
     }
 }
 
+/// Say which picked boolean targets of a body-making feature are gone, and
+/// that the body stands alone when all of them are.
+fn note_lost_targets(result: &mut FeatureResult, targets: &[String], all_lost: bool) {
+    let lost = result.unresolved.clone();
+    result.note_lost_references(targets, &lost, if all_lost { ", so the body stands alone" } else { "" });
+}
+
 /// Resolve a no-target boolean in place: the sole solid becomes `targets`
 /// (recorded on `result.boolean_auto_target`), several solids record the
 /// pick-a-target fulfilment. Returns `false` when the body must stand alone.
@@ -368,12 +396,12 @@ fn apply_implicit_target(ctx: &FeatureContext, boolean: &mut BooleanParam, resul
 }
 pub use crate::face_names::{ensure_unique_face_names, stamp_derived_edge_names};
 #[allow(unused_imports)]
-use crate::face_names::collect_edge_face_names;
+use crate::face_names::{collect_edge_face_names, edge_name_pair};
 
 
-/// Suffix copied face and authored-edge names with `::{suffix}`, then regenerate
-/// topology-edge names from the renamed faces. This keeps copies distinct from
-/// their sources in the scene's name lookup. Empty names are skipped.
+/// Suffix copied face names with `::{suffix}` and name the edges from the
+/// renamed faces. This keeps copies distinct from their sources in the scene's
+/// name lookup. Empty names are skipped.
 pub fn namespace_copy_names(solid: &mut BrepSolid, suffix: &str) {
     for shell in &mut solid.shells {
         for face in &mut shell.faces {
@@ -385,25 +413,66 @@ pub fn namespace_copy_names(solid: &mut BrepSolid, suffix: &str) {
             }
         }
     }
-    for edge in &mut solid.edges {
-        if let Some(name) = edge.name.as_ref() {
-            let trimmed = name.trim();
-            // Topology edges (`|`) are re-derived below from the retagged faces;
-            // authored edges take the suffix directly.
-            if !trimmed.is_empty() && !trimmed.contains('|') {
-                edge.name = Some(format!("{trimmed}::{suffix}"));
-            }
-        }
-    }
     stamp_derived_edge_names(solid);
 }
 
-/// Register a freshly built base solid as a single `AddedSolid` under `name`.
+/// THE place a feature publishes a body: register it as a single `AddedSolid`
+/// under `name`. Only a component's members, which keep the names of their own
+/// document, go by another road.
 /// Deduplicates FACE names, then stamps the derived `{faceA}|{faceB}[n]` names
 /// onto the edges (which embed the now-unique face names), so face AND edge
 /// reference_selections both resolve uniquely against the scene.
 pub fn register_added(base: BrepSolid, name: &str) -> AddedSolid {
     register_added_grouped(base, name, &[])
+}
+
+/// The faces a face-edit feature picked on ONE body.
+pub(crate) struct PickedBody {
+    pub handle: u32,
+    pub name: String,
+    pub face_ids: Vec<u64>,
+}
+
+impl PickedBody {
+    /// `refusal`, saying which of several bodies refused. A feature that
+    /// edits one body needs no such word: there is no other it could mean.
+    pub fn refused(&self, refusal: FeatureRefusal, bodies: usize) -> FeatureRefusal {
+        if bodies < 2 {
+            return refusal;
+        }
+        let said = |message: &str| {
+            format!("body `{}`: {message} (no body was changed; the faces of the other bodies can be edited in a feature of their own)", self.name)
+        };
+        match refusal {
+            FeatureRefusal::Text(message) => FeatureRefusal::Text(said(&message)),
+            FeatureRefusal::Typed(refusal) => refusal.with_message(|message| said(message)).into(),
+        }
+    }
+}
+
+/// Resolved faces sorted by the body they lie on: bodies and faces in the
+/// order they were picked, a face listed twice taken once.
+pub(crate) fn picked_faces_by_body(
+    scene: &crate::feature_pipeline::SceneMap,
+    resolved: &[(u32, u64)],
+) -> Result<Vec<PickedBody>, String> {
+    let mut bodies: Vec<PickedBody> = Vec::new();
+    for &(handle, face_id) in resolved {
+        if let Some(body) = bodies.iter_mut().find(|body| body.handle == handle) {
+            if !body.face_ids.contains(&face_id) {
+                body.face_ids.push(face_id);
+            }
+            continue;
+        }
+        let name = scene
+            .solids
+            .iter()
+            .find(|(_, resident)| **resident == handle)
+            .map(|(name, _)| name.clone())
+            .ok_or("a selected face lies on a body the model no longer names")?;
+        bodies.push(PickedBody { handle, name, face_ids: vec![face_id] });
+    }
+    Ok(bodies)
 }
 
 /// [`register_added`] plus CONTAINER groups: `containers` is
@@ -438,6 +507,18 @@ pub fn register_added_grouped(
     }
 }
 
+/// What the scene is told of a body that keeps the names it has: a component's
+/// member, named in its own document and put behind the component's id. The
+/// caller sets the handle. Its edges have their bare pairs as groups like any
+/// other body's, so a constraint stored on `ACOMP1:{faceA}|{faceB}` finds the
+/// edge of that pair.
+pub(crate) fn added_as_named(solid: &BrepSolid, name: &str) -> AddedSolid {
+    let edge_names = collect_edge_names(solid);
+    let mut edge_groups = Vec::new();
+    collect_derived_edge_bases(&edge_names, &mut edge_groups);
+    AddedSolid { name: name.to_string(), face_names: collect_face_names(solid), edge_names, edge_groups, ..AddedSolid::default() }
+}
+
 /// Publish each derived edge name's BASE — `{faceA}|{faceB}` without the `[n]`
 /// — as a group standing for every edge that carries it.
 ///
@@ -460,30 +541,21 @@ fn collect_derived_edge_bases(
     edge_names: &[(u64, String)],
     groups: &mut Vec<(String, Vec<String>)>,
 ) {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     let taken: HashSet<&str> = groups.iter().map(|(name, _)| name.as_str()).collect();
     let exact: HashSet<&str> = edge_names.iter().map(|(_, name)| name.as_str()).collect();
     let mut bases: Vec<(String, Vec<String>)> = Vec::new();
+    let mut place: HashMap<&str, usize> = HashMap::new();
     for (_, name) in edge_names {
-        // `{base}[{index}]`: the index is the trailing bracketed run of digits.
-        let Some(base) = name.strip_suffix(']').and_then(|head| {
-            let at = head.rfind('[')?;
-            let (base, index) = (&head[..at], &head[at + 1..]);
-            (!index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
-                .then_some(base)
-        }) else {
-            continue;
-        };
-        if base.is_empty() || !base.contains('|') {
-            continue;
-        }
+        let Some(base) = edge_name_pair(name) else { continue };
         if taken.contains(base) || exact.contains(base) {
             continue;
         }
-        match bases.iter_mut().find(|(existing, _)| existing == base) {
-            Some((_, members)) => members.push(name.clone()),
-            None => bases.push((base.to_string(), vec![name.clone()])),
-        }
+        let at = *place.entry(base).or_insert_with(|| {
+            bases.push((base.to_string(), Vec::new()));
+            bases.len() - 1
+        });
+        bases[at].1.push(name.clone());
     }
     groups.append(&mut bases);
 }
@@ -549,11 +621,6 @@ fn collect_edge_group_aliases(
             continue;
         };
         if edge.degenerate {
-            continue;
-        }
-        // Only edges `stamp_derived_edge_names` actually named advance its
-        // counter, so only those advance this one.
-        if !edge.name.as_deref().is_none_or(|name| name.contains('|')) {
             continue;
         }
         let mut faces: Vec<String> = edge_faces
@@ -626,6 +693,7 @@ pub fn finalize_solids(ctx: &FeatureContext, bodies: Vec<(String, BrepSolid)>) -
         Err(error) => return ctx.fail(error),
     };
     let resolved = resolve_solid_names(ctx.scene, &boolean.targets, &mut result.unresolved);
+    note_lost_targets(&mut result, &boolean.targets, resolved.is_empty());
     if resolved.is_empty() {
         return separate(result, bodies);
     }
@@ -681,6 +749,13 @@ pub fn finalize_solid(ctx: &FeatureContext, base: BrepSolid, base_name: &str) ->
     finalize_solid_grouped(ctx, base, base_name, &[])
 }
 
+
+/// Whether the feature's `boolean` takes nothing away: none, or a union.
+pub fn only_adds(ctx: &FeatureContext) -> bool {
+    let operation = read_boolean_param(ctx).operation;
+    operation == "NONE" || matches!(parse_boolean_operation(&operation), Ok(BooleanOperation::Union))
+}
+
 /// [`finalize_solid`] carrying CONTAINER groups (the profile-swept features'
 /// per-loop cap roll-ups) onto whichever solid ends up registered — the base
 /// itself, or the boolean's result when one is folded. Members that the boolean
@@ -708,6 +783,7 @@ pub fn finalize_solid_grouped(
     };
 
     let resolved = resolve_solid_names(ctx.scene, &boolean.targets, &mut result.unresolved);
+    note_lost_targets(&mut result, &boolean.targets, resolved.is_empty());
 
     // Nothing resolved: emit the base un-booleaned; `unresolved` signals the caller to
     // repair + re-dispatch (NOT a hard error — Stage 5 gate).
@@ -941,6 +1017,16 @@ pub struct BlendTarget {
     /// The ids among `edge_ids` that were picked AS EDGES (not gathered from
     /// a picked face's boundary): what the fillet's "Follow tangent" grows.
     pub picked_edge_ids: Vec<u64>,
+}
+
+/// Says on the feature where a blend ends in a flat cap beside the blend on
+/// another selected edge ([`crate::flat_cap_note`]). Reads the result only.
+pub fn note_flat_caps(result: &mut FeatureResult, target: &BlendTarget, blend_names: &[String], blended: &BrepSolid, feature: &str, blend: &str) {
+    let pairs = crate::with_registered_solid_typed(target.handle, |solid| {
+        Ok::<_, crate::KernelRefusal>(crate::flat_cap_note::flat_caps_beside(solid, blended, &target.edge_ids, blend_names))
+    })
+    .unwrap_or_default();
+    result.notes.extend(crate::flat_cap_note::note(feature, blend, &pairs, &target.edge_names));
 }
 
 /// Resolved blend selection; callers decide how to handle cross-solid input.
@@ -1745,7 +1831,7 @@ pub fn consume_path_sketches(ctx: &FeatureContext, path_names: &[String], result
 pub fn consume_path_sketches_ungated(ctx: &FeatureContext, path_names: &[String], result: &mut FeatureResult) {
     for reference in path_names {
         // A resident EDGE is never a sketch, whatever its name looks like: the
-        // edge `Prof:G10_SWP|Box_NX[0]` reads as "segment G10… of sketch Prof"
+        // edge `Swp:Prof:G10_SW|Box_NX[0]` reads as "segment G10… of sketch Prof"
         // to the name rule below. Same order as `resolve_path`: a published
         // path first, then an edge.
         if ctx.scene.resolve_path(reference).is_none() && ctx.scene.resolve_edge(reference).is_some() {
@@ -2378,8 +2464,9 @@ pub fn hole_prism(
 
 /// Subtract one hole loop from `body` as a through prism — extrude's
 /// `subtract_hole`, verbatim (build the over-long prism, stamp
-/// `{id}:HOLE:{index}` on its faces, boolean-subtract with coplanar merge). A
-/// degenerate (< 2 curve) hole loop is nothing to cut.
+/// `{id}:HOLE:{index}` on its faces, boolean-subtract with coplanar merge). One
+/// closed curve is a hole as good as any; a loop that bounds nothing is refused,
+/// never left uncut without a word.
 pub fn subtract_hole_prism(
     feature: &str,
     body: BrepSolid,
@@ -2389,10 +2476,11 @@ pub fn subtract_hole_prism(
     id: &str,
     key: &str,
 ) -> Result<BrepSolid, String> {
-    if hole_curves.len() < 2 {
-        return Ok(body);
+    if hole_curves.is_empty() {
+        return Err(format!("{feature}: hole {key} has no boundary curve"));
     }
-    let mut cutter = hole_prism(hole_curves, direction, distance, 0)?;
+    let mut cutter = hole_prism(hole_curves, direction, distance, 0)
+        .map_err(|error| format!("{feature}: hole {key} cut failed: {error}"))?;
     name_hole_cutter_faces(&mut cutter, id, key, None);
     subtract_solid(body, cutter)
         .map_err(|error| format!("{feature}: hole {key} cut failed: {error}"))
@@ -2423,12 +2511,9 @@ pub fn subtract_region_holes(
         let key = hole_key(&region[group.index], group.index);
         // The cutter's and the cut's refusals keep their class through the
         // feature's wrap.
-        let Some(cutter) = hole_cutter(region, &group, id, segment, build).map_err(|error| {
+        let cutter = hole_cutter(region, &group, id, segment, build).map_err(|error| {
             error.with_message(|error| format!("{feature}: hole {key} cut failed: {error}"))
-        })?
-        else {
-            continue;
-        };
+        })?;
         body = subtract_solid(body, cutter).map_err(|error| {
             error.with_message(|error| format!("{feature}: hole {key} cut failed: {error}"))
         })?;
@@ -2438,23 +2523,38 @@ pub fn subtract_region_holes(
 
 /// A hole loop's naming key: its own stable loop identity, else its POSITION —
 /// the pre-existing spelling, kept for a profile whose loops have no identity to
-/// key on (a FACE profile, a hand-built profile), so their names never move.
+/// key on (a FACE profile, a hand-built profile), so their names never move. A
+/// hole of one closed curve has one wall, marked as [`WallNames::rim`] marks an
+/// outer one.
 pub fn hole_key(hole: &crate::feature_pipeline::ProfileLoop, index: usize) -> String {
-    hole.key().unwrap_or_else(|| index.to_string())
+    let key = hole.key().unwrap_or_else(|| index.to_string());
+    if hole.curves.len() == 1 {
+        format!("{key}:{}", WallNames::RIM)
+    } else {
+        key
+    }
+}
+
+/// The name of the wall curve `index` of the outer loop `outer` sweeps:
+/// [`WallNames::wall`], or [`WallNames::rim`] for a loop of one closed curve.
+pub fn outer_wall_name(tag: &str, outer: &crate::feature_pipeline::ProfileLoop, index: usize) -> String {
+    let edge = outer.edge_names.get(index).cloned().flatten().unwrap_or_else(|| "EDGE".to_string());
+    if outer.curves.len() == 1 {
+        WallNames::rim(tag, &edge)
+    } else {
+        WallNames::wall(tag, &edge)
+    }
 }
 
 /// Build one hole group's CUTTER: the loop's swept solid minus each child's
-/// cutter. `None` for a degenerate (< 2 curve) loop — nothing to cut.
+/// cutter. A loop `build` cannot sweep is its refusal: no hole is skipped.
 fn hole_cutter(
     region: &[crate::feature_pipeline::ProfileLoop],
     group: &HoleGroup,
     id: &str,
     segment: Option<&str>,
     build: &mut dyn FnMut(usize, usize) -> Result<BrepSolid, KernelRefusal>,
-) -> Result<Option<BrepSolid>, KernelRefusal> {
-    if region[group.index].curves.len() < 2 {
-        return Ok(None);
-    }
+) -> Result<BrepSolid, KernelRefusal> {
     let mut cutter = build(group.index, group.depth)?;
     name_hole_cutter_faces(
         &mut cutter,
@@ -2463,16 +2563,14 @@ fn hole_cutter(
         segment,
     );
     for child in &group.children {
-        let Some(child_cutter) = hole_cutter(region, child, id, segment, build)? else {
-            continue;
-        };
+        let child_cutter = hole_cutter(region, child, id, segment, build)?;
         cutter = subtract_solid(cutter, child_cutter).map_err(|error| {
             error.with_message(|error| {
                 format!("island {} carve from hole {} failed: {error}", child.index, group.index)
             })
         })?;
     }
-    Ok(Some(cutter))
+    Ok(cutter)
 }
 
 // ===========================================================================
@@ -2759,6 +2857,7 @@ pub(super) fn optional_boolean_schema() -> serde_json::Value {
         "hint": "Optional boolean operation with selected solids"
     })
 }
+
 
 
 

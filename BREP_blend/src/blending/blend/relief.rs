@@ -570,11 +570,11 @@ pub fn first_misfit(solid: &BrepSolid, edge_ids: &[u64], radius: f64) -> Option<
         return None;
     }
     match fold_past_radius_mode() {
-        crate::env_read::Mode::Off => first_misfit_reading(solid, edge_ids, radius, false),
-        crate::env_read::Mode::On => first_misfit_reading(solid, edge_ids, radius, true),
+        crate::env_read::Mode::Off => first_misfit_reading(solid, edge_ids, radius, false, false),
+        crate::env_read::Mode::On => first_misfit_reading(solid, edge_ids, radius, true, false),
         crate::env_read::Mode::Check => {
-            let off = first_misfit_reading(solid, edge_ids, radius, false);
-            let on = first_misfit_reading(solid, edge_ids, radius, true);
+            let off = first_misfit_reading(solid, edge_ids, radius, false, false);
+            let on = first_misfit_reading(solid, edge_ids, radius, true, false);
             if on != off {
                 eprintln!("BREP_RELIEF_FOLD_PAST_RADIUS check: r {radius} edges {edge_ids:?}: misfit {off:?} off, {on:?} on");
             }
@@ -583,13 +583,35 @@ pub fn first_misfit(solid: &BrepSolid, edge_ids: &[u64], radius: f64) -> Option<
     }
 }
 
-/// [`first_misfit`] with the past-radius reading on or off.
-fn first_misfit_reading(solid: &BrepSolid, edge_ids: &[u64], radius: f64, past: bool) -> Option<(u64, f64)> {
+/// The thin-wedge misfit answers only where the largest ball that fits is
+/// under this share of the one asked for. At a wedge's tip it falls toward
+/// nothing (0.015 on the knife-mouth report, whatever the radius asked);
+/// where the reading is merely a little short it is the outrun test or the
+/// shorter probe step reading an ordinary edge differently from the plain
+/// one, and the network's own refusal stands (the mouth-over-wall report at
+/// r 2.1 reads 1.78 and is refused for its wall; the crowned bar's hair
+/// draw reads 0.71 of 0.8).
+const THIN_MISFIT_SHARE: f64 = 0.25;
+
+/// [`first_misfit`] by the thin-wedge reading ([`measure_thin_ceilings`]),
+/// for a network refusal the plain reading does not explain: beside a thin
+/// wedge's tip the station Newton of a ball that does not fit there finds
+/// no solution, and that refusal is not a fold (the knife-mouth report at
+/// r 0.25 and r 2).
+pub fn first_thin_misfit(solid: &BrepSolid, edge_ids: &[u64], radius: f64) -> Option<(u64, f64)> {
+    if MISFIT_OFF.with(|off| off.get()) {
+        return None;
+    }
+    first_misfit_reading(solid, edge_ids, radius, false, true).filter(|(_, least)| *least < radius * THIN_MISFIT_SHARE)
+}
+
+/// [`first_misfit`] with the past-radius reading on or off, plain or thin.
+fn first_misfit_reading(solid: &BrepSolid, edge_ids: &[u64], radius: f64, past: bool, thin: bool) -> Option<(u64, f64)> {
     let mut misfit = None;
     let mut fits_somewhere = false;
     for &edge_id in edge_ids {
         let edge = solid.edges.iter().find(|edge| edge.id == edge_id)?;
-        let Ok(ceilings) = station_ceilings(solid, edge, radius, true, past, false) else {
+        let Ok(ceilings) = station_ceilings(solid, edge, radius, true, past, thin) else {
             continue;
         };
         fits_somewhere |= ceilings.iter().any(|(_, c, _)| *c >= radius);

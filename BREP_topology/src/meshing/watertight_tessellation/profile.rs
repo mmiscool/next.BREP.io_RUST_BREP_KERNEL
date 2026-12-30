@@ -122,6 +122,7 @@ pub(in crate::watertight_tessellation) enum Route {
     PointedCone = 16,
     NurbsRectangle = 17,
     RuledBand = 18,
+    UnrolledRims = 19,
 }
 
 impl Route {
@@ -146,6 +147,7 @@ impl Route {
             16 => "pointed_cone",
             17 => "nurbs_rectangle",
             18 => "ruled_band",
+            19 => "unrolled_rims",
             _ => "?",
         }
     }

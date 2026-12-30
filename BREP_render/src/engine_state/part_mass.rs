@@ -770,6 +770,8 @@ fn fold_mass(mut attributes: Value, report: &MassReport) -> Value {
 /// * Disagreeing occurrences: the FIRST occurrence's value goes to the part
 ///   (unless the part already carries one), and the disagreement is reported
 ///   once for that part.
+/// * An occurrence whose part cannot take the values (it is not in the library,
+///   has no document, or cannot be read) keeps them where they are.
 /// * Every embedded part document is swept too (a sub-assembly's own
 ///   occurrences), and a changed entry is re-stamped as an attribute edit is.
 pub fn migrate_occurrence_part_attributes(document: &mut Value) -> Vec<String> {
@@ -781,6 +783,17 @@ pub fn migrate_occurrence_part_attributes(document: &mut Value) -> Vec<String> {
 fn migrate_level(document: &mut Value, path: &str, notices: &mut Vec<String>) {
     // (part, key) -> [(occurrence id, value)] in history order.
     let mut found: Vec<(String, String, Vec<(String, Value)>)> = Vec::new();
+    // The parts that can take a value: in the library, with a document whose
+    // attributes are not held aside (`null` stands for them,
+    // [`brep_kernel::Aside`]).
+    let takers: std::collections::BTreeSet<String> = document
+        .get("partsLibrary")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, entry)| entry["document"].is_object() && !entry["document"].get(PART_ATTRIBUTES).is_some_and(Value::is_null))
+        .map(|(name, _)| name.clone())
+        .collect();
     if let Some(features) = document.get_mut("features").and_then(Value::as_array_mut) {
         for feature in features {
             let is_acomp = feature
@@ -795,8 +808,15 @@ fn migrate_level(document: &mut Value, path: &str, notices: &mut Vec<String>) {
             };
             let id = params.get("id").and_then(Value::as_str).unwrap_or("").to_string();
             let part = params.get("partName").and_then(Value::as_str).unwrap_or("").to_string();
+            // No value leaves its place before its new one is known to be there.
+            if !takers.contains(&part) {
+                continue;
+            }
             // Fold the legacy key into the real record (the real one wins).
-            if let Some(Value::Object(legacy)) = params.remove("occurrenceAttributes") {
+            // Where either is no record both stay.
+            let folds = params.get("occurrenceAttributes").is_some_and(Value::is_object)
+                && params.get(super::bom::OCCURRENCE_ATTRIBUTES).is_none_or(|record| record.is_object() || record.is_null());
+            if let Some(Value::Object(legacy)) = folds.then(|| params.remove("occurrenceAttributes")).flatten() {
                 let record = params
                     .entry(super::bom::OCCURRENCE_ATTRIBUTES.to_string())
                     .or_insert_with(|| Value::Object(serde_json::Map::new()));
@@ -817,7 +837,7 @@ fn migrate_level(document: &mut Value, path: &str, notices: &mut Vec<String>) {
             for key in ["Mass", "Material", "Density", "Volume"] {
                 let Some(value) = record.remove(key) else { continue };
                 let blank = value.is_null() || matches!(&value, Value::String(t) if t.trim().is_empty());
-                if blank || key == VOLUME_KEY || part.is_empty() {
+                if blank || key == VOLUME_KEY {
                     continue;
                 }
                 match found.iter_mut().find(|(p, k, _)| *p == part && k == key) {
@@ -835,20 +855,9 @@ fn migrate_level(document: &mut Value, path: &str, notices: &mut Vec<String>) {
     let mut touched: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (part, key, values) in &found {
         let label = if path.is_empty() { part.clone() } else { format!("{path}/{part}") };
-        let Some(entry) = document
-            .get_mut("partsLibrary")
-            .and_then(|library| library.get_mut(part))
-            .filter(|entry| entry.get("document").is_some_and(Value::is_object))
-        else {
-            notices.push(format!(
-                "BOM: {key} on {} occurrence(s) of '{label}' was dropped: the part is not in the parts library",
-                values.len()
-            ));
-            continue;
-        };
         let first = &values[0].1;
         let disagree = values.iter().any(|(_, value)| value != first);
-        let part_document = entry.get_mut("document").expect("filtered");
+        let part_document = &mut document["partsLibrary"][part]["document"];
         let existing = part_document
             .get(PART_ATTRIBUTES)
             .and_then(|record| record.get(key))

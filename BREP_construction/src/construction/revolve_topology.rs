@@ -772,6 +772,27 @@ pub fn revolve_profile_brep(
     revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, &[], &[], true, None, false)
 }
 
+/// [`revolve_profile_brep`] with [`revolve_profile_brep_named`]'s names: the
+/// same body, its faces named. `seamed`: [`revolve_profile_brep_seamed`]'s body.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn revolve_profile_brep_labelled(
+    input: &[NurbsCurve],
+    axis_point: Vec3,
+    axis_direction: Vec3,
+    angle: f64,
+    side_names: &[Option<String>],
+    cap_names: &[Option<String>],
+    seamed: bool,
+) -> Result<BrepSolid, String> {
+    if !seamed {
+        if let Some(message) = crate::profile_crossing::crossing_refusal("revolveSolid", input) {
+            return Err(message);
+        }
+    }
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, side_names, cap_names, !seamed, None, false)
+}
+
 /// Revolve with caller-supplied names.  `side_names` is aligned with the
 /// INPUT curves; the kernel carries it through winding normalization and
 /// axis-curve skips, which the caller cannot reconstruct from the emitted

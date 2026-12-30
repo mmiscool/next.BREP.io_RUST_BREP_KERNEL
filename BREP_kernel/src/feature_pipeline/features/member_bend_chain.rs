@@ -1,6 +1,6 @@
 //! Exact members through an open chain of tangent lines and arcs.
 use super::{
-    common, finish_body, section_circle, stock_plan, xyz, MemberBend, MemberBendEndTrim,
+    common, finish_body, section_circle, BendFaces, Sides, stock_plan, xyz, MemberBend, MemberBendEndTrim,
     MemberBendProfile, MemberBendSection, MemberBendStations,
 };
 use crate::feature_pipeline::{FeatureContext, FeatureResult, Frame};
@@ -26,17 +26,13 @@ pub(super) struct Span {
 }
 
 impl Span {
-    /// Keep the source arc on its swept faces through sewing. Final face naming
-    /// consumes the labels, so no selection metadata reaches the model.
-    pub(super) fn label_bend_faces(&self, piece: &mut BrepSolid) {
-        if self.arc.is_none() {
-            return;
-        }
-        let tag = format!("{}{}", super::BEND_FACE_PREFIX, self.path);
-        for face in piece.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
-            if face.name.as_deref() != Some(INTERIOR_CAP) {
-                face.name = Some(tag.clone());
-            }
+    /// Name the faces this span sweeps, once its ends are marked or trimmed,
+    /// and record those of a bend under its path edge.
+    pub(super) fn name_faces(&self, piece: &mut BrepSolid, id: &str, sides: &Sides, bends: &mut BendFaces) {
+        sides.name(piece, id, Some(&self.path), id);
+        if self.arc.is_some() {
+            let names = piece.shells.iter().flat_map(|shell| &shell.faces).filter_map(|face| face.name.clone());
+            bends.insert(self.path.clone(), names.filter(|name| name != INTERIOR_CAP).collect());
         }
     }
 
@@ -379,6 +375,11 @@ pub(super) fn build(
     }
     let transport = off_plane.is_some() || orientation.is_some();
     let mut trim_offsets = [0.0; 2];
+    let sides = match section {
+        MemberBendSection::Round { .. } => Sides::round(true),
+        MemberBendSection::Rectangular { .. } => Sides::hollow_rectangle(),
+    };
+    let mut bends = BendFaces::new();
     let mut pieces = spans
         .iter()
         .enumerate()
@@ -407,7 +408,7 @@ pub(super) fn build(
             } else {
                 span.mark_caps(&mut piece, Some(section), !first, !last)?;
             }
-            span.label_bend_faces(&mut piece);
+            span.name_faces(&mut piece, &ctx.id, &sides, &mut bends);
             if transport {
                 if let Some(arc) = &span.arc {
                     normal = normal.rotate_about(arc.axis, arc.sweep);
@@ -433,7 +434,7 @@ pub(super) fn build(
     let [start_offset_mm, end_offset_mm] = trim_offsets;
     let finished_length_mm = length - (start_offset_mm + end_offset_mm);
     let stock_plan = stock_plan(allowance, length, finished_length_mm)?;
-    let mut result = finish_body(ctx, body, area * finished_length_mm, None)?;
+    let mut result = finish_body(ctx, body, area * finished_length_mm, bends)?;
     let end_trim = end_planes
         .iter()
         .any(Option::is_some)

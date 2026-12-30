@@ -1778,8 +1778,9 @@ pub fn with_pcurve_knot_retry<T>(build: impl FnOnce() -> T) -> T {
     built
 }
 
-/// [`refit_closed_support_pcurve_read`], its first fit taking the knot-aware
-/// retry when `knot_retry` (see [`refit_closed_support_pcurve`]).
+/// [`refit_closed_support_pcurve_read`], its first fit and its repair rounds
+/// taking the knot-aware retry when `knot_retry` (see
+/// [`refit_closed_support_pcurve`]).
 /// `verdict_only`: the caller keeps neither the read nor the memo's feet, so
 /// each shipped read may be `read_shipped_pcurve_verdict`'s.
 fn refit_closed_support_pcurve_read_with(
@@ -1795,8 +1796,12 @@ fn refit_closed_support_pcurve_read_with(
     let [d0, d1] = rail.domain().or_refuse(KernelStage::Refine, "domain")?;
     let mut near: Vec<f64> = Vec::new();
     // The FIRST fit's floor miss is terminal here, so it takes the knot-aware
-    // retry; a repair round's miss keeps the
-    // last fit, as before.
+    // retry. A repair round takes it too when `knot_retry`: on a rail of
+    // some 930 knot spans the first fit reaches the floor only by that retry
+    // and its shipped read can still sit a hair over (1.0001e-7), and a
+    // repair without the retry declines there, which left the first fit to
+    // be refused (the knife-mouth report at r 0.5 and r 0.75). A repair
+    // round's miss keeps the last fit, as before.
     let (mut fitted, mut read) = fit_and_read_support(rail, old, surface, &near, memo, knot_retry, verdict_only)?;
     for _ in 0..SHIPPED_READ_REPAIRS {
         if read.0 <= floor || !(d1 > d0) {
@@ -1806,7 +1811,7 @@ fn refit_closed_support_pcurve_read_with(
         crate::blend::record_count("count.surgery.refit_repairs", 1);
         // A repair that fails keeps the last fit AND its feet: a failed
         // fit or an unreadable read hands nothing to the memo.
-        match fit_and_read_support(rail, old, surface, &near, memo, false, verdict_only) {
+        match fit_and_read_support(rail, old, surface, &near, memo, knot_retry, verdict_only) {
             Ok(repaired) => (fitted, read) = repaired,
             Err(_) => break,
         }

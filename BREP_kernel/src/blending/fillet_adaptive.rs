@@ -59,6 +59,22 @@ pub(crate) fn adaptive_round(
     refused: &KernelRefusal,
     build: &Build<'_>,
 ) -> Option<Result<BrepSolid, KernelRefusal>> {
+    // The chains are built on one another's bodies: a rim picked whole is
+    // known as such there too.
+    brep_blend::fillet::picked_rim::with_picked(solid, points, || adaptive_round_picked(solid, points, names, labels, radius, notes_mark, refused, build))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adaptive_round_picked(
+    solid: &BrepSolid,
+    points: &[Vec3],
+    names: Option<&[String]>,
+    labels: Option<&[String]>,
+    radius: f64,
+    notes_mark: usize,
+    refused: &KernelRefusal,
+    build: &Build<'_>,
+) -> Option<Result<BrepSolid, KernelRefusal>> {
     let ids: Vec<u64> = points.iter().map(|point| brep_blend::fillet::edges::resolve_edge_by_point(solid, *point).ok()).collect::<Option<_>>()?;
     // What the refused build left: its notes, wall reports and repairs, none of which ships.
     brep_blend::blend::blend_notes_truncate(notes_mark);
@@ -121,6 +137,14 @@ pub(crate) fn adaptive_round(
     }
     for chain in &failing {
         let current = base.as_ref().unwrap_or(solid);
+        // No radius makes a rim whole again that the rounds beside it cut.
+        if brep_blend::fillet::picked_rim::cut(current, &pick(chain).0) {
+            brep_blend::blend::record_blend_note(format!(
+                "The {radius} mm round on the neighbouring edges cuts into this closed edge, so it was left sharp. Choose a smaller radius to round both: {}",
+                labels_of(chain)
+            ));
+            continue;
+        }
         let mut built = None;
         for share in LADDER {
             let reduced = radius * share;

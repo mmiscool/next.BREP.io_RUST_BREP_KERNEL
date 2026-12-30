@@ -851,6 +851,7 @@ pub(super) fn check(
     phase: &Phase,
     report: &mut PhaseReport,
     clearance: &mut HeldClearance<'_>,
+    beads: &[super::DepositedBead<'_>],
     runner: &mut Runner<'_>,
 ) -> Result<(), Cancelled> {
     let Some(mut positioner) = report.positioner.take() else {
@@ -872,6 +873,7 @@ pub(super) fn check(
     let mut previous = None;
     let mut previous_end = None;
     for (i, (pass, reviewed)) in phase.positioner_passes.iter().zip(&mut positioner.passes).enumerate() {
+        check.clearance.station = i;
         let old_index = previous_end.replace(reviewed.end_deg);
         let from_weld = i.checked_sub(1).map(|index| &phase.positioner_passes[index].weld)
             .filter(|weld| *weld != &pass.weld).cloned();
@@ -976,6 +978,7 @@ pub(super) fn check(
         }
         let deposition = row.status;
         check.timeline.push(row);
+        check.clearance.station = i + 1;
         let retract = Leg::new(
             pass,
             i * 3 + 2,
@@ -1005,6 +1008,7 @@ pub(super) fn check(
         let outgoing = end.filter(|_| transfer_checked && approach_checked && retract_checked);
         previous = Some(PreviousMotion { pose: motion.retract, index: reviewed.end_deg, axes: outgoing, deposition });
     }
+    mark_deposit_coverage(phase, check.report, &mut check.timeline, beads);
     set_elapsed(&mut check.timeline);
     positioner.motion_timeline = check.timeline;
     check.report.positioner = Some(positioner);
@@ -1017,5 +1021,54 @@ pub(super) fn check(
         );
     }
     Ok(())
+}
+
+fn mark_deposit_coverage(
+    phase: &Phase,
+    report: &mut PhaseReport,
+    timeline: &mut [PositionerMotionRow],
+    beads: &[super::DepositedBead<'_>],
+) {
+    let mut station = 0;
+    let mut first_reported = std::collections::BTreeMap::new();
+    for row in timeline {
+        let pass_index = station.min(phase.positioner_passes.len() - 1);
+        let pass = &phase.positioner_passes[pass_index];
+        if row.role == Role::Retract {
+            station += 1;
+        }
+        for (i, bead) in beads.iter().enumerate() {
+            let revisits = row.role == Role::Deposit && bead.revisits_at == Some(station)
+                && (bead.motion.is_none() || report.deposited_beads[i].reason.is_some());
+            let reason = if revisits {
+                Some(super::deposited::OWN_BEAD_UNKNOWN)
+            } else if bead.active.contains(&station) {
+                report.deposited_beads[i].reason.as_deref()
+            } else {
+                None
+            };
+            let Some(reason) = reason else { continue };
+            let finding_index = *first_reported.entry((i, revisits)).or_insert_with(|| {
+                let index = report.findings.len();
+                report.findings.push(Finding {
+                    detail: FindingKind::DepositedBeadUnverified {
+                        pass: bead.pass.into(), name: bead.name.map(str::to_owned), reason: reason.into(),
+                    },
+                    source: Some(MotionSource {
+                        weld: pass.weld.clone(), role: row.role, leg: pass_index,
+                        from_weld: row.from_weld.clone(),
+                    }),
+                    fraction: 0.,
+                    tip_in_base: None,
+                });
+                index
+            });
+            if row.status == Status::Checked {
+                row.status = Status::Unverified;
+                row.finding_index = Some(finding_index);
+                row.reason = Some(reason.into());
+            }
+        }
+    }
 }
 

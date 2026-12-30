@@ -74,7 +74,7 @@ pub fn capture(scene: &RenderScene) -> Capture {
 /// hidden faces left out, in the viewport's colours. `None` when no face is
 /// left to draw.
 pub fn body_of(solid: &crate::scene::SolidDisplay) -> Option<Body> {
-    let mesh = &solid.mesh;
+    let mesh = solid.drawn();
     let base = solid.color_override.unwrap_or_else(|| solid_color_srgb(&solid.name).map(|c| c as f32));
     let mut body = Body { positions: mesh.positions.clone(), normals: mesh.normals.clone(), ..Body::default() };
     for (tri, idx) in mesh.indices.chunks_exact(3).enumerate() {
@@ -91,7 +91,7 @@ pub fn body_of(solid: &crate::scene::SolidDisplay) -> Option<Body> {
         .iter()
         .enumerate()
         .filter(|(i, e)| !e.centerline && solid.visibility.is_edge_visible(*i))
-        .map(|(_, e)| e.polyline.clone())
+        .map(|(_, e)| solid.drawn_line(e).to_vec())
         .collect();
     (!body.indices.is_empty()).then_some(body)
 }

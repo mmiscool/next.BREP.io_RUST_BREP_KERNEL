@@ -8,27 +8,46 @@ use super::*;
 /// which recomputes from the reference and only keeps the persisted basis when the
 /// reference is missing). Order: `sketchPlane` reference → DATUM/PLANE scene frame
 /// → resident face frame → persisted `persistentData.basis` → identity XY. Returns
-/// the frame plus any `unresolved` reference name (named but nothing resolved and
-/// no basis to fall back on).
-pub(super) fn resolve_frame(ctx: &FeatureContext) -> Result<(Frame, Vec<String>), String> {
+/// the frame and, when the named plane is gone, what the sketch lies on instead.
+pub(super) fn resolve_frame(ctx: &FeatureContext) -> Result<(Frame, Option<LostPlane>), String> {
     if let Some(name) = common::first_reference_name(ctx.param("sketchPlane")) {
         if let Some(frame) = ctx.scene.resolve_frame(&name) {
-            return Ok((frame, Vec::new()));
+            return Ok((frame, None));
         }
         if let Some(face) = ctx.scene.resolve_face(&name) {
-            return Ok((common::sketch_face_frame(face)?, Vec::new()));
+            return Ok((common::sketch_face_frame(face)?, None));
         }
         // Named but unresolved: fall back to the persisted basis if present, else
         // default to identity and report the miss (contract rule 1).
         if let Some(frame) = persisted_basis_frame(ctx) {
-            return Ok((frame, Vec::new()));
+            // A base plane named by itself has no owner in the scene: the
+            // editor stores its position with it, and nothing is lost.
+            let lost = (!BASE_PLANES.contains(&name.as_str())).then_some(LostPlane { name, left: Left::StoredPosition });
+            return Ok((frame, lost));
         }
-        return Ok((identity_frame(), vec![name]));
+        return Ok((identity_frame(), Some(LostPlane { name, left: Left::WorldXy })));
     }
-    if let Some(frame) = persisted_basis_frame(ctx) {
-        return Ok((frame, Vec::new()));
-    }
-    Ok((identity_frame(), Vec::new()))
+    Ok((persisted_basis_frame(ctx).unwrap_or_else(identity_frame), None))
+}
+
+const BASE_PLANES: [&str; 3] = ["XY", "XZ", "YZ"];
+
+/// A sketch plane that names nothing on the model.
+pub(super) struct LostPlane {
+    pub name: String,
+    pub left: Left,
+}
+
+/// What a sketch is left with when its plane is gone.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Left {
+    /// The position stored with it.
+    StoredPosition,
+    /// The world XY plane.
+    WorldXy,
+    /// A sketch on a curved face makes nothing without that face, and none of
+    /// its links was looked at.
+    Nothing,
 }
 
 fn identity_frame() -> Frame {

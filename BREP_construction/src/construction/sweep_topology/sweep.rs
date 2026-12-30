@@ -5,6 +5,8 @@ mod twist_screw;
 mod rigid_disc;
 #[path = "rigid_chain.rs"]
 mod rigid_chain;
+#[path = "rigid_twist.rs"]
+mod rigid_twist;
 use super::path::{stationary_limit, PathSide, StationaryFault};
 pub use super::stations::{
     StationBudget, StationParam, SweepStationReport, SWEEP_DEFAULT_TOLERANCE, SWEEP_MAX_STATIONS,
@@ -476,6 +478,11 @@ pub fn sweep_profile_twisted_within(
             if let Some(result) = rigid_disc::sweep(profile, path, twist_angle, tolerance, mode) {
                 return Ok(result);
             }
+        }
+    }
+    if placement == SectionPlacement::Rigid && name.is_none() && anchor.is_none() && twist_angle != 0.0 {
+        if let Some(swept) = rigid_twist::sweep(profile, path, twist_angle, tolerance) {
+            return Ok(swept);
         }
     }
     let quarter_turns = (twist_angle.abs() / FRAC_PI_2).ceil() as usize;

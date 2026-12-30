@@ -33,6 +33,19 @@ use crate::feature_pipeline::{FaceRef, ProfileLoop, SketchProfile};
 /// the face carrier) from a resident face. Errors loudly on a non-planar
 /// carrier or a boundary the kernel cannot trim — never a silent drop.
 pub fn face_profile(face: FaceRef) -> Result<SketchProfile, String> {
+    profile_of(face, true)
+}
+
+/// [`face_profile`] with a boundary of one closed edge left whole. For a
+/// builder that takes one closed curve: it sweeps one wall, where the two
+/// halves would carry the edge's one name and be told apart only by where the
+/// edge happens to start. A feature made with the halves asks for them
+/// (`FeatureContext::rim_halves`).
+pub(super) fn whole_face_profile(face: FaceRef) -> Result<SketchProfile, String> {
+    profile_of(face, false)
+}
+
+fn profile_of(face: FaceRef, halve: bool) -> Result<SketchProfile, String> {
     // Plane frame first (short registry borrow inside): origin at the boundary
     // AABB center, z_axis = OUTWARD face normal. Non-planar carrier → loud error.
     let frame = common::face_frame(face).map_err(|error| format!("face-profile: {error}"))?;
@@ -77,10 +90,10 @@ pub fn face_profile(face: FaceRef) -> Result<SketchProfile, String> {
                 continue; // an all-degenerate loop encloses nothing
             }
             // A single closed curve (a full-circle boundary — cylinder cap,
-            // drilled hole) must become TWO segments: the extrude/revolve
-            // builders require >= 2 curves, and `subtract_hole` silently skips
-            // 1-curve loops. Mirror sketch.rs's circle-as-two-arcs convention.
-            if curves.len() == 1 {
+            // drilled hole) becomes TWO segments for the builders that require
+            // >= 2 curves (revolve, sweep, loft, the drafted extrude). Mirror
+            // sketch.rs's circle-as-two-arcs convention.
+            if halve && curves.len() == 1 {
                 let only = curves.pop().ok_or("face-profile: loop vanished")?;
                 let [start, end] = only.domain()?;
                 let (first, second) = only.split((start + end) * 0.5)?;

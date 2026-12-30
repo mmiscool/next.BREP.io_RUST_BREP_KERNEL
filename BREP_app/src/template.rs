@@ -64,11 +64,12 @@ pub struct TemplateSource {
 }
 
 /// The inputs a template document marks (empty when none, or unreadable).
-pub fn inputs_of(document: &serde_json::Value) -> Vec<TemplateInput> {
-    document
-        .get(TEMPLATE_INPUTS_KEY)
-        .and_then(|block| serde_json::from_value(block.clone()).ok())
-        .unwrap_or_default()
+/// An error, the sentence for the user, where they cannot be read.
+pub fn inputs_of(document: &serde_json::Value) -> Result<Vec<TemplateInput>, String> {
+    match document.get(TEMPLATE_INPUTS_KEY) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(block) => serde_json::from_value(block.clone()).map_err(|_| brep_render::unreadable::sentence(TEMPLATE_INPUTS_KEY)),
+    }
 }
 
 /// The inputs the engine's document marks. One map lookup and a small parse.
@@ -195,7 +196,7 @@ pub fn spin_out(
     template_file: &str,
     values: &BTreeMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let inputs = inputs_of(template);
+    let inputs = inputs_of(template)?;
     for input in &inputs {
         let text = values.get(&input.name).map(String::as_str).unwrap_or("");
         if let Some(problem) = value_problem(template, input, text) {

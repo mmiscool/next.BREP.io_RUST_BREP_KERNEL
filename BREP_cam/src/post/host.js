@@ -465,7 +465,7 @@ const post = (() => {
           }
           case 'threadCut': threadCut(block, feedRate); break;
           case 'turnThreadCycle': turnThread(block, feedRate); break;
-          // ---- live tooling (lane C11b) and probing ----
+          // ---- live tooling and probing ----
           case 'linearRotary': {
             // The motion carries its own rotary words; they override the resolver's.
             linear({ ...block, rotary: m.axes, inverseTime: null, rotaryFeed: null }, 'linearRotary', feedRate);

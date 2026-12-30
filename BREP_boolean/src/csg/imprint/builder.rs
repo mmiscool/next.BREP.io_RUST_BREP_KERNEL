@@ -239,6 +239,9 @@ pub(super) struct ImprintBuilder<'a> {
     /// separate set from `barrier_edges` (same writer today) so the two
     /// mechanisms cannot silently couple if either gains another writer.
     pub(super) overlap_ridden_edges: HashSet<(u8, u64)>,
+    /// While a run of a bent rim's cut is processed: the ends of that run
+    /// that were put on the rim (`imprint/bent_rim.rs`).
+    pub(super) landed_ends: Option<(super::bent_rim::BentRim, [bool; 2])>,
     /// Ids of the pieces minted from a MARCHED run (fitted from the marcher's
     /// polyline), as opposed to an analytic, planar-iso or boundary-copy
     /// curve. Only these are candidates for `dissolve_section_origin_vertices`:
@@ -1082,6 +1085,7 @@ impl<'a> ImprintBuilder<'a> {
                 // reads it, and only for an edge the cull admits.
                 if refine && !pierce_apart {
                     pierces = solve_pierces(self)?;
+                    super::pierce_at_touch::settle(&mut pierces, edge, [face, other], [whole_start_point, whole_end_point], &self.edges, self.tolerance.max(1e-9));
                 }
                 let split_clock = profile.then(Instant::now);
                 let curve_hits = if apart { Vec::new() } else { intersect_curves(&curve, &edge.curve, 1e-5).map_err(|error| {
@@ -1091,9 +1095,41 @@ impl<'a> ImprintBuilder<'a> {
                     let elapsed = started.elapsed();
                     imprint_split_add(|split| { split.crossing += elapsed; split.crossing_edges += (!apart) as u64; });
                 }
+                let touch_resolution = if refine && !self.exact_section && super::marched_touch::enabled() {
+                    super::loopback::working_resolution()
+                } else {
+                    None
+                };
+                let mut touches: Vec<super::marched_touch::Touch> = Vec::new();
                 for hit in curve_hits {
                     if hit.t < edge.t0 - 1e-9 || hit.t > edge.t1 + 1e-9 {
                         continue;
+                    }
+                    if let (true, Some(r)) = (hit.tangential, touch_resolution) {
+                        if touches.iter().any(|touch| hit.t > touch.range[0] && hit.t < touch.range[1]) {
+                            continue;
+                        }
+                        let touch = super::marched_touch::beside(edge, hit.t, &other.face.surface, r)
+                            .filter(|touch| !near_curve_end(touch.point) && touch.height <= self.feature_scale.cap(touch.point, r));
+                        if let Some((touch, at)) = touch.and_then(|touch| {
+                            super::marched_touch::on_section(&curve, &touch, r).map(|at| (touch, at))
+                        }) {
+                            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                eprintln!("marched touch edge={} t={} at {:?}", edge.id, touch.t, touch.point);
+                            }
+                            pending_splits.push(PendingSplit {
+                                operand: face.operand,
+                                edge,
+                                edge_parameter: touch.t,
+                                curve_parameter: at,
+                                point: touch.point,
+                            });
+                            if !split_parameters.iter().any(|value: &f64| super::contact::same_split(&curve, *value, at)) {
+                                split_parameters.push(at);
+                            }
+                            touches.push(touch);
+                            continue;
+                        }
                     }
                     // The crossing search reads curves within 1e-5 as meeting; beside a
                     // registered sliver that band is capped at the sliver's
@@ -1377,6 +1413,9 @@ impl<'a> ImprintBuilder<'a> {
                         if pierce.t < edge.t0 - 1e-9 || pierce.t > edge.t1 + 1e-9 {
                             continue;
                         }
+                        if touches.iter().any(|touch| pierce.t > touch.range[0] && pierce.t < touch.range[1]) {
+                            continue;
+                        }
                         let scale = 1.0 + pierce.point.length();
                         let mut projection = project_pierce(pierce_index)?;
                         if projection.distance > 2e-3 * scale {
@@ -1444,6 +1483,21 @@ impl<'a> ImprintBuilder<'a> {
                                 point: rescued_point,
                                 distance: rescued_distance,
                             };
+                        }
+                        // An edge lying in the other carrier has no pierce beside the
+                        // section, only grid places of the search (`imprint/ridden_edge.rs`).
+                        if self.landed_ends.as_ref().is_some_and(|(rim, landed)| rim.has_its_end(&curve, pierce.point, *landed, self.tolerance))
+                            && face_edges(other, &self.edges)
+                                .is_ok_and(|edges| super::ridden_edge::only_rides(edge, pierce.point, other.face, &edges, projection.distance, self.tolerance))
+                        {
+                            continue;
+                        }
+                        // On an edge through a place the run was put on, a hit beside it is
+                        // the place or a second crossing: not to be told here.
+                        if self.landed_ends.as_ref().is_some_and(|(rim, landed)| rim.unresolved(edge, pierce.point, *landed, self.tolerance)
+                            && rim.has_its_end(&curve, pierce.point, *landed, self.tolerance))
+                        {
+                            super::bent_rim::note(super::bent_rim::Noted { in_doubt: true, ..Default::default() });
                         }
                         // Two pierces near each other are AMBIGUOUS when the
                         // section cannot tell them apart — one of them lies off
@@ -1753,6 +1807,7 @@ impl<'a> ImprintBuilder<'a> {
         let crossing_ms = began.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
         let emission_started = profile.then(Instant::now);
         let mut pieces: Vec<(NurbsCurve, Option<[NurbsCurve; 2]>)> = Vec::new();
+        let whole = super::foot_cut::whole(self.exact_section, &curve, &exact_pcurves);
         let mut rest = curve;
         let mut rest_pcurves = exact_pcurves;
         for parameter in split_parameters {
@@ -2063,6 +2118,7 @@ impl<'a> ImprintBuilder<'a> {
             // A certified ruling may keep its exact geometry when its
             // canonical vertices already meet it within model identity.
             // Moving the curve would invalidate its crossing certificate.
+            let (piece, piece_pcurves, [t0, t1]) = super::foot_cut::at_the_feet(whole.as_ref(), &piece, piece_pcurves.is_some(), [start, end], self.scale).unwrap_or((piece, piece_pcurves, [t0, t1]));
             let retain_ruling = ruling.is_some_and(|r| r.retains_endpoints(
                 &piece, [start,end], self.tolerance.min(crate::tolerance::DEFAULT_MODEL)));
             let snapped = if retain_ruling { piece.clone() } else { snap_curve_ends(&piece, start, end)? };

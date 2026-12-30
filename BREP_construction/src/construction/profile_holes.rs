@@ -333,7 +333,8 @@ fn extrude_profile_with_holes_inner(outer: &[NurbsCurve], holes: &[Vec<NurbsCurv
 /// (radians, up to a full turn): the outer loop revolved (as [`crate::revolve_profile_brep`] revolves one loop,
 /// touching the axis if it must), less each hole revolved. A full turn makes each hole a closed void inside the
 /// solid; a part turn opens the holes through the end caps. Holes must lie off the axis and inside the outer
-/// loop. Every face is the profile curve revolved or a cap plane: exact.
+/// loop. Every face is the profile curve revolved or a cap plane: exact. The faces are named as
+/// [`extrude_profile_with_holes`] names its: `W{i}` and `H{hole}_{i}` for the curves, `B` and `T` for the caps.
 pub fn revolve_profile_with_holes(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], axis_point: Vec3, axis_direction: Vec3, angle: f64) -> Result<BrepSolid, KernelRefusal> {
     brep_geometry::scale_frame::legacy_rerun_on_refusal(
         profile_bands::holes_mode() == Mode::On, "revolve_profile_with_holes",
@@ -347,8 +348,12 @@ fn revolve_profile_with_holes_inner(outer: &[NurbsCurve], holes: &[Vec<NurbsCurv
     if axis.dot(plane.n).abs() > 1e-9 || axis_point.sub(plane.origin).dot(plane.n).abs() > 1e-6 * (1.0 + axis_point.length()) {
         return Err(refuse("axis", "The revolve axis must lie in the profile's plane.".into()));
     }
-    let revolve = |curves: &[NurbsCurve]| crate::revolve_profile_brep(curves, axis_point, axis, angle).map_err(|e| refuse("revolve", e));
-    let mut solid = revolve(outer)?;
+    let revolve = |curves: &[NurbsCurve], wall: &dyn Fn(usize) -> String| {
+        let walls: Vec<Option<String>> = (0..curves.len()).map(|i| Some(wall(i))).collect();
+        let caps = [Some("B".to_string()), Some("T".to_string())];
+        crate::revolve_topology::revolve_profile_brep_labelled(curves, axis_point, axis, angle, &walls, &caps, false).map_err(|e| refuse("revolve", e))
+    };
+    let mut solid = revolve(outer, &|i| format!("W{i}"))?;
     if holes.is_empty() {
         return Ok(solid);
     }
@@ -358,7 +363,7 @@ fn revolve_profile_with_holes_inner(outer: &[NurbsCurve], holes: &[Vec<NurbsCurv
         if !(near > 1e-9 * (1.0 + axis_point.length())) {
             return Err(refuse("hole_on_axis", format!("Hole {index} touches the revolve axis.")));
         }
-        let cutter = revolve(hole)?;
+        let cutter = revolve(hole, &|i| format!("H{index}_{i}"))?;
         solid = crate::boolean_operation_nary(&[solid, cutter], crate::BooleanOperation::Subtract)?;
     }
     Ok(solid)

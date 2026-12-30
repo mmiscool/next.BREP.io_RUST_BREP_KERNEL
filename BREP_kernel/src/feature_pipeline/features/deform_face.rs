@@ -34,7 +34,7 @@
 //! and every face and edge keeps its name (the topology does not change).
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureRefusal, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult};
 use crate::{
     deform_face, deform_shell, face_deform_default_anchor, FaceDeformPick, FaceDeformSpec, ShellDeformPick, ShellDeformSpec,
     Vec3,
@@ -221,10 +221,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     persistent["deform"]["resolved"] = serde_json::Value::Array(resolved);
     result.persistent_data = Some(persistent);
 
-    let face_names = common::collect_face_names(&solid);
-    let edge_names = common::collect_edge_names(&solid);
-    let handle = crate::register_solid_value(solid);
-    result.added.push(AddedSolid { handle, name: target_name.clone(), face_names, edge_names, ..AddedSolid::default() });
+    result.added.push(common::register_added(solid, &target_name));
     result.removed.push(target_name);
     Ok(result)
 }

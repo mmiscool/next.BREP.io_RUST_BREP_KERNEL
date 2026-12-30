@@ -296,36 +296,7 @@ impl EngineState {
             Some(overlay) => overlay.elements.clone(),
             None => Vec::new(),
         };
-        // Classify each element against the display scene FIRST (immutable
-        // reads), then write the emphasis in one go.
-        let mut solids: Vec<String> = Vec::new();
-        let mut faces: Vec<String> = Vec::new();
-        let mut edges: Vec<String> = Vec::new();
-        for element in &elements {
-            if let Some(at) = element.find('@') {
-                // Vertex ref "{solid}@x,y,z" → highlight the owning solid.
-                solids.push(element[..at].to_string());
-                continue;
-            }
-            if self.scene_has_face(element) {
-                faces.push(element.clone());
-            } else if self.scene_has_edge(element) {
-                edges.push(element.clone());
-            } else if self.scene.solids().iter().any(|s| s.name == *element) {
-                solids.push(element.clone());
-            } else {
-                // A bare component ref (`ACOMP2`) → its member solids
-                // (`ACOMP2:…`, the namespaced-prefix convention).
-                let prefix = format!("{element}:");
-                solids.extend(
-                    self.scene
-                        .solids()
-                        .iter()
-                        .filter(|s| s.name.starts_with(&prefix))
-                        .map(|s| s.name.clone()),
-                );
-            }
-        }
+        let (solids, faces, edges) = self.referenced_geometry(&elements);
         self.clear_hover();
         self.emphasis.hovered_solids.extend(solids);
         self.emphasis.hovered_faces.extend(faces);
@@ -333,6 +304,36 @@ impl EngineState {
         self.emphasis.generation = self.emphasis.generation.wrapping_add(1);
         self.constraint_hovered = Some(id.to_string());
         self.dirty = true;
+    }
+
+    /// The displayed (solids, faces, edges) a constraint's or an annotation's
+    /// references stand for. A pair of faces without an edge number is the one edge
+    /// they meet in, as the kernel resolves it (`SceneMap::resolve_edge`).
+    pub(crate) fn referenced_geometry(&self, references: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (mut solids, mut faces, mut edges) = (Vec::new(), Vec::new(), Vec::new());
+        for reference in references {
+            if let Some(at) = reference.find('@') {
+                // Vertex ref "{solid}@x,y,z" → the owning solid.
+                solids.push(reference[..at].to_string());
+                continue;
+            }
+            if self.scene_has_face(reference) {
+                faces.push(reference.clone());
+                continue;
+            }
+            match self.scene.edges_of_name(reference)[..] {
+                [(_, edge)] if edge == reference => edges.push(edge.to_string()),
+                _ if self.scene.solid(reference).is_some() => solids.push(reference.clone()),
+                [(_, edge)] => edges.push(edge.to_string()),
+                _ => {
+                    // A bare component ref (`ACOMP2`) → its member solids
+                    // (`ACOMP2:…`, the namespaced-prefix convention).
+                    let prefix = format!("{reference}:");
+                    solids.extend(self.scene.solids().iter().filter(|s| s.name.starts_with(&prefix)).map(|s| s.name.clone()));
+                }
+            }
+        }
+        (solids, faces, edges)
     }
 
     /// The pointer left the constraint labels: drop the element highlight (only
@@ -399,13 +400,6 @@ impl EngineState {
             .solids()
             .iter()
             .any(|solid| solid.faces.iter().any(|face| face.name == name))
-    }
-
-    pub(crate) fn scene_has_edge(&self, name: &str) -> bool {
-        self.scene
-            .solids()
-            .iter()
-            .any(|solid| solid.edges.iter().any(|edge| edge.name == name))
     }
 
     // -----------------------------------------------------------------------

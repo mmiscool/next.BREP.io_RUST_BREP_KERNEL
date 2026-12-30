@@ -79,7 +79,7 @@ fn convex_site(solid: &BrepSolid, edge_id: u64, radius: f64) -> Option<u64> {
     // The section's directions are read at the start of a turned edge: from
     // anywhere else round it they point off to the side, and from the far side
     // of a closed rim straight out of the face.
-    let turned = matches!(cross.path, EdgePath::Circular { .. }) && crate::switch!("BREP_FILLET_CONVEX_RIDE_TURNED_SITE", false);
+    let turned = matches!(cross.path, EdgePath::Circular { .. }) && crate::switch!("BREP_FILLET_CONVEX_RIDE_TURNED_SITE", true);
     let middle = if turned { cross.start } else { edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).ok()? };
     let theta = cross.into_first.dot(cross.into_second).clamp(-1.0, 1.0).acos();
     let reach = radius / (theta * 0.5).tan();

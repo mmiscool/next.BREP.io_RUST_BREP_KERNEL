@@ -190,9 +190,10 @@ fn build_bend_wedge(
         make_line(p(r_out, length), p(r_in, length))?, // axial end @ y=L
         make_line(p(r_in, length), p(r_in, 0.0))?,  // inner cylinder (Rin)
     ];
-    // side_names aligned to profile curves; cap_names = the two angular caps
-    // (angle 0 / angle θ) — left None so the union consumes them at the plate
-    // interfaces.
+    // side_names aligned to profile curves; cap_names = the two angular caps:
+    // the bend's section at the parent flat (angle 0) and at the wall it folds
+    // up (angle θ). The union consumes them where they meet those flats; beside
+    // a corner cutout or relief in a flat a part of one stays on the body.
     let side_names = vec![
         Some(format!("{}:END:0", bend.id)),
         Some(format!("{}:A", bend.id)), // outer (top) bend face
@@ -205,7 +206,7 @@ fn build_bend_wedge(
         Vec3::new(0.0, 1.0, 0.0),
         theta,
         &side_names,
-        &[None, None],
+        &[Some(format!("{}:SECTION:START", bend.id)), Some(format!("{}:SECTION:END", bend.id))],
     )
     .map(Some)
 }

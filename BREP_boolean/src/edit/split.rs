@@ -79,6 +79,17 @@ pub fn split_solid_by_plane(
     plane_point: Vec3,
     plane_normal: Vec3,
 ) -> Result<(BrepSolid, BrepSolid), String> {
+    split_solid_by_plane_named(solid, plane_point, plane_normal, None)
+}
+
+/// [`split_solid_by_plane`] with a name for the cutter's faces, which the
+/// booleans carry into the pieces as they carry any face name.
+pub fn split_solid_by_plane_named(
+    solid: &BrepSolid,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+    cut_name: Option<&str>,
+) -> Result<(BrepSolid, BrepSolid), String> {
     if plane_misses_box(solid, plane_point, plane_normal) {
         return Err("split_solid_by_plane: plane does not intersect the solid".into());
     }
@@ -91,7 +102,9 @@ pub fn split_solid_by_plane(
     };
     let options = BooleanOptions::default();
     let cut = |cover: f64| -> Result<_, String> {
-        let (tool_below, tool_above) = plane_tools(solid, plane_point, plane_normal, cover)?;
+        let (mut tool_below, mut tool_above) = plane_tools(solid, plane_point, plane_normal, cover)?;
+        name_faces(&mut tool_below, cut_name);
+        name_faces(&mut tool_above, cut_name);
         let mut below = boolean_operation(solid, &tool_below, BooleanOperation::Intersect, &options);
         let mut above = boolean_operation(solid, &tool_above, BooleanOperation::Intersect, &options);
         if crate::switch!("BREP_SPLIT_CAP_CHART", true) {
@@ -127,6 +140,13 @@ pub fn split_solid_by_plane(
             )),
         },
         (Err(error), _) | (_, Err(error)) => Err(format!("split_solid_by_plane: the cut failed: {error}")),
+    }
+}
+
+fn name_faces(tool: &mut BrepSolid, name: Option<&str>) {
+    let Some(name) = name else { return };
+    for face in tool.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
+        face.name = Some(name.to_string());
     }
 }
 
@@ -394,12 +414,21 @@ pub fn split_solid_by_surface(
     solid: &BrepSolid,
     tool: &SplitSurface,
 ) -> Result<Vec<BrepSolid>, String> {
+    split_solid_by_surface_named(solid, tool, None)
+}
+
+fn split_solid_by_surface_named(
+    solid: &BrepSolid,
+    tool: &SplitSurface,
+    cut_name: Option<&str>,
+) -> Result<Vec<BrepSolid>, String> {
     if let SplitSurface::Plane { point, normal } = *tool {
-        let (below, above) = split_solid_by_plane(solid, point, normal)?;
+        let (below, above) = split_solid_by_plane_named(solid, point, normal, cut_name)?;
         return Ok(vec![below, above]);
     }
 
-    let tool_solid = build_tool_solid(solid, tool)?;
+    let mut tool_solid = build_tool_solid(solid, tool)?;
+    name_faces(&mut tool_solid, cut_name);
     let options = BooleanOptions::default();
     let inside = boolean_operation(solid, &tool_solid, BooleanOperation::Intersect, &options);
     let outside = boolean_operation(solid, &tool_solid, BooleanOperation::Subtract, &options);
@@ -502,7 +531,17 @@ pub fn split_solid_by_face_surface(
     solid: &BrepSolid,
     surface: &NurbsSurface,
 ) -> Result<Vec<BrepSolid>, String> {
+    split_solid_by_face_surface_named(solid, surface, None)
+}
+
+/// [`split_solid_by_face_surface`] with a name for the cutter's faces, as
+/// [`split_solid_by_plane_named`].
+pub fn split_solid_by_face_surface_named(
+    solid: &BrepSolid,
+    surface: &NurbsSurface,
+    cut_name: Option<&str>,
+) -> Result<Vec<BrepSolid>, String> {
     let tool = recognized_split_surface(surface)?;
-    split_solid_by_surface(solid, &tool)
+    split_solid_by_surface_named(solid, &tool, cut_name)
 }
 

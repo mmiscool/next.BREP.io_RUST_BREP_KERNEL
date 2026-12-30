@@ -549,6 +549,17 @@ impl EngineState {
     /// nothing. Returns whether the hover CHANGED (the
     /// [`hover_at`](Self::hover_at) convention), so the caller can repaint.
     pub fn hover_entity_by_name(&mut self, owner: &'static str, name: &str) -> bool {
+        self.hover_row(owner, name, false)
+    }
+
+    /// [`Self::hover_entity_by_name`] for a constraint's or an annotation's pick:
+    /// one stored without its edge number lights the one edge it stands for, as
+    /// their labels do.
+    pub fn hover_reference_by_name(&mut self, owner: &'static str, name: &str) -> bool {
+        self.hover_row(owner, name, true)
+    }
+
+    fn hover_row(&mut self, owner: &'static str, name: &str, reference: bool) -> bool {
         if name.is_empty() {
             return false;
         }
@@ -557,12 +568,16 @@ impl EngineState {
         // still yield — otherwise moving along a list of rows would strobe the
         // highlight off on every unresolvable one.
         self.dialog_hover_active = true;
+        let displayed = self.displayed_stamp();
         let memo = match &self.dialog_hovered {
-            Some(held) if held.owner == owner && held.row == name => Some(held.candidate.clone()),
+            Some(held) if held.owner == owner && held.row == name && held.reference == reference && held.displayed == displayed => {
+                Some(held.candidate.clone())
+            }
             _ => None,
         };
         let candidate = match memo {
             Some(cached) => cached,
+            None if reference => self.resolve_reference_name(name),
             None => self.resolve_entity_name(name),
         };
         let applied = match &candidate {
@@ -584,9 +599,21 @@ impl EngineState {
         self.dialog_hovered = Some(super::DialogHover {
             owner,
             row: name.to_string(),
+            reference,
+            displayed,
             candidate,
         });
         changed
+    }
+
+    /// Changes whenever a displayed body is added, removed or replaced.
+    fn displayed_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for solid in self.scene.solids() {
+            solid.revision.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// The pointer left `owner`'s dialog rows: drop the row-driven highlight.
@@ -653,14 +680,26 @@ impl EngineState {
     /// bounding that blend are named `BOX_NZ|F1:BLEND:BOX_NX|BOX_NZ[0][0]`, which
     /// CONTAINS the row but is not what it became.
     fn resolve_entity_name(&self, name: &str) -> Option<pick::PickCandidate> {
-        let at = |kind: pick::PickKind, entity: &str, solid: &str| pick::PickCandidate {
-            kind,
-            name: entity.to_string(),
-            solid: solid.to_string(),
-            depth: 0.0,
-            screen_dist: 0.0,
-            position: [0.0; 3],
-        };
+        self.resolve_exact_name(name).or_else(|| self.resolve_consumed_name(name))
+    }
+
+    /// [`Self::resolve_entity_name`] by the kernel's rule for one edge
+    /// (`SceneMap::resolve_edge`): a pair of faces without a number is the one edge
+    /// they meet in, and nothing when they meet in several.
+    fn resolve_reference_name(&self, name: &str) -> Option<pick::PickCandidate> {
+        if let Some(exact) = self.resolve_exact_name(name) {
+            return Some(exact);
+        }
+        match self.scene.edges_of_name(name)[..] {
+            [] => self.resolve_entity_name(name),
+            [(solid, edge)] => Some(named_candidate(pick::PickKind::Edge, edge, solid)),
+            _ => None,
+        }
+    }
+
+    /// The scene's own entity of exactly this name.
+    fn resolve_exact_name(&self, name: &str) -> Option<pick::PickCandidate> {
+        let at = named_candidate;
         let solids = self.scene.solids();
         if solids.iter().any(|s| s.name == name) {
             // A SOLID candidate resolves through `candidate_solid_name`, which
@@ -680,17 +719,21 @@ impl EngineState {
                 return Some(at(pick::PickKind::Edge, name, &solid.name));
             }
         }
-        if let Some(candidate) = self.resolve_vertex_ref(name) {
-            return Some(candidate);
-        }
+        self.resolve_vertex_ref(name)
+    }
+
+    /// The ONE face a feature made from a consumed entity of this name.
+    fn resolve_consumed_name(&self, name: &str) -> Option<pick::PickCandidate> {
         let suffix = format!(":{name}");
-        let mut derived = solids
+        let mut derived = self
+            .scene
+            .solids()
             .iter()
             .flat_map(|solid| solid.faces.iter().map(move |face| (solid, face)))
             .filter(|(_, face)| face.name.ends_with(&suffix));
         match (derived.next(), derived.next()) {
             (Some((solid, face)), None) => {
-                Some(at(pick::PickKind::Face, &face.name, &solid.name))
+                Some(named_candidate(pick::PickKind::Face, &face.name, &solid.name))
             }
             _ => None,
         }
@@ -725,6 +768,17 @@ impl EngineState {
             screen_dist: 0.0,
             position,
         })
+    }
+}
+
+fn named_candidate(kind: pick::PickKind, entity: &str, solid: &str) -> pick::PickCandidate {
+    pick::PickCandidate {
+        kind,
+        name: entity.to_string(),
+        solid: solid.to_string(),
+        depth: 0.0,
+        screen_dist: 0.0,
+        position: [0.0; 3],
     }
 }
 
@@ -1000,6 +1054,12 @@ impl EngineState {
     /// The solids a mass read measures, with their resident handles: a named solid (must be resident) or, for
     /// the whole model, every scene solid that has resident geometry (draw order). `Err` is the reply's message.
     fn mass_targets(&self, name: Option<&str>,gross:bool) -> Result<(HashMap<String, u32>, Vec<String>), String> {
+        // One named body is whole by itself; the model is not while a
+        // component of it is missing.
+        match name {
+            Some(_) => self.bodies_current().map(drop)?,
+            None => self.body_readable()?,
+        }
         let handles = self.resident_solid_handles();
         let tools = self.tool_bodies();
         let targets: Vec<String> = match name {

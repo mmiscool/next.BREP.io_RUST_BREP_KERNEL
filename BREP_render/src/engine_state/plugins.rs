@@ -834,7 +834,84 @@ impl EngineState {
         Ok(true)
     }
 
-    pub(super) fn plugin_export_ready(&self) -> Result<(), String> {
+    /// For what is made from the document but holds no solids of its own (a
+    /// parts list, instructions): refuse while content of it cannot be read.
+    /// A file with solids asks [`Self::export_ready`], which holds this too.
+    pub(super) fn content_readable(&self) -> Result<(), String> {
+        self.history.content_readable(crate::unreadable::Needs::Whole)
+    }
+
+    /// [`Self::content_readable`] for a parts list, which also asks the circuit
+    /// diagram what is fitted, and the bodies what they weigh.
+    pub(super) fn list_readable(&self) -> Result<(), String> {
+        self.content_readable()?;
+        self.history.block_readable(crate::unreadable::DIAGRAM)?;
+        self.body_readable()
+    }
+
+    /// For what is worked out from the bodies and holds nothing else (a tool
+    /// path, a list of bends or bars, a review of points): refuse while it is
+    /// not known which bodies the model has, or one of its placed components
+    /// is missing from them. EVERY calculation over the bodies asks this.
+    pub fn body_readable(&self) -> Result<(), String> {
+        let report = self.bodies_current()?;
+        // A component that failed is only missing from the scene, and so from
+        // what is made of it.
+        // Each row reads `<feature id>: <message>`, or `<feature id>: <name>`
+        // for a reference it could not follow.
+        let rows = |key: &str| -> Vec<&str> { report[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect() };
+        let (failed, unresolved) = (rows("featureErrors"), rows("unresolved"));
+        if failed.is_empty() && unresolved.is_empty() {
+            return Ok(());
+        }
+        for (index, feature) in self.history.features().iter().enumerate() {
+            // The report's name for it: one without an id goes by its place.
+            let place = format!("feature[{index}]");
+            let id = feature["inputParams"]["id"].as_str().filter(|id| !id.is_empty()).unwrap_or(&place);
+            let of = |rows: &[&str]| rows.iter().find_map(|row| row.strip_prefix(id)?.strip_prefix(": ").map(str::to_string));
+            match feature["type"].as_str() {
+                Some(ty) if super::components::is_acomp_feature_type(ty) => {
+                    if let Some(why) = of(&failed) {
+                        return Err(format!("The component '{id}' is missing from the model: {why}"));
+                    }
+                }
+                Some("APAT" | "PATTERN COMPONENT") => {
+                    let why = of(&failed).or_else(|| of(&unresolved).map(|name| format!("'{name}' was not found")));
+                    if let Some(why) = why {
+                        return Err(format!("Copies of the component pattern '{id}' are missing from the model: {why}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::body_readable`] of the document as it stands: until a run that is
+    /// on its way lands, the bodies on hand are the last one's.
+    pub fn bodies_settled(&self) -> Result<(), String> {
+        if self.run_pending() {
+            return Err("The model is still being rebuilt. Try again when it is done.".into());
+        }
+        self.body_readable()
+    }
+
+    /// Whether the bodies in the scene are this document's; the report of the
+    /// run that made them. The scene keeps the bodies of the last run that
+    /// began: after one that could not begin, they are another model's.
+    pub(super) fn bodies_current(&self) -> Result<Value, String> {
+        self.history.content_readable(crate::unreadable::Needs::Body)?;
+        let report: Value = serde_json::from_str(&self.history_report).unwrap_or_default();
+        match report["error"].as_str() {
+            Some(error) => Err(format!("The model could not be rebuilt ({error}).")),
+            None => Ok(report),
+        }
+    }
+
+    /// Whether anything may be exported from this document. EVERY export of
+    /// its geometry asks this first: a model with a part or a plugin's
+    /// geometry missing must never leave the app looking whole.
+    pub(super) fn export_ready(&self) -> Result<(), String> {
         fn uses_plugins(value: &Value) -> bool {
             match value {
                 Value::Object(map) => {
@@ -851,6 +928,8 @@ impl EngineState {
                 _ => false,
             }
         }
+        self.content_readable()?;
+        self.body_readable()?;
         let document: Value =
             serde_json::from_str(&self.history.request_json()).map_err(|e| e.to_string())?;
         if !uses_plugins(&document) {

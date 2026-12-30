@@ -1,7 +1,7 @@
 use super::*;
-use crate::feature_pipeline::ScenePoint;
+use crate::feature_pipeline::{Fulfilment, Rejected, RejectedKind, ScenePoint};
 use super::chain::{chain_segments, emit_chain, plan_length};
-use super::frame::{pre_evaluate_expressions, resolve_frame};
+use super::frame::{pre_evaluate_expressions, resolve_frame, Left, LostPlane};
 use super::geometry::{circle_loop, ellipse_axes, ellipse_loop, ellipse_parameter, ellipse_point, Loop, SegKind, Segment, SegmentIds};
 use super::project::projected_reference_paths;
 use super::regions::{assemble_loops, classify_regions, emit_loop};
@@ -13,6 +13,7 @@ use super::regions::{assemble_loops, classify_regions, emit_loop};
 struct SketchOutput {
     profile: Option<SketchProfile>,
     unresolved: Vec<String>,
+    lost_plane: Option<LostPlane>,
     axes: Vec<(String, Axis)>,
     path: Option<Vec<NurbsCurve>>,
     /// The SOURCE NAME (`{id}:G{gid}`) of each curve in `path`, in the same
@@ -73,6 +74,7 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
             result.axes = output.axes;
             result.points = output.points;
             result.unresolved = output.unresolved;
+            note_lost_picks(ctx, &mut result, output.lost_plane);
             result.persistent_data = output.persistent;
             if let Some(chart) = output.face_chart {
                 result.face_charts.push((ctx.id.clone(), chart));
@@ -80,6 +82,49 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
             result
         }
         Err(error) => ctx.fail(error),
+    }
+}
+
+/// Say on the feature which picks of the sketch are gone: its linked edges, and
+/// its plane with what the sketch lies on instead.
+///
+/// A plane with a stored position is said in this record ONLY, never in
+/// `unresolved`: the sketch is where it was, and any entry there switches off
+/// the welding fills, runs, joints and grooves of the whole part and makes a
+/// plugin's change fail.
+///
+/// Plane and links are told apart by their role, not by their text: an edge can
+/// be linked well and still be no plane.
+fn note_lost_picks(ctx: &FeatureContext, result: &mut FeatureResult, lost_plane: Option<LostPlane>) {
+    const GONE: &str = "resolves to nothing on this model";
+    let links = common::reference_names(ctx.param("projectedEdges"));
+    let plane = common::first_reference_name(ctx.param("sketchPlane"));
+    let left = lost_plane.as_ref().map(|plane| plane.left);
+    // `build` lists a plane without a stored position first, then the links it
+    // could not use. Without its curved face it used none.
+    let missed = &result.unresolved[usize::from(left == Some(Left::WorldXy))..];
+    let mut applied: Vec<String> = Vec::new();
+    let mut rejected: Vec<Rejected> = Vec::new();
+    if left != Some(Left::Nothing) {
+        applied.extend(links.iter().filter(|link| !missed.contains(link)).cloned());
+        applied.extend(plane.clone().filter(|_| lost_plane.is_none()));
+        rejected.extend(missed.iter().map(|name| Rejected {
+            name: name.clone(),
+            kind: RejectedKind::Unresolved,
+            reason: if ctx.scene.resolve_edge(name).is_some() { "does not lie on the sketch's face" } else { GONE }.into(),
+        }));
+    }
+    if let Some(LostPlane { name, left }) = lost_plane {
+        let instead = match left {
+            Left::StoredPosition => "the sketch stays at its stored position",
+            Left::WorldXy => "the sketch lies on the world XY plane",
+            Left::Nothing => "the sketch geometry could not be built",
+        };
+        rejected.push(Rejected { name, kind: RejectedKind::Unresolved, reason: format!("{GONE}, so {instead}") });
+    }
+    if !rejected.is_empty() {
+        let requested = links.into_iter().chain(plane).collect();
+        result.fulfilment = Some(Fulfilment { requested, applied, rejected, ..Fulfilment::default() });
     }
 }
 
@@ -106,7 +151,8 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
                 // miss (contract rule 1) and publish nothing.
                 return Ok(SketchOutput {
                     profile: None,
-                    unresolved: vec![name],
+                    unresolved: vec![name.clone()],
+                    lost_plane: Some(LostPlane { name, left: Left::Nothing }),
                     axes: Vec::new(),
                     path: None,
                     path_segment_names: None,
@@ -125,10 +171,11 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
             }
         },
     };
-    let (frame, mut unresolved) = match &face_map {
-        Some(map) => (super::face::frame(map)?, Vec::new()),
+    let (frame, lost_plane) = match &face_map {
+        Some(map) => (super::face::frame(map)?, None),
         None => resolve_frame(ctx)?,
     };
+    let mut unresolved: Vec<String> = lost_plane.iter().filter(|plane| plane.left == Left::WorldXy).map(|plane| plane.name.clone()).collect();
 
     // Projected reference geometry, resolved BEFORE the fresh-sketch early
     // return so a brand-new sketch already shows its references on first edit
@@ -161,6 +208,7 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
             return Ok(SketchOutput {
                 profile: None,
                 unresolved,
+                lost_plane,
                 axes: Vec::new(),
                 path: None,
                 path_segment_names: None,
@@ -517,6 +565,7 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
     Ok(SketchOutput {
         profile,
         unresolved,
+        lost_plane,
         axes,
         path,
         path_segment_names,
@@ -621,6 +670,7 @@ fn face_output(
     Ok(SketchOutput {
         profile: None,
         unresolved,
+        lost_plane: None,
         axes: Vec::new(),
         path,
         path_segment_names,

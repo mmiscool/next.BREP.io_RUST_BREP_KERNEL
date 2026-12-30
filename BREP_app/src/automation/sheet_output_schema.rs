@@ -55,7 +55,7 @@ pub(super) fn sheet_state_schema() -> Value {
     defs["Drawing"]=closed_object_optional(json!({"id":text,"name":text,"widthMm":number,"heightMm":number,"views":array(reference("ViewDrawing")),
         "dimensions":array(reference("DimensionDrawing")),"ordinates":array(reference("OrdinateDrawing")),"frame":reference("FrameDrawing"),"weldTraveler":reference("WeldTravelerDrawing")}), &["frame","weldTraveler"]);
     let nullable_text=json!({"type":["string","null"]});
-    let mut result=closed_object_optional(json!({"sheets":array(reference("Sheet")),"idCounter":uint,"openSheet":nullable_text,"openObject":nullable_text,
+    let mut result=closed_object_optional(json!({"unreadable":nullable_text,"sheets":array(reference("Sheet")),"idCounter":uint,"openSheet":nullable_text,"openObject":nullable_text,
         "selectedObject":nullable_text,"selectedWeldCallout":nullable_text,"drawing":{"anyOf":[reference("Drawing"),{"type":"null"}]}}), &[]);
     result["$defs"]=defs; result
 }

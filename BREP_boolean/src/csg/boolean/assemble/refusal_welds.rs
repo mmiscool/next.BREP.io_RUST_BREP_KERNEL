@@ -657,7 +657,7 @@ pub(super) fn split_pinched_vertices_by_fan(
 /// domain-end endpoints that drifted (by less than `band`) onto the surviving
 /// vertex, and drop the losing vertex record.  Shared by the tangency
 /// duplicate-vertex weld and the edge-conformance merge lane.
-fn weld_vertex_onto(
+pub(super) fn weld_vertex_onto(
     vertices: &mut Vec<VertexRecord>,
     edges: &mut [EdgeRecord],
     loser: u64,
@@ -678,7 +678,11 @@ fn weld_vertex_onto_with_policy(
     let Some(target) = vertices.iter().find(|v| v.id == survivor).map(|v| v.point) else {
         return;
     };
+    if let Some(given_up) = vertices.iter().find(|v| v.id == loser) {
+        super::weld_ends::pair(survivor, given_up.point);
+    }
     for edge in edges.iter_mut() {
+        super::weld_ends::note(edge, loser, survivor);
         if edge.start_vertex_id == loser {
             edge.start_vertex_id = survivor;
         }
@@ -729,6 +733,7 @@ fn weld_vertex_onto_with_policy(
             }
         }
     }
+    super::weld_ends::done(edges, survivor);
     vertices.retain(|v| v.id != loser);
 }
 

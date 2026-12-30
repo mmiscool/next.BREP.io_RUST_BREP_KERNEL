@@ -5,7 +5,7 @@ use crate::actions::{Action, ActionGroup, action, command, key};
 use crate::board_view::{BACKGROUND, SILK, THROUGH_HOLE, WARNING, layer_color};
 use crate::symbol_editor::{InspectorHits, LIST_SHARE, angle_field, grip_under, key_word, list_height};
 use brep_ecad_core::board::{COURTYARD_MARGIN, DesignRules, Footprint, Pad, PadShape, PadVias, PasteWindows, Shape};
-use brep_ecad_core::graphic::{GraphicLayer, GraphicShape, LayerGraphic};
+use brep_ecad_core::graphic::{GraphicLayer, GraphicShape, LayerGraphic, MaskOpening};
 use crate::board_view::graphic_color;
 use crate::grips::{self, Handle};
 
@@ -292,6 +292,8 @@ impl FootprintEditor {
                 graphics: vec![],
                 embedded: vec![],
                 apertures: vec![],
+                texts: vec![],
+                net_ties: vec![],
             },
             None,
             vec![],
@@ -1920,7 +1922,7 @@ impl FootprintEditor {
         if response.dragged_by(PointerButton::Secondary)
             || response.dragged_by(PointerButton::Middle)
         {
-            self.core.pan += ui.input(|i| i.pointer.delta());
+            self.core.pan += crate::pan_delta(&response);
         }
         // The wheel and a pinch zoom about the pointer: the point under it stays
         // where it is on screen.
@@ -2287,6 +2289,15 @@ impl FootprintEditor {
                 painter.add(egui::Shape::line(line.iter().map(|p| screen(*p)).collect(), Stroke::new(width, color)));
             }
         }
+        // The footprint's own texts, as written (`${REFERENCE}` stays so); they
+        // are not edited here.
+        for text in &self.footprint.texts {
+            let Some((layer, width, strokes)) = text.ink_as_written(&mut std::collections::BTreeSet::new()) else { continue };
+            let (color, width) = (graphic_color(layer), (width as f32 * zoom).max(1.));
+            for line in strokes {
+                painter.add(egui::Shape::line(line.iter().map(|p| screen(*p)).collect(), Stroke::new(width, color)));
+            }
+        }
         // The selected item's grab handles, over everything else; the one held
         // or under the pointer is filled and sets the pointer's shape. While
         // one is held, what it sets is written beside the pointer.
@@ -2492,7 +2503,10 @@ pub(crate) fn edit_graphic(
         GraphicLayer::FrontSilk | GraphicLayer::BackSilk => "Prints on the silkscreen film of its side. No pin and no net.",
         GraphicLayer::FrontFab | GraphicLayer::BackFab => "Fabrication drawing: shown in the editors, never manufactured.",
         GraphicLayer::FrontCourtyard => "Courtyard: the room the part needs on the side it is mounted on. It replaces the generated rectangle, and the design rule check keeps parts' courtyards apart.",
-        _ => "Back courtyard: room the part needs on the board's other side, which the design rule check keeps apart from the parts mounted there.",
+        GraphicLayer::FrontPaste | GraphicLayer::BackPaste => "Solder paste: an opening in the stencil of its side, cut as drawn. Give a pad under it no paste of its own.",
+        GraphicLayer::FrontMask | GraphicLayer::BackMask => "Solder mask: an opening in the mask of its side, cut as drawn.",
+        GraphicLayer::FrontCopper | GraphicLayer::BackCopper => "Copper with no net. It joins nothing: the design rule check reports any pad, track or via it touches, its own part's pads too. Use a custom pad for copper that carries a net.",
+        GraphicLayer::BackCourtyard => "Back courtyard: room the part needs on the board's other side, which the design rule check keeps apart from the parts mounted there.",
     });
     let mut layer = graphic.layer;
     ui.horizontal(|ui| {
@@ -2502,6 +2516,9 @@ pub(crate) fn edit_graphic(
     if layer != graphic.layer {
         // A pen at the old layer's own width takes the new layer's.
         graphic.layer = layer;
+        if !layer.is_copper() {
+            graphic.mask = None;
+        }
     }
     let mut width = graphic.width();
     mm_field(ui, hits, "Line width", &mut width, 0.001..=10.);
@@ -2509,6 +2526,25 @@ pub(crate) fn edit_graphic(
     if graphic.closed() {
         let fill = ui.checkbox(&mut graphic.filled, "Filled");
         hits.mark("filled", &fill);
+    }
+    if graphic.layer.is_copper() {
+        let mut open = graphic.mask.is_some();
+        let opened = ui.checkbox(&mut open, "Open the solder mask over it");
+        hits.mark("mask_open", &opened);
+        if opened.changed() {
+            graphic.mask = open.then(MaskOpening::default);
+        }
+        if let Some(mask) = &mut graphic.mask {
+            let mut own = mask.margin.is_some();
+            let owned = ui.checkbox(&mut own, "Its own mask margin");
+            hits.mark("mask_margin_own", &owned);
+            if owned.changed() {
+                mask.margin = own.then_some(0);
+            }
+            if let Some(margin) = &mut mask.margin {
+                mm_field(ui, hits, "Mask margin", margin, -10.0..=10.);
+            }
+        }
     }
     match &mut graphic.shape {
         GraphicShape::Text { at, text, height, angle } => {
@@ -2555,6 +2591,12 @@ pub(crate) fn layer_choices() -> Vec<(GraphicLayer, &'static str, &'static str)>
                 GraphicLayer::BackFab => "Back fabrication (B.Fab)",
                 GraphicLayer::FrontCourtyard => "Front courtyard (F.CrtYd)",
                 GraphicLayer::BackCourtyard => "Back courtyard (B.CrtYd)",
+                GraphicLayer::FrontPaste => "Front paste (F.Paste)",
+                GraphicLayer::BackPaste => "Back paste (B.Paste)",
+                GraphicLayer::FrontMask => "Front mask (F.Mask)",
+                GraphicLayer::BackMask => "Back mask (B.Mask)",
+                GraphicLayer::FrontCopper => "Front copper (F.Cu)",
+                GraphicLayer::BackCopper => "Back copper (B.Cu)",
             };
             (layer, layer.name(), label)
         })

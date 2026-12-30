@@ -1,4 +1,4 @@
-//! A round that runs under a boss (`BREP_FILLET_FOOT_KEPT`, default off).
+//! A round that runs under a boss (`BREP_FILLET_FOOT_KEPT`, default on).
 //!
 //! A ball too large for the flat face beside a boss rolls on under the boss.
 //! The plain round then takes the material below the boss's foot as well, and
@@ -14,7 +14,7 @@ use super::*;
 use crate::topology::LoopRecord;
 
 pub(super) fn switch_on() -> bool {
-    crate::switch!("BREP_FILLET_FOOT_KEPT", false)
+    crate::switch!("BREP_FILLET_FOOT_KEPT", true)
 }
 
 const SAMPLES: usize = 16;

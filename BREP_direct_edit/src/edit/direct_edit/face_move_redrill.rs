@@ -50,8 +50,8 @@
 //! Names: the result's faces take the input's names back by carrier — a plane
 //! by its plane, the wall by its moved carrier — and a carrier that comes
 //! back as two faces gives the second `name_1`, the spelling the crossing
-//! repair's own split uses. Edges take an authored name back where they run
-//! where they ran, and every topology edge its derived `{faceA}|{faceB}[n]`.
+//! repair's own split uses. Every edge is `{faceA}|{faceB}[n]` of the faces
+//! it now has.
 
 use super::*;
 use crate::offset_retrim::plane_of_surface;
@@ -338,6 +338,27 @@ fn redrill_stepped_hole(
     translation: Vec3,
     tolerance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
+    // The whole road with each open end cut as one solid, where that is on
+    // (`redrill_end_runs_on`); if it ends in any refusal, the whole road as it
+    // has always been.
+    if super::redrill_end_runs_on::enabled() {
+        if let Ok(body) = redrill_stepped_hole_with(solid, face_ids, selected, turn, translation, tolerance, true) {
+            return Ok(body);
+        }
+    }
+    redrill_stepped_hole_with(solid, face_ids, selected, turn, translation, tolerance, false)
+}
+
+/// [`redrill_stepped_hole`], its open ends `joined` with their run-ons or not.
+fn redrill_stepped_hole_with(
+    solid: &BrepSolid,
+    face_ids: &[u64],
+    selected: &[&FaceRecord],
+    turn: Option<(Vec3, Vec3, f64)>,
+    translation: Vec3,
+    tolerance: f64,
+    joined: bool,
+) -> Result<BrepSolid, KernelRefusal> {
     const OP_STEP: &str = "transformFace(stepped hole)";
     let decline = |what: &str, message: String| KernelRefusal::unsupported(KernelStage::Classify, what, format!("{OP_STEP}: {message}"));
     // The rigid motion: turn first, then translate (identity turn for a pure
@@ -537,13 +558,21 @@ fn redrill_stepped_hole(
     // turn reads it per end below.
     let translation_reach = bounds.maximum.sub(bounds.minimum).length() + translation.length() + 1.0;
     let (moved_origin, moved_axis) = (map_point(origin), map_dir(axis));
+    if joined && !super::redrill_end_runs_on::applies(joined, pieces.len()) {
+        return Err(decline("stack_of_one", "one piece is cut with its run-ons as it has always been".into()));
+    }
     // The stack where it is, or carried by the motion, as solids (the pieces,
     // the run-on past each open end, the drill point).
     let stack = |carried: bool| -> Result<Vec<BrepSolid>, KernelRefusal> {
         let (origin, axis) = if carried { (moved_origin, moved_axis) } else { (origin, axis) };
         let at = |s: f64| origin.add(axis.scale(s));
         let mut solids = Vec::new();
-        for piece in &pieces {
+        // `joined`: an open end's piece is built with its run-on, as one
+        // solid (`redrill_end_runs_on`).
+        for (index, piece) in pieces.iter().enumerate() {
+            if joined && ((index == 0 && bottom_open) || (index + 1 == pieces.len() && top_open)) {
+                continue;
+            }
             let solid = if piece.straight {
                 make_cylinder_brep(at(piece.lo), axis, piece.r_lo, piece.hi - piece.lo)
             } else if piece.is_point_low() {
@@ -560,7 +589,7 @@ fn redrill_stepped_hole(
         // The run-on past an open end continues the end piece's OWN surface (a
         // cone stays that cone, to its apex if it narrows to one), so a carried
         // countersink's wall is the carried cone wherever the body is.
-        let run_on = |start: f64, radius: f64, rate: f64, outward: Vec3| -> Result<BrepSolid, KernelRefusal> {
+        let run_on = |start: f64, radius: f64, rate: f64, outward: Vec3, within: f64| -> Result<BrepSolid, KernelRefusal> {
             // Exactly past the body from where the end is carried: the
             // farthest corner of its bounds along the outward axis, and a
             // margin (a turn about a remote pivot moves the end far).
@@ -574,11 +603,12 @@ fn redrill_stepped_hole(
                     }
                 }
             }
-            let reach = if rotation.is_none() {
-                translation_reach
-            } else {
-                beyond + radius.abs() + 0.1 * bounds.maximum.sub(bounds.minimum).length() + 1.0
-            };
+            let reach = within
+                + if rotation.is_none() {
+                    translation_reach
+                } else {
+                    beyond + radius.abs() + 0.1 * bounds.maximum.sub(bounds.minimum).length() + 1.0
+                };
             let (length, far) = if rate.abs() <= 1e-15 {
                 (reach, radius)
             } else if radius + rate * reach > 0.0 {
@@ -594,11 +624,15 @@ fn redrill_stepped_hole(
             built.map_err(|error| decline("tool", format!("a run-on does not build: {error}")))
         };
         let slope = |piece: &Piece| if piece.straight { 0.0 } else { (piece.r_hi - piece.r_lo) / (piece.hi - piece.lo) };
-        if bottom_open {
-            solids.push(run_on(bottom.lo, bottom.r_lo, -slope(&bottom), axis.scale(-1.0))?);
+        if bottom_open && joined {
+            solids.push(run_on(bottom.hi, bottom.r_hi, -slope(&bottom), axis.scale(-1.0), bottom.hi - bottom.lo)?);
+        } else if bottom_open {
+            solids.push(run_on(bottom.lo, bottom.r_lo, -slope(&bottom), axis.scale(-1.0), 0.0)?);
         }
-        if top_open {
-            solids.push(run_on(top.hi, top.r_hi, slope(&top), axis)?);
+        if top_open && joined {
+            solids.push(run_on(top.lo, top.r_lo, slope(&top), axis, top.hi - top.lo)?);
+        } else if top_open {
+            solids.push(run_on(top.hi, top.r_hi, slope(&top), axis, 0.0)?);
         }
         if let Some((_, up, offset, depth)) = point {
             let s = closed_at(offset, up);
@@ -748,7 +782,10 @@ fn redrill_stepped_hole(
             other.name = Some(fresh);
         }
     }
-    restore_edge_names(&mut drilled, solid, tolerance * 1e3);
+    crate::face_names::stamp_derived_edge_names(&mut drilled);
+    if joined {
+        super::redrill_end_runs_on::fired();
+    }
     Ok(drilled)
 }
 
@@ -1036,7 +1073,7 @@ fn redrill_prismatic_hole(
         }
     }
     let mut drilled = restamp(drilled, &healed, Vec::new(), &carried, None, tolerance);
-    restore_edge_names(&mut drilled, solid, tolerance * 1e3);
+    crate::face_names::stamp_derived_edge_names(&mut drilled);
     Ok(drilled)
 }
 
@@ -1309,13 +1346,19 @@ fn remake_moved_boss(
             }
         }
     }
-    restore_edge_names(&mut remade, solid, tolerance * 1e3);
+    crate::face_names::stamp_derived_edge_names(&mut remade);
     Ok(remade)
 }
 
 /// How many of `body`'s shells bound material from outside (a positive signed
 /// volume on their own); a void's shell encloses a negative one.
-fn outer_shells(body: &BrepSolid) -> Result<usize, KernelRefusal> {
+pub(super) fn outer_shells(body: &BrepSolid) -> Result<usize, KernelRefusal> {
+    // One shell is the body: its volume is read on the body itself, so a
+    // reading already kept there is used and a new one is kept.
+    if body.shells.len() == 1 {
+        let signed = solid_signed_volume(body).map_err(|error| declined("volume", format!("a shell has no volume: {error}")))?;
+        return Ok(usize::from(signed > 0.0));
+    }
     let mut count = 0;
     for shell in &body.shells {
         let mut alone = body.clone();
@@ -1561,7 +1604,7 @@ pub fn redrill_moved_bore(
             }
         }
     }
-    restore_edge_names(&mut drilled, solid, tolerance * 1e3);
+    crate::face_names::stamp_derived_edge_names(&mut drilled);
     let has_wall = drilled
         .shells
         .iter()
@@ -1665,44 +1708,4 @@ fn restamp(
         }
     }
     cut
-}
-
-/// Edge names for a body a boolean re-made: an authored name (one without
-/// `|`) goes back on the edge that runs between the same two points through
-/// the same midpoint, and every topology edge then takes its derived
-/// `{faceA}|{faceB}[n]` name from the faces it now bounds, as a freshly built
-/// body's do.
-pub(super) fn restore_edge_names(result: &mut BrepSolid, input: &BrepSolid, band: f64) {
-    let ends = |solid: &BrepSolid, edge: &EdgeRecord| -> Option<(Vec3, Vec3, Vec3)> {
-        let point = |id: u64| solid.vertices.iter().find(|vertex| vertex.id == id).map(|vertex| vertex.point);
-        let middle = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).ok()?;
-        Some((point(edge.start_vertex_id)?, point(edge.end_vertex_id)?, middle))
-    };
-    let authored: Vec<(String, (Vec3, Vec3, Vec3))> = input
-        .edges
-        .iter()
-        .filter_map(|edge| {
-            let name = edge.name.clone().filter(|name| !name.contains('|'))?;
-            Some((name, ends(input, edge)?))
-        })
-        .collect();
-    let near = |a: Vec3, b: Vec3| a.sub(b).length() <= band;
-    let found: Vec<(u64, String)> = result
-        .edges
-        .iter()
-        .filter(|edge| edge.name.as_deref().is_none_or(|name| name.contains('|')))
-        .filter_map(|edge| {
-            let (a, b, m) = ends(result, edge)?;
-            authored
-                .iter()
-                .find(|(_, (p, q, n))| near(m, *n) && ((near(a, *p) && near(b, *q)) || (near(a, *q) && near(b, *p))))
-                .map(|(name, _)| (edge.id, name.clone()))
-        })
-        .collect();
-    for (id, name) in found {
-        if let Some(edge) = result.edges.iter_mut().find(|edge| edge.id == id) {
-            edge.name = Some(name);
-        }
-    }
-    crate::face_names::stamp_derived_edge_names(result);
 }

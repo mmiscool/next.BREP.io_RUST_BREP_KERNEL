@@ -30,6 +30,6 @@ pub mod profile_path;
 pub mod profile_rough;
 #[path = "../strategy/turn_profile_finish.rs"]
 pub mod profile_finish;
-// Lane C11b: mill-turn live tooling and axisymmetric turning stock simulation.
+// Mill-turn live tooling and axisymmetric turning stock simulation.
 pub mod millturn;
 pub mod sim;

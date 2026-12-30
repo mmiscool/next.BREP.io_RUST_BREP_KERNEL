@@ -510,6 +510,7 @@ pub fn read_estimate(state: &EngineState, job: &str) -> Result<Estimate, String>
 }
 
 pub fn estimate_csv(state: &EngineState, job: &str) -> Result<(String, usize), String> {
+    state.body_readable()?;
     let estimate = read_estimate(state, job)?;
     Ok((estimate.csv(), estimate.rows.len() + 1 + 2 * usize::from(estimate.phase_totals.is_some())))
 }
@@ -681,7 +682,7 @@ impl Pane {
                 .as_ref()
                 .is_none_or(|(prior, id, _)| *prior != stamp || id != job)
             {
-                self.cache = Some((stamp, job.to_owned(), read_estimate(state, job)));
+                self.cache = Some((stamp, job.to_owned(), state.body_readable().and_then(|_| read_estimate(state, job))));
             }
             let (_, _, result) = self.cache.as_ref().expect("estimate cache was populated");
             let estimate = match result {

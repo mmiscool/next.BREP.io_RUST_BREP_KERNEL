@@ -15,7 +15,7 @@ use crate::{KernelRefusal, KernelStage, OrRefuse};
 const STATIONS: usize = 16;
 
 pub(super) fn switched_on() -> bool {
-    crate::switch!("BREP_IMPRINT_TANGENT_DEPARTURE", false)
+    crate::switch!("BREP_IMPRINT_TANGENT_DEPARTURE", true)
 }
 
 /// Drops from `splits` those a tangential departure's wobble made on a trim edge of either face.

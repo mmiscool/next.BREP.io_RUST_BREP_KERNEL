@@ -139,12 +139,12 @@ impl RenderCore {
 
     /// The edge buffer's contents (one instance per polyline segment) and each
     /// edge's instance range.
-    fn edge_segments(solid: &SolidDisplay, viewport: bool) -> (Vec<EdgeInstance>, Vec<EdgeRange>) {
+    fn edge_segments(solid: &SolidDisplay, shown: Shown) -> (Vec<EdgeInstance>, Vec<EdgeRange>) {
         let mut segments: Vec<EdgeInstance> = Vec::new();
         let mut edges = Vec::with_capacity(solid.edges.len());
         for edge in &solid.edges {
             let first_instance = segments.len() as u32;
-            let points = solid.viewport.as_ref().filter(|_| viewport && !edge.aux)
+            let points = shown.view(solid).filter(|_| !edge.aux)
                 .and_then(|view| view.edges.get(&edge.topo_id)).unwrap_or(&edge.polyline);
             for pair in points.windows(2) {
                 segments.push(EdgeInstance {
@@ -247,9 +247,9 @@ impl RenderCore {
     /// its vertex, edge and point buffers in place. `false` (nothing written)
     /// when any count differs, so the caller rebuilds instead.
     fn repose_solid(&self, existing: &GpuSolid, solid: &SolidDisplay) -> bool {
-        let mesh = solid.viewport.as_ref().filter(|_| existing.viewport).map_or(&solid.mesh, |view| &view.mesh);
+        let mesh = existing.shown.view(solid).map_or(&solid.mesh, |view| &view.mesh);
         let vertices = Self::mesh_vertices(mesh);
-        let (segments, edges) = Self::edge_segments(solid, existing.viewport);
+        let (segments, edges) = Self::edge_segments(solid, existing.shown);
         let points = Self::point_instances(solid);
         let same = vertices.len() as u32 == existing.vertex_count
             && segments.len() as u32 == existing.edge_instances
@@ -271,8 +271,8 @@ impl RenderCore {
         true
     }
 
-    fn upload_solid(&self, solid: &SolidDisplay, settings: &RenderSettings, viewport: bool) -> GpuSolid {
-        let view = solid.viewport.as_ref().filter(|_| viewport);
+    fn upload_solid(&self, solid: &SolidDisplay, settings: &RenderSettings, shown: Shown) -> GpuSolid {
+        let view = shown.view(solid);
         let mesh = view.map_or(&solid.mesh, |view| &view.mesh);
         let face_range = |index: usize, face: &crate::scene::FaceDisplay| {
             view.map_or([face.tri_start, face.tri_count], |view| view.face_ranges[index])
@@ -383,7 +383,7 @@ impl RenderCore {
         let base_translucent = solid.base_opacity() < 1.0;
         let mixed_translucency = faces.iter().any(|face| face.translucent != base_translucent);
 
-        let (segments, mut edges) = Self::edge_segments(solid, viewport);
+        let (segments, mut edges) = Self::edge_segments(solid, shown);
         let (edge_styles, edge_style_index) = self.edge_style_palette(solid, settings);
         for (range, style) in edges.iter_mut().zip(edge_style_index) {
             range.style = style;
@@ -422,7 +422,7 @@ impl RenderCore {
 
         GpuSolid {
             revision: solid.revision,
-            viewport,
+            shown,
             index_count: mesh.indices.len() as u32,
             shape: Self::shape_of(solid),
             vertex_count: vertices.len() as u32,
@@ -486,12 +486,12 @@ impl RenderCore {
         let models = gpu.models.get_or_insert_with(|| ModelArena::new(&self.device, &self.model_layout, scene.solids().len() as u32));
         let mut seen: Vec<&str> = Vec::with_capacity(scene.solids().len());
         for solid in scene.solids() {
-            let viewport = viewport && solid.viewport.is_some();
+            let shown = Shown::of(solid, viewport);
             gpu.order.push(solid.name.clone());
             seen.push(solid.name.as_str());
             let refresh_style = gpu.settings_generation != settings_generation;
             match gpu.solids.get_mut(&solid.name) {
-                Some(existing) if existing.revision == solid.revision && existing.viewport == viewport => {
+                Some(existing) if existing.revision == solid.revision && existing.shown == shown => {
                     if refresh_style {
                         self.restyle(existing, solid, settings);
                     }
@@ -501,7 +501,7 @@ impl RenderCore {
                 // write, nothing of the mesh rewritten.
                 Some(existing)
                     if existing.holds_shape
-                        && existing.viewport == viewport
+                        && existing.shown == shown
                         && existing.shape == Self::shape_of(solid)
                         && (solid.pose.is_some() || solid.shape_revision == 0) =>
                 {
@@ -514,7 +514,7 @@ impl RenderCore {
                 }
                 // The same shape moved rigidly (a live drag frame, its
                 // restore): rewrite positions in place, rebuild nothing.
-                Some(existing) if existing.viewport == viewport && existing.shape == Self::shape_of(solid) && self.repose_solid(existing, solid) => {
+                Some(existing) if existing.shown == shown && existing.shape == Self::shape_of(solid) && self.repose_solid(existing, solid) => {
                     // The buffers now hold this pose itself, drawn as it is.
                     models.set(existing.model_slot, None);
                     existing.holds_shape = false;
@@ -525,7 +525,7 @@ impl RenderCore {
                     }
                 }
                 _ => {
-                    let mut uploaded = self.upload_solid(solid, settings, viewport);
+                    let mut uploaded = self.upload_solid(solid, settings, shown);
                     match gpu.solids.get(&solid.name) {
                         Some(replaced) => uploaded.model_slot = replaced.model_slot,
                         None => uploaded.model_slot = models.alloc(),
@@ -710,7 +710,7 @@ impl RenderCore {
             }
         }
         let mut segments: Vec<EdgeInstance> = Vec::new();
-        let mesh = solid.viewport.as_ref().filter(|_| gpu_solid.viewport).map_or(&solid.mesh, |view| &view.mesh);
+        let mesh = gpu_solid.shown.view(solid).map_or(&solid.mesh, |view| &view.mesh);
         for (face, range) in solid.faces.iter().zip(&gpu_solid.faces) {
             if range.index_count == 0 {
                 continue;

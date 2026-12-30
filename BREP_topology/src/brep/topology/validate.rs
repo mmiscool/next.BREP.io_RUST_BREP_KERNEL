@@ -1844,20 +1844,6 @@ fn knot_span_midpoint_error(
     Ok(worst)
 }
 
-fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2, tolerance: f64) -> bool {
-    let cross = |first: Vec2, second: Vec2| first.x * second.y - first.y * second.x;
-    let ab = b.sub(a);
-    let cd = d.sub(c);
-    let denominator = cross(ab, cd);
-    if denominator.abs() <= tolerance {
-        return false;
-    }
-    let ac = c.sub(a);
-    let t = cross(ac, cd) / denominator;
-    let u = cross(ac, ab) / denominator;
-    t > tolerance && t < 1.0 - tolerance && u > tolerance && u < 1.0 - tolerance
-}
-
 /// On a cylinder or a cone/frustum without a pole, the oriented boundary of
 /// a finite face has zero total winding around the periodic direction. Checking
 /// each loop separately cannot detect two full rims running the same way: both
@@ -1959,23 +1945,10 @@ pub(super) fn validate_uv_wire(
             ));
         }
     }
-    for first_index in 0..points.len() - 1 {
-        for second_index in first_index + 2..points.len() - 1 {
-            if first_index == 0 && second_index + 1 == points.len() - 1 {
-                continue;
-            }
-            if segments_cross(
-                points[first_index],
-                points[first_index + 1],
-                points[second_index],
-                points[second_index + 1],
-                1e-10,
-            ) {
-                return Some(format!(
-                    "wire self-intersects near sampled segments {first_index} and {second_index}"
-                ));
-            }
-        }
+    if let Some((first_index, second_index)) = super::wire_crossing::first_crossing(&points) {
+        return Some(format!(
+            "wire self-intersects near sampled segments {first_index} and {second_index}"
+        ));
     }
     let area = points
         .windows(2)

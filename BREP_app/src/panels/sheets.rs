@@ -360,6 +360,10 @@ impl SheetsPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
         self.hits.clear();
         self.hits.insert("sheets:panel:clip".into(), ui.clip_rect());
+        if let Err(reason) = state.history.block_readable(brep_render::sheets::SHEETS) {
+            ui.label(reason);
+            return;
+        }
         let sheets = state.sheet_state();
         let open_sheet = state.sheet_open().map(String::from);
         let open_object = state.sheet_open_object().map(String::from);

@@ -1,4 +1,4 @@
-//! Tool-axis control for multi-axis finishing (lane C10b, row 1): the axis
+//! Tool-axis control for multi-axis finishing: the axis
 //! of a cutter-location point from the surface normal and travel direction
 //! (lead about the binormal, tilt about the tangent), toward or away from a
 //! point or a line, or at a fixed angle from vertical; smoothing that limits

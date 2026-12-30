@@ -247,11 +247,19 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         }
     }
 
+    let requested: Vec<String> = read_target_name(ctx).into_iter().chain(boolean.targets.iter().cloned()).collect();
+
     // `emptyOperands: "empty-set"`: an operand an earlier feature left empty
     // is the empty set (module note).
     if common::empty_operands_as_empty_set(ctx)? && common::drop_emptied(ctx, &mut result.unresolved) {
         let target_empty = target.is_none() && read_target_name(ctx).is_some_and(|name| ctx.scene.emptied.contains_key(&name));
         let live: Vec<String> = target.iter().map(|(name, _)| name.clone()).chain(tools.iter().map(|(name, _)| name.clone())).collect();
+        // What is missing beside the empty set is said on every way out.
+        if live.is_empty() {
+            result.note_did_nothing(&requested);
+        } else {
+            result.note_partial_resolution(&requested);
+        }
         match operation {
             // Nothing from nothing: every live operand is consumed.
             BooleanOperation::Intersect => {
@@ -281,12 +289,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
 
     // Need a resolved target AND at least one resolved tool to proceed; otherwise
     // no-op with `unresolved` populated (the caller repairs + re-dispatches).
-    let Some((target_name, target_handle)) = target else {
+    // Either way the feature says which picks are gone.
+    let Some((target_name, target_handle)) = target.filter(|_| !tools.is_empty()) else {
+        result.note_did_nothing(&requested);
         return Ok(result);
     };
-    if tools.is_empty() {
-        return Ok(result);
-    }
+    result.note_partial_resolution(&requested);
 
     // Only the final subtract / fold honors the user's mergeCoplanarFaces.
     let options = BooleanOptions {

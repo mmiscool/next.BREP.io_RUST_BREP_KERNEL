@@ -26,7 +26,8 @@ use std::collections::HashMap;
 /// `A|B[0]` while the face it lights is `F1:BLEND:A|B[0]` — see
 /// [`EngineState::hover_entity_by_name`]). An unresolvable row memoizes as
 /// `candidate: None`, so a held hover over a name the scene does not carry scans
-/// the scene ONCE, not once per frame.
+/// the scene ONCE, not once per frame. The memo holds for one kind of look-up and
+/// for the displayed bodies it was read from.
 #[derive(Clone)]
 pub(crate) struct DialogHover {
     /// Which panel set it (`"history"`, `"constraints"`, `"pmi"`, `"refsel"`) —
@@ -35,6 +36,11 @@ pub(crate) struct DialogHover {
     pub(crate) owner: &'static str,
     /// The row's TEXT, exactly as the dialog listed it.
     pub(crate) row: String,
+    /// Whether the text was looked up as a reference
+    /// ([`EngineState::hover_reference_by_name`]) or by exact name.
+    pub(crate) reference: bool,
+    /// The displayed bodies it was read from (`EngineState::displayed_stamp`).
+    pub(crate) displayed: u64,
     /// What it resolved to, or `None` for a row the scene does not carry.
     pub(crate) candidate: Option<pick::PickCandidate>,
 }
@@ -181,6 +187,11 @@ pub struct EngineState {
     /// [`push_notice_as`](Self::push_notice_as). Beside [`Self::notices`] rather
     /// than in it, so every existing `push_notice` stays an error unchanged.
     graded_notices: Vec<(NoticeSeverity, String)>,
+    /// The warnings of this session's imports into the document, until
+    /// dismissed ([`report_import`](Self::report_import)).
+    import_reports: Vec<ImportReport>,
+    /// The cards of imports not shown yet, one each.
+    import_cards: Vec<String>,
     /// Committed-sketch visibility: the feature ids whose persistent committed-sketch
     /// overlay is HIDDEN (its Scene-tree checkbox off). Absent = visible. See the
     /// committed-sketch impl block appended at the END of this file.
@@ -729,10 +740,20 @@ pub struct EngineState {
     /// multi-MB Part-21 text on the way back would double the most expensive step
     /// of the import. See `model_io`'s import block.
     pub(crate) pending_step_assembly: Option<brep_kernel::StepAssembly>,
+    /// The ball faces chosen by an answered probe, by the probe's id, until
+    /// [`Self::take_step_probe_of`] takes them with its answer.
+    pub(crate) chosen_ball_holds: std::collections::HashMap<u64, brep_kernel::BallHolds>,
     /// STEP probes submitted to the runner and not yet answered (their ids).
     pub(crate) pending_step_probes: std::collections::HashSet<u64>,
-    /// Answered probes awaiting [`Self::take_step_probe`], oldest first.
+    /// Answered probes awaiting [`Self::take_step_probe_of`].
     pub(crate) step_probe_results: std::collections::VecDeque<(u64, StepProbeOutcome)>,
+    /// The OpenSCAD import this document waits for: the round under way, the
+    /// program's file and what is being done.
+    pub(crate) pending_scad_import: Option<(u64, String, crate::scad_import::ScadImportStep)>,
+    /// Its answered round, until [`Self::take_scad_import`].
+    pub(crate) scad_import_result: Option<crate::scad_import::ScadImportOutcome>,
+    /// Pairs a round's reply with its submission.
+    pub(crate) next_scad_import_id: u64,
     /// Monotonic id pairing a probe reply with its submission.
     pub(crate) next_step_probe_id: u64,
 }
@@ -942,6 +963,8 @@ impl Default for EngineState {
             sketch_list_hover_active: false,
             notices: Vec::new(),
             graded_notices: Vec::new(),
+            import_reports: Vec::new(),
+            import_cards: Vec::new(),
             hidden_sketches: std::collections::HashSet::new(),
             shown_sketch_ids: Vec::new(),
             shown_board_ids: Vec::new(),
@@ -1088,9 +1111,13 @@ impl Default for EngineState {
             selected_feature: None,
             constraint_opens: 0,
             pending_step_assembly: None,
+            chosen_ball_holds: std::collections::HashMap::new(),
             pending_step_probes: std::collections::HashSet::new(),
             step_probe_results: std::collections::VecDeque::new(),
             next_step_probe_id: 1,
+            pending_scad_import: None,
+            scad_import_result: None,
+            next_scad_import_id: 1,
         }
     }
 }
@@ -1199,6 +1226,7 @@ mod assembly_flip;
 /// (`component_of_solid` / `component_info` / `component_bbox_center`), and its
 /// tests + shared assembly fixtures.
 mod components;
+pub(crate) use components::is_acomp_feature_type;
 /// Construction datum/plane display: frame→feature mapping,
 /// `refresh_construction_datums`, datum visibility + selection + entity rows,
 /// and the construction-datum tests.
@@ -1278,6 +1306,9 @@ pub use sketch3d_mode::{Sketch3dCursorHit, Sketch3dEdit};
 /// (`SketchConstraintAction`, add-constraint builders, ground/construction
 /// toggles, cleanup).
 mod sketch_panel;
+/// The warnings of each import, kept until dismissed.
+mod import_report;
+pub use import_report::ImportReport;
 /// The transform-controls gizmo: `GizmoMode`/`TransformArm`, arm/drag/apply,
 /// pose ⇄ params JSON, quaternion helpers (`rotate_euler_xyz_f64`), tests.
 mod transform_gizmo;
@@ -1367,10 +1398,12 @@ mod selection_handles;
 pub use assembly_ops::{document_signature, nested_fixed_state, ComponentInsert};
 pub use board_geometry::{
     default_color as board_default_color, BoardBuild, BOARD_SOLID_PREFIX, SUBSTRATE_SOLID,
-    VIAS_SOLID,
+    UNREADABLE_BOARD_NOTICE, VIAS_SOLID,
 };
+pub(crate) use board_geometry::board_problem;
 pub use bom::{OCCURRENCE_ATTRIBUTES, PART_ATTRIBUTES};
 pub use component_move::{ComponentMoveArm, TypedMove};
+pub(crate) use component_move::now_ms;
 pub use components::ComponentInfo;
 pub use draft_analysis_ops::{DraftAnalysisState, DRAFT_ANALYSIS_DEFAULT_MIN_DEG};
 pub use interference::{ClearancePair, InterferencePair, InterferenceReport, INTERFERENCE_OVERLAY_GROUP};

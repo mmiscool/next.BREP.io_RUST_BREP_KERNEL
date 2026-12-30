@@ -385,9 +385,36 @@ struct EdgeStyle {
     hidden: StyleBuf,
 }
 
+/// Which mesh and edge lines of a display the buffers hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Own,
+    Viewport,
+    Picture,
+}
+
+impl Shown {
+    /// What a draw of `solid` shows: its own mesh, or on an interactive screen what goes before it.
+    fn of(solid: &SolidDisplay, viewport: bool) -> Self {
+        match (viewport, &solid.viewport, &solid.picture) {
+            (true, Some(_), _) => Self::Viewport,
+            (true, None, Some(_)) => Self::Picture,
+            _ => Self::Own,
+        }
+    }
+
+    fn view(self, solid: &SolidDisplay) -> Option<&crate::scene::ViewportGeometry> {
+        match self {
+            Self::Own => None,
+            Self::Viewport => solid.viewport.as_ref(),
+            Self::Picture => solid.picture.as_ref(),
+        }
+    }
+}
+
 struct GpuSolid {
     revision: u64,
-    viewport: bool,
+    shown: Shown,
     /// The shape revision these buffers were built from (`shape_revision`, or
     /// the revision itself for an unposed display): a display of the same
     /// shape is re-posed by rewriting `vertex_buf`, `edge_buf` and `point_buf`.

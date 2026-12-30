@@ -52,7 +52,7 @@
 
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{
-    scene_metadata, AddedSolid, FeatureContext, FeatureRefusal, FeatureResult,
+    scene_metadata, FeatureContext, FeatureRefusal, FeatureResult,
 };
 use crate::{
     import_step_bodies, restore_solids, BodyAppearance, BrepSolid, ImportedColor,
@@ -100,7 +100,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // 1. Fresh STEP text (baked into `stepText` by the toolbar Import lane).
     if let Some(step_text) = ctx.param("stepText").and_then(|v| v.as_str()) {
         if step_text.contains("ISO-10303-21") {
-            let imported = import_step_bodies(step_text).map_err(|error| match error {
+            // The ball faces as they were chosen when the import was made.
+            let read = match ctx.param(crate::BALL_HOLDS_PARAM).filter(|holds| !holds.is_null()) {
+                Some(holds) => crate::import_step_bodies_as_chosen(step_text, holds),
+                None => import_step_bodies(step_text),
+            };
+            let imported = read.map_err(|error| match error {
                 StepBodyError::Text(text) => {
                     FeatureRefusal::Text(format!("import3d: STEP import failed: {text}"))
                 }
@@ -111,18 +116,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             if imported.solids.is_empty() {
                 return Err("import3d: STEP file contained no importable solids".into());
             }
-            let mut result = add_named_bodies(ctx, imported.solids, &imported.appearances, &feature_name);
-            // The closure gate's approximations ride on the feature TYPED,
-            // re-keyed from the file index to the scene name the body was
-            // just given, so the app and the case runner can name the body.
-            for (index, mut approximation) in imported.approximations {
-                if let Some(added) = result.added.get(index) {
-                    approximation.body = added.name.clone();
-                    approximation.message =
-                        format!("{}: {}", added.name, approximation.message);
-                }
-                result.approximations.push(approximation);
-            }
+            let mut result = add_named_bodies_with(
+                ctx, imported.solids, &imported.appearances, imported.approximations, &feature_name,
+            );
+            result.notes.extend(imported.edge_replacement_notice);
+            result.notes.extend(imported.missing_body_notice);
+            result.notes.extend(imported.placement_notice);
             return Ok(result);
         }
         return Err(
@@ -141,7 +140,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         if report.solids.is_empty() {
             return Err("import3d: IGES file contained no importable solids".into());
         }
-        return Ok(add_named_bodies(ctx, report.solids, &report.appearances, &feature_name));
+        return Ok(add_named_bodies_with(ctx, report.solids, &report.appearances, report.approximations, &feature_name));
     }
 
     // 1c. Fresh Parasolid text (baked into `xtText` by the toolbar Import lane).
@@ -151,7 +150,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         if report.solids.is_empty() {
             return Err("import3d: Parasolid file contained no importable solids".into());
         }
-        return Ok(add_named_bodies(ctx, report.solids, &report.appearances, &feature_name));
+        return Ok(add_named_bodies_with(ctx, report.solids, &report.appearances, report.approximations, &feature_name));
     }
 
     // 1d. Fresh binary Parasolid (`.x_b`, or the body partition a SolidWorks
@@ -165,15 +164,15 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         if report.solids.is_empty() {
             return Err("import3d: Parasolid file contained no importable solids".into());
         }
-        return Ok(add_named_bodies(ctx, report.solids, &report.appearances, &feature_name));
+        return Ok(add_named_bodies_with(ctx, report.solids, &report.appearances, report.approximations, &feature_name));
     }
 
     // 1e. Fresh OpenCASCADE BRep text (`.brep`, `.brp`). The format carries no
     //     names or colours, so the bodies take the feature's.
     if let Some(text) = ctx.param("opencascadeBrepText").and_then(|v| v.as_str()) {
-        let solids = crate::opencascade_brep::import_opencascade_brep(text)
+        let report = crate::opencascade_brep::import_opencascade_brep_report(text)
             .map_err(|error| format!("import3d: OpenCASCADE BRep import failed: {error}"))?;
-        return Ok(add_named_bodies(ctx, solids, &[], &feature_name));
+        return Ok(add_named_bodies_with(ctx, report.solids, &[], report.approximations, &feature_name));
     }
 
     // 2. Persisted exact-BREP records from a previous import.
@@ -216,12 +215,10 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     )
 }
 
-/// Restore a native payload and register its solids VERBATIM — the `nativeBrep`
-/// lane. Nothing about the names is re-derived: they were stamped once, when the
-/// geometry was first imported, and every scene-metadata record and every
-/// constraint attached to a face is keyed to exactly those strings. (This is
-/// `component::create_component`'s phase 2 for the same reason — see its module
-/// doc: "do not `fix` this by routing members through `register_added`".)
+/// Restore a native payload and publish its solids as every feature does
+/// ([`common::register_added`]) — the `nativeBrep` lane. The payload's face
+/// names stay: its metadata records and the constraints on its faces are keyed
+/// to them. Its edges are named by their faces, whatever it called them.
 ///
 /// The payload's captured metadata records are merged back into the scene store
 /// UN-namespaced, exactly as they were captured: an IMPORT3D feature is not a
@@ -247,9 +244,9 @@ fn restore_native_bodies(ctx: &FeatureContext, payload: &str) -> Result<FeatureR
         // those get the import's positional convention under the stored body
         // name, deterministically from the frozen payload, so picks and CAM
         // targets resolve and stay the same across save and reopen. Every
-        // name the payload does carry stays verbatim.
+        // face name the payload does carry stays.
         name_unnamed_native_faces(&mut body, &solid.name);
-        result.added.push(register_verbatim(body, &solid.name));
+        result.added.push(common::register_added(body, &solid.name));
     }
     // Overwriting: the payload's records ARE the part's metadata. The pipeline's
     // own `sourceFeatureId` seed runs after this feature returns and is
@@ -262,52 +259,44 @@ fn restore_native_bodies(ctx: &FeatureContext, payload: &str) -> Result<FeatureR
 }
 
 /// Name every face of a restored native body that arrived unnamed
-/// `{body}_Face_{f}` (shell / face order, the import's positional fallback),
-/// then re-derive the TOPOLOGY edge names (`{faceA}|{faceB}[n]`, or none) so
-/// the edges along them are named too; an edge the payload named otherwise is
-/// kept. A body whose faces and edges are all named is untouched. Returns
-/// whether anything was named.
-fn name_unnamed_native_faces(solid: &mut BrepSolid, body_name: &str) -> bool {
-    let unnamed = |name: &Option<String>| name.as_deref().is_none_or(|n| n.trim().is_empty());
-    let mut named_any = false;
-    let mut face_index = 0usize;
-    for shell in &mut solid.shells {
-        for face in &mut shell.faces {
-            if unnamed(&face.name) {
-                face.name = Some(format!("{body_name}_Face_{face_index}"));
-                named_any = true;
-            }
-            face_index += 1;
+/// `{body}_Face_{f}` (shell / face order, the import's positional fallback). A
+/// name another face came with stays that face's: the unnamed one takes the
+/// first free `{body}_Face_{f}_{n}`.
+fn name_unnamed_native_faces(solid: &mut BrepSolid, body_name: &str) {
+    let named = |name: &Option<String>| name.as_deref().is_some_and(|name| !name.trim().is_empty());
+    let faces = || solid.shells.iter().flat_map(|shell| &shell.faces);
+    let mut taken: std::collections::HashSet<String> = faces().filter(|face| named(&face.name)).filter_map(|face| face.name.clone()).collect();
+    for (index, face) in solid.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
+        if named(&face.name) {
+            continue;
         }
+        let base = format!("{body_name}_Face_{index}");
+        let numbered = (1..).map(|n| format!("{base}_{n}"));
+        let name = std::iter::once(base.clone()).chain(numbered).find(|name| !taken.contains(name)).expect("a free name");
+        taken.insert(name.clone());
+        face.name = Some(name);
     }
-    let edges_unnamed = solid.edges.iter().any(|e| !e.degenerate && unnamed(&e.name));
-    if named_any || edges_unnamed {
-        common::stamp_derived_edge_names(solid);
-    }
-    named_any || edges_unnamed
 }
 
-/// [`common::register_added`] WITHOUT its two name-deriving passes: collect the
-/// names the solid already carries and make it scene-resident.
-///
-/// The container groups are EMPTY, and that is the right answer rather than a
-/// stub: a group is the un-keyed alias a PROFILE-SWEPT feature publishes for its
-/// per-loop face families (`{cap_base}_START` standing for every
-/// `{cap_base}:L{id}_START` — see [`common::register_added_grouped`]). Imported
-/// geometry has no sketch loops behind it, so there is no family to alias; its
-/// names arrived stamped from outside and are already the final, unique ones.
-fn register_verbatim(solid: BrepSolid, name: &str) -> AddedSolid {
-    let face_names = common::collect_face_names(&solid);
-    let edge_names = common::collect_edge_names(&solid);
-    let handle = crate::register_solid_value(solid);
-    AddedSolid {
-        handle,
-        name: name.to_string(),
-        face_names,
-        edge_names,
-        face_groups: Vec::new(),
-        edge_groups: Vec::new(),
+/// [`add_named_bodies`] with the reader's approximations, which ride on the
+/// feature TYPED, re-keyed from the file index to the scene name the body was
+/// just given, so the app and the case runner can name the body.
+fn add_named_bodies_with(
+    ctx: &FeatureContext,
+    solids: Vec<BrepSolid>,
+    appearances: &[BodyAppearance],
+    approximations: Vec<(usize, crate::Approximation)>,
+    feature_name: &str,
+) -> FeatureResult {
+    let mut result = add_named_bodies(ctx, solids, appearances, feature_name);
+    for (index, mut approximation) in approximations {
+        if let Some(added) = result.added.get(index) {
+            approximation.body = added.name.clone();
+            approximation.message = format!("{}: {}", added.name, approximation.message);
+        }
+        result.approximations.push(approximation);
     }
+    result
 }
 
 /// Stamp the established naming convention onto the imported bodies, register
@@ -446,6 +435,30 @@ pub fn imported_solid_names(count: usize, feature_name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The final names of one body this feature makes.
+pub(crate) struct ImportedNames {
+    pub(crate) name: String,
+    /// The ids of the faces as they were read, in order: a face with no area is
+    /// folded and has no name.
+    pub(crate) face_order: Vec<u64>,
+    pub(crate) faces: Vec<(u64, String)>,
+    pub(crate) edges: Vec<(u64, String)>,
+}
+
+/// What this feature, called `feature_name`, names the bodies `solids`, their
+/// faces and their edges, edges in the body's order.
+pub(crate) fn imported_names(solids: &[BrepSolid], feature_name: &str) -> Vec<ImportedNames> {
+    let ids = |solid: &BrepSolid| solid.shells.iter().flat_map(|shell| &shell.faces).map(|face| face.id).collect();
+    let orders: Vec<Vec<u64>> = solids.iter().map(ids).collect();
+    let mut solids = solids.to_vec();
+    let names = stamp_imported_names(&mut solids, feature_name);
+    solids.iter_mut().zip(names).zip(orders).map(|((solid, name), face_order)| {
+        common::ensure_unique_face_names(solid);
+        common::stamp_derived_edge_names(solid);
+        ImportedNames { name, face_order, faces: common::collect_face_names(solid), edges: common::collect_edge_names(solid) }
+    }).collect()
+}
+
 /// Encode `solids` as a native IMPORT3D payload: stamp the names this feature
 /// would stamp under `feature_name`, then seal them into the `io/snapshot`
 /// container. The result is exactly what the `nativeBrep` source above reads
@@ -458,11 +471,8 @@ pub fn imported_solid_names(count: usize, feature_name: &str) -> Vec<String> {
 ///
 /// The two passes after the stamping are `register_added`'s name-FINALIZING half
 /// (`common::ensure_unique_face_names` + `common::stamp_derived_edge_names`),
-/// applied HERE rather than at restore time: the `nativeBrep` lane registers
-/// verbatim, so whatever the payload carries IS the final name set. Without them
-/// a payload's edge names would be the importer's raw ones while the `stepText`
-/// lane's are the derived `{faceA}|{faceB}[n]` — the same geometry under two
-/// different name sets, which is exactly what this helper exists to prevent.
+/// applied here as well: the payload's metadata records are captured under the
+/// names it is sealed with, so those are already the names the restore gives.
 ///
 /// The payload is byte-deterministic for identical input (`snapshot_solids`), so
 /// two encodings of the same part collapse to ONE parts-library entry.

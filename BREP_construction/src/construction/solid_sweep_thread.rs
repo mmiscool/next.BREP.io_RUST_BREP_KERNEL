@@ -1344,7 +1344,7 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
 /// thirtieth of its width inside the bore to as far outside the rim, and one a twelfth of its width
 /// beyond each edge), 180 points each, the first space sought near half a pitch.
 ///
-/// With `BREP_THREAD_SPACE_CORNERS` on (default off) the space is read exactly instead
+/// With `BREP_THREAD_SPACE_CORNERS` on (default on) the space is read exactly instead
 /// ([`face`]), its fillets whole. Where that reading declines or its cut refuses, the space is
 /// traced as before and measured against the sweep ([`measure`]): one on its boundary, to the
 /// kernel's own resolution, makes the gear, and one off it is refused, with how far and why.
@@ -1359,7 +1359,7 @@ pub fn thread_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teet
     radii.extend((0..13).map(|k| from + (to - from) * k as f64 / 12.0));
     radii.push(blank.outer + width / 12.0);
     let seed = 0.5 * TAU / teeth.max(1) as f64;
-    if !crate::switch!("BREP_THREAD_SPACE_CORNERS", false) {
+    if !crate::switch!("BREP_THREAD_SPACE_CORNERS", true) {
         return thread_cut_gear(tool, motion, blank, teeth, &radii, seed, 180);
     }
     let why = match exact_gear(tool, motion, blank, teeth) {

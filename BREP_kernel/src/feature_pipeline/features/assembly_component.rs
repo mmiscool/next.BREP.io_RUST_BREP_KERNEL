@@ -183,6 +183,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     let entry = parts_library::active_entry(&part_name).ok_or_else(|| {
         format!("part '{part_name}' is not in the parts library")
     })?;
+    if entry.unreadable.is_some() {
+        return Err(parts_library::unreadable_part_sentence(&part_name));
+    }
 
     let transform = instance_pose(ctx.env, ctx.param("transform"))?;
 

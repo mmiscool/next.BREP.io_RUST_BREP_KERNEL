@@ -226,13 +226,9 @@ fn parse_binary(bytes: &[u8]) -> Result<Vec<[[f64; 3]; 3]>, StlError> {
     }
     let mut triangles = Vec::with_capacity(count);
     for facet in 0..count {
+        // The normal before the corners is not read: the corners give it, and
+        // writers store NaN for a triangle of no area.
         let offset = 84 + facet * 50;
-        let normal = read_binary_vec3(bytes, offset)?;
-        if !normal.iter().all(|value| value.is_finite()) {
-            return Err(StlError::InvalidGeometry(format!(
-                "facet {facet} has a non-finite normal"
-            )));
-        }
         triangles.push([
             read_binary_vec3(bytes, offset + 12)?,
             read_binary_vec3(bytes, offset + 24)?,
@@ -300,8 +296,8 @@ fn parse_ascii(bytes: &[u8]) -> Result<Vec<[[f64; 3]; 3]>, StlError> {
             }
             break;
         }
-        // parse_prefixed_vec3 refuses a non-finite value, the facet
-        // normal's included.
+        // The normal is not used: the corners give it, and writers store NaN
+        // for a triangle of no area.
         parse_prefixed_vec3(line_number, line, &["facet", "normal"])?;
         cursor += 1;
         expect_ascii_line(&lines, cursor, &["outer", "loop"])?;
@@ -312,6 +308,11 @@ fn parse_ascii(bytes: &[u8]) -> Result<Vec<[[f64; 3]; 3]>, StlError> {
                 .get(cursor)
                 .ok_or_else(|| StlError::InvalidFormat("ASCII STL ends inside a facet".into()))?;
             *vertex = parse_prefixed_vec3(number, source, &["vertex"])?;
+            if !vertex.iter().all(|value| value.is_finite()) {
+                return Err(StlError::InvalidGeometry(format!(
+                    "line {number}: vector contains a non-finite value"
+                )));
+            }
             cursor += 1;
         }
         expect_ascii_line(&lines, cursor, &["endloop"])?;
@@ -374,11 +375,6 @@ fn parse_prefixed_vec3(
         values[index] = token.parse::<f64>().map_err(|_| {
             StlError::InvalidFormat(format!("line {line_number}: '{token}' is not a number"))
         })?;
-    }
-    if !values.iter().all(|value| value.is_finite()) {
-        return Err(StlError::InvalidGeometry(format!(
-            "line {line_number}: vector contains a non-finite value"
-        )));
     }
     Ok(values)
 }

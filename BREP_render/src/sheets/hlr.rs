@@ -65,7 +65,7 @@
 use std::collections::HashMap;
 
 use brep_kernel::{
-    containment_lane, intersect_analytic_pair, intersect_curve_surface, intersect_surfaces,
+    containment_lane, horizon_turns, intersect_analytic_pair, intersect_curve_surface, intersect_surfaces,
     make_line, make_plane, parameter_point_in_face, project_point_to_curve,
     project_point_to_surface, segment_intersection, trim_sample_count, trim_station,
     AnalyticSurface, BrepSolid, ContainmentLane, FaceRecord, KernelTolerances, NurbsCurve,
@@ -912,7 +912,7 @@ impl TrimTests {
 /// **The seam-horizon lane**, for a face [`containment_lane`] puts in the
 /// kernel's wrapped-horizon lane: the loops the kernel published, unwrapped
 /// sample to sample, `Boundary` within the band of a chord at any of the
-/// query's three period images, otherwise each loop's even-odd count summed
+/// query's period images, otherwise each loop's even-odd count summed
 /// over the images, mod 2. Here the polygon IS the kernel's, every station
 /// kept, and a point is asked of the kernel within twice its band of a chord at
 /// any image.
@@ -929,6 +929,8 @@ struct UvTrim {
     margin: Margin,
     /// The period images the query is counted at.
     images: Vec<f64>,
+    /// Period and reach of loops counted at their further turns too.
+    every_turn: Option<(f64, [f64; 2])>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -942,9 +944,10 @@ enum Margin {
 impl UvTrim {
     fn of(face: &FaceRecord, reach: &UvReach, lane: &ContainmentLane) -> Option<UvTrim> {
         match lane {
-            ContainmentLane::WrappedHorizon { loops, u_period, cross_frame: true } => {
+            ContainmentLane::WrappedHorizon { loops, u_period, every_turn, cross_frame: true } => {
                 let loops = loops.iter().map(|lp| lp.iter().map(|p| [p.x, p.y]).collect()).collect();
-                return Some(UvTrim::grid_of(loops, Margin::Twice, vec![-u_period, 0.0, *u_period]));
+                let every_turn = every_turn.map(|reach| (*u_period, reach));
+                return Some(UvTrim { every_turn, ..UvTrim::grid_of(loops, Margin::Twice, vec![-u_period, 0.0, *u_period]) });
             }
             ContainmentLane::Generic { sphere_chart: false } => {}
             _ => return None,
@@ -1047,7 +1050,7 @@ impl UvTrim {
         for (index, segment) in segments.iter().enumerate() {
             grid.insert(boxed(segment), index);
         }
-        UvTrim { segments, loops: rings.len(), grid, margin, images }
+        UvTrim { segments, loops: rings.len(), grid, margin, images, every_turn: None }
     }
 
     /// Inside the trim, or `None` near enough a chord that only the kernel
@@ -1057,8 +1060,14 @@ impl UvTrim {
             Margin::Plus(sag) => band + sag,
             Margin::Twice => 2.0 * band,
         };
+        // The kernel's own rule for the further turns, at this wider band.
+        let turns = match self.every_turn {
+            Some((period, reach)) => horizon_turns(uv[0], reach, period, near)?,
+            None => [0, 0],
+        };
+        let further = (turns[0]..=turns[1]).filter(|turn| !(-1..=1).contains(turn)).map(|turn| turn as f64 * self.every_turn.map_or(0.0, |(period, _)| period));
         let mut odd = vec![0u32; self.loops];
-        for shift in &self.images {
+        for shift in self.images.iter().copied().chain(further) {
             let image = [uv[0] + shift, uv[1]];
             let (x0, y0, x1, y1) = self.grid.range([image[0] - near, image[1] - near, image[0] + near, image[1] + near]);
             for y in y0..=y1 {

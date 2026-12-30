@@ -38,6 +38,8 @@ pub(crate) const VERTEX_TOLERANCE_NAME: &str = "Parasolid vertex tolerance mm ";
 
 mod args;
 mod closed_trim;
+mod held_balls;
+pub use held_balls::{choose_ball_holds, may_choose_ball_holds, BallHolds, BALL_HOLDS_PARAM};
 use args::arg;
 pub(crate) mod parse;
 mod supplied;
@@ -71,7 +73,7 @@ pub use assembly::{
 };
 pub use assembly_pmi::{occurrence_ref_parts, rewrite_occurrence_refs, OCCURRENCE_REF_PREFIX};
 pub use mapped::StepMappedItemError;
-pub use pmi::read_step_pmi;
+pub use pmi::{read_step_pmi, read_step_pmi_report};
 pub use precision::STATED_PRECISION_INCONSISTENCY_RATIO;
 pub use trim_readings::{
     import_step_trim_readings, StepBodyTrimReadings, StepEdgeReading, StepFaceReading,
@@ -261,16 +263,37 @@ fn kept_apart_in(mode: crate::env_read::Mode, solids: &[BrepSolid], united: Brep
 /// naming every refused body; the report lane ([`import_step_report`]) keeps
 /// returning the bodies that did build beside the refusals, for tools that
 /// want to read them. Bodies that fail with TEXT keep the pre-2026-09-30
-/// behaviour (skipped, the rest returned) — changing that is the plan's
-/// migration of the builder boundary, not this gate's.
+/// behaviour (skipped, the rest returned), with a notice naming the missing
+/// bodies' count and first reason.
 pub fn import_step_bodies(text: &str) -> Result<ImportedStep, StepBodyError> {
-    args::boundary(|| import_step_bodies_inner(text))
+    args::boundary(|| import_step_bodies_inner(text, BallHolds::default()))
 }
 
-fn import_step_bodies_inner(text: &str) -> Result<ImportedStep, StepBodyError> {
+/// [`import_step_bodies`] with the ball faces read as `holds` says, the
+/// [`BallHolds`] stored with the feature ([`BALL_HOLDS_PARAM`]). A list that is
+/// not for this text, that this version does not know, or that names a face the
+/// bodies do not have, changes nothing: the
+/// file is read without it and the first body says so.
+pub fn import_step_bodies_as_chosen(text: &str, holds: &serde_json::Value) -> Result<ImportedStep, StepBodyError> {
+    let stored = BallHolds::stored(holds, text);
+    let (holds, dropped) = match stored {
+        Ok(holds) => (holds, None),
+        Err(why) => (BallHolds::default(), Some(held_balls::not_replayed(why))),
+    };
+    let mut imported = args::boundary(|| import_step_bodies_inner(text, holds))?;
+    imported.approximations.extend(dropped.map(|note| (0, note)));
+    Ok(imported)
+}
+
+fn import_step_bodies_inner(text: &str, balls: BallHolds) -> Result<ImportedStep, StepBodyError> {
     // The trim readings feed only the report's diagnostics, which this lane
     // never builds.
-    let imported = bodies::collect_step_solids_dropping_readings(text)?;
+    let imported = bodies::collect_step_solids_dropping_readings(text, balls)?;
+    if imported.holds_missing {
+        let mut plain = import_step_bodies_inner(text, BallHolds::default())?;
+        plain.approximations.push((0, held_balls::not_replayed("a face it names is not in the bodies")));
+        return Ok(plain);
+    }
     if let Some(first) = imported.refused_bodies.first() {
         let others = imported.refused_bodies.len() - 1;
         let refusal = if others == 0 {
@@ -304,7 +327,14 @@ fn import_step_bodies_inner(text: &str) -> Result<ImportedStep, StepBodyError> {
         if imported.failed == 0 && imported.sheets_skipped > 0 {
             if let Ok(sheets) = bodies::collect_step_solids_with(text, true, false) {
                 if sheets.failed == 0 && sheets.refused_bodies.is_empty() && !sheets.solids.is_empty() {
-                    return Ok(ImportedStep { solids: sheets.solids, appearances: sheets.appearances, approximations: Vec::new() });
+                    return Ok(ImportedStep {
+                        solids: sheets.solids,
+                        appearances: sheets.appearances,
+                        approximations: Vec::new(),
+                        edge_replacement_notice: sheets.edge_replacements.notice(),
+                        missing_body_notice: None,
+                        placement_notice: None,
+                    });
                 }
             }
         }
@@ -319,7 +349,14 @@ fn import_step_bodies_inner(text: &str) -> Result<ImportedStep, StepBodyError> {
         };
         if !solids.is_empty() {
             let appearances = solids.iter().map(|_| BodyAppearance::default()).collect();
-            return Ok(ImportedStep { solids, appearances, approximations: Vec::new() });
+            return Ok(ImportedStep {
+                solids,
+                appearances,
+                approximations: Vec::new(),
+                edge_replacement_notice: None,
+                missing_body_notice: None,
+                placement_notice: None,
+            });
         }
         return Err(StepBodyError::Text(imported.first_error.unwrap_or_else(|| {
             "step_import: no MANIFOLD_SOLID_BREP/FACETED_BREP/BREP_WITH_VOIDS body imported (unsupported or invalid representation)"
@@ -331,11 +368,16 @@ fn import_step_bodies_inner(text: &str) -> Result<ImportedStep, StepBodyError> {
         .iter()
         .enumerate()
         .filter_map(|(index, note)| note.approximation().map(|a| (index, a.clone())))
+        .chain(imported.ball_sides)
         .collect();
+    let missing_body_notice = imported.missing_bodies.notice(imported.solids.len());
     Ok(ImportedStep {
         solids: imported.solids,
         appearances: imported.appearances,
         approximations,
+        edge_replacement_notice: imported.edge_replacements.notice(),
+        missing_body_notice,
+        placement_notice: imported.placement_notice,
     })
 }
 
@@ -352,6 +394,12 @@ pub struct ImportedStep {
     /// the body's volume is determined only to the bound the approximation
     /// carries. Empty on a file whose every body closes.
     pub approximations: Vec<(usize, crate::Approximation)>,
+    /// A measured change to the edges read from this STEP file.
+    pub edge_replacement_notice: Option<String>,
+    /// What a successful partial import could not read, with the first body failure.
+    pub missing_body_notice: Option<String>,
+    /// Rejected mappings, including whether the bodies fell back to definition positions.
+    pub placement_notice: Option<String>,
 }
 
 /// [`import_step`] plus the file's PRESENTATION colours: one
@@ -368,6 +416,55 @@ pub fn import_step_with_appearance(
     import_step_bodies(text)
         .map(|imported| (imported.solids, imported.appearances))
         .map_err(|error| error.to_string())
+}
+
+/// The approximations of one of a report's bodies, for a reader that imports by
+/// way of translated STEP and gathers its bodies itself.
+pub(crate) fn approximations_of(report: &StepImportReport, solid: usize) -> Vec<crate::Approximation> {
+    report.approximations.iter().filter(|(index, _)| *index == solid).map(|(_, approximation)| approximation.clone()).collect()
+}
+
+/// Added to an approximation's code where its lengths and areas are those of
+/// the body as defined, not of the copy a stretching placement makes of it.
+pub const APPROXIMATION_AS_DEFINED: &str = ".as_defined";
+
+/// A body's approximations where `placement` puts a copy of it. Under a move, a
+/// turn, a mirror and one scale for all directions, the lengths, areas and
+/// volumes they state follow the scale. Any other map changes a length or an
+/// area by its direction, which they do not carry: they stay the definition's
+/// and say so ([`APPROXIMATION_AS_DEFINED`]), without the distances by edge. Only the volume
+/// bound is still the copy's, as every volume changes by the determinant.
+pub(crate) fn placed_approximations(of: &[crate::Approximation], placement: &crate::AffineTransform) -> Vec<crate::Approximation> {
+    let m = &placement.elements;
+    let volume = placement.determinant3().abs();
+    let scale = volume.cbrt();
+    // Similar when the images of the axes are square to each other and of one length.
+    let axes: [crate::Vec3; 3] = std::array::from_fn(|k| crate::Vec3::new(m[k], m[4 + k], m[8 + k]));
+    let similar = (0..3).all(|i| (0..=i).all(|j| {
+        (axes[i].dot(axes[j]) - if i == j { scale * scale } else { 0.0 }).abs() <= 1e-9 * scale * scale
+    }));
+    let mut placed = of.to_vec();
+    if similar && (scale - 1.0).abs() <= 1e-9 {
+        return placed;
+    }
+    for approximation in &mut placed {
+        approximation.volume_bound = approximation.volume_bound.map(|bound| bound * volume);
+        if similar {
+            approximation.measured *= scale * scale;
+            approximation.bar *= scale * scale;
+            for edge in &mut approximation.edges {
+                edge.off_carrier_mm *= scale;
+            }
+            approximation.message.push_str(&format!(" (as defined; this copy is placed at {scale} times that size)"));
+        } else {
+            approximation.code.push_str(APPROXIMATION_AS_DEFINED);
+            approximation.edges.clear();
+            approximation.message.push_str(&format!(
+                " (all of the body as defined; this copy is stretched by its placement, which multiplies volumes by {volume})"
+            ));
+        }
+    }
+    placed
 }
 
 /// What [`import_step_report`] returns: the bodies, how gracefully the file
@@ -454,6 +551,14 @@ pub const CLOSURE_REFUSED: &str = "import.closure_refused";
 /// uncounted (table 3: ten in `BIMExample-Site.step`).
 pub const SHEETS_SKIPPED: &str = "import.sheets_skipped";
 
+/// A wall the file gives by its two rims alone, whose added seam could not be
+/// proven clear of them, nor any other place for it (`builder/clear_seam.rs`).
+pub const SEAM_MEETS_RIM: &str = "import.seam_meets_rim";
+
+/// The same of a wall whose added seam could not be proven clear of a window
+/// (`builder/seam_azimuth.rs`).
+pub const SEAM_MEETS_WINDOW: &str = "import.seam_meets_window";
+
 fn closure_diagnostics(
     notes: &[builder::ClosureNote],
     refused: &[crate::KernelRefusal],
@@ -492,6 +597,7 @@ fn closure_diagnostics(
                     format!("body {index}: shell closure not judged — {count} face(s) unreadable by the scan, first: {first}; the body is accepted unjudged, not certified closed."),
                 );
             }
+            builder::ClosureNote::AsAnEarlierCopy => {}
             builder::ClosureNote::Unjudged => {
                 diagnostics.count(CLOSURE_UNJUDGED);
             }
@@ -655,6 +761,27 @@ fn import_step_report_with_inner(text: &str, sheets: bool, readings: bool) -> Re
     let mut diagnostics =
         precision::stated_precision_diagnostics(&imported.stated_precisions_mm, &imported.solids);
     bounded_trim_diagnostics(&imported.bounded_trims, &mut diagnostics);
+    for (index, faces) in imported.crossed_seams.iter().enumerate() {
+        for kept in faces {
+            use builder::readings::SeamKept;
+            let (code, face, why) = match kept {
+                SeamKept::MeetsRim(face) => (SEAM_MEETS_RIM, face, "could not be proven clear of the wall's rims, there or at another place"),
+                SeamKept::NotTurned(face) => (SEAM_MEETS_WINDOW, face, "could not be proven clear of the wall's windows, and the wall is no cylinder"),
+                SeamKept::NoFreeLine(face) => (SEAM_MEETS_WINDOW, face, "could not be proven clear of the wall's windows, and windows and rims leave no other line free"),
+                SeamKept::Unproven(face) => (SEAM_MEETS_WINDOW, face, "could not be proven clear of the wall's windows, and no other line could be proven either"),
+            };
+            diagnostics.event(
+                crate::DiagnosticSeverity::Degraded,
+                crate::KernelStage::Collect,
+                code,
+                format!("body {index} face #{face}: the seam added to this wall {why}; it stays where it is."),
+            );
+        }
+    }
+    if let Some(notice) = imported.edge_replacements.notice() {
+        diagnostics.event(crate::DiagnosticSeverity::Info, crate::KernelStage::Collect,
+            builder::edge_replacements::NOTICE_CODE, notice);
+    }
     closure_diagnostics(&imported.closure_notes, &imported.refused_bodies, &mut diagnostics);
     diagnostics.count_n(SHEETS_SKIPPED, imported.sheets_skipped as u64);
     if let Some(band) = imported.unstated_identity_band_mm {

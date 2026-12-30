@@ -1398,7 +1398,7 @@ impl SymbolEditor {
         if response.dragged_by(PointerButton::Secondary)
             || response.dragged_by(PointerButton::Middle)
         {
-            self.core.pan += ui.input(|i| i.pointer.delta());
+            self.core.pan += crate::pan_delta(&response);
         }
         // The wheel and a pinch zoom about the pointer: the point under it stays
         // where it is on screen.

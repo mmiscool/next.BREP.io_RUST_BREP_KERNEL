@@ -166,6 +166,8 @@ pub(crate) fn import_local_bodies(data: &[u8]) -> Result<ParasolidImportReport, 
             report = Some(part);
             continue;
         };
+        let before = out.solids.len();
+        out.approximations.extend(part.approximations.into_iter().map(|(solid, approximation)| (before + solid, approximation)));
         out.solids.extend(part.solids);
         out.names.extend(part.names);
         out.appearances.extend(part.appearances);
@@ -589,6 +591,7 @@ fn place(
             solids: Vec::new(),
             names: Vec::new(),
             appearances: Vec::new(),
+            approximations: Vec::new(),
             application: Some("SolidWorks".into()),
             modeller_version: part.modeller_version.clone(),
             stated_resolution_mm: part.stated_resolution_mm,
@@ -598,6 +601,9 @@ fn place(
         });
         for (k, solid) in part.solids.iter().enumerate() {
             let placed = crate::transform_brep(solid, transform, transform.determinant3() < 0.0).map_err(|e| format!("solidworks_import: {}: {e}", component.name))?;
+            let of: Vec<_> = part.approximations.iter().filter(|(solid, _)| *solid == k).map(|(_, approximation)| approximation.clone()).collect();
+            let index = out.solids.len();
+            out.approximations.extend(crate::step_import::placed_approximations(&of, &transform).into_iter().map(|approximation| (index, approximation)));
             out.solids.push(placed);
             out.names.push(if part.solids.len() == 1 { component.name.clone() } else { format!("{} ({})", component.name, k + 1) });
             out.appearances.push(part.appearances.get(k).cloned().unwrap_or_default());

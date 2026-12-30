@@ -8,12 +8,12 @@
 use crate::{FaceRecord, Vec3};
 
 fn enabled() -> bool {
-    crate::switch!("BREP_FILLET_POCKET_RIM_CORNER", false)
+    crate::switch!("BREP_FILLET_POCKET_RIM_CORNER", true)
 }
 
 /// The index of the loop of `face` with an edge that lies whole within `reach`
 /// of `corner`. A cap with several loops is read only with
-/// `BREP_FILLET_POCKET_RIM_CORNER` (default off), and only when one loop
+/// `BREP_FILLET_POCKET_RIM_CORNER` (default on), and only when one loop
 /// alone comes there. `ends` gives the end points of a coedge's edge.
 pub(super) fn at_corner(face: &FaceRecord, corner: Vec3, reach: f64, ends: impl Fn(&crate::CoedgeRecord) -> Option<(Vec3, Vec3)>) -> Option<usize> {
     if face.loops.len() == 1 {

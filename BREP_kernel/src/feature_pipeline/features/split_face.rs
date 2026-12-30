@@ -755,8 +755,10 @@ fn walk_order(pieces: &[Piece], members: &[usize], flip: &[bool]) -> Vec<usize> 
     order
 }
 
-/// Name each edge the split added after the geometry it lies on:
+/// Label each edge the split added after the geometry it lies on:
 /// `{id}:G{gid}`, with `[n]` along the geometry when it is cut into several.
+/// A working label for Emboss, which names its walls by it. No published body
+/// has it: there an edge is named by its two faces, as everywhere.
 fn name_new_edges(solid: &mut BrepSolid, pieces: &[Piece], feature_id: &str, snap: f64) -> Result<(), String> {
     let mut count: HashMap<&str, usize> = HashMap::new();
     for piece in pieces {

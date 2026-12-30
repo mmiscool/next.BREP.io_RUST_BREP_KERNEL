@@ -141,7 +141,7 @@ pub async fn generate(client: &PlmClient, key: &str, family_json: &str) -> Resul
         .map_err(|e| PlmError::Malformed(format!("the family document does not parse: {e}")))?;
     let head = part_head(client, &family_part).await?;
     let family_file = family_file_name(&head.number);
-    let table = read_table(family_json);
+    let table = read_table(family_json).map_err(PlmError::Malformed)?;
 
     let (mut outcomes, sent) = prepare(&family, &family_file, &table);
     if !sent.is_empty() {

@@ -106,6 +106,8 @@ pub struct RevolvedBand {
     /// about the tube centre. `start < end`, `end − start < 2π`.
     start: f64,
     end: f64,
+    /// Whether `φ` grows along the sheet's `v`: `start` is then its `v0` side.
+    along_v: bool,
     /// The worst relative residual the generatrix fit read.
     #[cfg_attr(not(test), allow(dead_code))]
     residual: f64,
@@ -393,7 +395,7 @@ pub fn recognize(
     }
     // The meridian range, read off the generatrix's own ends in the half-plane
     // frame, and UNWRAPPED so the run is monotone.
-    let (start, end) = meridian_range(&samples, tube_centre, radial, frame.axis)?;
+    let (start, end, along_v) = meridian_range(&samples, tube_centre, radial, frame.axis)?;
     let band = RevolvedBand {
         origin: frame.origin,
         axis: frame.axis,
@@ -404,6 +406,7 @@ pub fn recognize(
         high,
         start,
         end,
+        along_v,
         residual,
     };
     let fold = band.fold_angle();
@@ -573,7 +576,7 @@ pub fn diagnose(
     if !(low > 0.0) || low >= major || high <= major {
         return report + " -> no fold band in range";
     }
-    let (start, end) = match meridian_range(&samples, tube_centre, radial, frame.axis) {
+    let (start, end, _) = match meridian_range(&samples, tube_centre, radial, frame.axis) {
         Ok(range) => range,
         Err(why) => return report + &format!(" -> meridian range failed: {why}"),
     };
@@ -629,13 +632,13 @@ pub fn fit_meridian_circle(samples: &[Vec3]) -> Option<(Vec3, f64, f64)> {
 }
 
 /// The meridian range the generatrix covers, unwrapped so the run is monotone
-/// increasing and `end − start < 2π`.
+/// increasing and `end − start < 2π`, and whether the generatrix runs that way.
 fn meridian_range(
     samples: &[Vec3],
     tube_centre: Vec3,
     radial: Vec3,
     axis: Vec3,
-) -> Result<(f64, f64), KernelRefusal> {
+) -> Result<(f64, f64, bool), KernelRefusal> {
     let angle = |point: Vec3| {
         let delta = point.sub(tube_centre);
         delta.dot(axis).atan2(delta.dot(radial))
@@ -658,9 +661,9 @@ fn meridian_range(
     if total < 0.0 {
         // The generatrix runs the other way round the tube: read it reversed, so
         // the range is always increasing.
-        return Ok((start + total, start));
+        return Ok((start + total, start, false));
     }
-    Ok((start, start + total))
+    Ok((start, start + total, true))
 }
 
 /// `value + 2πk` inside `(low, high)`, or `None` when no shift lands there.
@@ -870,13 +873,56 @@ pub fn build(band: &RevolvedBand) -> Result<BrepSolid, KernelRefusal> {
     crate::accept_sound(solid, "thickenSheet")
 }
 
+/// What each face of a partial band's far side is to the thickened sheet, which
+/// it stands on no part of: for a caller that names the faces.
+pub struct FarSide {
+    /// The faces of the sheet's offset side.
+    pub offset: Vec<u64>,
+    /// The faces over the sheet's border, each with the side of the sheet's
+    /// (u, v) rectangle it is swept from. The trim is that whole rectangle
+    /// ([`whole_face`]); a side may be several of its curves.
+    pub walls: Vec<(u64, TrimSide)>,
+}
+
+/// A side of a surface's (u, v) rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimSide {
+    U0,
+    U1,
+    V0,
+    V1,
+}
+
+impl TrimSide {
+    /// Whether `pcurve` is this whole side of `surface`'s rectangle: it runs on
+    /// the side (its control points do, with positive weights) from one corner
+    /// to the other. Each distance is judged by the rectangle's own extent that
+    /// way: `u` and `v` may run over spans many decades apart.
+    pub fn is_whole(self, surface: &NurbsSurface, pcurve: &NurbsCurve) -> bool {
+        let (Ok([u0, u1]), Ok([v0, v1])) = (surface.domain_u(), surface.domain_v()) else { return false };
+        // (off the side, along it)
+        let read = |p: Vec3| match self {
+            TrimSide::U0 => (p.x - u0, p.y),
+            TrimSide::U1 => (p.x - u1, p.y),
+            TrimSide::V0 => (p.y - v0, p.x),
+            TrimSide::V1 => (p.y - v1, p.x),
+        };
+        let (across, [low, high]) = if matches!(self, TrimSide::U0 | TrimSide::U1) { (u1 - u0, [v0, v1]) } else { (v1 - v0, [u0, u1]) };
+        let (across, along) = (WHOLE_FACE_BAR * across, WHOLE_FACE_BAR * (high - low));
+        let on_side = pcurve.control_points.iter().all(|control| control.w > 0.0 && control.point().is_ok_and(|p| read(p).0.abs() <= across));
+        let end = |t: f64| pcurve.evaluate(t).map(|p| read(p).1);
+        let Ok((Ok(from), Ok(to))) = pcurve.domain().map(|[t0, t1]| (end(t0), end(t1))) else { return false };
+        on_side && (from.min(to) - low).abs() <= along && (from.max(to) - high).abs() <= along
+    }
+}
+
 /// Build the PARTIAL revolution's two bodies: the sector truncated at the axis
 /// revolved over the sheet's own sweep, and the band's far side revolved from
 /// the half-plane half a turn away. Both profiles are drawn in the meridian
 /// plane of the generatrix; the far side's points have `ρ < 0` in that plane,
 /// which IS the half-plane at the azimuth half a turn away, and the revolve
 /// reads its half-plane off the profile itself.
-pub fn build_partial(partial: &PartialBand) -> Result<Vec<BrepSolid>, KernelRefusal> {
+pub fn build_partial(partial: &PartialBand) -> Result<(Vec<BrepSolid>, FarSide), KernelRefusal> {
     let band = &partial.band;
     let (radial, axis) = (band.radial, band.axis);
     let centre = band.tube_centre();
@@ -916,18 +962,25 @@ pub fn build_partial(partial: &PartialBand) -> Result<Vec<BrepSolid>, KernelRefu
     // over the band's part inside the range, the range's end rays in to the
     // axis where the band runs out, and the axis chord.
     let mut far: Vec<NurbsCurve> = Vec::with_capacity(4);
+    let mut far_labels = vec![Some("offset")];
     far.push(arc(band.high, band_low, band_high)?);
     if partial.touches_end {
         far.push(line(point(band.high, band_high), point(near_end_s, band_high))?);
+        far_labels.push(Some("end ray"));
     }
     far.push(line(point(near_end_s, band_high), point(near_start_s, band_low))?);
+    far_labels.push(None);
     if partial.touches_start {
         far.push(line(point(near_start_s, band_low), point(band.high, band_low))?);
+        far_labels.push(Some("start ray"));
     }
 
     let mut bodies = Vec::with_capacity(2);
-    for (label, profile) in [("near", near), ("far", far)] {
-        let solid = crate::revolve_profile_brep_seamed(&profile, band.origin, axis, partial.sweep).map_err(|error| {
+    for (label, profile, labels, caps) in
+        [("near", near, Vec::new(), Vec::new()), ("far", far, far_labels, vec![Some("first meridian"), Some("last meridian")])]
+    {
+        let owned = |labels: &[Option<&str>]| -> Vec<Option<String>> { labels.iter().map(|label| label.map(str::to_string)).collect() };
+        let solid = crate::revolve_profile_brep_labelled(&profile, band.origin, axis, partial.sweep, &owned(&labels), &owned(&caps), true).map_err(|error| {
             KernelRefusal::internal(
                 KernelStage::Refine,
                 "revolve_profile_brep",
@@ -936,7 +989,26 @@ pub fn build_partial(partial: &PartialBand) -> Result<Vec<BrepSolid>, KernelRefu
         })?;
         bodies.push(crate::accept_sound(solid, "thickenSheet")?);
     }
-    Ok(bodies)
+
+    // The labels become the far side's roles; the body itself carries no names.
+    // A revolution turns along `u` from its generatrix, which runs along `v`.
+    let (start_side, end_side) = if band.along_v { (TrimSide::V0, TrimSide::V1) } else { (TrimSide::V1, TrimSide::V0) };
+    let mut far_side = FarSide { offset: Vec::new(), walls: Vec::new() };
+    for face in bodies[1].shells.iter_mut().flat_map(|shell| &mut shell.faces) {
+        let stands_on = match face.name.take().as_deref() {
+            Some("offset") => {
+                far_side.offset.push(face.id);
+                continue;
+            }
+            Some("start ray") => start_side,
+            Some("end ray") => end_side,
+            Some("first meridian") => TrimSide::U0,
+            Some("last meridian") => TrimSide::U1,
+            _ => continue,
+        };
+        far_side.walls.push((face.id, stands_on));
+    }
+    Ok((bodies, far_side))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

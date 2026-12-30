@@ -289,6 +289,10 @@ impl PmiPanel {
         self.locked = state.history.locked().map(str::to_string);
         self.hits.clear();
         self.hits.insert("panel:clip".into(), ui.clip_rect());
+        if let Err(reason) = state.history.block_readable(brep_render::unreadable::PMI) {
+            ui.label(reason);
+            return;
+        }
         // The shared parse and a BORROWED report: this runs every frame, and a
         // 500-step view's block is milliseconds to parse and its report to copy.
         let pmi = state.pmi_state_shared();
@@ -408,7 +412,7 @@ impl PmiPanel {
         // slots). Applied every frame, including from the tree branch where it
         // ends what the form had lit.
         let hover_changed = match &hover {
-            Some(name) => state.hover_entity_by_name(DIALOG_HOVER_OWNER, name),
+            Some(name) => state.hover_reference_by_name(DIALOG_HOVER_OWNER, name),
             None => state.dialog_hover_end(DIALOG_HOVER_OWNER),
         };
         if hover_changed {

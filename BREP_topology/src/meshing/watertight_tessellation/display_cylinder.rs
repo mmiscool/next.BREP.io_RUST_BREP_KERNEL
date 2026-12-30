@@ -17,12 +17,16 @@ pub struct PartialRevolutionDisplay {
 
 pub type PartialCylinderDisplay = PartialRevolutionDisplay;
 
-/// The ordinary display mesh and its optional viewport alternate. When the
-/// ordinary edge samples were retained, consumers can use their polylines.
+/// The ordinary display mesh with its edge lines, which calculations read too, and
+/// its optional viewport alternate.
 pub struct ViewportTessellation {
     pub mesh: Mesh,
     pub viewport: Option<PartialRevolutionDisplay>,
-    pub ordinary_edges: Option<Vec<(u64, Vec<Vec3>)>>,
+    pub ordinary_edges: Vec<(u64, Vec<Vec3>)>,
+    /// `mesh` drawn as a picture (`MeshPurpose::Picture`), only where a cure changes it. On a screen `viewport` goes before it.
+    pub picture: Option<PartialRevolutionDisplay>,
+    /// The cures changed the mesh, but it did not hold: `mesh` is all there is.
+    pub picture_refused: bool,
 }
 
 pub fn tessellate_with_revolution_viewport(
@@ -40,49 +44,68 @@ pub fn tessellate_native_viewport(
     tessellate_viewport(solid, chord, crate::mode_switch!("BREP_PARTIAL_SPLINE_VIEWPORT", true))
 }
 
-fn tessellate_viewport(
-    solid: &BrepSolid,
-    chord: f64,
-    spline_mode: Mode,
-) -> Result<ViewportTessellation, String> {
-    let cylinder_mode = partial_cylinder_output_mode();
-    let cone_torus_mode = partial_cone_torus_output_mode();
-    let reuse = cylinder_mode == Mode::On
-        || (spline_mode == Mode::On
-            && solid.shells.iter().flat_map(|shell| &shell.faces)
-                .any(|face| spline_frame(&face.surface).is_some()));
-    if !reuse
-        || cone_torus_mode == Mode::Check
-        || !crate::switch!(live "BREP_PARTIAL_CYLINDER_REUSE", true)
-    {
-        let mesh = tessellate_brep_watertight(solid, chord)?;
-        let viewport = display(solid, chord, &mesh, cylinder_mode, cone_torus_mode, spline_mode, None);
-        return Ok(ViewportTessellation { mesh, viewport, ordinary_edges: None });
+/// The question's mesh, and beside it the picture where a cure makes one that holds.
+fn tessellate_viewport(solid: &BrepSolid, chord: f64, spline_mode: Mode) -> Result<ViewportTessellation, String> {
+    let today = draw_viewport(solid, chord, spline_mode, MeshPurpose::Question)?;
+    if !super::purpose::any_cure() {
+        return Ok(today);
     }
+    let refused = |today: ViewportTessellation| ViewportTessellation { picture_refused: true, ..today };
+    let Ok(drawn) = draw_viewport(solid, chord, spline_mode, MeshPurpose::Picture) else { return Ok(refused(today)) };
+    let picture = if same_mesh(&drawn.mesh, &today.mesh) {
+        None
+    } else if picture_holds(&drawn.mesh, &today.mesh, Numbers::Single, None) {
+        Some(PartialRevolutionDisplay { mesh: drawn.mesh, edges: drawn.ordinary_edges })
+    } else {
+        return Ok(refused(today));
+    };
+    let holds = drawn.viewport.as_ref().is_none_or(|view| {
+        let known = today.viewport.as_ref().map_or(&today.mesh, |known| &known.mesh);
+        same_mesh(&view.mesh, known) || picture_holds(&view.mesh, known, Numbers::Single, None)
+    });
+    let viewport = match (holds, &picture) {
+        (true, _) => drawn.viewport,
+        (false, Some(_)) => None,
+        (false, None) => today.viewport,
+    };
+    Ok(ViewportTessellation { viewport, picture, ..today })
+}
+
+fn draw_viewport(solid: &BrepSolid, chord: f64, spline_mode: Mode, purpose: MeshPurpose) -> Result<ViewportTessellation, String> {
     if !(chord > 0.0 && chord.is_finite()) {
         return Err("tessellate_brep_watertight: chord tolerance must be positive".into());
     }
+    let cylinder_mode = partial_cylinder_output_mode();
+    let cone_torus_mode = partial_cone_torus_output_mode();
+    let reuse = (cylinder_mode == Mode::On
+        || (spline_mode == Mode::On
+            && solid.shells.iter().flat_map(|shell| &shell.faces)
+                .any(|face| spline_frame(&face.surface).is_some())))
+        && cone_torus_mode != Mode::Check
+        && crate::switch!(live "BREP_PARTIAL_CYLINDER_REUSE", true);
     let ordinary_samples = sample_all_edges(solid, chord)?;
     let mut ordinary_parts = Vec::new();
     let mesh = orient::tessellate_with_parts(
         solid,
         chord,
+        purpose,
         Some(&ordinary_samples),
         None,
         None,
-        Some(stride_encode::DisplayFaceParts::Keep(&mut ordinary_parts)),
+        reuse.then_some(stride_encode::DisplayFaceParts::Keep(&mut ordinary_parts)),
     )?;
     let viewport = display(
         solid,
         chord,
+        purpose,
         &mesh,
         cylinder_mode,
         cone_torus_mode,
         spline_mode,
-        Some(OrdinaryDisplay { samples: &ordinary_samples, parts: &ordinary_parts }),
+        reuse.then_some(OrdinaryDisplay { samples: &ordinary_samples, parts: &ordinary_parts }),
     );
-    let ordinary_edges = Some(stride_encode::edge_polylines(solid, ordinary_samples));
-    Ok(ViewportTessellation { mesh, viewport, ordinary_edges })
+    let ordinary_edges = stride_encode::edge_polylines(solid, ordinary_samples);
+    Ok(ViewportTessellation { mesh, viewport, ordinary_edges, picture: None, picture_refused: false })
 }
 
 pub fn partial_cylinder_display(
@@ -93,6 +116,7 @@ pub fn partial_cylinder_display(
     display(
         solid,
         chord,
+        MeshPurpose::Question,
         legacy,
         partial_cylinder_output_mode(),
         Mode::Off,
@@ -109,6 +133,7 @@ pub fn partial_revolution_display(
     display(
         solid,
         chord,
+        MeshPurpose::Question,
         legacy,
         partial_cylinder_output_mode(),
         partial_cone_torus_output_mode(),
@@ -119,8 +144,8 @@ pub fn partial_revolution_display(
 
 /// The proved sectors offer the same shared-edge mesh to an explicit export,
 /// with the export's scoped angle and no dependency on the viewport switches.
-pub(super) fn export_revolution_mesh(solid: &BrepSolid, chord: f64) -> Option<Mesh> {
-    display(solid, chord, &Mesh::default(), Mode::On, Mode::On, Mode::Off, None)
+pub(super) fn export_revolution_mesh(solid: &BrepSolid, chord: f64, purpose: MeshPurpose) -> Option<Mesh> {
+    display(solid, chord, purpose, &Mesh::default(), Mode::On, Mode::On, Mode::Off, None)
         .map(|result| result.mesh)
 }
 
@@ -200,6 +225,7 @@ struct OrdinaryDisplay<'a> {
 fn display(
     solid: &BrepSolid,
     chord: f64,
+    purpose: MeshPurpose,
     legacy: &Mesh,
     cylinder_mode: Mode,
     cone_torus_mode: Mode,
@@ -315,13 +341,13 @@ fn display(
                     .any(|coedge| changed_edges.contains(&coedge.edge_id))
             }).collect();
             orient::tessellate_with_parts(
-                solid, chord, Some(&samples), Some(&face_budgets), None,
+                solid, chord, purpose, Some(&samples), Some(&face_budgets), None,
                 Some(stride_encode::DisplayFaceParts::Reuse {
                     ordinary: base.parts, remesh: &remesh, finished: legacy,
                 }),
             )?
         } else {
-            orient::tessellate_with_samples(solid, chord, Some(&samples), Some(&face_budgets))?
+            orient::tessellate_with_samples(solid, chord, purpose, Some(&samples), Some(&face_budgets))?
         };
         if include_splines && spline_mode != Mode::Off {
             for proposal in proposals.iter().filter(|p| p.mode == Mode::On || include_check) {

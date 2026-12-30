@@ -84,7 +84,7 @@ pub(super) fn post_feet(
         if a.add(*b).length() < 1e-9 && picks[0].sub(picks[1]).dot(*a) > 0.0 {
             let mut body = solid.clone();
             for (k, &pick) in picks.iter().enumerate() {
-                let id = super::edges::resolve_edge_by_point(&body, pick).ok()?;
+                let id = super::picked_rim::find_again(solid, pick, &body, pick, "fillet_edges").ok()?;
                 let r = if radii.len() == 1 { radii[0] } else { radii[k] };
                 body = build(&body, id, r, super::edges::per_edge_name(names, name, k))?;
             }
@@ -197,6 +197,13 @@ pub(super) fn end_plane(solid: &BrepSolid, vertex: u64, mates: &[u64], axis: Vec
     }
     let normal = if normal.dot(toward.sub(at)) >= 0.0 { normal } else { normal.scale(-1.0) };
     Some((at, normal))
+}
+
+/// The inward unit normal of the base [`half_space`] builds for `normal` and `along`: the base is
+/// spanned by `along` and a side square to both, whatever `normal` leans along `along`.
+pub(super) fn slab_inward(normal: Vec3, along: Vec3) -> Option<Vec3> {
+    let side = normal.cross(along).normalized().ok()?;
+    along.cross(side).normalized().ok()
 }
 
 /// The half-space on `normal`'s side of the plane through `point`, as a slab `span` deep.
@@ -570,11 +577,11 @@ pub(super) fn build_run(solid: &BrepSolid, edge_id: u64, picked: &[u64], shape: 
         for (point, normal) in planes {
             let slab = half_space(point, normal, axis, extent, name)?;
             let options = BooleanOptions { merge_coplanar_faces: false, ..BooleanOptions::default() };
-            tool = crate::boolean_operation_with_diagnostics(&tool, &slab, BooleanOperation::Intersect, &options).ok()?.value;
+            tool = super::corner_note::noted(crate::boolean_operation_with_diagnostics(&tool, &slab, BooleanOperation::Intersect, &options))?.value;
         }
     }
     let before = crate::solid_mass_properties(solid).ok()?.volume;
-    let built = super::tool::apply_tool_exact(solid, &tool, convex).ok()?;
+    let built = super::corner_note::noted(super::tool::apply_tool_exact(solid, &tool, convex))?;
     let built = super::tool::settle_cutter_scaffold(built);
     if !built.validate().is_empty() {
         return None;

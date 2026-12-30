@@ -85,6 +85,7 @@ pub enum MachineLinkObstacle {
     FixedFixture,
     CarriedFixture,
     Stock,
+    DepositedBead,
     MachineLink,
 }
 

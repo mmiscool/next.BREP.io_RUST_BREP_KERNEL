@@ -600,6 +600,7 @@ fn grid_count(surface: &NurbsSurface, direction_u: bool) -> usize {
         .min(24.0) as usize
 }
 
+
 /// Find a tangential contact between two carriers without a witness: grid the
 /// first carrier, project each sample onto the second, rank the samples by
 /// their distance and the angle between the normals, and refine the best few
@@ -608,7 +609,6 @@ fn grid_count(surface: &NurbsSurface, direction_u: bool) -> usize {
 ///
 /// `None` means no sample refines onto a contact — the carriers do not touch
 /// tangentially anywhere the grids see.
-
 pub fn find_tangent_contact(
     first: &NurbsSurface,
     second: &NurbsSurface,

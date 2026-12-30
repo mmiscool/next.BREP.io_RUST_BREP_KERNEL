@@ -60,7 +60,7 @@
 //! the cutters were never scene-resident).
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureResult};
 use crate::{
     boolean_operation, make_cylinder_brep, make_line, revolve_profile_brep_named_seamed, transform_brep,
     AffineTransform, BooleanOperation, BooleanOptions, BrepSolid, NurbsCurve, Vec3,
@@ -180,7 +180,8 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         },
     };
     let Some(target_handle) = ctx.scene.resolve_solid(&target_name) else {
-        result.unresolved.push(target_name);
+        result.unresolved.push(target_name.clone());
+        result.note_did_nothing(&[target_name]);
         return Ok(result);
     };
 
@@ -275,19 +276,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         super::frame_plate::check_drill(ctx, &sketch_name, &target_name, diameter, &solid)?;
     }
 
-    // Names already propagated by `boolean_operation` — collect, do NOT re-stamp.
-    let face_names = common::collect_face_names(&solid);
-    let edge_names = common::collect_edge_names(&solid);
-    let handle = crate::register_solid_value(solid);
-    result.added.push(AddedSolid {
-        handle,
-        // SUBTRACT: the result reuses the TARGET's name (applyBoolean targets ==
-        // [target]); the scene-map removes-then-adds so the name is reused cleanly.
-        name: target_name.clone(),
-        face_names,
-        edge_names,
-        ..AddedSolid::default()
-    });
+    // SUBTRACT: the result reuses the TARGET's name (applyBoolean targets ==
+    // [target]); the scene-map removes-then-adds so the name is reused cleanly.
+    result.added.push(common::register_added(solid, &target_name));
     result.removed = vec![target_name];
     Ok(result)
 }

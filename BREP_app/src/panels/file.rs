@@ -330,6 +330,8 @@ struct PendingStepImport {
     /// answer). `false` after a STEP outline: the counts came from the
     /// structure alone, and "Import as assembly" starts the full read.
     built: bool,
+    /// The ball faces chosen with the outline, for an import as bodies.
+    holds: Option<brep_render::brep_kernel::BallHolds>,
 }
 
 /// "Import as assembly" chosen on an outline: the full read (every product's
@@ -922,6 +924,11 @@ fn scad_status(name: &str, done: &openscad_import::ScadImported) -> String {
     }
 }
 
+/// A file's own name, without its folders.
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
 /// The name a file imported into a tab of its own is shown under: the file's
 /// base name without its import extension (`/tmp/Bracket.STEP` -> `Bracket`).
 pub(crate) fn import_document_name(file_name: &str) -> String {
@@ -1013,6 +1020,8 @@ pub struct FileDialog {
     mesh_export_preset: usize,
     mesh_export_report_accuracy: bool,
     kicad_export_edition: KicadEdition,
+    /// Keep parts not to be fitted in the assembly files, marked.
+    export_keep_unfitted: bool,
     custom_chord_mm: f64,
     custom_angle_degrees: f64,
     /// Last-action status line, surfaced inside the modal.
@@ -1040,13 +1049,14 @@ pub struct FileDialog {
     /// An assembly import chosen before its full read finished (see
     /// [`PendingStepBuild`]).
     pending_step_build: Option<PendingStepBuild>,
+    /// The OpenSCAD imports under way, each in its own tab.
+    scad_imports: Vec<openscad_import::ScadImport>,
+    /// How those a command waits for ended, by tab.
+    scad_results: Vec<(u64, Result<openscad_import::ScadImported, String>)>,
     /// The document view being drawn this frame ([`Documents::view_id`]), set
     /// before the STEP polls: probe ids are per engine, so each pending read
     /// is polled only against the engine that runs it.
     step_view: u64,
-    /// Set by [`Self::import_into_new_tab`] around its import: the active
-    /// tab is the new one, so an OpenSCAD import does not open another.
-    import_tab_fresh: bool,
     /// A step-images or offline-player export held until its geometry or tool
     /// pictures arrive. PDFs use their own incremental job below.
     pending_instructions_export: Option<String>,
@@ -1167,6 +1177,7 @@ impl FileDialog {
             mesh_export_preset: 0,
             mesh_export_report_accuracy: false,
             kicad_export_edition: KicadEdition::default(),
+            export_keep_unfitted: false,
             custom_chord_mm: 0.05,
             custom_angle_degrees: 10.0,
             status: String::new(),
@@ -1178,8 +1189,9 @@ impl FileDialog {
             pending_step_import: None,
             pending_step_probe: None,
             pending_step_build: None,
+            scad_imports: Vec::new(),
+            scad_results: Vec::new(),
             step_view: 0,
-            import_tab_fresh: false,
             pending_instructions_export: None,
             instructions_pdf: None,
             pending_stl_import: None,
@@ -1456,6 +1468,7 @@ impl FileDialog {
             self.mesh_export_preset = 0;
             self.mesh_export_report_accuracy = false;
             self.kicad_export_edition = KicadEdition::default();
+            self.export_keep_unfitted = false;
         }
         self.mode = mode;
         self.open = true;
@@ -1503,6 +1516,7 @@ impl FileDialog {
             }
         }
         self.poll_step_probe(docs.engine_mut());
+        self.poll_scad_imports(docs, store);
         // An assembly import chosen on the outline lands once its read has.
         self.poll_step_build(docs.engine_mut(), store);
         self.poll_instructions_pdf(ctx, docs, store);
@@ -1718,20 +1732,13 @@ impl FileDialog {
                 kicad_import::Outcome::Open => {}
                 kicad_import::Outcome::Closed => self.open = false,
                 kicad_import::Outcome::Imported(imported) => {
-                    // The modal closes on the click, so the toasts are what the
-                    // user sees: the summary, then each note.
+                    // The modal closes on the click, so one card is what the
+                    // user sees: the summary, with the notes when there are any.
                     self.status = imported.summary.clone();
-                    state.push_notice_as(brep_render::engine_state::NoticeSeverity::Info, imported.summary);
-                    const SHOWN: usize = 5;
-                    let hidden = imported.notes.len().saturating_sub(SHOWN);
-                    for note in imported.notes.into_iter().take(SHOWN) {
-                        state.push_notice_as(brep_render::engine_state::NoticeSeverity::Warning, note);
-                    }
-                    if hidden > 0 {
-                        state.push_notice_as(
-                            brep_render::engine_state::NoticeSeverity::Warning,
-                            format!("and {hidden} more notes on this import"),
-                        );
+                    if imported.notes.is_empty() {
+                        state.push_notice_as(brep_render::engine_state::NoticeSeverity::Info, imported.summary);
+                    } else {
+                        state.report_import(&imported.summary, None, imported.notes);
                     }
                     self.open = false;
                 }
@@ -2094,6 +2101,7 @@ impl FileDialog {
         // its board, the BOM row's gating for the same reason.
         let has_board = super::fabrication_export::has_board(docs.engine());
         let has_schematic = super::fabrication_export::has_schematic(docs.engine());
+        let has_unfitted = has_board && super::fabrication_export::has_unfitted(docs.engine());
         let mut chosen: Option<&'static str> = None;
         let mut bom_chosen: Option<&'static str> = None;
         let mut fab_chosen: Option<super::fabrication_export::Output> = None;
@@ -2330,7 +2338,7 @@ impl FileDialog {
                 for (key, label, hover, output) in [
                     ("export:fabrication", "Fabrication (zip)", "Gerber X2 layers, Excellon drills, pick and place, the parts BOM and a README of the layers, in one zip for the board house", Output::Bundle),
                     ("export:pickplace", "Pick & place (CSV)", "One row per placed part: Designator, Val, Package, Mid X, Mid Y, Rotation, Layer (JLCPCB's columns), in mm from the board's lower-left corner", Output::PickPlace),
-                    ("export:ecadbom", "Parts BOM (CSV)", "The electronic parts: Comment (the value), Designator, Footprint, Quantity (JLCPCB's columns), one line per value and footprint", Output::Bom),
+                    ("export:ecadbom", "Parts BOM (CSV)", "The electronic parts: Comment (the value), Designator, Footprint, Quantity (JLCPCB's columns), then the part numbers and other fields the parts have; one line per value, footprint and part number", Output::Bom),
                     ("export:kicadnet", "Netlist (KiCad)", "The PCB diagram's nets as a KiCad .net file, the netlist Pcbnew and other tools read: every part with its value and footprint, every net with its pins, under the names the Connectivity panel lists", Output::Netlist),
                 ] {
                     let (enabled, why) = match output {
@@ -2346,6 +2354,11 @@ impl FileDialog {
                     }
                 }
             });
+            if has_unfitted {
+                let keep = ui.checkbox(&mut self.export_keep_unfitted, "Keep parts not to be fitted, marked DNP")
+                    .on_hover_text("Parts set to Do not populate are left out of the parts BOM and the pick and place file. Keep them in both only if your assembler reads a DNP column");
+                self.hit("export:keep-unfitted", &keep);
+            }
             ui.horizontal(|ui| {
                 let project = ui.add_enabled(has_board, crate::ui_kit::Button::new("KiCad project").enabled(has_board))
                     .on_hover_text("Editable KiCad project with its schematic, board, local libraries and explicitly assigned net classes")
@@ -3557,7 +3570,13 @@ impl FileDialog {
         }
         let name = self.effective_name(docs);
         let schedule_csv = match format {
-            "bendscsv" => Some(("Export bend schedule", "bends.csv", docs.engine().export_bend_schedule_csv())),
+            "bendscsv" => match docs.engine().export_bend_schedule_csv() {
+                Ok(text) => Some(("Export bend schedule", "bends.csv", text)),
+                Err(error) => {
+                    docs.engine_mut().push_notice(error);
+                    return false;
+                }
+            },
             "sheetbendscsv" => match docs.engine().export_sheet_bend_schedule_csv("") {
                 Ok((text, _)) => Some(("Export drawing bend schedule", "sheet.bends.csv", text)),
                 Err(error) => {
@@ -3581,7 +3600,9 @@ impl FileDialog {
                 file_name: format!("{name}.{extension}"),
                 body: SaveBody::NewText(text),
             };
-            let pending = PendingSave { request, detail: String::new(), label: None, warnings: vec![], preview: false };
+            // What the rows do not depend on, but the model holds and this version cannot read.
+            let warnings = docs.engine().history.unreadable_sentences();
+            let pending = PendingSave { request, detail: String::new(), label: None, warnings, preview: false };
             return self.deliver(docs, store, pending) != Delivery::Failed;
         }
         let mesh_quality = self.export_mesh_quality();
@@ -3590,43 +3611,49 @@ impl FileDialog {
         // file is delivered.
         let preview = format != "json";
         let export = |request: SaveRequest| PendingSave { request, detail: String::new(), label: None, warnings: vec![], preview };
-        if self.mesh_export_report_accuracy && self.mesh_export_preset != 0 {
-            use brep_render::engine_state::{MeshExportKind, MeshExportPayload};
-            let mesh_format = match format {
-                "stl" => Some((MeshExportKind::Stl, "Export STL", "stl")),
-                "stlascii" => Some((MeshExportKind::StlAscii, "Export STL", "stl")),
-                "obj" => Some((MeshExportKind::Obj, "Export OBJ", "obj")),
-                "glb" => Some((MeshExportKind::Glb, "Export GLB", "glb")),
-                "3mf" => Some((MeshExportKind::ThreeMf, "Export 3MF", "3mf")),
-                "3mfbambu" => Some((MeshExportKind::ThreeMfBambu, "Export 3MF for Bambu Studio", "3mf")),
-                _ => None,
+        use brep_render::engine_state::{MeshExportKind, MeshExportPayload};
+        let mesh = match format {
+            "stl" => Some((MeshExportKind::Stl, "Export STL", "stl")),
+            "stlascii" => Some((MeshExportKind::StlAscii, "Export STL", "stl")),
+            "obj" => Some((MeshExportKind::Obj, "Export OBJ", "obj")),
+            "glb" => Some((MeshExportKind::Glb, "Export GLB", "glb")),
+            "3mf" => Some((MeshExportKind::ThreeMf, "Export 3MF", "3mf")),
+            "3mfbambu" => Some((MeshExportKind::ThreeMfBambu, "Export 3MF for Bambu Studio", "3mf")),
+            _ => None,
+        };
+        // The document's name becomes the root NODE's (GLB) or the model's
+        // Title (3MF), as it becomes the root PRODUCT's on a STEP export. GLB,
+        // 3MF and binary STL go out as bytes: through a `&str` they would be mangled.
+        if let Some((kind, title, extension)) = mesh {
+            let engine = docs.engine();
+            let made = if self.mesh_export_report_accuracy && self.mesh_export_preset != 0 {
+                engine.export_mesh_with_accuracy_and_notes(kind, &name, mesh_quality)
+                    .map(|(payload, report, notes)| (payload, Some(report.summary()), notes))
+            } else {
+                engine.export_mesh(kind, &name, mesh_quality).map(|(payload, notes)| (payload, None, notes))
             };
-            if let Some((kind, title, extension)) = mesh_format {
-                return match docs.engine().export_mesh_with_accuracy(kind, &name, mesh_quality) {
-                    Ok((payload, report)) => {
-                        let file = format!("{name}.{extension}");
-                        let request = match payload {
-                            MeshExportPayload::Text(text) => SaveRequest::text(title, file, text),
-                            MeshExportPayload::Bytes(bytes) => SaveRequest::bytes(title, file, bytes),
-                        };
-                        let pending = PendingSave {
-                            detail: format!(" ({})", report.summary()),
-                            label: Some("Mesh export".into()),
-                            ..export(request)
-                        };
-                        self.deliver(docs, store, pending) != Delivery::Failed
-                    }
-                    Err(error) => {
-                        self.status = format!("export failed: {error}");
-                        false
-                    }
-                };
-            }
+            return match made {
+                Ok((payload, checked, notes)) => {
+                    let file = format!("{name}.{extension}");
+                    let request = match payload {
+                        MeshExportPayload::Text(text) => SaveRequest::text(title, file, text),
+                        MeshExportPayload::Bytes(bytes) => SaveRequest::bytes(title, file, bytes),
+                    };
+                    let pending = PendingSave {
+                        // A label's warnings are read "before ordering"; the mesh's notices are not that.
+                        label: (checked.is_some() && notes.is_empty()).then(|| "Mesh export".into()),
+                        detail: checked.map(|summary| format!(" ({summary})")).unwrap_or_default(),
+                        warnings: notes,
+                        ..export(request)
+                    };
+                    self.deliver(docs, store, pending) != Delivery::Failed
+                }
+                Err(error) => {
+                    self.status = format!("export failed: {error}");
+                    false
+                }
+            };
         }
-        // GLB and 3MF are BINARY, so they take the store's byte-shaped
-        // interchange rather than the text one below — a `.glb` routed through
-        // a `&str` would be mangled the moment a chunk length happened not to
-        // be valid UTF-8, and a 3MF is a ZIP.
         // The offline player: one page, named for the document, the tools'
         // pictures fetched from the library and inlined (the door is held
         // while they load; without a session the page carries none).
@@ -3686,30 +3713,6 @@ impl FileDialog {
                     let (title, file) = ("Export the step images", format!("{name}-steps.zip"));
                     let pending = PendingSave { detail, ..export(SaveRequest::bytes(title, file, bytes)) };
                     self.deliver(docs, store, pending) != Delivery::Failed
-                }
-                Err(e) => {
-                    self.status = format!("export failed: {e}");
-                    false
-                }
-            };
-        }
-        if format == "glb" || format == "3mf" || format == "3mfbambu" {
-            // The document's name becomes the root NODE's (GLB) or the model's
-            // Title (3MF), as it becomes the root PRODUCT's on a STEP export.
-            let written = match format {
-                "glb" => docs.engine().export_glb_bytes_with_quality(&name, mesh_quality),
-                "3mf" => docs.engine().export_3mf_bytes_with_quality(&name, mesh_quality),
-                _ => docs.engine().export_3mf_bambu_bytes_with_quality(&name, mesh_quality),
-            };
-            return match written {
-                Ok(bytes) => {
-                    let (title, extension) = match format {
-                        "glb" => ("Export GLB", "glb"),
-                        "3mf" => ("Export 3MF", "3mf"),
-                        _ => ("Export 3MF for Bambu Studio", "3mf"),
-                    };
-                    let request = SaveRequest::bytes(title, format!("{name}.{extension}"), bytes);
-                    self.deliver(docs, store, export(request)) != Delivery::Failed
                 }
                 Err(e) => {
                     self.status = format!("export failed: {e}");
@@ -3790,21 +3793,7 @@ impl FileDialog {
                 }
             };
         }
-        if format == "stl" {
-            return match state.export_stl_bytes_with_quality(mesh_quality) {
-                Ok(bytes) => {
-                    let request = SaveRequest { title: "Export STL".into(), file_name: format!("{name}.stl"), body: SaveBody::Bytes(bytes) };
-                    self.deliver(docs, store, export(request)) != Delivery::Failed
-                }
-                Err(e) => {
-                    self.status = format!("export failed: {e}");
-                    false
-                }
-            };
-        }
         let (text, ext) = match format {
-            "stlascii" => (state.export_stl_text_with_quality(mesh_quality), "stl"),
-            "obj" => (state.export_obj_text_with_quality(mesh_quality), "obj"),
             "iges" => (state.export_iges_text_selected(&name, None), "igs"),
             "opencascade_brep" => (state.export_opencascade_brep_selected(None), "brep"),
             "json" => (Ok(state.history_request_json()), "nbrep"),
@@ -3885,6 +3874,11 @@ impl FileDialog {
             Some(label) => {
                 state.push_notice_as(NoticeSeverity::Info, format!("{label}: {}", self.status));
                 false
+            }
+            None if !pending.warnings.is_empty() => {
+                self.status = format!("{}. {}", self.status, pending.warnings.join(" "));
+                state.push_notice_as(NoticeSeverity::Warning, self.status.clone());
+                true
             }
             None => {
                 if folder.is_some() {
@@ -4134,13 +4128,15 @@ impl FileDialog {
         use super::fabrication_export::{self as fab, Output};
         let name = self.effective_name(docs);
         let file = output.file_name(&name);
+        use brep_ecad_core::fabrication::Unfitted;
+        let unfitted = if self.export_keep_unfitted { Unfitted::Marked } else { Unfitted::LeftOut };
         let state = docs.engine_mut();
         let made = match output {
-            Output::Bundle => fab::bundle(state, &name).map(|bundle| {
+            Output::Bundle => fab::bundle(state, &name, unfitted).map(|bundle| {
                 let detail = format!(" ({} files)", bundle.files.len());
                 (SaveBody::Bytes(bundle.zip()), detail, bundle.warnings)
             }),
-            _ => fab::text(state, output, &name).map(|text| (SaveBody::Text(text), String::new(), vec![])),
+            _ => fab::text(state, output, &name, unfitted).map(|(text, notes)| (SaveBody::Text(text), String::new(), notes)),
         };
         match made {
             Ok((body, detail, warnings)) => {
@@ -4226,6 +4222,9 @@ impl FileDialog {
         }
         // The OUTLINE, not the full read: the structure alone is a parse, the
         // bodies are seconds more, and the user should be asked before that.
+        if let Some(scan) = self.pending_step_probe.take_if(|scan| scan.owner == self.step_view) {
+            state.forget_step_probe(scan.id);
+        }
         let id = state.submit_step_outline(contents);
         self.pending_step_probe = Some(PendingStepProbe {
             id,
@@ -4250,17 +4249,12 @@ impl FileDialog {
         if !scan_here && !build_here {
             return; // nothing of ours runs on this engine
         }
-        while let Some((id, outcome)) = state.take_step_probe() {
-            if let Some(build) = self.pending_step_build.as_mut().filter(|build| build_here && build.id == id) {
-                build.answer = Some(outcome);
-                continue;
-            }
-            let Some(pending) = self.pending_step_probe.as_ref().filter(|_| scan_here) else {
-                continue;
-            };
-            if pending.id != id {
-                continue; // an earlier upload's answer; a newer probe replaced it
-            }
+        // Each by its own id: a scripted import may be reading a file here too.
+        if let Some(build) = self.pending_step_build.as_mut().filter(|build| build_here && build.answer.is_none()) {
+            build.answer = state.take_step_probe_of(build.id).map(|(outcome, _)| outcome);
+        }
+        let scanned = self.pending_step_probe.as_ref().filter(|_| scan_here).and_then(|scan| state.take_step_probe_of(scan.id));
+        if let Some((outcome, holds)) = scanned {
             let PendingStepProbe { name, text, .. } = self.pending_step_probe.take().unwrap();
             let built = matches!(outcome, StepProbeOutcome::Structure(_));
             match outcome {
@@ -4280,6 +4274,7 @@ impl FileDialog {
                         // hatch for a deep or pathological file, not the norm.
                         flatten: false,
                         built,
+                        holds,
                     });
                     // The routing site's `close_after_import` ran frames ago,
                     // while the probe was still out, and closed the modal: the
@@ -4289,11 +4284,12 @@ impl FileDialog {
                     self.open_modal(Mode::StepAssembly);
                 }
                 StepProbeOutcome::Flat | StepProbeOutcome::Failed(_) => {
-                    self.import_step_flat(state, &name, &text);
+                    self.import_step_flat(state, &name, &text, holds);
                 }
             }
         }
-        if scan_here && self.pending_step_probe.is_some() && !state.step_probes_pending() {
+        let dropped = |id: u64| state.step_probe_answered(id) == Some(false);
+        if scan_here && self.pending_step_probe.as_ref().is_some_and(|scan| dropped(scan.id)) {
             // Nothing is running and no answer came: the engine dropped the
             // probe (document switch / cancel). Say so rather than reading
             // "reading…" forever.
@@ -4301,8 +4297,7 @@ impl FileDialog {
             self.status = format!("import of \"{}\" was cancelled", pending.name);
         }
         if build_here
-            && self.pending_step_build.as_ref().is_some_and(|build| build.answer.is_none())
-            && !state.step_probes_pending()
+            && self.pending_step_build.as_ref().is_some_and(|build| build.answer.is_none() && dropped(build.id))
         {
             let build = self.pending_step_build.take().unwrap();
             let message = format!("import of \"{}\" was cancelled", build.import.name);
@@ -4329,7 +4324,7 @@ impl FileDialog {
                 self.consume_step_assembly(state, store, PendingStepImport { built: true, ..import });
             }
             _ => {
-                let message = match state.import_model_text_feature(&import.text) {
+                let message = match state.import_model_text_feature_as_chosen(&import.text, import.holds) {
                     Ok(_) => format!(
                         "imported {} as bodies \u{2014} the assembly structure could not be built",
                         import.name
@@ -4347,9 +4342,9 @@ impl FileDialog {
     /// keeps its current name / save baseline). THE flat lane, reached from a
     /// structureless file, an unparseable one, and the dialog's "Import as
     /// bodies".
-    fn import_step_flat(&mut self, state: &mut EngineState, name: &str, contents: &str) {
+    fn import_step_flat(&mut self, state: &mut EngineState, name: &str, contents: &str, holds: Option<brep_render::brep_kernel::BallHolds>) {
         // A STEP or an IGES text alike: the probe routes both.
-        match state.import_model_text_feature(contents) {
+        match state.import_model_text_feature_as_chosen(contents, holds) {
             // Framing is deferred to the engine (`pending_fit`): under the native
             // thread / wasm worker runner the body is not resident yet, so framing
             // here would frame the empty scene. See [`EngineState::pending_fit`].
@@ -4422,6 +4417,8 @@ impl FileDialog {
         // imported part is a part like any other: Open Part opens it, Update
         // Components tracks it, a part edit writes through to it.
         let mut sink = StorePartSink::new(store, &doc_name);
+        // Parts the store refused, reported with the import's one card.
+        let mut unsaved = Vec::new();
         let message = match state.import_probed_step_assembly(&doc_name, opts, &mut sink) {
             Ok(report) => {
                 if !was_assembly {
@@ -4429,9 +4426,7 @@ impl FileDialog {
                 }
                 // The store side effect is REPORTED, never silent: a 50-part
                 // import writes 50 files the user did not individually ask for.
-                for failure in &sink.failures {
-                    state.push_notice(format!("part not saved — {failure}"));
-                }
+                unsaved.extend(sink.failures.iter().map(|failure| format!("part not saved — {failure}")));
                 let saved = sink.written;
                 let base = assembly_import_message(&pending.name, &report);
                 match (saved, sink.failures.len()) {
@@ -4457,7 +4452,11 @@ impl FileDialog {
         // The status line only renders inside an OPEN modal and this one closes
         // on the click, so the toast is the half the user actually sees.
         self.status = message.clone();
-        state.push_notice(message);
+        if unsaved.is_empty() {
+            state.push_notice(message);
+        } else {
+            state.report_import(&pending.name, Some(&message), unsaved);
+        }
     }
 
     /// **Import as bodies** — today's flat lane, unchanged. Drops the probe's
@@ -4468,7 +4467,7 @@ impl FileDialog {
             return;
         };
         state.discard_probed_step_assembly();
-        self.import_step_flat(state, &pending.name, &pending.text);
+        self.import_step_flat(state, &pending.name, &pending.text, pending.holds);
     }
 
     /// **Cancel** — import nothing and drop the parse (§3.9).
@@ -4573,7 +4572,7 @@ impl FileDialog {
                 };
             }
             ImportKind::Fcstd => {
-                self.status = match state.import_fcstd_feature(&bytes) {
+                self.status = match state.import_fcstd_feature(&bytes, &name) {
                     Ok(_) => format!("imported {name}"),
                     Err(e) => format!("import failed: {e}"),
                 };
@@ -4587,17 +4586,9 @@ impl FileDialog {
             ImportKind::Stl => self.stage_mesh_preview(MeshImportFormat::Stl, name, bytes),
             ImportKind::ThreeMf => self.stage_mesh_preview(MeshImportFormat::ThreeMf, name, bytes),
             ImportKind::Obj => self.import_obj(state, &name, &bytes),
+            // A history of its own, in a new part document.
             ImportKind::Scad => {
-                // A history of its own, in a new part document (the one
-                // `import_into_new_tab` has just opened, or a new one).
-                if !self.import_tab_fresh {
-                    self.new_document(docs, DocumentClass::Normal);
-                    docs.active_mut().set_label(Some(import_document_name(&name)));
-                }
-                self.status = match openscad_import::import_scad(docs.engine_mut(), browse_store(Purpose::Imports, store), &name, &bytes, &Default::default()) {
-                    Ok(done) => scad_status(&name, &done),
-                    Err(e) => format!("import failed: {e}"),
-                };
+                self.start_scad_import(docs, store, &name, bytes, &Default::default(), false);
             }
             ImportKind::KicadProject | ImportKind::KicadCompanion | ImportKind::EasyEdaPro |
             ImportKind::EasyEdaStandard | ImportKind::ProjectJson | ImportKind::ProjectZip =>
@@ -4659,20 +4650,23 @@ impl FileDialog {
         if let Some(result) = Self::import_project(kind, docs, store, file_name, &bytes) {
             return self.report_project_import(docs, file_name, result);
         }
+        if kind == ImportKind::Scad {
+            // It opens its own tab and says itself how it ended.
+            self.start_scad_import(docs, store, file_name, bytes, &Default::default(), false);
+            self.close_after_import();
+            return if self.status.starts_with("import failed") { Err(self.status.clone()) } else { Ok(()) };
+        }
         self.cancel_pending_step_import(docs.engine_mut());
         self.new_document(docs, DocumentClass::Normal);
         let title = import_document_name(file_name);
         docs.active_mut().set_label(Some(title.clone()));
         let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name).to_string();
         self.status.clear();
-        // A SolidWorks assembly reads its parts, and an OpenSCAD program its
-        // included files, from beside it: they keep their path.
-        let given = if matches!(kind, ImportKind::SolidWorksAssembly | ImportKind::Scad) { file_name.to_string() } else { base };
+        // A SolidWorks assembly reads its parts from beside it: it keeps its path.
+        let given = if kind == ImportKind::SolidWorksAssembly { file_name.to_string() } else { base };
         // The new tab is the view this import's STEP read belongs to.
         self.step_view = docs.view_id();
-        self.import_tab_fresh = true;
         let imported = self.import_file(kind, docs, store, given, bytes);
-        self.import_tab_fresh = false;
         if imported {
             self.close_after_import();
         }
@@ -4681,36 +4675,6 @@ impl FileDialog {
             return Err(self.status.clone());
         }
         Ok(())
-    }
-
-    /// An OpenSCAD program, with any files it includes given by name (the
-    /// rest read from beside it), into a new tab named after it: the
-    /// automation's `doc_import_scad`. A refusal leaves no tab behind.
-    pub(crate) fn import_scad_into_new_tab(
-        &mut self,
-        docs: &mut Documents,
-        store: &dyn ModelStore,
-        name: &str,
-        text: &str,
-        given: &std::collections::BTreeMap<String, String>,
-    ) -> Result<openscad_import::ScadImported, String> {
-        self.cancel_pending_step_import(docs.engine_mut());
-        let before = docs.active_index();
-        self.new_document(docs, DocumentClass::Normal);
-        docs.active_mut().set_label(Some(import_document_name(name)));
-        match openscad_import::import_scad(docs.engine_mut(), browse_store(Purpose::Imports, store), name, text.as_bytes(), given) {
-            Ok(done) => {
-                self.status = scad_status(name, &done);
-                Ok(done)
-            }
-            Err(e) => {
-                docs.close(docs.active_index());
-                docs.activate(before);
-                self.status = format!("import failed: {e}");
-                docs.engine_mut().push_notice(self.status.clone());
-                Err(self.status.clone())
-            }
-        }
     }
 
     fn import_text(
@@ -4868,7 +4832,13 @@ impl FileDialog {
                 true
             }
             DocumentClass::Family => {
-                let table = family_table::read_table(contents);
+                let table = match family_table::read_table(contents) {
+                    Ok(table) => table,
+                    Err(reason) => {
+                        self.status = reason;
+                        return false;
+                    }
+                };
                 let rows = table
                     .rows
                     .iter()
@@ -4890,7 +4860,13 @@ impl FileDialog {
                 true
             }
             DocumentClass::Template => {
-                let inputs = template::inputs_of(&document);
+                let inputs = match template::inputs_of(&document) {
+                    Ok(inputs) => inputs,
+                    Err(reason) => {
+                        self.status = reason;
+                        return false;
+                    }
+                };
                 let values = inputs
                     .iter()
                     .map(|input| (input.name.clone(), template::default_value(&document, input)))
@@ -5817,7 +5793,7 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "file", prefix: "cancel", meaning: "close the modal", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:cancel", meaning: "keep the dirty document open", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:discard", meaning: "discard the dirty document", command: None },
-    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), OpenCASCADE BRep text as export:opencascade_brep, a FreeCAD document as export:fcstd, binary STL as export:stl and ASCII STL as export:stlascii, export:obj, export:glb, export:3mf, the Bambu Studio-shaped 3MF (touching bodies as one multipart object, a filament per colour) as export:3mfbambu, export:json, export:bomcsv, export:bomjson, the document Bend schedule CSV as export:bendscsv, the drawing Bend schedule CSV as export:sheetbendscsv, the saved stock plan CSV as export:stockplancsv, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom, and the editable KiCad project as export:kicadproject (choose KiCad 10 or 9 at export:kicad-version, with open rows export:kicad-version#10 and #9); for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml). Mesh quality uses export:mesh-quality and its open rows export:mesh-quality:<index>; Custom has export:mesh-chord and export:mesh-angle. Explicit quality offers the prepared-mesh chord check at export:mesh-report-accuracy.", command: None },
+    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), OpenCASCADE BRep text as export:opencascade_brep, a FreeCAD document as export:fcstd, binary STL as export:stl and ASCII STL as export:stlascii, export:obj, export:glb, export:3mf, the Bambu Studio-shaped 3MF (touching bodies as one multipart object, a filament per colour) as export:3mfbambu, export:json, export:bomcsv, export:bomjson, the document Bend schedule CSV as export:bendscsv, the drawing Bend schedule CSV as export:sheetbendscsv, the saved stock plan CSV as export:stockplancsv, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom, with export:keep-unfitted (shown when a part is set to Do not populate) keeping those parts in both CSVs, marked, and the editable KiCad project as export:kicadproject (choose KiCad 10 or 9 at export:kicad-version, with open rows export:kicad-version#10 and #9); for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml). Mesh quality uses export:mesh-quality and its open rows export:mesh-quality:<index>; Custom has export:mesh-chord and export:mesh-angle. Explicit quality offers the prepared-mesh chord check at export:mesh-report-accuracy.", command: None },
     HitKeyDoc { panel: "file", prefix: "flat:", meaning: "export the flat pattern (flat:dxf, flat:svg)", command: None },
     HitKeyDoc { panel: "file", prefix: "savefile:", meaning: "the Save-file chooser a desktop export opens after its format click, for WHERE the file goes: savefile:name is the file name field, and its explorer over this machine's files publishes the explorer's key set under the `savefile` prefix (savefile:<file name> a row to overwrite, savefile:crumb:<i>, savefile:place:<label>, savefile:up, savefile:path-edit, …); `save` writes the file where the explorer is, `cancel` drops it. In the browser an export is a download and the chooser never opens", command: None },
     HitKeyDoc { panel: "file", prefix: "stepassembly:", meaning: "a STEP-with-structure import choice (assembly, bodies, flatten, cancel)", command: None },

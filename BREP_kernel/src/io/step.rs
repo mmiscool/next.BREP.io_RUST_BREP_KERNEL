@@ -20,6 +20,8 @@ use pcurve::{build_pcurve, EmittedCurve, EmittedFrame, EmittedSurface, Pcurve2d,
 mod partial_spline_revolution;
 #[path = "step/ring_torus.rs"]
 mod ring_torus;
+#[path = "step/whole_surface.rs"]
+pub(crate) mod whole_surface;
 use brep_geometry::{
     PartialConeTorus, PartialConeTorusKind, RevolutionFrame, partial_cone_torus_output_mode,
     partial_cylinder_output_mode, recognize_partial_cone_torus, recognize_partial_cylinder,
@@ -1416,6 +1418,8 @@ pub struct StepExportReport {
     pub bare_curves: usize,
     /// Collapsed face boundaries written as `VERTEX_LOOP` — cone apexes and
     /// sphere poles, which this writer used to drop entirely.
+    /// Counts too the faces that are all of their spline surface, stated by a
+    /// pole instead of their seam ([`whole_surface`]).
     pub vertex_loops: usize,
     /// Largest MEASURED ‖S(c₂d(s)) − c₃d(s)‖ among the pcurves actually
     /// written, in model units. A pcurve written after the sample walk
@@ -1689,14 +1693,18 @@ pub(crate) fn write_product(
 /// the structured (assembly) lane can call it once PER PRODUCT into the same
 /// file. It appends to `writer` and reads only file-wide entities, so products
 /// share surfaces with nothing and cannot collide.
+///
+/// `references` are the names the file's PMI will look its geometry up by
+/// ([`pmi::referenced_names`]): what they name is written.
 pub(crate) fn write_product_geometry(
     writer: &mut StepWriter,
     contexts: &StepFileContexts,
     bodies: &[(String, &BrepSolid)],
+    references: &[&str],
     report: &mut StepExportReport,
 ) -> Result<ProductGeometry, String> {
     distinct_vertex_edges::with_export_bodies(bodies, |bodies| {
-        write_prepared_product_geometry(writer, contexts, bodies, report)
+        write_prepared_product_geometry(writer, contexts, bodies, references, report)
     })
 }
 
@@ -1704,6 +1712,7 @@ fn write_prepared_product_geometry(
     writer: &mut StepWriter,
     contexts: &StepFileContexts,
     bodies: &[(String, &BrepSolid)],
+    references: &[&str],
     report: &mut StepExportReport,
 ) -> Result<ProductGeometry, String> {
     let mut settled_signs: Vec<Vec<Option<bool>>> = Vec::with_capacity(bodies.len());
@@ -1827,7 +1836,18 @@ fn write_prepared_product_geometry(
             // order so the emitted entity numbering stays deterministic.
             let mut edge_uses = HashMap::<u64, Vec<CoedgeUse>>::default();
             let mut edge_order: Vec<u64> = Vec::new();
+            // Faces that are all of their spline surface, stated by a pole.
+            let mut whole_surfaces = HashMap::<usize, u64>::default();
             for face in &shell.faces {
+                let key = surface_key(face);
+                if matches!(surfaces[&key].2, EmittedSurface::Spline)
+                    && !whole_surface::is_referred_to(references, solid_name, &lookup, face)?
+                {
+                    if let Some(pole) = whole_surface::pole_vertex(&lookup, face)? {
+                        whole_surfaces.insert(key, pole);
+                        continue;
+                    }
+                }
                 for loop_record in &face.loops {
                     for coedge in &loop_record.coedges {
                         let edge = lookup.edge(coedge.edge_id)?;
@@ -1977,7 +1997,15 @@ fn write_prepared_product_geometry(
             let mut face_ids = Vec::new();
             for face in &shell.faces {
                 let mut bound_ids = Vec::new();
-                for (loop_index, loop_record) in face.loops.iter().enumerate() {
+                let whole_surface = whole_surfaces.get(&surface_key(face));
+                if let Some(pole) = whole_surface {
+                    let vertex = vertex_step_id(writer, &mut vertex_ids, &lookup, *pole)?;
+                    let vertex_loop = writer.add_fmt(format_args!("VERTEX_LOOP('',#{vertex})"));
+                    report.vertex_loops += 1;
+                    bound_ids.push(writer.add_fmt(format_args!("FACE_BOUND('',#{vertex_loop},.T.)")));
+                }
+                let edge_loops = if whole_surface.is_some() { &[][..] } else { &face.loops[..] };
+                for (loop_index, loop_record) in edge_loops.iter().enumerate() {
                     let mut oriented_edges = Vec::new();
                     for coedge in &loop_record.coedges {
                         let edge = lookup.edge(coedge.edge_id)?;
@@ -2182,7 +2210,8 @@ pub fn export_step_report_named(
     };
     let mut writer = StepWriter::default();
     let contexts = write_file_contexts(&mut writer, unit)?;
-    let geometry = write_product_geometry(&mut writer, &contexts, solids, &mut report)?;
+    let references = pmi::referenced_names(pmi.map(|pmi| pmi.report));
+    let geometry = write_product_geometry(&mut writer, &contexts, solids, &references, &mut report)?;
     let mut items = vec![contexts.axis];
     items.extend(geometry.solids.iter().map(|(_, id)| *id));
     let geometry_context = contexts.geometry_context;

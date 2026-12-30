@@ -24,7 +24,7 @@
 //! because a test may toggle it on its own thread. A test may also run with
 //! the memo off (`with_memo_for_test`).
 
-use super::{EdgeSamples, FaceRecord, HashMap};
+use super::{EdgeSamples, FaceRecord, HashMap, MeshPurpose};
 use crate::mass_properties::{hash_face, TwoLane};
 use crate::Mesh;
 use rustc_hash::FxHashMap;
@@ -52,11 +52,14 @@ pub(in crate::watertight_tessellation) fn enabled() -> bool {
 /// The 128-bit content key of one face's fragment: the face as `hash_face`
 /// walks it, the chord tolerance, the ruling-seed rule, and per coedge in
 /// order the bits of its edge's shared samples. A coedge whose edge has no
-/// samples (the tessellator refuses such a face) keys as absent.
+/// samples (the tessellator refuses such a face) keys as absent. A cure that
+/// is on adds its word for a picture only, so a question keeps today's keys and
+/// never reads a mesh drawn with a cure.
 pub(in crate::watertight_tessellation) fn key(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
 ) -> [u64; 2] {
     let mut lane = TwoLane::new();
     hash_face(&mut lane, face);
@@ -114,6 +117,15 @@ pub(in crate::watertight_tessellation) fn key(
         && super::rectangle::sparse_rectangle_eligible(face)
     {
         lane.u64(0x7370_6172_7365_7265);
+    }
+    if super::triangulate::pinched_holes_enabled(purpose) {
+        lane.u64(0x7069_6e63_685f_686f);
+    }
+    if super::periodic::seam_patch_one_point_enabled(purpose) {
+        lane.u64(0x7365_616d_5f31_7074);
+        for coedge in face.loops.iter().flat_map(|record| &record.coedges) {
+            lane.bool(samples.get(&coedge.edge_id).is_some_and(|edge| edge.one_vertex));
+        }
     }
     if super::periodic::pole_loop_split() {
         lane.u64(0x706f_6c65_6c6f_6f70);

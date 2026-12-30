@@ -547,7 +547,7 @@ pub(in crate::watertight_tessellation) struct CdtMesh {
 /// Returns `None` — the caller falls back to bridge+ear-clip — when the loops do
 /// not form a simple PSLG or the Delaunay does not reproduce every constraint
 /// edge, so a face this can't safely handle keeps its existing path bit-for-bit.
-pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], holes: &[Vec<FaceVertex>], scale: [f64; 2]) -> Option<CdtMesh> {
+pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], holes: &[Vec<FaceVertex>], scale: [f64; 2], purpose: MeshPurpose) -> Option<CdtMesh> {
     let _timer = stage_timer(Stage::Cdt);
     use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
     let decline = |why: &str| -> Option<CdtMesh> {
@@ -565,8 +565,9 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
         // touches the main pipe's crown) is triangulated here rather than left
         // to the ear clip, whose fan the flipper then spends hundreds of rounds
         // converting.
-        if holes.is_empty() {
-            if let Some(mesh) = pinched_cdt(outer, scale) {
+        // Likewise a hole that touches itself at a corner, under its switch.
+        if holes.is_empty() || pinched_holes_enabled(purpose) {
+            if let Some(mesh) = pinched_cdt(outer, holes, scale) {
                 return Some(mesh);
             }
         }
@@ -754,33 +755,58 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
 }
 
 
-/// The constrained Delaunay triangulation of an outer loop `outer` (no holes)
-/// that visits some uv points twice, touching itself there and nowhere else:
+/// A trim region whose loops touch themselves at corners is triangulated exactly
+/// when it has holes too. Off by default; `BREP_PINCHED_HOLES=1` turns it on, for a picture only.
+pub(in crate::watertight_tessellation) fn pinched_holes_enabled(purpose: MeshPurpose) -> bool {
+    purpose == MeshPurpose::Picture && crate::switch!("BREP_PINCHED_HOLES", false)
+}
+
+/// The constrained Delaunay triangulation of a region some of whose loops
+/// visit some uv points twice, touching themselves there and nowhere else:
 /// each such point is inserted once, and the loop's constraint edges join the
 /// shared vertex on both of its visits. `None` declines (the ear clip
 /// answers) unless:
 ///
-/// - every repeated point is an exact uv duplicate, visited exactly twice, not
-///   on consecutive stations, and its two visits KISS rather than cross: the
-///   rays there (each visit's outgoing direction and its incoming one
-///   reversed) do not alternate around the point;
+/// - every repeated point is an exact uv duplicate, visited exactly twice by
+///   ONE loop, not on consecutive stations, at one point in space where the
+///   face has holes, and its two visits KISS rather than cross: the rays there (each visit's outgoing direction and its
+///   incoming one reversed) do not alternate around the point;
 /// - no two segments cross, and none touches another except at a shared
-///   endpoint (a pair sharing one must not overlap along a line);
+///   endpoint (a pair sharing one must not overlap along a line), so no loop
+///   touches another;
 /// - the triangulation reproduces every constraint edge unsplit, its kept
 ///   triangles use every boundary edge once from one side and every interior
-///   edge twice, once each way, and their uv area is the loop's own.
-fn pinched_cdt(outer: &[FaceVertex], scale: [f64; 2]) -> Option<CdtMesh> {
+///   edge twice, once each way, and their uv area is the outer loop's less
+///   the holes'.
+fn pinched_cdt(outer: &[FaceVertex], holes: &[Vec<FaceVertex>], scale: [f64; 2]) -> Option<CdtMesh> {
     use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
-    let n = outer.len();
-    if n < 4 || signed_area(outer) <= 0.0 {
+    if outer.len() < 4 || signed_area(outer) <= 0.0 || holes.iter().any(|hole| signed_area(hole) >= 0.0) {
         return None;
+    }
+    let mut stations: Vec<FaceVertex> = outer.to_vec();
+    // Of every station: its loop, and the stations after and before it there.
+    let mut ring_of = vec![0usize; outer.len()];
+    for (ring, hole) in holes.iter().enumerate() {
+        stations.extend_from_slice(hole);
+        ring_of.resize(stations.len(), ring + 1);
+    }
+    let n = stations.len();
+    let (mut next, mut previous) = (vec![0usize; n], vec![0usize; n]);
+    let mut start = 0;
+    for ring in std::iter::once(outer).chain(holes.iter().map(Vec::as_slice)) {
+        for k in 0..ring.len() {
+            let (here, after) = (start + k, start + (k + 1) % ring.len());
+            next[here] = after;
+            previous[after] = here;
+        }
+        start += ring.len();
     }
     // Canonical vertex of every station: the first station at its uv bits.
     let mut first_at: FxHashMap<(u64, u64), usize> = FxHashMap::default();
     let mut vertices: Vec<FaceVertex> = Vec::with_capacity(n);
     let mut canonical = Vec::with_capacity(n);
     let mut visits: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-    for (station, vertex) in outer.iter().enumerate() {
+    for (station, vertex) in stations.iter().enumerate() {
         if !(vertex.uv[0].is_finite() && vertex.uv[1].is_finite()) {
             return None;
         }
@@ -796,18 +822,23 @@ fn pinched_cdt(outer: &[FaceVertex], scale: [f64; 2]) -> Option<CdtMesh> {
     if repeated.is_empty() || repeated.len() > 16 || repeated.iter().any(|(_, at)| at.len() != 2) {
         return None;
     }
-    let uv = |station: usize| outer[station % n].uv;
+    let uv = |station: usize| stations[station].uv;
     let angle = |from: [f64; 2], to: [f64; 2]| (to[1] - from[1]).atan2(to[0] - from[0]);
     // Counterclockwise sweep from `start` to `x`, in [0, 2π).
     let sweep = |start: f64, x: f64| (x - start).rem_euclid(std::f64::consts::TAU);
     for (_, at) in &repeated {
         let (i, j) = (at[0], at[1]);
-        if (i + 1) % n == j || (j + 1) % n == i {
+        if ring_of[i] != ring_of[j] || next[i] == j || next[j] == i {
+            return None;
+        }
+        // The visits become one mesh vertex, so with holes they must be one point in space too:
+        // the second visit's edges would else leave the neighbouring faces' boundary.
+        if !holes.is_empty() && !same_point(stations[i].position, stations[j].position) {
             return None;
         }
         let wedge = |k: usize| {
             let here = uv(k);
-            (angle(here, uv(k + 1)), angle(here, uv(k + n - 1)))
+            (angle(here, uv(next[k])), angle(here, uv(previous[k])))
         };
         let ((out_i, in_i), (out_j, in_j)) = (wedge(i), wedge(j));
         let inside = |out: f64, back: f64, x: f64| {
@@ -848,24 +879,24 @@ fn pinched_cdt(outer: &[FaceVertex], scale: [f64; 2]) -> Option<CdtMesh> {
     };
     let boxes: Vec<[f64; 4]> = (0..n)
         .map(|k| {
-            let (a, b) = (uv(k), uv(k + 1));
+            let (a, b) = (uv(k), uv(next[k]));
             [a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1])]
         })
         .collect();
     let index = BoxIndex::new(&boxes);
     for e in 0..n {
-        if canonical[e] == canonical[(e + 1) % n] {
+        if canonical[e] == canonical[next[e]] {
             return None;
         }
-        let (a0, a1) = (uv(e), uv(e + 1));
-        let (ca0, ca1) = (canonical[e], canonical[(e + 1) % n]);
+        let (a0, a1) = (uv(e), uv(next[e]));
+        let (ca0, ca1) = (canonical[e], canonical[next[e]]);
         let mut bad = false;
         index.visit(boxes[e], margin, |f| {
             if f <= e {
                 return false;
             }
-            let (b0, b1) = (uv(f), uv(f + 1));
-            let (cb0, cb1) = (canonical[f], canonical[(f + 1) % n]);
+            let (b0, b1) = (uv(f), uv(next[f]));
+            let (cb0, cb1) = (canonical[f], canonical[next[f]]);
             tess_profile(|p| p.pslg_segment_tests += 1);
             if segments_properly_cross(a0, a1, b0, b1, epsilon) {
                 bad = true;
@@ -910,7 +941,7 @@ fn pinched_cdt(outer: &[FaceVertex], scale: [f64; 2]) -> Option<CdtMesh> {
     let mut boundary_pairs: rustc_hash::FxHashSet<(usize, usize)> = rustc_hash::FxHashSet::default();
     let mut directed_boundary: FxHashSet<(usize, usize)> = FxHashSet::default();
     for e in 0..n {
-        let (a, b) = (canonical[e], canonical[(e + 1) % n]);
+        let (a, b) = (canonical[e], canonical[next[e]]);
         let made = cdt.try_add_constraint(handles[a], handles[b]);
         if made.len() > 1 || !cdt.exists_constraint(handles[a], handles[b]) {
             return None;
@@ -978,7 +1009,7 @@ fn pinched_cdt(outer: &[FaceVertex], scale: [f64; 2]) -> Option<CdtMesh> {
         area += signed.abs();
         triangles.push(t);
     }
-    let expected = signed_area(outer);
+    let expected = signed_area(outer) + holes.iter().map(|hole| signed_area(hole)).sum::<f64>();
     let roundoff = 64.0 * f64::EPSILON * span * span * (triangles.len() + n) as f64;
     if !((area - expected).abs() <= roundoff.max(expected * 1e-10)) {
         return None;

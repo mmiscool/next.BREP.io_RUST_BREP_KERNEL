@@ -22,7 +22,7 @@ const MAX_ANGLE: f64 = std::f64::consts::FRAC_PI_2 - MIN_ANGLE;
 
 /// Where the fitter and generic model selection spent their time, collected
 /// on the calling thread only while a profiled extraction asks for it
-/// ([`crate::recognize_surfaces_with_extraction_profile`], lane U row 1). A
+/// ([`crate::recognize_surfaces_with_extraction_profile`]). A
 /// measuring aid, not a stable interface; nothing reads it back, so the fits
 /// are those of an unprofiled run.
 #[doc(hidden)]

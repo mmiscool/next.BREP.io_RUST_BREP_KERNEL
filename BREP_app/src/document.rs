@@ -12,7 +12,7 @@
 
 use brep_render::engine_state::EngineState;
 
-pub mod cam;
+pub use brep_render::cam_document as cam;
 pub mod live_link;
 pub mod open_part;
 pub mod part_files;
@@ -278,8 +278,16 @@ const CONVERGE_DERIVED_DOCUMENT_KEYS: &[&str] = &["thumbnail", "workbench"];
 const CONVERGE_DERIVED_COPY_KEYS: &[&str] = &["snapshot"];
 
 /// `document` without [`CONVERGE_DERIVED_DOCUMENT_KEYS`] and, on every
-/// embedded copy, [`CONVERGE_DERIVED_COPY_KEYS`]. Everything else is compared.
-fn without_derived(mut document: serde_json::Value) -> serde_json::Value {
+/// embedded copy, [`CONVERGE_DERIVED_COPY_KEYS`]; also without the marks that
+/// opening writes into a copy ([`brep_render::brep_kernel::to_compare`]),
+/// which one just taken from its revision does not have in the baseline.
+/// Everything else is compared.
+fn without_derived(document: serde_json::Value) -> serde_json::Value {
+    let unmarked = match brep_render::brep_kernel::to_compare(&document) {
+        std::borrow::Cow::Owned(unmarked) => Some(unmarked),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    let mut document = unmarked.unwrap_or(document);
     fn strip(document: &mut serde_json::Value) {
         if let Some(entries) = document.get_mut("partsLibrary").and_then(serde_json::Value::as_object_mut) {
             for entry in entries.values_mut() {
@@ -288,7 +296,9 @@ fn without_derived(mut document: serde_json::Value) -> serde_json::Value {
                         entry.remove(*key);
                     }
                 }
-                strip(&mut entry["document"]);
+                if let Some(document) = entry.get_mut("document") {
+                    strip(document);
+                }
             }
         }
     }
@@ -534,8 +544,11 @@ impl Document {
             return None;
         }
         self.refused_seen = refused;
-        let reason = self.engine.history.locked()?;
-        Some(format!("This document is read-only: {reason}."))
+        match self.engine.history.locked() {
+            Some(reason) => Some(format!("This document is read-only: {reason}.")),
+            // Else the edit was to content this version cannot read.
+            None => self.engine.history.block_refusal().map(str::to_string),
+        }
     }
 
     /// The raw store identity, or `None` for a never-saved document.
@@ -620,14 +633,16 @@ impl Document {
         }
         if now.revision != last.revision {
             // A refreshed link changes a part we own. Keep its original
-            // baseline for the same conflict-checked Save as a BOM edit.
+            // baseline for the same conflict-checked Save as a BOM edit. The
+            // marks a part is given when it is rebuilt here are no such change.
             if let Some(library) = self.engine.history.parts_library().as_object() {
                 if library.values().any(|e| brep_render::brep_kernel::feature_pipeline::links::has_links(&e["document"])) {
                     let baseline = self.saved_signature.as_deref()
                         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).unwrap_or_default();
                     if library.iter().any(|(name, e)| {
                         brep_render::brep_kernel::feature_pipeline::links::has_links(&e["document"])
-                            && baseline["partsLibrary"][name]["document"] != e["document"]
+                            && brep_render::brep_kernel::to_compare(&baseline["partsLibrary"][name]["document"])
+                                != brep_render::brep_kernel::to_compare(&e["document"])
                     }) {
                         self.settle = None;
                         return;
@@ -798,6 +813,11 @@ impl Document {
     /// editor holds an empty stand-in.
     pub fn ecad_sheet_pulled(&self) -> bool {
         self.ecad_blocks.iter().any(|sync| sync.block() == ecad::Block::Pcb && sync.pulled())
+    }
+    /// Whether the sheet-and-board editor was handed this document's sheet and
+    /// could not read it: it has said so, with the way out.
+    pub fn ecad_sheet_refused(&self) -> bool {
+        self.ecad_blocks.iter().any(|sync| sync.block() == ecad::Block::Pcb && sync.unreadable().is_some())
     }
     /// What moves when the saved document can have changed: the APPLIED RUN
     /// generation and the history's revision.
@@ -1209,6 +1229,7 @@ impl Documents {
                 || doc.engine.queries_pending()
                 || doc.engine.mesh_imports_pending()
                 || doc.engine.step_probes_pending()
+                || doc.engine.scad_import_pending()
                 || doc.engine.topology_pending()
                 || doc.engine.sheet_lines_pending();
             if own_library || (background && parts_library_revision() != revision) {
@@ -1224,12 +1245,28 @@ impl Documents {
                 || engine.queries_pending()
                 || engine.mesh_imports_pending()
                 || engine.step_probes_pending()
+                || engine.scad_import_pending()
                 || engine.topology_pending()
                 || engine.sheet_lines_pending();
         }
         self.sync_work_part();
         self.begin_next_work_part();
         work_in_flight
+    }
+
+    /// Runs `load` on tab `index`'s engine with that tab's own parts library
+    /// in the kernel's store, and puts the active one's back: loading a
+    /// document seeds the store, which is one for all tabs.
+    pub(crate) fn land_in<R>(&mut self, index: usize, load: impl FnOnce(&mut EngineState) -> R) -> R {
+        let background = index != self.active || self.work_part_in_place();
+        if background {
+            install_library_of(&self.open[index]);
+        }
+        let out = load(&mut self.open[index].engine);
+        if background {
+            self.install_active_library();
+        }
+        out
     }
 
     /// Compare identities the way the store does (the shell installs it).

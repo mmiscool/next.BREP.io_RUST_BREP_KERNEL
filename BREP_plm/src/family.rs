@@ -452,7 +452,7 @@ impl Db {
     /// The family page for `key` at `revision` (empty: the newest).
     pub fn family_view(&self, viewer: &User, key: &str, revision: &str) -> Result<FamilyView, Error> {
         let seed = self.seed(key, DocumentClass::Family, revision, Part::latest)?;
-        let table = seed.document.as_ref().map(seed::read_table).unwrap_or_default();
+        let table = seed.document.as_ref().map(seed::read_table).transpose().map_err(Error::bad_request)?.unwrap_or_default();
         let history = seed.document.as_ref().map(seed::history_hash);
         let family = &seed.part;
         self.read(|state| {
@@ -616,7 +616,7 @@ impl Db {
     pub fn generate(&self, user: &User, key: &str, request: GenerateRequest) -> Result<GenerateReport, Error> {
         let seed = self.seed(key, DocumentClass::Family, &request.family_revision, Part::latest)?;
         let document = Self::seed_document(&seed)?;
-        let table = seed::read_table(document);
+        let table = seed::read_table(document).map_err(Error::bad_request)?;
         let context = Context {
             family: &seed.part,
             family_revision: &seed.revision,
@@ -1022,7 +1022,7 @@ impl Db {
             part.revisions.iter().rev().find(|r| r.lifecycle.is_editable())
         })?;
         let mut document = Self::seed_document(&seed)?.clone();
-        let mut table = seed::read_table(&document);
+        let mut table = seed::read_table(&document).map_err(Error::bad_request)?;
         let mut report = ImportReport {
             revision_id: seed.revision.id.clone(),
             revision_label: seed.revision.label.clone(),
@@ -1116,16 +1116,14 @@ impl Db {
     /// else the newest).
     pub fn template_view(&self, key: &str, revision: &str) -> Result<TemplateView, Error> {
         let seed = self.seed(key, DocumentClass::Template, revision, |p| p.current_release().or(p.latest()))?;
-        let inputs = seed
-            .document
-            .as_ref()
-            .map(|document| {
-                seed::inputs_of(document)
-                    .into_iter()
-                    .map(|input| TemplateInputView { default: seed::default_value(document, &input), input })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let inputs = match seed.document.as_ref() {
+            Some(document) => seed::inputs_of(document)
+                .map_err(Error::bad_request)?
+                .into_iter()
+                .map(|input| TemplateInputView { default: seed::default_value(document, &input), input })
+                .collect(),
+            None => Vec::new(),
+        };
         self.read(|state| {
             let mut copies: Vec<CopyView> = state
                 .parts

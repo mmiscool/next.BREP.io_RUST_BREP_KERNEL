@@ -127,8 +127,9 @@ impl EngineState {
     }
 
     /// The panel's solved bends, in member history order and then directed path order.
-    pub fn export_bend_schedule_csv(&self) -> String {
-        Self::bend_schedule_csv(self.member_bends()).0
+    pub fn export_bend_schedule_csv(&self) -> Result<String, String> {
+        self.body_readable()?;
+        Ok(Self::bend_schedule_csv(self.member_bends()).0)
     }
 
     pub(super) fn bend_schedule_csv<'a>(bends: impl IntoIterator<Item = &'a MemberBend>) -> (String, usize) {

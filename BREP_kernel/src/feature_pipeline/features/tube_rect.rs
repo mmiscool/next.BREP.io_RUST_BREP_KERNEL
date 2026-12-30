@@ -58,11 +58,11 @@
 //!
 //! # Face names
 //!
-//! `{id}_Start` and `{id}_End` are the free end caps. Each path edge `k` (in
-//! walking order from 0) names its faces `{id}_Seg{k}_Left / _Right / _Top /
-//! _Bottom`, each corner bend `j` its faces `{id}_Bend{j}_…` the same way, and
-//! rounded corners `_C0` (bottom left) `_C1` (top left) `_C2` (top right) `_C3`
-//! (bottom right).
+//! `{id}_START` and `{id}_END` are the free end caps. Each path edge `k` (in
+//! walking order from 0) names its faces `{id}:SEG{k}:Left_SW`, `Right`, `Top`
+//! and `Bottom`, each corner bend `j` its faces `{id}:BEND{j}:…` the same way,
+//! and rounded corners are `C0` (bottom left), `C1` (top left), `C2` (top
+//! right) and `C3` (bottom right).
 //!
 //! # A box tube
 //!
@@ -79,6 +79,17 @@ pub(super) const SECTION_RECTANGLE: &str = "Rectangle";
 pub(super) const SECTION_ROUND: &str = "Round";
 pub(super) const IN_PLANE_ANCHORS: [&str; 3] = ["Centre", "Left of path", "Right of path"];
 pub(super) const NORMAL_ANCHORS: [&str; 3] = ["Centre", "Above", "Below"];
+
+/// A side of a rectangular tube: `{body}:{label}:{role}_SW`, `label` the path
+/// edge or bend it runs along (`SEG{k}`, `BEND{j}`).
+pub(crate) fn side_face_name(body: &str, label: &str, role: &str) -> String {
+    common::WallNames::segment_wall(&format!("{body}:"), label, role)
+}
+
+/// A rectangular tube's free end: `{body}_START`, `{body}_END`.
+pub(crate) fn end_face_name(body: &str, end: bool) -> String {
+    format!("{body}{}", if end { "_END" } else { "_START" })
+}
 
 /// Marker prefix of a piece's end cap until the stitch decides whether it is a
 /// free end (renamed) or interior (dropped).
@@ -614,7 +625,7 @@ fn pieces(elements: &[Element], normal: Vec3, bend: f64, section: &Section) -> R
                 centre,
                 axis,
                 angle: turn,
-                label: format!("Bend{bend_count}"),
+                label: format!("BEND{bend_count}"),
             });
             bend_count += 1;
         } else {
@@ -631,7 +642,7 @@ fn pieces(elements: &[Element], normal: Vec3, bend: f64, section: &Section) -> R
     }
     let mut out = Vec::with_capacity(count * 2);
     for (index, element) in elements.iter().enumerate() {
-        let label = format!("Seg{index}");
+        let label = format!("SEG{index}");
         match element {
             Element::Line { start, end } => {
                 let span = end.sub(*start);
@@ -832,7 +843,7 @@ fn arc_corner_bend(
         centre,
         axis,
         angle,
-        label: format!("Bend{bend_index}"),
+        label: format!("BEND{bend_index}"),
     };
     Ok((piece, trimmed_before, trimmed_after))
 }
@@ -876,7 +887,7 @@ fn check_mitre_fit(
         if span <= 1e-9 {
             return Err(format!(
                 "tube: the mitres of edge {} leave its side at offset {a} with a length of {span:.6}; the section is too thick for the edge between the corners (lengthen the edge or give a bend radius)",
-                label.trim_start_matches("Seg")
+                label.trim_start_matches("SEG")
             ));
         }
     }
@@ -919,7 +930,7 @@ fn section_curves(point: Vec3, left: Vec3, normal: Vec3, s: &Section) -> Result<
 /// piece index and `0` (head) or `1` (tail).
 fn piece_solid(piece: &Piece, index: usize, normal: Vec3, s: &Section, prefix: &str) -> Result<BrepSolid, String> {
     let cap = |end: u8| format!("{CAP_MARK}{index}:{end}");
-    let side = |label: &str, role: &str| format!("{prefix}_{label}_{role}");
+    let side = |label: &str, role: &str| side_face_name(prefix, label, role);
     match piece {
         Piece::Straight { origin, tangent, head, tail, label } => {
             let left = normal.cross(*tangent).normalized()?;
@@ -995,8 +1006,8 @@ fn sewn_run(pieces: &[Piece], normal: Vec3, s: &Section, prefix: &str) -> Result
     let rename = |solid: &mut BrepSolid| {
         for face in solid.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()) {
             match face.name.as_deref() {
-                Some(n) if n == head_cap => face.name = Some(format!("{prefix}_Start")),
-                Some(n) if n == tail_cap => face.name = Some(format!("{prefix}_End")),
+                Some(n) if n == head_cap => face.name = Some(end_face_name(prefix, false)),
+                Some(n) if n == tail_cap => face.name = Some(end_face_name(prefix, true)),
                 _ => {}
             }
         }

@@ -40,7 +40,13 @@ pub(super) fn document(req: &HistoryRequest) -> Value {
         }
         layout.push(f);
     }
-    json!({"features":layout,"expressions":req.expressions,"configurator":req.configurator,"plugins":req.plugins})
+    let mut out = json!({"features":layout,"expressions":req.expressions,"configurator":req.configurator,"plugins":req.plugins});
+    // The features keep their places in the table of what once followed them,
+    // so the table and its rule go with them.
+    if req.later_rule != 0 { out["laterRule"] = json!(req.later_rule); }
+    if req.rim_rule != 0 { out["rimRule"] = json!(req.rim_rule); }
+    if let Some(table) = &req.held_later { out["heldLater"] = table.clone(); }
+    out
 }
 
 pub(super) fn add(req: &HistoryRequest, map: &mut PartsLibraryMap, occ: &mut Occurrences, requested: bool) -> Result<(),String> {
@@ -58,7 +64,7 @@ pub(super) fn add(req: &HistoryRequest, map: &mut PartsLibraryMap, occ: &mut Occ
 
 /// Only independent construction geometry is offered as an assembly source.
 pub fn assembly_options(doc: &Value) -> Result<Vec<(String,String)>,String> {
-    let req: HistoryRequest = serde_json::from_value(doc.clone()).map_err(|e| e.to_string())?;
+    let req: HistoryRequest = crate::feature_pipeline::request_of(doc).map_err(|e| e.to_string())?;
     source_options(&document(&req))
 }
 
@@ -87,7 +93,7 @@ pub fn create_part(doc: &mut Value, context: &str, name: &str, occurrence: &str,
     }
     let mut staged = doc.clone();
     let first = !features(doc).iter().any(|f| library::is_acomp_type(text(f,"type")));
-    staged["partsLibrary"][name] = json!({"document":{"features":[],"featureCounter":0},"sourceKey":"","sourceSignature":""});
+    staged["partsLibrary"][name] = json!({"document":{"features":[],"featureCounter":0,"laterRule":crate::feature_pipeline::later_features::LATER_RULE,"rimRule":crate::feature_pipeline::rim_halves::RIM_RULE},"sourceKey":"","sourceSignature":""});
     staged["features"].as_array_mut().ok_or("Missing feature history")?.push(json!({
         "type":"ACOMP","inputParams":{"id":occurrence,"partName":name,"isFixed":first,
             "transform":{"translate":[0,0,0],"rotateEulerDeg":[0,0,0]}},"persistentData":{}

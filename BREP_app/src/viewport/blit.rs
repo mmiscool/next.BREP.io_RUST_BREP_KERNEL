@@ -117,6 +117,8 @@ impl Viewport {
             constraint_chips_drawn: Vec::new(),
             constraint_label_menu: None,
             constraint_menu_hits: std::collections::HashMap::new(),
+            pressed_at: None,
+            clicked_at: None,
             dragging: false,
             touch: Default::default(),
             touch_suppressed: false,

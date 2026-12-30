@@ -170,6 +170,10 @@ impl ExpressionsPanel {
     fn template_inputs(&mut self, ui: &mut egui::Ui, state: &mut EngineState, vars: &[Value]) {
         use crate::template::{apply_inputs, engine_inputs, TemplateInput};
         ui.label(egui::RichText::new("Template inputs").strong());
+        if let Err(reason) = state.history.block_readable(crate::template::TEMPLATE_INPUTS_KEY) {
+            ui.label(reason);
+            return;
+        }
         ui.weak("Inserting this template asks for the ticked expressions and makes a new part with them.");
         let mut inputs = engine_inputs(state);
         let mut names: Vec<String> = vars

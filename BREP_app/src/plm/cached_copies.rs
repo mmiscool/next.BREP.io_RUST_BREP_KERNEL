@@ -190,6 +190,13 @@ fn content(value: &Value) -> Value {
     }
 }
 
+/// [`content`] of a part document, also without the marks that opening writes
+/// into a copy and its revision does not have yet
+/// ([`brep_render::brep_kernel::to_compare`]).
+fn part_content(document: &Value) -> Value {
+    content(&brep_render::brep_kernel::to_compare(document))
+}
+
 /// `source` with its own copies refreshed the same way.
 fn resolved(source: &Value, sources: &HashMap<String, Value>, depth: usize) -> Value {
     let mut source = source.clone();
@@ -257,7 +264,7 @@ fn refresh_held(
                 // A held copy inside stays the user's: a parent taken from its
                 // revision must not bring back the revision's older copy of it.
                 graft_held(&mut fresh, &entry["document"], held, depth + 1);
-                if content(&entry["document"]) != content(&fresh) {
+                if part_content(&entry["document"]) != part_content(&fresh) {
                     entry["sourceSignature"] =
                         Value::String(brep_render::engine_state::document_signature(&fresh.to_string()));
                     entry["document"] = fresh;
@@ -310,7 +317,7 @@ pub fn revision_keys(document: &Value) -> Vec<String> {
 /// opposed to the holders a refresh replaces because of them.
 pub fn moved_revisions(document: &Value, sources: &HashMap<String, Value>) -> std::collections::BTreeSet<String> {
     fn own(document: &Value) -> Value {
-        let mut own = content(document);
+        let mut own = part_content(document);
         if let Some(map) = own.as_object_mut() {
             map.remove("partsLibrary");
         }

@@ -674,7 +674,7 @@ pub enum Strategy {
     RotaryWrap(RotaryWrapParams),
     /// Rotary finishing: the tool axis radial to a 4th axis, line or spiral passes.
     RotaryFinish(RotaryFinishParams),
-    /// Multi-axis finishing over an inner 3-axis finishing operation (lane C10b).
+    /// Multi-axis finishing over an inner 3-axis finishing operation.
     MultiAxisFinish(MultiAxisFinishParams),
     // --- Turning ---
     TurnFace(TurnFaceParams),
@@ -1743,7 +1743,7 @@ impl RotaryFinishParams {
 }
 
 /// How a multi-axis finishing pass orients the tool axis at each contact
-/// (lane C10b; the geometric evaluation lives in `multiaxis::orientation`).
+/// (the geometric evaluation lives in `multiaxis::orientation`).
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -1810,7 +1810,7 @@ impl AxisMode {
     }
 }
 
-/// Multi-axis finishing over an inner 3-axis finishing operation (lane C10b).
+/// Multi-axis finishing over an inner 3-axis finishing operation.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

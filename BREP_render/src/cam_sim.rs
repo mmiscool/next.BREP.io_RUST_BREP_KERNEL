@@ -254,7 +254,7 @@ pub fn stock_stl(mesh: &StockMesh, to_model: &RigidTransform, name: &str) -> Str
     )
 }
 
-/// The simulation's door to the background runner (lane C17b): the app's
+/// The simulation's door to the background runner: the app's
 /// panel holds the transport and a view of the stock; the runner holds the
 /// stock and advances it in bounded chunks.
 impl crate::engine_state::EngineState {

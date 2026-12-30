@@ -26,10 +26,12 @@
 //! FACE names → `(handle, face_id)`; a miss is an `unresolved` entry, not a panic.
 //!
 //! Behaviour mapping — SOFT no-op (a warn +
-//! `{ added: [], removed: [] }`) for empty selection, faces on multiple solids,
-//! or a non-finite / zero distance; only a kernel failure throws. Matched here:
+//! `{ added: [], removed: [] }`) for empty selection or a
+//! non-finite / zero distance; only a kernel failure throws. Matched here:
 //! those cases return an empty result (no error); a `move_faces` `Err` (or a
-//! non-planar / multi-loop face) → `ctx.fail` (halt).
+//! non-planar / multi-loop face) → `ctx.fail` (halt). Faces of several bodies
+//! are pushed body by body, all or nothing: when one body refuses, the refusal
+//! names it and no body changes.
 //!
 //! Name fidelity (contract rule 2): the result reuses
 //! the TARGET solid's name and the target goes in `removed`; `move_faces`
@@ -47,7 +49,7 @@
 use std::collections::HashSet;
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureRefusal, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult};
 use crate::{move_faces_unchecked, AnalyticSurface, BrepSolid, Vec3};
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
@@ -78,13 +80,6 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         return Ok(result); // Only unresolved names — the caller repairs + re-dispatches.
     }
 
-    // All selected faces must live on ONE solid (the caller soft-aborts otherwise).
-    let handles: HashSet<u32> = resolved.iter().map(|(handle, _)| *handle).collect();
-    if handles.len() > 1 {
-        return Ok(result); // Soft no-op — faces from multiple solids.
-    }
-    let target_handle = resolved[0].0;
-
     // Distance: non-finite / ~zero → soft no-op.
     let distance = match ctx.param("distance") {
         None | Some(serde_json::Value::Null) => return Ok(result),
@@ -98,44 +93,25 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // silently. (Not before the distance guard: a no-op applies nothing.)
     result.note_partial_resolution(&names);
 
-    // Dedup face ids preserving order (a name listed twice, or two names → one id).
-    let mut seen: HashSet<u64> = HashSet::new();
-    let face_ids: Vec<u64> = resolved
-        .iter()
-        .map(|(_, face_id)| *face_id)
-        .filter(|face_id| seen.insert(*face_id))
-        .collect();
-
-    // Result reuses the TARGET solid's name; reverse the
-    // scene-map (one name per resident handle).
-    let target_name = ctx
-        .scene
-        .solids
-        .iter()
-        .find(|(_, handle)| **handle == target_handle)
-        .map(|(name, _)| name.clone())
-        .ok_or("push_face: target solid has no scene-map name")?;
-
-    // Chain the pushes off a clone of the resident target. The outward normal is
-    // recomputed from the CURRENT solid each pass (face ids are stable across
-    // `move_faces`), so multiple faces push along their own up-to-date normals.
-    let solid = crate::with_registered_solid_str(target_handle, |solid| Ok(solid.clone()))?;
-
-    let solid = push_faces(solid, &face_ids, distance, &mut result.notes, true)?;
-
-    // `move_faces` preserves every face name — collect, never re-stamp.
-    let face_names = common::collect_face_names(&solid);
-    let edge_names = common::collect_edge_names(&solid);
-    let handle = crate::register_solid_value(solid);
-    result.added.push(AddedSolid {
-        handle,
-        name: target_name.clone(),
-        face_names,
-        edge_names,
-        ..AddedSolid::default()
-    });
-    // The target is consumed; the loop reuses its name for the result.
-    result.removed.push(target_name);
+    // Chain the pushes body by body, each off a clone of the resident target.
+    // The outward normal is recomputed from the CURRENT solid each pass (face
+    // ids are stable across `move_faces`), so multiple faces push along their
+    // own up-to-date normals. Every body is pushed before the first is
+    // published, so one that refuses leaves them all as they were.
+    let bodies = common::picked_faces_by_body(ctx.scene, &resolved)?;
+    let mut pushed = Vec::with_capacity(bodies.len());
+    for body in &bodies {
+        let solid = crate::with_registered_solid_str(body.handle, |solid| Ok(solid.clone()))?;
+        pushed.push(
+            push_faces(solid, &body.face_ids, distance, &mut result.notes, true)
+                .map_err(|refusal| body.refused(refusal, bodies.len()))?,
+        );
+    }
+    for (body, solid) in bodies.into_iter().zip(pushed) {
+        result.added.push(common::register_added(solid, &body.name));
+        // The target is consumed; the loop reuses its name for the result.
+        result.removed.push(body.name);
+    }
     Ok(result)
 }
 
@@ -150,7 +126,42 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
 /// call's: the face pushed past the face it was to meet). A face landed
 /// exactly ON a neighbour (an edge collapsed: two tops merged, a slot closed)
 /// takes the re-cut road either way.
+///
+/// A selection that is a whole pocket and that the pushes, taken one face at a
+/// time, refuse (a floor pushed below rounds that have not moved yet; a pocket
+/// widened into a bore beside it) is RE-SUNK: the pocket filled in and its own
+/// volume, offset whole, cut again (`edit/direct_edit/face_move_cavity.rs`).
+/// An ill-posed or invalid push stays refused.
 pub(crate) fn push_faces(
+    solid: BrepSolid,
+    face_ids: &[u64],
+    distance: f64,
+    notes_out: &mut Vec<String>,
+    past_neighbours: bool,
+) -> Result<BrepSolid, FeatureRefusal> {
+    use crate::RefusalClass::{IllPosed, InvalidInput};
+    let noted = notes_out.len();
+    let refusal = match push_each_face(solid.clone(), face_ids, distance, notes_out, past_neighbours) {
+        Err(FeatureRefusal::Typed(refusal)) if !matches!(refusal.class, IllPosed { .. } | InvalidInput { .. }) => refusal,
+        answered => return answered,
+    };
+    let resunk = brep_direct_edit::direct_edit::resink_cavity(&solid, face_ids, brep_direct_edit::direct_edit::CavityEdit::Push(distance))
+        .map(|body| body.and_then(|body| crate::accept_sound(body, "pushFace")));
+    match resunk {
+        None => Err(refusal.into()),
+        Some(Ok(body)) => {
+            notes_out.truncate(noted);
+            notes_out.push("pushFace: the pocket was RE-SUNK: filled in, and cut again offset by the push".to_string());
+            Ok(body)
+        }
+        Some(Err(decline)) => Err(refusal
+            .with_message(|refusal| format!("{refusal}. The re-sunk pocket was offered it too and declined: {decline}"))
+            .into()),
+    }
+}
+
+/// [`push_faces`] one face at a time, in selection order.
+fn push_each_face(
     mut solid: BrepSolid,
     face_ids: &[u64],
     distance: f64,

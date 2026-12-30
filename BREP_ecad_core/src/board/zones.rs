@@ -1151,12 +1151,14 @@ fn trace_zone(
     let ny = ((max.y - min.y) / h + 3) as usize;
 
     // The copper: what to keep clear of, what to relieve, what is solid.
+    let ties = board.net_ties(conn);
     let mut obstacles: Vec<Obstacle> = vec![];
     let mut thermal_pads: Vec<(CopperRef, Shape)> = vec![];
     let mut same_net: Vec<usize> = vec![];
     for (i, item) in conn.items.iter().enumerate() {
-        // A bare hole is kept clear of as a drill, below.
-        if !on_layer(item) || board.is_bare_hole(item.owner) {
+        // A bare hole is kept clear of as a drill, below, and a net tie of
+        // this net is filled over, as KiCad 10 fills it.
+        if !on_layer(item) || board.is_bare_hole(item.owner) || ties.takes_net(item.owner, &zone.net) {
             continue;
         }
         let net = item_net(conn, i);

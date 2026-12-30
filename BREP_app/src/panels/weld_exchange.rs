@@ -76,6 +76,7 @@ fn check_scene(state: &EngineState) -> Result<(), String> {
     if state.history.rollback() < state.history.len().saturating_sub(1) {
         return Err("Roll to the end of history before transferring welds".into());
     }
+    state.body_readable()?;
     let weldment = state.weldment_state();
     if weldment.view != View::AsMachined || weldment.machining_start.is_some() {
         return Err("Weld JSON version 1 requires As machined without a machining boundary".into());

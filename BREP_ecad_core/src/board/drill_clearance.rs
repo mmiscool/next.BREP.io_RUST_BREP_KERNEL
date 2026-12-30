@@ -117,6 +117,15 @@ impl Board {
                 {
                     continue;
                 }
+                // Drawn copper too near a plated hole's own copper is reported
+                // against that, once, as KiCad 9 and 10 do.
+                if matches!(item.owner, CopperRef::Drawing { .. })
+                    && drill.plated_island.is_some()
+                    && let Some(ring) = bare.items.iter().find(|i| i.owner == drill.hole.owner)
+                    && ring.shape.distance(&item.shape) + 0.5 < f64::from(self.rules.clearance_between_nets(drill.net, None).0)
+                {
+                    continue;
+                }
                 let from = drill.hole.layers.0.max(item.layers.0);
                 let to = drill.hole.layers.1.min(item.layers.1);
                 let layer = match item.owner {
@@ -136,7 +145,7 @@ impl Board {
                     let copper =
                         self.describe_on(item.owner, &bare.island_nets[island], references);
                     let copper = match item.owner {
-                        CopperRef::Track { .. } => copper,
+                        CopperRef::Track { .. } | CopperRef::Drawing { .. } => copper,
                         _ => format!("{copper} on {}", layer_name(layer, self.layer_count)),
                     };
                     report(drill, &copper, gap);

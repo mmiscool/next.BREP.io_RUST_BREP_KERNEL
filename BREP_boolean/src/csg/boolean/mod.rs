@@ -258,6 +258,7 @@ mod window_retry;
 mod perturb_budget;
 mod perturb_in_place;
 mod contact_retry;
+mod bent_rim_first;
 mod settled_first;
 mod isotropic_chart;
 mod planar_sliver;
@@ -369,7 +370,7 @@ pub fn boolean_operation(
 ) -> Result<BrepSolid, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("boolean");
     let _source = crate::imprint::loopback::enter([first, second]);
-    settled_first::run(&[first, second], operation, || boolean_operation_entered(first, second, operation, options))
+    bent_rim_first::run("plain", &[first, second], operation, || settled_first::run(&[first, second], operation, || boolean_operation_entered(first, second, operation, options)))
 }
 
 /// [`boolean_operation`] past its entry.
@@ -382,6 +383,7 @@ fn boolean_operation_entered(
     // A dedicated route that recognises both operands answers for them; where
     // it refuses, the general boolean below still runs.
     if let Some(Ok(solid)) = dedicated::dedicated(first, second, operation) {
+        crate::lost_cut::contact::not_read();
         return Ok(solid);
     }
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
@@ -452,6 +454,16 @@ fn boolean_operation_unscaled(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
+    crate::lost_cut::contact::answered(|| boolean_operation_any_way(first, second, operation, options))
+}
+
+/// [`boolean_operation_unscaled`], by whichever way answers.
+fn boolean_operation_any_way(
+    first: &BrepSolid,
+    second: &BrepSolid,
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+) -> Result<BrepSolid, KernelRefusal> {
     if shallow_clip::enabled() {
         if let Some(body) = shallow_clip::try_exact(first, second, operation, options) {
             return Ok(body);
@@ -498,6 +510,7 @@ fn boolean_operation_unscaled(
                     return Ok(answer);
                 }
             }
+            crate::lost_cut::contact::shipped(&outcome.diagnostics);
             Ok(outcome.value)
         }
         Err(error) => {
@@ -2710,6 +2723,7 @@ fn build_nary_imprint(
     // Profile only: the pairs whose imprint came back empty, and their cost.
     let profile = crate::profile::profile_enabled();
     let (mut empty_pairs, mut empty_ms, mut full_pairs, mut full_ms) = (0usize, 0.0f64, 0usize, 0.0f64);
+    crate::lost_cut::contact::not_read();
     let hulls: Vec<Option<brep_geometry::Aabb>> = operands.iter().map(operand_hull_box).collect();
     let cull_margin = NARY_PAIR_CULL_BANDS * options.tolerance;
     for i in 0..operands.len() {
@@ -2879,7 +2893,7 @@ pub fn boolean_operation_nary_with_options(
     let _stage = brep_geometry::profile::Stage::open("boolean");
     let _source = crate::imprint::loopback::enter(operands.iter());
     let all: Vec<&BrepSolid> = operands.iter().collect();
-    settled_first::run(&all, operation, || boolean_operation_nary_entered(operands, operation, options))
+    bent_rim_first::run("nary", &all, operation, || settled_first::run(&all, operation, || boolean_operation_nary_entered(operands, operation, options)))
 }
 
 /// [`boolean_operation_nary_with_options`] past its entry.
@@ -2916,7 +2930,7 @@ fn boolean_operation_nary_entered(
         }
         return Ok(whole);
     }
-    let arranged = boolean_operation_nary_arranged(operands, operation, options);
+    let arranged = crate::imprint::bent_rim::attempted(|| boolean_operation_nary_arranged(operands, operation, options));
     match arranged {
         // `BREP_NARY_PAIR_RETRIED` (default off): two operands are tried as a pair where they
         // stand. The perturbation ladder moves one by hundreds of resolutions, so it is not asked.
@@ -3001,6 +3015,13 @@ fn boolean_operation_nary_arranged(
     // (`ball_align`); the turned set runs once more and is then left as it is.
     if let Some(aligned) = ball_align::align_balls_nary(operands, operation, options.tolerance) {
         return boolean_operation_nary_with_options(&aligned, operation, options);
+    }
+    // A ball face that goes round its carrier's pole (`ball_off_pole`); a turned one no longer does.
+    // Where that is refused, the operands as they came are asked below, by every way that has.
+    if let Some(turned) = ball_align::off_pole::turned_all(operands) {
+        if let Some(built) = ball_align::off_pole::asked(|| boolean_operation_nary_with_options(&turned, operation, options)) {
+            return Ok(built);
+        }
     }
     let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
 
@@ -3387,6 +3408,16 @@ pub fn boolean_operation_with_diagnostics(
 ) -> Result<KernelOutcome<BrepSolid>, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("boolean");
     let _source = crate::imprint::loopback::enter([first, second]);
+    bent_rim_first::run("diagnostics", &[first, second], operation, || boolean_operation_with_diagnostics_entered(first, second, operation, options))
+}
+
+/// [`boolean_operation_with_diagnostics`] past its entry.
+fn boolean_operation_with_diagnostics_entered(
+    first: &BrepSolid,
+    second: &BrepSolid,
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+) -> Result<KernelOutcome<BrepSolid>, KernelRefusal> {
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
         return scaled.run(
             || boolean_operation_with_diagnostics(first, second, operation, options),
@@ -3410,7 +3441,14 @@ pub fn boolean_operation_with_diagnostics(
     // A whole ball turned onto the line the other operand cuts it about
     // (`ball_align`): its sections become latitudes.
     let (first_aligned, second_aligned) = ball_align::align_balls(first, second, operation, options.tolerance);
+    // A ball face that goes round its carrier's pole gets a carrier whose poles are off it.
+    // Where that is refused, the operands as they came are asked below.
     let (first, second) = (first_aligned.as_ref(), second_aligned.as_ref());
+    if let Some([first, second]) = ball_align::off_pole::turned_pair(first, second) {
+        if let Some(built) = ball_align::off_pole::asked(|| boolean_operation_with_diagnostics(&first, &second, operation, options)) {
+            return Ok(built);
+        }
+    }
     let closed_inputs = matches!(brep_geometry::env_read::var("BREP_CLOSED_OPERAND_INPUT").as_deref(), Err(_) | Ok("1") | Ok("on"));
     if let Some(later) = &options.seam_reseat_later_references {
         let started = Instant::now();
@@ -3460,6 +3498,17 @@ fn without_sliver_shells(mut outcome: KernelOutcome<BrepSolid>) -> KernelOutcome
 }
 
 pub fn boolean_operation_with_diagnostics_impl(
+    first: &BrepSolid,
+    second: &BrepSolid,
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+    closed_inputs: bool,
+) -> Result<KernelOutcome<BrepSolid>, KernelRefusal> {
+    crate::imprint::bent_rim::attempted(|| boolean_operation_one_way(first, second, operation, options, closed_inputs))
+}
+
+/// [`boolean_operation_with_diagnostics_impl`], one way to the answer.
+fn boolean_operation_one_way(
     first: &BrepSolid,
     second: &BrepSolid,
     operation: BooleanOperation,
@@ -3823,6 +3872,16 @@ pub fn boolean_split_operands(
     } else {
         None
     };
+    bent_rim_first::entered(&"split", || boolean_split_operands_entered(first, second, options, registry))
+}
+
+/// [`boolean_split_operands`] past its entry.
+fn boolean_split_operands_entered(
+    first: &BrepSolid,
+    second: &BrepSolid,
+    options: &BooleanOptions,
+    registry: bool,
+) -> Result<(BrepSolid, BrepSolid), KernelRefusal> {
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
         return scaled.run(
             || boolean_split_operands(first, second, options),
@@ -4245,6 +4304,7 @@ fn boolean_pipeline(
         Some((first, second)) => (first, second),
         None => (first, second),
     };
+    let as_given = crate::lost_cut::contact::as_given(first, second);
     let policy = boolean_policy(first, second, options)?;
     let tolerance = policy.model;
     // DISJOINT FAST PATH. A box test on the control-net hulls, not "no
@@ -4339,7 +4399,9 @@ fn boolean_pipeline(
 
     let imprint_options = boolean_imprint_options(options, tolerance);
     let stage_started = Instant::now();
-    let imprint = build_imprints(first, second, &imprint_options)?;
+    let imprint = build_imprints(first, second, &imprint_options);
+    crate::lost_cut::contact::imprinted(&imprint, as_given, &mut diagnostics);
+    let imprint = imprint?;
     tangent_nodes.extend_from_slice(&imprint.tangent_nodes);
     if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
         for piece in &imprint.pieces {

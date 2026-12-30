@@ -133,6 +133,31 @@ fn rigid_inverse_point(transform: &brep_kernel::AffineTransform, world: [f64; 3]
     ]
 }
 
+/// The component a run fixed for the legacy Fixed `row`, which names one
+/// thing, if it did (`migrated` is what the run says of the rows it met: an id
+/// alone may stand on two of them, or on none).
+fn fixed_component<'a>(migrated: &'a Value, row: &Value) -> Option<&'a str> {
+    let id = row["inputParams"]["id"].as_str().unwrap_or("");
+    let [element] = row_elements(row)[..] else { return None };
+    let same = |met: &&Value| met["id"].as_str().unwrap_or("") == id && met["element"] == *element;
+    migrated.as_array()?.iter().filter(same).find_map(|met| met["component"].as_str())
+}
+
+/// What a stored constraint row names, read as the kernel reads it.
+fn row_elements(row: &Value) -> Vec<&str> {
+    row["inputParams"]["elements"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// Put `rows` ([`EngineState::held_fixed_rows`]) back at their places in the
+/// constraints of the assembly block `state`.
+fn put_back(state: &mut Value, rows: &[(usize, Value)]) {
+    if let Some(constraints) = state.get_mut("constraints").and_then(Value::as_array_mut) {
+        for (index, row) in rows {
+            constraints.insert((*index).min(constraints.len()), row.clone());
+        }
+    }
+}
+
 impl EngineState {
     // --- read surface ------------------------------------------------------
 
@@ -252,31 +277,63 @@ impl EngineState {
         };
         self.history.forget_unplaced_parts();
         self.assembly_components = sync.components.clone();
-        let state = sync.state.clone();
+        let mut state = sync.state.clone();
+        let held = self.held_fixed_rows(&sync.dof["migratedFixed"]);
+        put_back(&mut state, &held);
         // Legacy Fixed rows this run turned into the instance setting (the
         // kernel lifecycle's migration): say so once — the fold below drops
         // them from the document, so the next run carries none.
-        let migrated: Vec<String> = sync.dof["migratedFixed"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                let id = row["id"].as_str().unwrap_or("Fixed");
-                match row["component"].as_str() {
-                    Some(component) => format!(
+        let rows = self.history.assembly_block().and_then(|block| block["constraints"].as_array()).into_iter().flatten().enumerate();
+        let gone = rows.filter(|(index, row)| row["type"] == "fixed" && !held.iter().any(|(kept, _)| kept == index));
+        let migrated: Vec<String> = gone
+            .map(|(_, row)| {
+                let id = row["inputParams"]["id"].as_str().unwrap_or("");
+                let names = row_elements(row);
+                let named = names.join("', '");
+                let why = if row["enabled"] == false {
+                    format!("it was disabled; it named '{named}'")
+                } else if names.len() > 1 {
+                    format!("it named '{named}', and one takes a single part")
+                } else if let Some(component) = fixed_component(&sync.dof["migratedFixed"], row) {
+                    return format!(
                         "Fixed constraint {id} is now {component}'s Fixed setting: a part is fixed on its own row, not by a constraint"
-                    ),
-                    None => format!(
-                        "Fixed constraint {id} was removed: it fixed nothing ({}); fix a part on its own row",
-                        if row["enabled"] == false { "it was disabled".to_string() } else { format!("'{}' names no component", row["element"].as_str().unwrap_or("")) }
-                    ),
-                }
+                    );
+                } else {
+                    format!("'{named}' names no component")
+                };
+                format!("Fixed constraint {id} was removed: it fixed nothing ({why}); fix a part on its own row")
             })
             .collect();
-        for notice in migrated {
-            self.push_notice(notice);
-        }
         self.fold_assembly_state(state, false);
+        // Said of rows that did go: a document that takes no edit keeps them.
+        let left = self.history.assembly_block().and_then(|block| block["constraints"].as_array());
+        if left.into_iter().flatten().filter(|row| row["type"] == "fixed").count() == held.len() {
+            for notice in migrated {
+                self.push_notice(notice);
+            }
+        }
+    }
+
+    /// The document's legacy Fixed rows a run could not turn into an instance
+    /// setting, with their places: the row names a placed component, but one
+    /// the run did not build (it failed, or the history is rolled back before
+    /// it). They stay in the document until a run has the component.
+    /// `migrated` lists what the run made of the rows it met.
+    fn held_fixed_rows(&self, migrated: &Value) -> Vec<(usize, Value)> {
+        // A row that does not name exactly one thing never fixed any.
+        let placed = |row: &Value| {
+            let [element] = row_elements(row)[..] else { return None };
+            let component = element.split(':').next()?;
+            self.history.feature_type(self.history.index_of(component)?)
+        };
+        let rows = self.history.assembly_block().and_then(|block| block["constraints"].as_array());
+        rows.into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, row)| row["type"] == "fixed" && row["enabled"] != false && fixed_component(migrated, row).is_none())
+            .filter(|(_, row)| placed(row).is_some_and(|ty| super::components::is_acomp_feature_type(&ty)))
+            .map(|(index, row)| (index, row.clone()))
+            .collect()
     }
 
     /// Write the post-solve `assembly` block into the document — the state half
@@ -493,7 +550,12 @@ impl EngineState {
         // document carries no block, so the library survives the round trip.
         let document = self.history.request_json_without_parts_library();
         match brep_kernel::assembly_apply_document_impl(&document) {
-            Ok(folded) => {
+            Ok(mut folded) => {
+                let held = self.held_fixed_rows(&Value::Null);
+                if let (false, Ok(mut document)) = (held.is_empty(), serde_json::from_str::<Value>(&folded)) {
+                    put_back(&mut document["assembly"], &held);
+                    folded = document.to_string();
+                }
                 let adopted = if checkpoint {
                     self.history.adopt_document_checkpointed(&folded)
                 } else {
@@ -798,6 +860,7 @@ impl EngineState {
     /// sourceKey+signature) — with the document's `partsLibrary` block
     /// refreshed so the next run ingests it. Returns the EFFECTIVE entry name.
     pub(crate) fn resolve_component_insert(&mut self, insert: ComponentInsert<'_>) -> Result<String, String> {
+        self.history.block_readable(crate::unreadable::PARTS_LIBRARY)?;
         let part_name = match insert {
             ComponentInsert::Existing { part_name } => {
                 if !self.parts_library_names().iter().any(|name| name == part_name) {

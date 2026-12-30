@@ -1,5 +1,5 @@
 //! A chord two faces both use inside them: the zero-volume fold
-//! (`BREP_TESS_SPLIT_SHARED_CHORDS`, default off).
+//! (`BREP_TESS_SPLIT_SHARED_CHORDS`, default on).
 //!
 //! Two faces that meet at a small angle, or that lie within the chord of each
 //! other (a sphere shaved by a hair, a torus resting on a cylinder, a helical
@@ -20,7 +20,7 @@ use super::*;
 
 /// Whether shared interior chords are split (`BREP_TESS_SPLIT_SHARED_CHORDS`).
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_TESS_SPLIT_SHARED_CHORDS", false)
+    crate::switch!("BREP_TESS_SPLIT_SHARED_CHORDS", true)
 }
 
 /// Passes over the mesh: a split can expose another shared chord in a

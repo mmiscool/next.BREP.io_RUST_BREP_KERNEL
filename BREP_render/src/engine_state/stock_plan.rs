@@ -3,7 +3,7 @@ use super::{EngineState, cut_list::csv_text};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const KEY: &str = "stockPlan";
+pub(crate) const KEY: &str = "stockPlan";
 const VERSION: u32 = 1;
 const MAX_CUTS: usize = 2048;
 const MAX_ENTRIES: usize = 256;
@@ -118,6 +118,11 @@ pub struct UsedBar {
 pub struct Shortage {
     pub cut: StockCut,
     pub reason: String,
+}
+
+/// Whether a saved stock plan is one this version reads.
+pub(crate) fn reads(block: &serde_json::Value) -> bool {
+    block["version"].as_u64() == Some(u64::from(VERSION)) && StockPlan::deserialize(block).is_ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +419,7 @@ impl EngineState {
         if let Some(reason) = self.history.locked() {
             return Err(reason.into());
         }
+        self.history.block_readable(KEY)?;
         let state = self.sheet_state();
         if self.stock_issue_status(state.shop.as_ref()) != "CURRENT" {
             return Err("Issue current member marks before planning stock".into());
@@ -437,6 +443,7 @@ impl EngineState {
     }
 
     pub fn export_stock_plan_csv(&self) -> Result<(String, usize), String> {
+        self.body_readable()?;
         let report = self.stock_plan()?;
         let plan = report.plan.ok_or("Save a stock plan before exporting")?;
         Ok(plan.csv(report.plan_status))

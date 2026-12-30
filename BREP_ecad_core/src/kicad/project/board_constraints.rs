@@ -43,6 +43,7 @@ pub(super) fn rule_area(item: &Expr, board: &Board) -> Result<RuleArea, String> 
                 | "placement"
                 | "connect_pads"
                 | "min_thickness"
+                | "locked"
                 | "filled_areas_thickness" => {}
                 // KiCad writes these dormant pour settings on rule areas
                 // when it saves the board.
@@ -97,8 +98,10 @@ pub(super) fn rule_area(item: &Expr, board: &Board) -> Result<RuleArea, String> 
         let disabled_placement = item
             .child("placement")
             .map(|node| {
-                if !scalar(node.required("enabled")?, "no") {
-                    return Err("enabled automatic placement is unsupported".into());
+                // Whether it is on is kept beside the area ([`super::kept`]).
+                let enabled = node.required("enabled")?;
+                if !scalar(enabled, "no") && !scalar(enabled, "yes") {
+                    return Err("automatic placement is neither on nor off".into());
                 }
                 let mut fields = std::collections::BTreeMap::new();
                 for arg in node

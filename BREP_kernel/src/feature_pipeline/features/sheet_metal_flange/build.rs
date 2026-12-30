@@ -43,6 +43,7 @@ fn build(ctx: &FeatureContext, opts: FlangeOptions) -> Result<FeatureResult, Str
         }
     }
     if !result.unresolved.is_empty() {
+        result.note_did_nothing(&names);
         return Ok(result);
     }
     let handle = handle.expect("at least one resolved selection");

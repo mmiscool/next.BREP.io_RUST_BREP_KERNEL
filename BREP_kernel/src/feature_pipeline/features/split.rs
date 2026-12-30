@@ -1,6 +1,7 @@
 //! Split solids with a base plane, planar face, or supported analytic face carrier.
 //!
-//! Pieces replace the source and retain surviving face names. Names use
+//! Pieces replace the source and retain surviving face names; the cut's own
+//! faces are `{featureID}:{solid}_CUT::{featureID}:A` / `:B`. Names use
 //! `${featureID}:${solidName}:A` for above/outside and `:B` for below/inside;
 //! keeping both emits A before B. Missing body or face references are reported
 //! as unresolved. Unsupported carriers and nonintersecting cuts return errors.
@@ -8,7 +9,7 @@
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
 use crate::{
-    split_solid_by_face_surface, split_solid_by_plane, AnalyticSurface, BrepSolid, NurbsSurface,
+    split_solid_by_face_surface_named, split_solid_by_plane_named, AnalyticSurface, BrepSolid, NurbsSurface,
     Vec3,
 };
 
@@ -51,14 +52,13 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 
     // Resolve the cut tool (may add its own `unresolved` entry for a missing
     // planeRef face → no-op, per contract rule 1 / mirror's precedent).
-    let tool = match resolve_cut_tool(ctx, &mut result)? {
-        Some(tool) => tool,
-        None => return Ok(result),
-    };
-
-    if resolved.is_empty() {
+    let tool = resolve_cut_tool(ctx, &mut result)?;
+    let requested: Vec<String> = names.into_iter().chain(plane_ref_name(ctx.param("planeRef"))).collect();
+    let Some(tool) = tool.filter(|_| !resolved.is_empty()) else {
+        result.note_did_nothing(&requested);
         return Ok(result);
-    }
+    };
+    result.note_partial_resolution(&requested);
 
     let feature_id = if ctx.id.is_empty() { "SPLIT" } else { ctx.id.as_str() };
     let keep = ctx
@@ -71,7 +71,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 
     for (solid_name, handle) in &resolved {
         // Short registry borrow: run the split and hand back the owned pieces.
-        let pieces = crate::with_registered_solid_str(*handle, |solid| split(solid, &tool));
+        let pieces = crate::with_registered_solid_str(*handle, |solid| split(solid, &tool, &format!("{feature_id}:{solid_name}")));
         let pieces = match pieces {
             Ok(pieces) => pieces,
             Err(error) => {
@@ -112,15 +112,29 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     Ok(result)
 }
 
-/// Run the split, normalizing both kernel entries to `[below, above]`.
-fn split(solid: &BrepSolid, tool: &CutTool) -> Result<[BrepSolid; 2], String> {
+/// Run the split `name` (feature and body, so that two bodies split at once
+/// have cuts of different names), normalizing both kernel entries to
+/// `[below, above]`. The cutter's faces go into the booleans as `{name}_CUT`,
+/// and a face that comes out without a name (the body's own had none) is
+/// `{name}_FACE`; [`register_piece`] tells the two pieces' names apart.
+fn split(solid: &BrepSolid, tool: &CutTool, name: &str) -> Result<[BrepSolid; 2], String> {
+    let mut pieces = cut(solid, tool, &format!("{name}_CUT"))?;
+    for face in pieces.iter_mut().flat_map(|piece| &mut piece.shells).flat_map(|shell| &mut shell.faces) {
+        if face.name.as_ref().is_none_or(|name| name.trim().is_empty()) {
+            face.name = Some(format!("{name}_FACE"));
+        }
+    }
+    Ok(pieces)
+}
+
+fn cut(solid: &BrepSolid, tool: &CutTool, cut_name: &str) -> Result<[BrepSolid; 2], String> {
     match tool {
         CutTool::Plane { point, normal } => {
-            let (below, above) = split_solid_by_plane(solid, *point, *normal)?;
+            let (below, above) = split_solid_by_plane_named(solid, *point, *normal, Some(cut_name))?;
             Ok([below, above])
         }
         CutTool::Surface(surface) => {
-            let pieces = split_solid_by_face_surface(solid, surface)?;
+            let pieces = split_solid_by_face_surface_named(solid, surface, Some(cut_name))?;
             let mut pieces = pieces.into_iter();
             let below = pieces
                 .next()
@@ -139,19 +153,10 @@ fn split(solid: &BrepSolid, tool: &CutTool) -> Result<[BrepSolid; 2], String> {
 /// guard forbids). `namespace_copy_names` suffixes the piece's copy of those
 /// names with the per-invocation `suffix` (`{feature_id}:A` / `:B`), keeping
 /// them unique and mode-independent (the same piece is named the same whether
-/// or not its sibling survives).
+/// or not its sibling survives). A cut face has its suffix like any other.
 fn register_piece(mut piece: BrepSolid, name: &str, suffix: &str) -> AddedSolid {
     common::namespace_copy_names(&mut piece, suffix);
-    let face_names = common::collect_face_names(&piece);
-    let edge_names = common::collect_edge_names(&piece);
-    let handle = crate::register_solid_value(piece);
-    AddedSolid {
-        handle,
-        name: name.to_string(),
-        face_names,
-        edge_names,
-        ..AddedSolid::default()
-    }
+    common::register_added(piece, name)
 }
 
 /// Free already-registered pieces before a mid-loop error halt (no handle leak).

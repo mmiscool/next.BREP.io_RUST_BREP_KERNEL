@@ -30,49 +30,60 @@ pub fn collect_edge_face_names(
     (edge_faces, encounter_order)
 }
 
-/// Name topology edges `{faceA}|{faceB}[n]`, sorting adjacent face names and
-/// numbering each pair in shell/face/loop encounter order. Existing names that
-/// contain `|` are regenerated; authored names are preserved.
+/// Name every edge of the body `{faceA}|{faceB}[n]`: the sorted names of the
+/// two faces that meet there, and a number within that pair in shell, face,
+/// loop and coedge order. An edge one face alone borders is `{face}|BOUNDARY[n]`.
+///
+/// The names follow from the finished body and its face names alone. Whatever
+/// an edge was called before is dropped, so a body built twice, or by another
+/// road, has the same names. A degenerate edge (a pole, a cone's tip) is a
+/// point and has no name.
 pub fn stamp_derived_edge_names(solid: &mut BrepSolid) {
     use std::collections::HashMap;
     let (edge_faces, encounter_order) = collect_edge_face_names(solid);
-    let solid_name_fallback = "Solid".to_string();
+    let mut index_of: HashMap<u64, usize> = HashMap::with_capacity(solid.edges.len());
+    for (index, edge) in solid.edges.iter_mut().enumerate() {
+        edge.name = None;
+        index_of.entry(edge.id).or_insert(index);
+    }
     let mut base_counts: HashMap<String, usize> = HashMap::new();
     for edge_id in encounter_order {
-        let Some(edge) = solid.edges.iter_mut().find(|edge| edge.id == edge_id) else {
+        let Some(edge) = index_of.get(&edge_id).map(|index| &mut solid.edges[*index]) else {
             continue;
         };
         if edge.degenerate {
             continue;
         }
-        let mut faces: Vec<String> = edge_faces
+        let mut faces: Vec<&str> = edge_faces
             .get(&edge_id)
-            .map(|list| list.iter().filter(|n| !n.is_empty()).cloned().collect())
+            .map(|list| list.iter().map(String::as_str).filter(|name| !name.is_empty()).collect())
             .unwrap_or_default();
-        faces.sort();
-        let base = if faces.len() >= 2 {
-            format!("{}|{}", faces[0], faces[1])
-        } else {
-            format!(
-                "{}|BOUNDARY",
-                faces.first().unwrap_or(&solid_name_fallback)
-            )
+        faces.sort_unstable();
+        let base = match faces[..] {
+            [a, b, ..] => format!("{a}|{b}"),
+            [only] => format!("{only}|BOUNDARY"),
+            [] => "Solid|BOUNDARY".to_string(),
         };
-        // Only topology edges advance the counter, keeping each pair's indices dense.
-        let is_topology_name = edge.name.as_deref().is_none_or(|n| n.contains('|'));
-        if is_topology_name {
-            let index = base_counts.entry(base.clone()).or_insert(0);
-            edge.name = Some(format!("{base}[{index}]"));
-            *index += 1;
-        }
+        let index = base_counts.entry(base.clone()).or_insert(0);
+        edge.name = Some(format!("{base}[{index}]"));
+        *index += 1;
     }
 }
 
+/// The pair of faces an edge's name `{faceA}|{faceB}[n]` stands on, without the
+/// number; `None` for a name that is not of that form.
+pub fn edge_name_pair(name: &str) -> Option<&str> {
+    let (pair, number) = name.strip_suffix(']')?.rsplit_once('[')?;
+    (pair.contains('|') && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(pair)
+}
+
 /// Disambiguate duplicate face names with `[n]` in shell/face encounter order.
-/// Unique names stay unchanged. Run before [`stamp_derived_edge_names`] so edge
-/// names embed the final face names and scene lookups remain unambiguous.
+/// Unique names stay unchanged, and no number makes a name another face has:
+/// `A, A, A[0]` becomes `A[1], A[2], A[0]`. Run before
+/// [`stamp_derived_edge_names`] so edge names embed the final face names and
+/// scene lookups remain unambiguous.
 pub fn ensure_unique_face_names(solid: &mut BrepSolid) {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     let mut counts: HashMap<String, usize> = HashMap::new();
     for shell in &solid.shells {
         for face in &shell.faces {
@@ -81,14 +92,20 @@ pub fn ensure_unique_face_names(solid: &mut BrepSolid) {
             }
         }
     }
+    let mut taken: HashSet<String> = counts.keys().cloned().collect();
     let mut running: HashMap<String, usize> = HashMap::new();
     for shell in &mut solid.shells {
         for face in &mut shell.faces {
             let Some(name) = face.name.clone() else { continue };
             if counts.get(&name).copied().unwrap_or(0) > 1 {
                 let index = running.entry(name.clone()).or_insert(0);
-                face.name = Some(format!("{name}[{index}]"));
-                *index += 1;
+                face.name = Some(loop {
+                    let candidate = format!("{name}[{index}]");
+                    *index += 1;
+                    if taken.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                });
             }
         }
     }

@@ -48,7 +48,7 @@ pub(super) fn revolved_curved_erosion(source: &BrepSolid, distance: f64) -> Opti
 /// `BREP_OFFSET_AXIS_POINTS`: an eroded section may end where a moved piece
 /// crosses the axis (off by default).
 fn axis_points_on() -> bool {
-    crate::switch!("BREP_OFFSET_AXIS_POINTS", false)
+    crate::switch!("BREP_OFFSET_AXIS_POINTS", true)
 }
 
 /// The erosion of `source` by `depth` where a moved piece reaches past the

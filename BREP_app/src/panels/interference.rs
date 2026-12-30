@@ -90,6 +90,9 @@ fn status_color(status: &str) -> egui::Color32 {
 pub struct InterferenceWindow {
     open: bool,
     report: Option<InterferenceReport>,
+    /// Why the last run was refused: a component is missing from the model, or
+    /// the model is being rebuilt.
+    refused: Option<String>,
     /// The near-miss threshold (mm) the next run uses; 0 = off.
     clearance: f64,
     /// The model moved since the report was taken: its overlay is cleared
@@ -112,7 +115,13 @@ impl InterferenceWindow {
 
     /// Run the check at the window's clearance (draws the overlay).
     fn run(&mut self, state: &mut EngineState) {
-        self.report = Some(state.interference_check_with(self.clearance));
+        self.refused = state.bodies_settled().err();
+        self.report = None;
+        if self.refused.is_some() {
+            state.clear_interference_overlay();
+        } else {
+            self.report = Some(state.interference_check_with(self.clearance));
+        }
         self.stale = false;
     }
 
@@ -192,6 +201,10 @@ impl InterferenceWindow {
         });
         ui.separator();
 
+        if let Some(why) = &self.refused {
+            ui.colored_label(status_color("error"), why);
+            return;
+        }
         let Some(report) = self.report.clone() else {
             ui.weak("Run the check from the toolbar.");
             return;

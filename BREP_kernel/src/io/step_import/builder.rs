@@ -29,6 +29,8 @@ struct SolidBuilder<'a> {
     /// Absent for a FACETED_BREP polygon edge (there is no curve entity) and
     /// for a synthesized seam/pole edge.
     curve_ref_of_edge: HashMap<u64, usize>,
+    /// edge id -> the STEP `EDGE_CURVE` it is, or is a piece of.
+    edge_ref_of_edge: HashMap<u64, usize>,
     /// What the supplied-pcurve lane did on this body, reported under
     /// `BREP_DEBUG_SUPPLIED_PCURVE`.
     supplied_report: SuppliedReport,
@@ -36,6 +38,10 @@ struct SolidBuilder<'a> {
     /// the file's curve is not on its carrier (`readings::BoundedTrim`);
     /// returned beside the solid and named on the import report.
     bounded: Vec<builder::readings::BoundedTrim>,
+    /// Walls whose added seam stays where it is though not proven clear there.
+    crossed_seams: Vec<readings::SeamKept>,
+    /// The walls turned to get their added seam clear of a window.
+    walls: seam_azimuth::Walls,
     /// Per-edge provenance for [`crate::import_step_trim_readings`]; `None` on
     /// every ordinary import.
     readings: Option<readings::TrimCapture>,
@@ -107,6 +113,7 @@ mod chord_section;
 mod clamped_boundary;
 mod closure;
 mod collect;
+pub(in crate::step_import) mod edge_replacements;
 pub(in crate::step_import) mod equator_tori;
 mod fold_lens;
 mod path_head_to_tail;
@@ -116,10 +123,14 @@ pub(in crate::step_import) mod readings;
 mod supplied_fit;
 mod seams;
 mod two_face;
+mod two_carrier_replacement;
 pub(in crate::step_import) mod planar_split;
+mod clear_seam;
+mod seam_azimuth;
 mod rims;
 pub(in crate::step_import) mod loops;
 mod solids;
+mod void_triangle_cover;
 mod wires;
 pub(in crate::step_import) mod prefit;
 

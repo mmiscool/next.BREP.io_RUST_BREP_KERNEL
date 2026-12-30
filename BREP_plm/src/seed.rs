@@ -43,11 +43,12 @@ pub const PART_ATTRIBUTES_KEY: &str = "partAttributes";
 
 /// The table a document carries, or an empty one when it has none or the
 /// block does not parse — as the CAD app reads it.
-pub fn read_table(document: &Value) -> FamilyTable {
-    document
-        .get(FAMILY_TABLE_KEY)
-        .and_then(|block| serde_json::from_value(block.clone()).ok())
-        .unwrap_or_default()
+/// An error for a block that cannot be read: it must not be written over.
+pub fn read_table(document: &Value) -> Result<FamilyTable, String> {
+    match document.get(FAMILY_TABLE_KEY) {
+        None | Some(Value::Null) => Ok(Default::default()),
+        Some(block) => serde_json::from_value(block.clone()).map_err(|_| brep_kernel::unreadable_sentence("The family table", false)),
+    }
 }
 
 /// Replace `document`'s table with `table`; every other field is kept.
@@ -193,11 +194,12 @@ impl TemplateInput {
 }
 
 /// The inputs a template marks (empty when none or unreadable).
-pub fn inputs_of(document: &Value) -> Vec<TemplateInput> {
-    document
-        .get(TEMPLATE_INPUTS_KEY)
-        .and_then(|block| serde_json::from_value(block.clone()).ok())
-        .unwrap_or_default()
+/// An error for a block that cannot be read: it must not be written over.
+pub fn inputs_of(document: &Value) -> Result<Vec<TemplateInput>, String> {
+    match document.get(TEMPLATE_INPUTS_KEY) {
+        None | Some(Value::Null) => Ok(Default::default()),
+        Some(block) => serde_json::from_value(block.clone()).map_err(|_| brep_kernel::unreadable_sentence("The template inputs", true)),
+    }
 }
 
 /// The template's own value for `input`, what a form starts from.
@@ -254,7 +256,7 @@ pub fn spin_out(
     template_file: &str,
     values: &BTreeMap<String, String>,
 ) -> Result<(Value, BTreeMap<String, String>), String> {
-    let inputs = inputs_of(template);
+    let inputs = inputs_of(template)?;
     if let Some(stray) = values.keys().find(|name| !inputs.iter().any(|i| &i.name == *name)) {
         return Err(format!("'{stray}' is not an input of this template"));
     }

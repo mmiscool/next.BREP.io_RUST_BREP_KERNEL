@@ -166,6 +166,8 @@ pub use queries::{nearest_edge, edge_endpoint_alignment, coedge_neighbor_endpoin
 mod seam;
 #[path = "topology/validate.rs"]
 pub mod validate;
+#[path = "topology/wire_crossing.rs"]
+mod wire_crossing;
 #[path = "topology/uv_unwrap.rs"]
 #[doc(hidden)]
 pub mod uv_unwrap;

@@ -1,5 +1,6 @@
 //! Profile cutters and linked compound end copes for straight stock.
-use crate::feature_pipeline::features::common;
+use crate::feature_pipeline::features::common::{self, WallNames};
+use crate::feature_pipeline::features::{frame_sides, weld_names};
 use crate::feature_pipeline::FeatureContext;
 use crate::{BrepSolid, NurbsCurve, Vec3};
 
@@ -20,7 +21,8 @@ pub(super) fn compound(
     for (index, (tool, name)) in tools.iter().zip(names).enumerate() {
         let handle = ctx.scene.resolve_solid(tool)
             .ok_or_else(|| format!("cope neighbour '{name}' has no linked body"))?;
-        let cutter = crate::registered_solid_clone(handle)?;
+        let mut cutter = crate::registered_solid_clone(handle)?;
+        frame_sides::name_cope(&mut cutter, &ctx.id);
         let cut = common::intersect_solid(blank.clone(), cutter.clone())
             .map_err(|reason| format!("cope neighbour '{name}' does not meet the remaining blank: {reason}"))?;
         let volume = brep_topology::solid_mass_properties(&cut)?.volume.abs();
@@ -69,7 +71,7 @@ pub(super) fn from_face(
         .scene
         .resolve_face(name)
         .ok_or_else(|| format!("missing cope profile face {name}"))?;
-    let curves = crate::with_registered_solid_str(face.handle, |source| {
+    let (curves, edges) = crate::with_registered_solid_str(face.handle, |source| {
         let record = source
             .shells
             .iter()
@@ -84,6 +86,7 @@ pub(super) fn from_face(
         };
         // Keep a full circular coedge intact for the exact arc recognizer.
         let mut curves = Vec::with_capacity(boundary.coedges.len());
+        let mut edges = Vec::with_capacity(boundary.coedges.len());
         for coedge in &boundary.coedges {
             let edge = source
                 .edges
@@ -93,9 +96,10 @@ pub(super) fn from_face(
             if !edge.degenerate {
                 let curve = common::trimmed_curve(&edge.curve, edge.t0, edge.t1)?;
                 curves.push(if coedge.forward { curve } else { curve.reversed()? });
+                edges.push(edge.name.clone().unwrap_or_else(|| WallNames::unnamed_edge(edges.len())));
             }
         }
-        Ok(curves)
+        Ok((curves, edges))
     })?;
     let frame = common::face_frame(face)?;
     let starts = closed_starts(&curves)?;
@@ -106,19 +110,26 @@ pub(super) fn from_face(
     }) {
         return Err("the cope profile boundary must lie on the selected face".into());
     }
+    // The cutter is the face swept: walls on the face's edges, ends under its name.
+    let base = frame_sides::cope_base(&ctx.id);
+    let ends = format!("{base}:{name}");
     let (tool, area) = if curves
         .iter()
         .all(|curve| curve.degree == 1 && curve.control_points.len() == 2)
     {
         let (outline, area) = rectangle(&starts, normal, clearance)?;
-        let tool = crate::extrude_profile_with_holes(&outline, &[], normal, depth)
+        let mut tool = crate::extrude_profile_with_holes(&outline, &[], normal, depth)
             .map_err(|error| error.to_string())?;
+        frame_sides::Sides::plain(edges).name(&mut tool, &base, None, &ends);
         (tool, area)
     } else {
         let (centre, radius) = circle(&curves, normal)?;
         let radius = radius + clearance;
-        let tool =
+        let mut tool =
             crate::make_cylinder_brep(centre, normal.scale(depth.signum()), radius, depth.abs())?;
+        let rim = edges.iter().min().ok_or("empty cope profile")?;
+        weld_names::label_cylinder(&mut tool, centre, depth)?;
+        frame_sides::Sides::plain(vec![rim.clone()]).name(&mut tool, &base, None, &ends);
         (tool, std::f64::consts::PI * radius * radius)
     };
     let expected = area * depth.abs();

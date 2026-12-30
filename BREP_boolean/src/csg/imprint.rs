@@ -113,7 +113,7 @@ impl ImprintProfile {
     }
 }
 
-/// Lane P3b row 0 (2026-10-26): where `process_curve`'s crossing loop, the
+/// Where `process_curve`'s crossing loop, the
 /// lies-on span search and the boundary-reuse pass spend their time, read only
 /// under `BREP_PROFILE` and printed once per `build_imprints` as
 /// `imprint.split`. Thread-local because the builder and the support
@@ -723,12 +723,26 @@ pub mod sections;
 pub(crate) mod contact;
 #[path = "imprint/tangent_contact.rs"]
 mod tangent_contact;
+#[path = "imprint/bent_rim.rs"]
+pub(crate) mod bent_rim;
+#[path = "imprint/ridden_edge.rs"]
+mod ridden_edge;
 #[path = "imprint/tangent_departure.rs"]
 mod tangent_departure;
+#[path = "imprint/cylinders_apart.rs"]
+mod cylinders_apart;
+#[path = "imprint/pierce_at_touch.rs"]
+mod pierce_at_touch;
 #[path = "imprint/second_start.rs"]
 mod second_start;
 #[path = "imprint/settled_run_end.rs"]
 pub(crate) mod settled_run_end;
+#[path = "imprint/foot_cut.rs"]
+mod foot_cut;
+#[path = "imprint/marched_touch.rs"]
+mod marched_touch;
+#[path = "imprint/section_own_path.rs"]
+mod section_own_path;
 #[path = "imprint/cubic_fallback.rs"]
 mod cubic_fallback;
 #[path = "imprint/cosurface_resolution.rs"]

@@ -21,6 +21,8 @@ pub struct ParasolidImportReport {
     pub names: Vec<String>,
     /// Each solid's colours, parallel to `solids`.
     pub appearances: Vec<BodyAppearance>,
+    /// `(index into solids, approximation)`, as [`crate::StepImportReport::approximations`].
+    pub approximations: Vec<(usize, crate::Approximation)>,
     /// The writer (`APPL` in the header) and kernel version.
     pub application: Option<String>,
     pub modeller_version: String,
@@ -79,6 +81,7 @@ fn import_file(file: &XtFile, readings: bool) -> Result<ParasolidImportReport, S
         solids: Vec::new(),
         names: Vec::new(),
         appearances: Vec::new(),
+        approximations: Vec::new(),
         application: file.header_value("APPL").map(str::to_string),
         modeller_version: file.modeller_version.trim_start_matches(':').trim().to_string(),
         stated_resolution_mm: bodies
@@ -95,6 +98,7 @@ fn import_file(file: &XtFile, readings: bool) -> Result<ParasolidImportReport, S
     struct Imported {
         solids: Vec<BrepSolid>,
         appearances: Vec<Vec<Option<crate::ImportedColor>>>,
+        approximations: Vec<Vec<crate::Approximation>>,
         name: Option<String>,
         color: Option<crate::ImportedColor>,
     }
@@ -128,7 +132,8 @@ fn import_file(file: &XtFile, readings: bool) -> Result<ParasolidImportReport, S
                 report.fitted_curves += translated.fitted_curves;
                 report.unverified_curves += translated.unverified_curves;
                 let appearances = vec![Vec::new(); wires.len()];
-                imported.insert(body.index, Imported { solids: wires, appearances, name: translated.name, color: translated.color });
+                let approximations = vec![Vec::new(); wires.len()];
+                imported.insert(body.index, Imported { solids: wires, appearances, approximations, name: translated.name, color: translated.color });
             } else {
                 // A sheet body (body type 3) is written as open shells, which come
                 // in as sheet bodies; a solid's must close.
@@ -161,20 +166,23 @@ fn import_file(file: &XtFile, readings: bool) -> Result<ParasolidImportReport, S
                 }
                 report.fitted_curves += translated.fitted_curves;
                 report.unverified_curves += translated.unverified_curves;
+                let approximations = (0..step.solids.len()).map(|j| crate::step_import::approximations_of(&step, j)).collect();
                 merge_diagnostics(&mut report.diagnostics, step.diagnostics);
                 let appearances = (0..step.solids.len()).map(|j| step.appearances.get(j).map(|a| a.faces.clone()).unwrap_or_default()).collect();
-                imported.insert(body.index, Imported { solids: step.solids, appearances, name: translated.name, color: translated.color });
+                imported.insert(body.index, Imported { solids: step.solids, appearances, approximations, name: translated.name, color: translated.color });
             }
         }
         let entry = &imported[&body.index];
         let count = entry.solids.len() * occurrences[&body.index];
         let k = seen_count.entry(body.index).or_default();
         for (j, solid) in entry.solids.iter().enumerate() {
+            let mut approximations = entry.approximations[j].clone();
             let solid = match at {
                 None => solid.clone(),
                 Some(matrix) => {
                     let transform = crate::AffineTransform::new(*matrix)
                         .map_err(|e| format!("parasolid_import: placing an instance: {e}"))?;
+                    approximations = crate::step_import::placed_approximations(&approximations, &transform);
                     crate::transform_brep(solid, transform, transform.determinant3() < 0.0)
                         .map_err(|e| format!("parasolid_import: placing an instance: {e}"))?
                 }
@@ -187,6 +195,8 @@ fn import_file(file: &XtFile, readings: bool) -> Result<ParasolidImportReport, S
                 (None, _) => String::new(),
             };
             report.names.push(name);
+            let index = report.solids.len();
+            report.approximations.extend(approximations.into_iter().map(|approximation| (index, approximation)));
             report.solids.push(solid);
         }
     }

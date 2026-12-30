@@ -17,6 +17,7 @@ use super::lex::lex;
 use super::modules;
 use super::parse::parse_program;
 use super::print::expr_text;
+use super::object::Object;
 use super::value::{self, Closure, Range, Value};
 use super::{
     Diagnostics, OpenScadError, OpenScadErrorKind, OpenScadEvaluation, OpenScadLimits, OpenScadMessage,
@@ -87,11 +88,22 @@ impl Frame {
 }
 
 /// One step of a function body evaluated in tail position.
+/// A call yet to be made.
+struct Call {
+    function: Rc<FunctionLiteral>,
+    /// The function's defining environment.
+    env: Env,
+    /// The object it was read from, for its parameter `this`.
+    this: Option<Rc<Object>>,
+    args: Vec<(Option<String>, Value)>,
+    /// The environment the call was made in.
+    site: Env,
+    pos: Pos,
+}
+
 enum Tail {
     Value(Value),
-    /// A call: the function, its defining environment, the arguments, the
-    /// environment the call was made in, and where.
-    Call(Rc<FunctionLiteral>, Env, Vec<(Option<String>, Value)>, Env, Pos),
+    Call(Call),
 }
 
 pub struct Evaluator<'r> {
@@ -118,6 +130,10 @@ pub struct Evaluator<'r> {
     main: Option<Env>,
     /// Origins of the files being included, outermost first.
     include_chain: Vec<String>,
+    /// The generator `rands()` draws from, once a call has seeded it.
+    pub random: Option<super::random::MersenneTwister>,
+    /// Fonts the program loaded with `use <font.ttf>`: family, style, bytes.
+    fonts: Vec<(String, String, Rc<[u8]>)>,
 }
 
 pub type EResult<T> = Result<T, OpenScadError>;
@@ -133,6 +149,7 @@ pub fn evaluate(source: &str, origin: &str, resolver: &dyn OpenScadResolver, opt
         diag: Diagnostics { messages: Vec::new() },
         files: vec![origin.to_string()],
         unread: Vec::new(),
+        random: None,
         loaded: HashMap::new(),
         data: HashMap::new(),
         library_frames: HashMap::new(),
@@ -144,6 +161,7 @@ pub fn evaluate(source: &str, origin: &str, resolver: &dyn OpenScadResolver, opt
         computed: RefCell::new(BTreeSet::new()),
         main: None,
         include_chain: Vec::new(),
+        fonts: Vec::new(),
     };
     let mut variables = Vec::new();
     let root = ev.run(source, options, &mut variables);
@@ -182,7 +200,6 @@ fn root_frame() -> Env {
     set("$vpt", Value::vec(vec![Value::Num(0.0); 3]));
     set("$vpd", Value::Num(140.0));
     set("$vpf", Value::Num(22.5));
-    set("$children", Value::Num(0.0));
     set("$parent_modules", Value::Num(0.0));
     env
 }
@@ -194,6 +211,13 @@ impl<'r> Evaluator<'r> {
 
     pub fn warn(&mut self, pos: Pos, text: impl Into<String>) {
         self.diag.warn(pos.file, pos.line, text);
+    }
+
+    /// Warns of a call that OpenSCAD would read and the importer does not
+    /// (see [`OpenScadEvaluation::unread`]).
+    pub fn unread_value(&mut self, pos: Pos, text: String) {
+        self.warn(pos, text.clone());
+        self.unread.push(OpenScadMessage { kind: OpenScadMessageKind::Warning, text, file: pos.file, line: pos.line });
     }
 
     fn parse_file(&mut self, text: &str, file: u32) -> EResult<Vec<Stmt>> {
@@ -281,6 +305,52 @@ impl<'r> Evaluator<'r> {
                 None
             }
         }
+    }
+
+    /// `use <font.ttf>`: the font is read from beside the program like any
+    /// file it names, and `text()` may name it; one that cannot be read is
+    /// left out with a warning, as OpenSCAD leaves it.
+    fn use_font(&mut self, path: &str, pos: Pos) {
+        let from = self.files[pos.file as usize].clone();
+        match self.resolver.load_data(&from, path) {
+            Ok((origin, bytes)) => match super::text::font_names(&bytes) {
+                Some((family, style)) => {
+                    if !self.fonts.iter().any(|(f, s, _)| *f == family && *s == style) {
+                        self.fonts.push((family, style, bytes.into()));
+                    }
+                }
+                None => self.warn(pos, format!("can't read the font '{origin}'; it is left out")),
+            },
+            Err(why) => self.warn(pos, format!("can't open library '{path}': {why}")),
+        }
+    }
+
+    /// The font `text(font = spec)` draws in: OpenSCAD's `"Family:style=Style"`
+    /// (Liberation Sans Regular when it names none) among the fonts the
+    /// program loaded, then where the import runs, then the host's fallback
+    /// font in that style, named in a warning when it stands in for another.
+    pub fn font(&mut self, spec: &str, pos: Pos) -> Result<Rc<[u8]>, FontMissing> {
+        let Some((family, style)) = font_spec(spec) else {
+            self.warn(pos, format!("text(): the font name '{spec}' cannot be read; the text makes nothing"));
+            return Err(FontMissing::Unreadable);
+        };
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        // The style as named first, then a plain face by another of its names.
+        if let Some((_, _, bytes)) =
+            self.fonts.iter().filter(|(f, s, _)| same(f, &family) && super::text::same_style(s, &style)).min_by_key(|(_, s, _)| !same(s, &style))
+        {
+            return Ok(bytes.clone());
+        }
+        if let Some((_, bytes)) = self.resolver.font(&family, &style) {
+            return Ok(bytes.into());
+        }
+        let (origin, bytes) = self.resolver.fallback_font(&style).ok_or(FontMissing::None)?;
+        let names = super::text::font_names(&bytes);
+        if !names.as_ref().is_some_and(|(f, s)| same(f, &family) && super::text::same_style(s, &style)) {
+            let stand_in = names.map_or(origin, |(f, s)| format!("{f} {s}"));
+            self.warn(pos, format!("text(): the font '{family}' ({style}) is not here; {stand_in} is used in its place"));
+        }
+        Ok(bytes.into())
     }
 
     /// Loads, lexes and parses a file once; `None` (with a warning) when the
@@ -467,6 +537,11 @@ impl<'r> Evaluator<'r> {
     }
 
     fn use_library(&mut self, path: &str, pos: Pos, env: &Env) -> EResult<()> {
+        let lower = path.to_ascii_lowercase();
+        if [".ttf", ".otf"].iter().any(|e| lower.ends_with(e)) {
+            self.use_font(path, pos);
+            return Ok(());
+        }
         let Some((key, stmts)) = self.load(path, pos)? else { return Ok(()) };
         let frame = match self.library_frames.get(&key) {
             Some(f) => f.clone(),
@@ -573,6 +648,11 @@ impl<'r> Evaluator<'r> {
         }
     }
 
+    /// Notes that the program computes on `variable`, so no feature follows it.
+    pub fn note_computed(&self, variable: &Rc<str>) {
+        self.computed.borrow_mut().insert(variable.clone());
+    }
+
     /// The references of an argument: one per component for a vector literal
     /// of plain references, one for a plain reference.
     pub fn arg_references(&self, e: &Expr, env: &Env) -> Vec<Option<Rc<str>>> {
@@ -651,7 +731,7 @@ impl<'r> Evaluator<'r> {
             }
             Expr::Call(callee, args, pos) => match self.call_tail(callee, args, env, *pos)? {
                 Tail::Value(v) => v,
-                Tail::Call(lit, def, args, site, pos) => self.run_function(lit, def, args, &site, pos)?,
+                Tail::Call(call) => self.run_function(call)?,
             },
             Expr::Unary(op, a, pos) => {
                 let a = self.eval(a, env)?;
@@ -693,7 +773,7 @@ impl<'r> Evaluator<'r> {
             }
             Expr::Ternary(..) | Expr::Let(..) | Expr::Echo(..) | Expr::Assert(..) => match self.tail(e, env)? {
                 Tail::Value(v) => v,
-                Tail::Call(lit, def, args, site, pos) => self.run_function(lit, def, args, &site, pos)?,
+                Tail::Call(call) => self.run_function(call)?,
             },
             Expr::Function(lit) => Value::Function(Rc::new(Closure { literal: lit.clone(), env: env.clone() })),
         })
@@ -783,13 +863,13 @@ impl<'r> Evaluator<'r> {
         if let Expr::Var(name, _) = callee {
             // A variable holding a function value, then a named function,
             // then a built-in.
-            if let Some(Binding { value: Value::Function(c), .. }) = self.lookup(name, env) {
-                let values = self.eval_args(args, env)?;
-                return Ok(Tail::Call(c.literal.clone(), c.env.clone(), values, env.clone(), pos));
+            if let Some((c, this)) = self.lookup(name, env).and_then(|b| callable(b.value)) {
+                let args = self.eval_args(args, env)?;
+                return Ok(Tail::Call(Call { function: c.literal.clone(), env: c.env.clone(), this, args, site: env.clone(), pos }));
             }
             if let Some((def, def_env)) = self.find_function(name, env) {
-                let values = self.eval_args(args, env)?;
-                return Ok(Tail::Call(def.literal.clone(), def_env, values, env.clone(), pos));
+                let args = self.eval_args(args, env)?;
+                return Ok(Tail::Call(Call { function: def.literal.clone(), env: def_env, this: None, args, site: env.clone(), pos }));
             }
             if name == "parent_module" {
                 let values = self.eval_args(args, env)?;
@@ -804,49 +884,42 @@ impl<'r> Evaluator<'r> {
         }
         let f = self.eval(callee, env)?;
         let values = self.eval_args(args, env)?;
-        match f {
-            Value::Function(c) => Ok(Tail::Call(c.literal.clone(), c.env.clone(), values, env.clone(), pos)),
-            other => {
-                self.warn(pos, format!("a {} is not a function and cannot be called", other.type_name()));
-                Ok(Tail::Value(Value::Undef))
-            }
-        }
+        let kind = f.type_name();
+        let Some((c, this)) = callable(f) else {
+            self.warn(pos, format!("a {kind} is not a function and cannot be called"));
+            return Ok(Tail::Value(Value::Undef));
+        };
+        Ok(Tail::Call(Call { function: c.literal.clone(), env: c.env.clone(), this, args: values, site: env.clone(), pos }))
     }
 
     /// Calls a user function, looping over tail calls.
-    fn run_function(
-        &mut self,
-        mut lit: Rc<FunctionLiteral>,
-        mut def: Env,
-        mut args: Vec<(Option<String>, Value)>,
-        caller: &Env,
-        mut pos: Pos,
-    ) -> EResult<Value> {
-        self.check_stack(pos, "function calls nest too deeply")?;
-        let mut caller = caller.clone();
+    fn run_function(&mut self, mut call: Call) -> EResult<Value> {
+        self.check_stack(call.pos, "function calls nest too deeply")?;
+        let mut caller = call.site.clone();
         let mut tail_calls = 0u64;
         let result = loop {
             tail_calls += 1;
             if tail_calls > TAIL_CALLS {
-                break Err(self.error(OpenScadErrorKind::Limit { name: "recursion".into() }, pos, "a function keeps calling itself without end"));
+                break Err(self.error(OpenScadErrorKind::Limit { name: "recursion".into() }, call.pos, "a function keeps calling itself without end"));
             }
-            if let Err(e) = self.tick(pos) {
+            if let Err(e) = self.tick(call.pos) {
                 break Err(e);
             }
-            let frame = Frame::new(Some(def.clone()), Some(caller.clone()));
-            self.bind_params(&lit.params, &args, &frame, pos, false)?;
-            match self.tail(&lit.body, &frame) {
+            let frame = Frame::new(Some(call.env.clone()), Some(caller.clone()));
+            self.bind_params(&call.function.params, &call.args, &frame, call.pos, false)?;
+            // After the defaults, which do not see it, and over any argument.
+            if let Some(object) = call.this.take() {
+                frame.set("this", Binding { value: Value::Object(object), reference: None });
+            }
+            match self.tail(&call.function.body, &frame) {
                 Ok(Tail::Value(v)) => break Ok(v),
-                Ok(Tail::Call(l, d, a, site, p)) => {
-                    lit = l;
-                    def = d;
-                    args = a;
-                    pos = p;
+                Ok(Tail::Call(next)) => {
+                    call = next;
                     // The next call sees the `$` values in effect where it was
                     // made; when the scopes between there and this frame set
                     // none, it adds nothing to the chain, which keeps a long
                     // tail recursion from building one frame per call.
-                    let mut f = Some(site.clone());
+                    let mut f = Some(call.site.clone());
                     let mut special = false;
                     while let Some(scope) = f {
                         special |= scope.vars.borrow().iter().any(|(n, _)| n.starts_with('$'));
@@ -856,7 +929,7 @@ impl<'r> Evaluator<'r> {
                         f = scope.parent.clone();
                     }
                     if special {
-                        caller = site;
+                        caller = call.site.clone();
                     }
                 }
                 Err(e) => break Err(e),
@@ -919,7 +992,11 @@ impl<'r> Evaluator<'r> {
 
     /// A vector literal's value, refused by name past the nesting limit.
     fn vector(&self, items: Vec<Value>) -> EResult<Value> {
-        let v = Value::vec(items);
+        self.nested(Value::vec(items))
+    }
+
+    /// `v`, refused by name past the nesting limit.
+    pub fn nested(&self, v: Value) -> EResult<Value> {
         if v.depth() > self.limits.nesting {
             return Err(self.error(OpenScadErrorKind::Limit { name: "nesting".into() }, Pos { file: 0, line: 0 }, "vectors nest too deeply"));
         }
@@ -962,6 +1039,7 @@ impl<'r> Evaluator<'r> {
                             }
                         }
                         Value::Str(s) => out.extend(s.chars().map(|c| Value::Str(c.to_string().into()))),
+                        Value::Object(_) => out.push(v),
                         other => {
                             self.warn(*pos, format!("each: argument is not a list (found {})", other.type_name()));
                             out.push(other);
@@ -1051,6 +1129,11 @@ impl<'r> Evaluator<'r> {
                     run(self, Value::Str(c.to_string().into()))?;
                 }
             }
+            Value::Object(o) => {
+                for k in o.keys() {
+                    run(self, Value::Str(k.clone()))?;
+                }
+            }
             Value::Undef => {}
             other => run(self, other)?,
         }
@@ -1058,6 +1141,9 @@ impl<'r> Evaluator<'r> {
     }
 
     pub fn index(&mut self, a: &Value, i: &Value, pos: Pos) -> Value {
+        if let (Value::Object(o), Value::Str(k)) = (a, i) {
+            return o.get(k);
+        }
         let Value::Num(k) = i else {
             if !matches!(i, Value::Undef) {
                 self.warn(pos, format!("a {} cannot be indexed by a {}", a.type_name(), i.type_name()));
@@ -1110,7 +1196,7 @@ impl<'r> Evaluator<'r> {
             Some(m) => format!("assert({text}) is false: {}", self.eval(&m.value, env)?.echo_text()),
             None => format!("assert({text}) is false"),
         };
-        Err(self.error(OpenScadErrorKind::Assert, pos, message))
+        Err(self.error(OpenScadErrorKind::Assert, pos, format!("{message}; the program is not imported, though OpenSCAD would still export what came before this")))
     }
 
     fn parent_module(&self, args: &[(Option<String>, Value)]) -> Value {
@@ -1165,14 +1251,12 @@ impl<'r> Evaluator<'r> {
         self.check_stack(pos, "instances nest too deeply")?;
         let node = match inst.name.as_str() {
             "for" | "intersection_for" => {
-                let assigns: Vec<Assign> = inst
-                    .args
-                    .iter()
-                    .filter_map(|a| a.name.clone().map(|name| Assign { name, value: a.value.clone(), pos }))
-                    .collect();
+                // A sequence without a name is gone through too, naming nothing.
+                let assigns: Vec<Assign> =
+                    inst.args.iter().map(|a| Assign { name: a.name.clone().unwrap_or_default(), value: a.value.clone(), pos }).collect();
                 let mut children = Vec::new();
                 let stmts = inst.children.clone();
-                // A `for` with no loop variable runs its body no times.
+                // A `for` with no argument runs its body no times.
                 if !assigns.is_empty() {
                     self.for_each(&assigns, env, pos, &mut |ev, frame| {
                         let inner = Frame::child(frame);
@@ -1305,7 +1389,9 @@ impl<'r> Evaluator<'r> {
         let stmts = ctx.stmts.clone();
         let site = ctx.env.clone();
         let count = count_instances(&stmts);
-        let selected: Vec<usize> = match values.first().map(|(_, v)| v) {
+        // One argument, `index`; of several named ones the last counts.
+        let index = values.iter().rfind(|(n, _)| n.as_deref() == Some("index")).or_else(|| values.iter().find(|(n, _)| n.is_none()));
+        let selected: Vec<usize> = match index.map(|(_, v)| v) {
             None => (0..count).collect(),
             Some(Value::Num(k)) => {
                 let k = *k;
@@ -1413,6 +1499,15 @@ fn is_arithmetic(e: &Expr) -> bool {
     }
 }
 
+/// The function a value holds, and the object it was read from.
+fn callable(v: Value) -> Option<(Rc<Closure>, Option<Rc<Object>>)> {
+    match v {
+        Value::Function(c) => Some((c, None)),
+        Value::Method(c, o) => Some((c, Some(o))),
+        _ => None,
+    }
+}
+
 pub fn member(a: &Value, m: &str) -> Value {
     if let Value::Vec(v) = a {
         // Swizzles: up to four of `xyzw`, or of `rgba`, not mixed.
@@ -1430,6 +1525,7 @@ pub fn member(a: &Value, m: &str) -> Value {
         return Value::Undef;
     }
     match (a, m) {
+        (Value::Object(o), key) => o.get(key),
         (Value::Range(r), "begin") => Value::Num(r.begin),
         (Value::Range(r), "step") => Value::Num(r.step),
         (Value::Range(r), "end") => Value::Num(r.end),
@@ -1467,4 +1563,34 @@ fn collect_included(stmts: &[Stmt], out: &mut Vec<IncludedItem>) {
 
 fn stmt_at(stmts: &Rc<Vec<Stmt>>, i: usize) -> &Stmt {
     &stmts[i]
+}
+
+/// Why `text()` has no font.
+pub enum FontMissing {
+    /// The font name cannot be read (the text makes nothing, as in OpenSCAD).
+    Unreadable,
+    /// No font is named that is present, and the host has no fallback.
+    None,
+}
+
+/// OpenSCAD's font name `"Family:style=Style"` as family and style,
+/// Liberation Sans Regular for what it leaves out. Other properties after the
+/// family are ignored, but a `charset` must be a list of hexadecimal code
+/// points or ranges, else the name cannot be read (`None`), as in OpenSCAD.
+fn font_spec(spec: &str) -> Option<(String, String)> {
+    let mut parts = spec.split(':');
+    let family = parts.next().map(str::trim).filter(|f| !f.is_empty()).unwrap_or("Liberation Sans").to_string();
+    let mut style = "Regular".to_string();
+    for part in parts {
+        let part = part.trim();
+        if let Some(s) = part.strip_prefix("style=").map(str::trim).filter(|s| !s.is_empty()) {
+            style = s.to_string();
+        } else if let Some(set) = part.strip_prefix("charset=") {
+            let hex = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit());
+            if !set.split([',', ' ']).filter(|s| !s.is_empty()).all(|item| item.split('-').all(hex)) {
+                return None;
+            }
+        }
+    }
+    Some((family, style))
 }

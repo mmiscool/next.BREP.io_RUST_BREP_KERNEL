@@ -1,4 +1,4 @@
-//! Machine collision (lane C10c, row 2): simple solids (boxes, cylinders)
+//! Machine collision: simple solids (boxes, cylinders)
 //! attached to the links of the kinematic chain — head/spindle housing on
 //! the tool side, table, fixture and stock on the part side — checked
 //! along the resolved machine motion.

@@ -1417,6 +1417,9 @@ fn span_hulls_memoized(surface: &crate::NurbsSurface) -> std::rc::Rc<Option<crat
     hulls
 }
 
+/// The imprint of two bodies, a stage of a boolean and none itself. Asked for on its own it is the
+/// same with `BREP_BENT_RIM_CUT` on and off: that rule acts only inside a boolean, which can be made
+/// again without it (`boolean/bent_rim_first.rs`); a stage cannot know that what follows refuses.
 pub fn build_imprints(
     solid_a: &BrepSolid,
     solid_b: &BrepSolid,
@@ -1467,7 +1470,7 @@ pub fn build_carrier_imprints_with_merge_tolerance(
     })
 }
 
-/// Lane P3b row 6 (2026-10-26): imprint the faces of ONE open sheet solid
+/// Imprint the faces of ONE open sheet solid
 /// against each other in a single call. `solid` is both operands (operand 0
 /// and 1 tag the same faces); a face pair is processed once, as
 /// (first index, second index) in the solid's face order with first < second,
@@ -1513,9 +1516,22 @@ pub(super) fn build_imprints_impl(
     build_imprints_with_carrier_seeds(solid_a, solid_b, options, open_carriers, pcurve_cache, false, None, merge_tolerance)
 }
 
+fn build_imprints_with_carrier_seeds(
+    solid_a: &BrepSolid, solid_b: &BrepSolid, options: &ImprintOptions, open_carriers: bool, pcurve_cache: bool,
+    carrier_tree_seeds: bool, self_pairs: Option<&dyn Fn(usize, usize) -> bool>, merge_tolerance: f64,
+) -> Result<ImprintResultRecord, KernelRefusal> {
+    // A refusal held back for a bent rim (`imprint/bent_rim.rs`) and not taken back is the answer, whatever came after it.
+    let mut held = super::bent_rim::Held::default();
+    let built = build_imprints_holding(
+        solid_a, solid_b, options, open_carriers, pcurve_cache, carrier_tree_seeds, self_pairs, merge_tolerance, &mut held,
+    );
+    held.owed().map_or(built, Err)
+}
+
 // A carved offset can have a narrow transverse section beside its fold.
 // Seed its knot spans without enabling ordered/consumed starts on other paths.
-fn build_imprints_with_carrier_seeds(
+#[allow(clippy::too_many_arguments)]
+fn build_imprints_holding(
     solid_a: &BrepSolid,
     solid_b: &BrepSolid,
     options: &ImprintOptions,
@@ -1526,6 +1542,7 @@ fn build_imprints_with_carrier_seeds(
     // predicate admits are processed ([`build_carrier_imprints_within`]).
     self_pairs: Option<&dyn Fn(usize, usize) -> bool>,
     merge_tolerance: f64,
+    rim_refusals: &mut super::bent_rim::Held,
 ) -> Result<ImprintResultRecord, KernelRefusal> {
     let _wall = crate::wall_profile::Stage::open("imprint");
     let _profile_sink = ProfileSink::open();
@@ -1576,6 +1593,7 @@ fn build_imprints_with_carrier_seeds(
         merge_tolerance,
         barrier_edges: HashSet::default(),
         overlap_ridden_edges: HashSet::default(),
+        landed_ends: None,
         scale: solid_scale(solid_a).max(solid_scale(solid_b)),
         vertices: Vec::new(),
         vertex_radii: HashMap::default(),
@@ -1841,10 +1859,13 @@ fn build_imprints_with_carrier_seeds(
                 let (zero, one) = if first.operand == 0 { (first.face.id, second.face.id) } else { (second.face.id, first.face.id) };
                 first.operand != second.operand && tail_feature_scale.operand_sliver(zero, one)
             };
+            let walls_apart = (pair_classification.relation == SurfacePairRelation::Cosurface)
+                .then(|| super::cylinders_apart::apart(first.face, second.face)).flatten();
             let is_cosurface = !operand_sliver
                 && !(concentric_apart
                     && !boundaries_within(&face_edge_lists[&first.key()], &face_edge_lists[&second.key()], 2.0 * crate::tolerance::WELD_FLOOR))
                 && !witness_apart
+                && walls_apart.is_none()
                 && super::plane_identity::same_surface(
                     first.face, second.face, (first.operand, second.operand),
                     pair_classification.relation == SurfacePairRelation::Cosurface,
@@ -1929,6 +1950,13 @@ fn build_imprints_with_carrier_seeds(
                 &second.face.surface,
                 options.tolerance,
             ) };
+            let analytic = match analytic {
+                Some(curves) if !curves.is_empty() => Some(curves),
+                given if walls_apart.is_some() => {
+                    super::cylinders_apart::rulings(&first.face.surface, &second.face.surface, options.tolerance).or(given)
+                }
+                given => given,
+            };
             let touching = super::contact::touching(
                 (first.face, &face_edge_lists[&first.key()]),
                 (second.face, &face_edge_lists[&second.key()]),
@@ -2125,6 +2153,11 @@ fn build_imprints_with_carrier_seeds(
             // (`ImprintOptions::shared_rim_tangency_band`): only such a pair
             // has its marched runs' on-rim stretches cut out below.
             let mut shared_rim_passed = false;
+            // A straight round wall and the same tube bent back from its rim
+            // (`imprint/bent_rim.rs`): the cut's law is known.
+            let bent_rim = (super::bent_rim::enabled() && pair_classification.relation == SurfacePairRelation::NearTangent)
+                .then(|| super::bent_rim::BentRim::of(&first.face.surface, &second.face.surface, options.tolerance))
+                .flatten();
             if pair_classification.relation == SurfacePairRelation::NearTangent
                 && pair_classification.tangential_only
             {
@@ -2206,6 +2239,9 @@ fn build_imprints_with_carrier_seeds(
                     }
                 }
                 if dropped_length <= options.tolerance * 100.0 && early_second_start.is_none() {
+                    if walls_apart == Some(true) {
+                        return Err(super::cylinders_apart::uncut(first.face, second.face));
+                    }
                     if debug_pairs {
                         eprintln!(
                             "pair {}x{}: tangential-only contact, march skipped",
@@ -2374,7 +2410,7 @@ fn build_imprints_with_carrier_seeds(
                                     tangency_witness.x, tangency_witness.y, tangency_witness.z
                                 ),
                             };
-                            return Err(KernelRefusal::new(
+                            let refusal = KernelRefusal::new(
                                 RefusalClass::TangentNodeSingularity,
                                 KernelStage::Intersect,
                                 format!(
@@ -2382,7 +2418,17 @@ fn build_imprints_with_carrier_seeds(
                                      between faces {} and {}: {shape}",
                                     first.face.id, second.face.id
                                 ),
-                            ));
+                            );
+                            // The touch of a bent rim on that very rim: the cut leaves it at two
+                            // known places, so it is marched. The refusal stands unless its
+                            // ends are put there.
+                            if !super::bent_rim::holds_back(bent_rim.as_ref(), other.map(|contact| contact.point), options.tolerance) {
+                                return Err(refusal);
+                            }
+                            if debug_pairs || crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                eprintln!("pair {}x{}: refusal held back, the contact is the common rim", first.face.id, second.face.id);
+                            }
+                            rim_refusals.hold((first_index, second_index), refusal, bent_rim.map_or([false; 2], |rim| rim.absent()));
                         }
                     }
                 }
@@ -3126,6 +3172,9 @@ fn build_imprints_with_carrier_seeds(
                     tangent_sections.push(section);
                 }
             }
+            if branches.is_empty() && walls_apart == Some(true) {
+                return Err(super::cylinders_apart::uncut(first.face, second.face));
+            }
             if profile.enabled {
                 // Net metadata only: observing carriers must not warm their
                 // recognition/projection caches before the section fitter.
@@ -3193,6 +3242,8 @@ fn build_imprints_with_carrier_seeds(
                     insert_seed_points_into_branch(&branch.points, &clip_points, options.tolerance);
                 let clip_started = profile.enabled.then(Instant::now);
                 let mut runs = clip_branch_to_trims(&refined_points, first, second)?;
+                // The ends of each run put on the pair's bent rim: they go with the run.
+                let mut landed_ends = vec![[false; 2]; runs.len()];
                 // TANGENT-RIM LANDING: a run the march stalled short of a trim
                 // edge the two carriers are tangent along ends ON that edge
                 // (see `land_run_ends_on_tangent_rim`).
@@ -3205,7 +3256,23 @@ fn build_imprints_with_carrier_seeds(
                     || grazing_march
                     || pair_classification.relation == SurfacePairRelation::NearTangent
                 {
-                    for run in runs.iter_mut() {
+                    for (run, ends) in runs.iter_mut().zip(&mut landed_ends) {
+                        if let Some(rim) = &bent_rim {
+                            if let Some((splits, stand)) = super::bent_rim::land(rim, run, [first, second], &face_edge_lists, options.tolerance) {
+                                if debug_pairs || crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                    eprintln!("pair {}x{}: the cut's ends put on the common rim, {} trim edge(s) split, ends {stand:?}", first.face.id, second.face.id, splits.len());
+                                }
+                                *ends = stand;
+                                super::bent_rim::note(super::bent_rim::Noted { acted: true, ..Default::default() });
+                                // The rim is split here, like at the other landings, before the run
+                                // is known to stay: with the end still owed the refusal stands.
+                                for (operand, edge_id, parameter) in splits {
+                                    let edge = builder.edges[&(operand, edge_id)];
+                                    builder.add_edge_split(operand, edge, parameter)?;
+                                }
+                                continue;
+                            }
+                        }
                         for (operand, edge_id, parameter, from, to) in land_run_ends_on_tangent_node(
                             run,
                             first,
@@ -3271,7 +3338,7 @@ fn build_imprints_with_carrier_seeds(
                 let runs = match options.shared_rim_tangency_band {
                     Some(band) if shared_rim_passed => {
                         let mut kept = Vec::new();
-                        for run in runs {
+                        for (run, ends) in runs.into_iter().zip(landed_ends) {
                             let mut on_rim = Vec::with_capacity(run.len());
                             for &point in &run {
                                 on_rim.push(
@@ -3286,13 +3353,13 @@ fn build_imprints_with_carrier_seeds(
                                     first.face.id, second.face.id, on_rim.iter().filter(|&&flag| flag).count(), run.len(), pieces.len()
                                 );
                             }
-                            kept.extend(pieces);
+                            kept.extend(pieces.into_iter().map(|piece| (piece, ends)));
                         }
                         kept
                     }
-                    _ => runs,
+                    _ => runs.into_iter().zip(landed_ends).collect(),
                 };
-                for run in runs {
+                for (run, ends) in runs {
                     if debug_pairs {
                         eprintln!(
                             "pair {}x{}: clip run len_pts={} length={:.4e}",
@@ -3673,6 +3740,8 @@ fn build_imprints_with_carrier_seeds(
                         let process_started = profile.enabled.then(Instant::now);
                         builder.marched_section = true;
                         builder.exchanged_rides = exchanged_spans.clone();
+                        builder.landed_ends = bent_rim.and_then(|rim| rim.still_ends(ends, &run[start..=end], options.tolerance));
+                        let built_before = builder.pieces.len();
                         builder.process_curve(
                             section_curve,
                             first,
@@ -3684,6 +3753,13 @@ fn build_imprints_with_carrier_seeds(
                         )?;
                         builder.marched_section = false;
                         builder.exchanged_rides.clear();
+                        if let Some((rim, ends)) = builder.landed_ends.take() {
+                            let reached = rim.reached(ends, &builder.pieces[built_before..], &builder.vertices, options.tolerance);
+                            if debug_pairs || crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                eprintln!("pair {}x{}: the cut's pieces reach the common rim, ends {reached:?}", first.face.id, second.face.id);
+                            }
+                            rim_refusals.landed((first_index, second_index), reached);
+                        }
                         if let Some(started) = process_started {
                             profile.process += started.elapsed();
                         }
@@ -5388,6 +5464,7 @@ fn concentric_carriers_apart(first: &NurbsSurface, second: &NurbsSurface, band: 
     }
 }
 
+
 /// Whether two pieces are two different exact curves: each recognized as a circle to round-off (its
 /// sampled residual within 1e-9 of its chord, at least 1, and 1e-13 of its
 /// distance from the origin: an analytic lane's section, not a fit), and a point of one
@@ -5400,7 +5477,6 @@ fn concentric_carriers_apart(first: &NurbsSurface, second: &NurbsSurface, band: 
 /// arc's fitted centre moves by far more than its residual); each circle is
 /// read only where its own arc runs. Pieces that are not both exact circles
 /// are left to the weld.
-
 pub(super) fn distinct_exact_circles(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, KernelRefusal> {
     // The acceptance residual follows the arc's chord as the band below
     // does: a conic that is no circle but sits within a radius-scaled

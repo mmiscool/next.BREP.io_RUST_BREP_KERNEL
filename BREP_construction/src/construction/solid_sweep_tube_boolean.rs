@@ -1951,6 +1951,7 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
         }
     }
     record.edge_splits = splits.into_iter().map(|((operand, edge), parameters)| crate::EdgeSplitRecord::new(operand, edge, parameters)).collect();
+    record.edge_splits.sort_by_key(|split| (split.operand, split.edge_id));
     let mut by_face: HashMap<(u8, u64), Vec<u64>> = HashMap::new();
     let (mut holding_seconds, mut projecting_seconds, mut projected_points) = (0.0f64, 0.0f64, 0usize);
     let mut face_gap = 0.0f64;
@@ -2131,6 +2132,7 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
         eprintln!("sections: {} pieces with their pcurves by {:.2} s (faces found in {holding_seconds:.2} s; {projected_points} points projected in {projecting_seconds:.2} s; the faces stand at most {face_gap:.3e} off the crossing)", record.pieces.len(), started.elapsed().as_secs_f64());
     }
     record.by_face = by_face.into_iter().map(|((operand, face_id), piece_ids)| crate::FaceImprints { operand, face_id, piece_ids }).collect();
+    record.by_face.sort_by_key(|face| (face.operand, face.face_id));
     record.section_evidence = true;
     record.tangent_nodes = crossing.nodes.clone();
     Ok(record)

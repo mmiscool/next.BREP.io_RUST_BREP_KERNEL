@@ -970,12 +970,7 @@ pub(super) fn build_exact_tool(
                 let radial = cross.start.sub(*center);
                 radial.sub(axis.scale(radial.dot(*axis))).length()
             };
-            let (start_angle, end_angle) = if path_radius > 1e-12 {
-                (start_pad / path_radius, end_pad / path_radius)
-            } else {
-                (0.0, 0.0)
-            };
-            let total = (*sweep + start_angle + end_angle).min(std::f64::consts::TAU);
+            let (start_angle, total) = padded_turn(*sweep, path_radius, start_pad, end_pad);
             let rotated: Vec<NurbsCurve> = if start_angle > 0.0 {
                 profile
                     .iter()
@@ -1018,6 +1013,16 @@ pub(super) fn build_exact_tool(
     }
     Ok(tool)
 }
+
+/// The angle an arc's cutter starts before the arc, and its whole turn: the pads, lengths along
+/// the path, as angles at the path's radius. Past [`FULL_TURN`] the turn is a full one.
+pub(super) fn padded_turn(sweep: f64, path_radius: f64, start_pad: f64, end_pad: f64) -> (f64, f64) {
+    let (start, end) = if path_radius > 1e-12 { (start_pad / path_radius, end_pad / path_radius) } else { (0.0, 0.0) };
+    (start, (sweep + start + end).min(std::f64::consts::TAU))
+}
+
+/// Past this the revolve builder closes the turn and leaves no end sections.
+pub(super) const FULL_TURN: f64 = std::f64::consts::TAU - 1e-9;
 
 /// The plane a concave fill stops on at one end of its edge.
 pub(super) struct TiltedEnd {
@@ -1840,11 +1845,18 @@ pub(super) fn ring_past_end_plane_on() -> bool {
 
 /// The planes an open arc's ring is cut by past its ends: at each end vertex the one face other
 /// than the edge's two, a plane holding the axis's direction, its normal toward the arc. `None`
-/// unless both ends have one and the padded ring stays under a full turn. With the planes, the
+/// unless both ends have one and each meets the ring once, run on as it is. With the planes, the
 /// length each end is run on by: the section reaches at most `√2·reach` off the path, and a plane
 /// crossing the path at α takes `cot α` along the path per unit off it, so `reach·(1 + 1.5·cot α)`
 /// at the shallower end carries the whole section through both planes.
-fn ring_past_end_planes(solid: &BrepSolid, edge_id: u64, cross: &EdgeCross, reach: f64) -> Option<([(Vec3, Vec3); 2], f64)> {
+pub(super) fn ring_past_end_planes(
+    solid: &BrepSolid,
+    edge_id: u64,
+    cross: &EdgeCross,
+    profile: &[NurbsCurve],
+    reach: f64,
+    ends: ToolEnds,
+) -> Option<([(Vec3, Vec3); 2], f64)> {
     if !ring_past_end_plane_on() {
         return None;
     }
@@ -1879,10 +1891,58 @@ fn ring_past_end_planes(solid: &BrepSolid, edge_id: u64, cross: &EdgeCross, reac
     let ((start, sine0), (end, sine1)) = (at(edge.start_vertex_id)?, at(edge.end_vertex_id)?);
     let sine = sine0.min(sine1).min(1.0);
     let pad = reach * (1.0 + 1.5 * (1.0 - sine * sine).sqrt() / sine);
-    if sweep + 2.0 * pad / path_radius >= std::f64::consts::TAU {
+    let padded = ToolEnds { start: ends.start + pad, end: ends.end + pad };
+    let finite = padded.start.is_finite() && padded.end.is_finite();
+    let (_, turn) = padded_turn(*sweep, path_radius, padded.start.max(0.0), padded.end.max(0.0));
+    if !finite || !turn.is_finite() || turn > FULL_TURN {
         return None;
     }
-    Some(([start, end], pad))
+    let ring = build_exact_tool(cross, profile, 0.0, padded, None).ok()?;
+    ring_meets_each_plane_once(&ring, &[start, end], *axis).then_some(([start, end], pad))
+}
+
+/// Whether each of `planes`, the start's and the end's, meets the partial turn `ring` once: its
+/// own end section wholly outside, the other one wholly inside.
+///
+/// Each plane cuts with its whole extent. One the ring comes back to (a keyway's wall across the
+/// bore's near half circle, a wall the run-on turns back through) would end the round short of the
+/// edge's other end or leave a second piece of the tool. A point turned about the axis has a
+/// height over a plane that is a sine and a constant in the angle, so opposite signs at the ends
+/// of less than a full turn are one crossing. That holds for each control point of the section,
+/// and with positive weights for the section they span. The sections are the built ring's own, so
+/// whatever its builder welded or straightened is in them, and each control is read a second time
+/// where its trim stands, on the section's plane. The margin grows with the farthest control, so
+/// one so near the axis that the revolution holds it still (1e-8 of the section's reach) cannot
+/// stand outside at one end and inside at the other.
+pub(super) fn ring_meets_each_plane_once(ring: &BrepSolid, planes: &[(Vec3, Vec3); 2], axis: Vec3) -> bool {
+    // A partial turn's last two faces are its start and end sections (`revolve_partial`).
+    let [shell] = ring.shells.as_slice() else { return false };
+    let [_, .., first, last] = shell.faces.as_slice() else { return false };
+    let section = |face: &FaceRecord| -> Option<Vec<Vec3>> {
+        let Some(crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) = face.surface.analytic() else { return None };
+        let square = u_dir.cross(*v_dir).normalized().ok()?;
+        let mut points = Vec::new();
+        for coedge in face.loops.iter().flat_map(|lp| &lp.coedges) {
+            for cp in &ring.edges.iter().find(|edge| edge.id == coedge.edge_id)?.curve.control_points {
+                if !(cp.w.is_finite() && cp.w > 0.0) {
+                    return None;
+                }
+                let at = Vec3::new(cp.x, cp.y, cp.z).scale(1.0 / cp.w);
+                points.extend([at, at.sub(square.scale(square.dot(at.sub(*origin))))]);
+            }
+        }
+        (!points.is_empty()).then_some(points)
+    };
+    let (Some(first), Some(last)) = (section(first), section(last)) else { return false };
+    let once = |(point, normal): (Vec3, Vec3), own: &[Vec3], far: &[Vec3]| {
+        let Some(inward) = super::sphere_rim::slab_inward(normal, axis) else { return false };
+        // The revolution holds still a control within 1e-8 of the section's greatest radius (or the
+        // floor), and the farthest control is at least near half that away: twice this is more.
+        let margin = 1e-5 * (1.0 + own.iter().chain(far).map(|at| at.sub(point).length()).fold(0.0, f64::max));
+        let height = |at: &Vec3| inward.dot(at.sub(point));
+        own.iter().all(|at| height(at) < -margin) && far.iter().all(|at| height(at) > margin)
+    };
+    once(planes[0], &first, &last) && once(planes[1], &last, &first)
 }
 
 /// `tool` kept on the arc's side of each of `planes`.
@@ -2029,7 +2089,7 @@ fn fillet_or_chamfer_exact(
     // and cut by those planes, as the round runs on through them; the flush ring
     // ends on radial planes and its own end caps stood on the result
     // (`BREP_FILLET_RING_PAST_END_PLANE`, default on).
-    let ring_planes = if cross.convex && tilted_ends.iter().all(Option::is_none) { ring_past_end_planes(solid, edge_id, &cross, reach) } else { None };
+    let ring_planes = if cross.convex && tilted_ends.iter().all(Option::is_none) { ring_past_end_planes(solid, edge_id, &cross, &profile, reach, ends) } else { None };
     let ring_pad = ring_planes.as_ref().map_or(0.0, |(_, pad)| *pad);
     // `BREP_DEBUG_RING_PAST_END_PLANE=1` reports each ring so turned.
     if ring_planes.is_some() && brep_geometry::env_read::var_os("BREP_DEBUG_RING_PAST_END_PLANE").is_some() {

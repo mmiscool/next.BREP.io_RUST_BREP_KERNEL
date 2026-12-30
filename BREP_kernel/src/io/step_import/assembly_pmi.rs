@@ -109,11 +109,11 @@ pub(super) struct AssemblyPmi {
     pub diagnostics: Vec<String>,
 }
 
-/// Each product's ordered face refs, one entry per body of
+/// Each product's bodies' own entities in the file, one entry per body of
 /// [`StepProduct::bodies`] — the pairing `read_step_assembly` collects while
 /// it builds them, and the only thing that ties an `ADVANCED_FACE` in the file
 /// to `IMPORT3D1_Face_i` in the part document.
-pub(super) type ProductFaceRefs = Vec<Vec<Vec<usize>>>;
+pub(super) type ProductSources = Vec<Vec<super::pmi::BodySource>>;
 
 /// Lift a structured import's PMI (module docs). `scale_of` gives a product's
 /// own millimetres-per-unit, because a mixed-unit assembly's vertex
@@ -122,7 +122,7 @@ pub(super) fn lift(
     text: &str,
     entities: &HashMap<usize, Entity>,
     products: &[StepProduct],
-    face_refs: &ProductFaceRefs,
+    sources: &ProductSources,
     occurrences: &[StepOccurrence],
     roots: &[usize],
     global_scale: f64,
@@ -139,13 +139,11 @@ pub(super) fn lift(
     // --- one name map, every product tagged --------------------------------
     let mut names = NameMap::empty(entities, global_scale);
     for (index, product) in products.iter().enumerate() {
-        let Some(refs) = face_refs.get(index) else {
+        let Some(sources) = sources.get(index) else {
             continue;
         };
         let resolver = Resolver::new(entities, scale_of(product.pd_ref));
-        let body_names =
-            crate::feature_pipeline::imported_solid_names(product.bodies.len(), PART_IMPORT_FEATURE);
-        names.add_bodies(entities, &resolver, &body_names, refs, &format!("{index}#"));
+        names.add_bodies(entities, &resolver, PART_IMPORT_FEATURE, &product.bodies, sources, &format!("{index}#"));
     }
 
     // --- which aspects the file pinned to an occurrence ---------------------

@@ -3,7 +3,7 @@
 
 use super::scan_mesh::{FaceBound, triangle_bound_apex};
 use super::spline_chord_audit::{CapturedUvs, SplineProof};
-use super::{sphere_certificate, torus_band};
+use super::{sphere_certificate, torus_band, MeshPurpose};
 use crate::{
     AnalyticSurface, BrepSolid, FaceRecord, Mesh, NurbsSurface, SphereAtlas, Vec3, make_line,
     make_revolution,
@@ -56,6 +56,10 @@ pub fn audit_mesh_chord(
 pub struct ExportChordCapture(CapturedUvs);
 
 impl ExportChordCapture {
+    pub(super) fn of(captured: CapturedUvs) -> Self {
+        Self(captured)
+    }
+
     /// Consume the capture to audit the same solid and mesh that produced it.
     pub fn audit(
         self,
@@ -65,23 +69,6 @@ impl ExportChordCapture {
     ) -> Result<MeshChordAudit, String> {
         audit_with_uv(solid, mesh, chord, Some(&self.0))
     }
-}
-
-/// Prepare the export mesh and retain eligible native UVs for a later audit.
-/// The caller can enforce its aggregate triangle budget before the audit.
-pub fn tessellate_brep_for_audited_export(
-    solid: &BrepSolid,
-    chord: f64,
-    angle: f64,
-) -> Result<(Mesh, ExportChordCapture), String> {
-    let mut captured = CapturedUvs::new();
-    let mesh = super::orient::tessellate_brep_for_export_with_uv(
-        solid,
-        chord,
-        angle,
-        Some(&mut captured),
-    )?;
-    Ok((mesh, ExportChordCapture(captured)))
 }
 
 /// Build an ordinary watertight mesh and audit its final f64 facets. The
@@ -94,6 +81,7 @@ pub fn tessellate_brep_watertight_audited(
     let mesh = super::orient::tessellate_with_samples_and_uv(
         solid,
         chord,
+        MeshPurpose::Question,
         None,
         None,
         Some(&mut captured),

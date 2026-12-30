@@ -1,4 +1,4 @@
-use super::{finding_reason, rotary_move_label, CamDocument, Report};
+use super::{display_registration, finding_reason, rotary_move_label, CamDocument, Report};
 use brep_cam::model::{Link, LinkShape};
 use brep_cam::weld::machine::{
     Finding, FindingKind, FixedMotionRow, MachineLinkObstacle, PositionerMotionPose,
@@ -302,8 +302,8 @@ fn row_label(row: &Row<'_>, finding: Option<&Finding>) -> String {
 
 fn contact_in_base(machine: &WeldMachine, index_deg: Option<f64>, finding: &Finding) -> Option<Point3> {
     let (point, carried) = match finding.detail {
-        FindingKind::Collision { point_in_base, .. }
-        | FindingKind::RotatingStockCollision { point_in_base, .. } => (point_in_base, false),
+        FindingKind::ClearanceBreach { point_in_base, .. } => (point_in_base?, false),
+        FindingKind::RotatingStockCollision { point_in_base, .. } => (point_in_base, false),
         FindingKind::FixtureClearanceBreach {
             point_at_obstacle_zero_in_base,
             obstacle_carried,
@@ -317,7 +317,7 @@ fn contact_in_base(machine: &WeldMachine, index_deg: Option<f64>, finding: &Find
             point_at_display_index_in_base?,
             matches!(
                 obstacle_kind,
-                MachineLinkObstacle::Stock | MachineLinkObstacle::CarriedFixture
+                MachineLinkObstacle::Stock | MachineLinkObstacle::CarriedFixture | MachineLinkObstacle::DepositedBead
             ),
         ),
         _ => return None,
@@ -352,20 +352,7 @@ fn preview(
         return None;
     };
     let frame = model.forward(pose.axes).ok()?;
-    let fixed_fixture_contact = finding.is_some_and(|finding| {
-        let FindingKind::Collision { obstacle, .. } = &finding.detail else {
-            return false;
-        };
-        doc.setup(setup).is_some_and(|setup| {
-            setup.protected.iter().any(|target| target.solid.as_str() == obstacle)
-        })
-    });
-    let model_in_base = if fixed_fixture_contact {
-        binding.model_in_base
-    } else {
-        binding.indexed_model_in_base.unwrap_or(binding.model_in_base)
-    };
-    let in_model = model_in_base.inverse();
+    let in_model = display_registration(binding, finding).inverse();
     let tcp = pose.tcp_in_base.then(&in_model);
     let contact = finding
         .and_then(|finding| contact_in_base(model, pose.index_deg, finding))

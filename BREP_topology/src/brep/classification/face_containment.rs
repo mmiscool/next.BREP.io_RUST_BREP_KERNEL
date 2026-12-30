@@ -1,7 +1,15 @@
 #[path = "face_containment_cutoff.rs"]
 mod distance_cutoff;
+#[path = "face_containment_by_curve.rs"]
+mod by_curve;
+
+#[path = "level_rim.rs"]
+mod level_rim;
+#[path = "true_torus_band.rs"]
+mod true_torus_band;
 
 use distance_cutoff::{PreparedDistanceCutoff, TrimDistanceCutoff};
+pub use by_curve::{read_stored_trims, read_stored_trims_over, trim_chord_reaches, StoredTrims};
 use crate::curve::interior_knot_count;
 use crate::topology::LoopRecord;
 pub use super::*;
@@ -110,6 +118,8 @@ enum SeamBandPrep {
     Merged { polygon: Vec<Vec2>, u_span: f64, v_span: f64 },
     /// Two loops the seam-band analysis reassembled into one polygon.
     Analyzed { polygon: Vec<Vec2> },
+    /// The actual lifted pcurves of two complete, separated rims.
+    TrueRims(true_torus_band::TrueTorusBand),
     /// Two clean full-wrap rims at constant cross levels.
     Rings { p_is_u: bool, q_lo: f64, q_hi: f64, complement: bool },
     /// None of the shapes above: keep the general path.
@@ -127,6 +137,8 @@ struct SphereCapPrep {
 struct HorizonPrep {
     loops: Vec<Vec<Vec2>>,
     u_period: f64,
+    /// The least and the greatest u of `loops`.
+    reach: [f64; 2],
     /// The loops' chords, indexed the first time a query asks.
     index: std::cell::OnceCell<Option<ChordIndex>>,
 }
@@ -136,6 +148,26 @@ struct RimStripPrep {
     lower: Vec<Vec2>,
     upper: Vec<Vec2>,
     period: f64,
+    /// With [`rim_strip_windows`] on: the loops between the rims, and what a point is
+    /// tested against besides. `None` is the lane as it is with the switch off.
+    more: Option<RimStripMore>,
+}
+
+struct RimStripMore {
+    /// Closed loops between the rims, each unwrapped, proven inside the strip and apart
+    /// from one another ([`windows_apart`]).
+    windows: Vec<Vec<Vec2>>,
+    /// The seam edge's two trims, on a wall that has one: `Boundary`, never counted.
+    seams: Vec<Vec<Vec2>>,
+    /// The surface is closed in v: every sample, and so the query, has its u and v
+    /// exchanged.
+    swapped: bool,
+}
+
+/// Default off. The two-rim lane also takes a face with windows between its rims,
+/// and one on a surface closed in v: see [`prepare_covering_rim_strip`].
+fn rim_strip_windows() -> bool {
+    crate::switch!("BREP_RIM_STRIP_WINDOWS", false)
 }
 
 /// The generic scan's samples: per loop the parity polygon, the chord
@@ -150,6 +182,8 @@ pub struct GenericPrep {
     index: std::cell::OnceCell<Option<ChordIndex>>,
     /// The distance bound uses the same prepared samples as the index.
     distance_cutoff: std::cell::OnceCell<Option<Box<PreparedDistanceCutoff>>>,
+    /// How far the stored trims can stand off the chords, prepared the first time it is asked for.
+    reaches: std::cell::OnceCell<Option<Box<by_curve::Reaches>>>,
 }
 
 /// The fewest chords a lane must carry before a query goes through its
@@ -194,7 +228,7 @@ struct ChordNode {
 ///
 /// The scan asks three things of its chords, and the index asks each of the
 /// same chords with the same arithmetic (the wrapped horizon asks the second
-/// and third, at each of its three period images):
+/// and third, at each of its period images):
 ///
 /// - the NEAREST chord, `point_segment_distance` to every chord with a strict
 ///   `<` in loop-then-chord order, so the first minimum is kept. The index
@@ -429,6 +463,36 @@ impl ChordIndex {
         false
     }
 
+    /// Every chord that may lie within `reach` of the box from `low` to `high`, or that the +x ray from `p` may cross,
+    /// until `visit` answers `true`. A chord left out is farther than `reach` from the box and off the ray.
+    fn visit_near_or_level(&self, low: Vec2, high: Vec2, reach: f64, p: Vec2, visit: &mut impl FnMut(usize, usize) -> bool) {
+        let slack = self.slack_at(low) + self.slack_at(high);
+        let near = reach * (1.0 + 1e-9) + slack;
+        let mut stack: Vec<u32> = self.roots.clone();
+        while let Some(node_index) = stack.pop() {
+            let node = self.nodes[node_index as usize];
+            let dx = (node.low.x - high.x).max(low.x - node.high.x).max(0.0);
+            let dy = (node.low.y - high.y).max(low.y - node.high.y).max(0.0);
+            let level = node.low.y <= p.y && node.high.y > p.y && node.high.x + slack >= p.x;
+            if !level && dx.max(dy) > near {
+                continue;
+            }
+            match node.children {
+                None => {
+                    for index in node.first as usize..node.last as usize {
+                        if visit(node.loop_index as usize, index) {
+                            return;
+                        }
+                    }
+                }
+                Some((left, right)) => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+        }
+    }
+
     /// Flips `odd[loop]` once for every chord of that loop the +x ray from
     /// `point` crosses, with `point_in_polygon`'s crossing test.
     fn flip_crossings<L: ChordLoops + ?Sized>(&self, loops: &L, point: Vec2, odd: &mut [bool]) {
@@ -537,6 +601,21 @@ fn linear_scan(
     (crossings, boundary, nearest)
 }
 
+/// The face's chord index, built the first time it is asked for.
+fn chord_index(generic: &GenericPrep) -> Option<&ChordIndex> {
+    let build = || {
+        let started = containment_profile_started();
+        let built = ChordIndex::build(generic.loops.as_slice());
+        let ms = containment_elapsed_ms(started);
+        containment_profile(|p| {
+            p.index_builds += 1;
+            p.index_ms += ms;
+        });
+        built
+    };
+    generic.index.get_or_init(build).as_ref()
+}
+
 /// The generic scan's `(odd loops, boundary, nearest chord)` for `point`, read
 /// as `scan` says. When the index answers, `odd loops` is not counted on a
 /// boundary point, where nothing reads it.
@@ -548,16 +627,7 @@ fn generic_scan(
     cutoff: Option<&TrimDistanceCutoff<'_>>,
 ) -> (usize, bool, Option<(usize, usize, f64)>) {
     if scan.indexes(generic.chord_count) && in_index_range(point) {
-        if let Some(index) = generic.index.get_or_init(|| {
-            let started = containment_profile_started();
-            let built = ChordIndex::build(generic.loops.as_slice());
-            let ms = containment_elapsed_ms(started);
-            containment_profile(|p| {
-                p.index_builds += 1;
-                p.index_ms += ms;
-            });
-            built
-        }) {
+        if let Some(index) = chord_index(generic) {
             let loops = generic.loops.as_slice();
             let nearest = index.nearest(loops, point, cutoff);
             let boundary = nearest.is_some_and(|(_, _, distance)| distance <= tolerance);
@@ -627,6 +697,7 @@ fn containment_scan(
 /// did when the lanes sampled inline.
 pub struct PreparedFace {
     seam_band: std::cell::OnceCell<Result<SeamBandPrep, String>>,
+    true_seam_band: std::cell::OnceCell<Result<SeamBandPrep, String>>,
     sphere_cap: std::cell::OnceCell<Result<Option<SphereCapPrep>, String>>,
     horizon: std::cell::OnceCell<Result<Option<HorizonPrep>, String>>,
     rim_strip: std::cell::OnceCell<Result<Option<RimStripPrep>, String>>,
@@ -648,6 +719,7 @@ impl PreparedFace {
     fn new() -> Self {
         Self {
             seam_band: std::cell::OnceCell::new(),
+            true_seam_band: std::cell::OnceCell::new(),
             sphere_cap: std::cell::OnceCell::new(),
             horizon: std::cell::OnceCell::new(),
             rim_strip: std::cell::OnceCell::new(),
@@ -861,6 +933,16 @@ struct ContainmentProfile {
     region_segments_ms: f64,
     loop_sample_hits: u64,
     loop_sample_misses: u64,
+    true_rims_left_open: u64,
+    /// `BREP_FACE_COUNT_BY_CURVE`: questions read, those left unproved (they keep the older answer), those proved
+    /// on a trim, those proved to another class than the older answer, and those proved where the older answer is an
+    /// error. `unread`: questions, near or far, on faces whose trims the proof does not read.
+    by_curve_asked: u64,
+    by_curve_unproved: u64,
+    by_curve_boundary: u64,
+    by_curve_moved: u64,
+    by_curve_older_failed: u64,
+    by_curve_unread: u64,
 }
 
 thread_local! {
@@ -871,7 +953,9 @@ thread_local! {
             rim_strip_preps: 0, rim_strip_ms: 0.0, generic_preps: 0, generic_ms: 0.0,
             generic_chords: 0, index_builds: 0, index_ms: 0.0, region_builds: 0,
             region_evaluate_ms: 0.0, region_canonical_ms: 0.0, region_segments_ms: 0.0,
-            loop_sample_hits: 0, loop_sample_misses: 0,
+            loop_sample_hits: 0, loop_sample_misses: 0, true_rims_left_open: 0,
+            by_curve_asked: 0, by_curve_unproved: 0, by_curve_boundary: 0, by_curve_moved: 0,
+            by_curve_older_failed: 0, by_curve_unread: 0,
         }) };
 }
 
@@ -910,12 +994,14 @@ pub fn containment_profile_report(label: &str) {
         return;
     }
     profile_line!(
-        "containment.profile {label} cache_misses={} seam_band: preps={} ms={:.2} sphere_cap: preps={} ms={:.2} horizon: preps={} ms={:.2} rim_strip: preps={} ms={:.2} generic: preps={} ms={:.2} chords={} index: builds={} ms={:.2} region: builds={} evaluate_ms={:.2} canonical_ms={:.2} segments_ms={:.2} loop_samples: memo_hits={} memo_misses={}",
+        "containment.profile {label} cache_misses={} seam_band: preps={} ms={:.2} sphere_cap: preps={} ms={:.2} horizon: preps={} ms={:.2} rim_strip: preps={} ms={:.2} generic: preps={} ms={:.2} chords={} index: builds={} ms={:.2} region: builds={} evaluate_ms={:.2} canonical_ms={:.2} segments_ms={:.2} loop_samples: memo_hits={} memo_misses={} true_rims_left_open={} by_curve: asked={} unproved={} boundary={} moved={} older_failed={} unread={}",
         p.cache_misses, p.seam_band_preps, p.seam_band_ms, p.sphere_cap_preps, p.sphere_cap_ms,
         p.horizon_preps, p.horizon_ms, p.rim_strip_preps, p.rim_strip_ms, p.generic_preps,
         p.generic_ms, p.generic_chords, p.index_builds, p.index_ms, p.region_builds,
         p.region_evaluate_ms, p.region_canonical_ms, p.region_segments_ms,
-        p.loop_sample_hits, p.loop_sample_misses,
+        p.loop_sample_hits, p.loop_sample_misses, p.true_rims_left_open,
+        p.by_curve_asked, p.by_curve_unproved, p.by_curve_boundary, p.by_curve_moved,
+        p.by_curve_older_failed, p.by_curve_unread,
     );
     CONTAINMENT_PROFILE.with(|cell| cell.set(ContainmentProfile::default()));
 }
@@ -1184,13 +1270,19 @@ pub fn prepared_face(face: &FaceRecord) -> std::rc::Rc<PreparedFace> {
 /// (u,v) polygon — identical topology to the mass integrator and tessellator —
 /// and test the point against it, so all three subsystems agree on the material
 /// side. Returns None (keep the general path) for every other face.
-fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
+const TRUE_TORUS_RIMS_SWITCH: &str = "BREP_TORUS_TRUE_RIMS";
+
+fn prepare_seam_band_with_policy(face: &FaceRecord, true_rims: bool) -> Result<SeamBandPrep, String> {
     if face.surface.closed_directions()? != (true, true) {
         return Ok(SeamBandPrep::NotApplicable);
     }
     let [u0, u1] = face.surface.domain_u()?;
     let [v0, v1] = face.surface.domain_v()?;
-    if crate::topology::doubly_periodic_has_only_collapsed_loops(face)? {
+    if true_rims {
+        if !face.loops.is_empty() && face.loops.iter().all(level_rim::point_loop) {
+            return Ok(SeamBandPrep::AlwaysInside);
+        }
+    } else if crate::topology::doubly_periodic_has_only_collapsed_loops(face)? {
         return Ok(SeamBandPrep::AlwaysInside);
     }
     let u_span = (u1 - u0).abs().max(1e-30);
@@ -1201,16 +1293,14 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
     // the ORIGINAL coedges of the loop it is about to unwrap.
     let mut retained: Vec<usize> = Vec::with_capacity(face.loops.len());
     for (loop_index, loop_record) in face.loops.iter().enumerate() {
-        let mut points: Vec<[f64; 2]> = Vec::new();
-        for coedge in &loop_record.coedges {
-            let [d0, d1] = coedge.pcurve.domain()?;
-            let samples = 24;
-            for k in 0..=samples {
-                let t = trim_station(d0, d1, k, samples);
-                let p = coedge.pcurve.evaluate(t)?;
-                points.push([p.x, p.y]);
-            }
+        if true_rims && level_rim::point_loop(loop_record) {
+            continue;
         }
+        let points = match sample_legacy_seam_band_rim(loop_record) {
+            Ok(points) => points,
+            Err(_) if true_rims => return Ok(SeamBandPrep::Declined),
+            Err(error) => return Err(error),
+        };
         let (mut umin, mut umax, mut vmin, mut vmax) = (
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -1242,7 +1332,7 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
         // wherever it appears; the all-collapsed case (an untrimmed torus written
         // as a sole VERTEX_LOOP) is already answered above, so at least one real
         // loop always survives.
-        if (umax - umin) <= 1e-3 * u_span && (vmax - vmin) <= 1e-3 * v_span {
+        if !true_rims && (umax - umin) <= 1e-3 * u_span && (vmax - vmin) <= 1e-3 * v_span {
             continue;
         }
         retained.push(loop_index);
@@ -1281,16 +1371,33 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
     if loops_uv.len() != 2 {
         return Ok(SeamBandPrep::Declined);
     }
-    if let Some(band) = crate::topology::analyze_doubly_periodic_seam_band(
-        &loops_uv,
-        [u0, u1, v0, v1],
-        face.same_sense,
-    ) {
-        let polygon: Vec<Vec2> =
-            crate::topology::seam_band_uv_polygon(&loops_uv, [u0, u1, v0, v1], &band)
-                .into_iter()
-                .map(|p| Vec2 { x: p[0], y: p[1] })
-                .collect();
+    let domain = [u0, u1, v0, v1];
+    let retained = [retained[0], retained[1]];
+    let levels = true_rims.then(|| {
+        level_rim::certified_levels(face, retained, [u_span, v_span])
+    });
+    if let Some(levels) = levels {
+        for p_is_u in [true, false] {
+            if levels[usize::from(p_is_u)].into_iter().all(|level| level) {
+                continue;
+            }
+            if let Some(band) = true_torus_band::TrueTorusBand::prepare(
+                face,
+                retained,
+                Vec2 { x: u0, y: v0 },
+                Vec2 { x: u1 - u0, y: v1 - v0 },
+                p_is_u,
+            ) {
+                return Ok(SeamBandPrep::TrueRims(band));
+            }
+        }
+    } else if let Some(band) =
+        crate::topology::analyze_doubly_periodic_seam_band(&loops_uv, domain, face.same_sense)
+    {
+        let polygon = crate::topology::seam_band_uv_polygon(&loops_uv, domain, &band)
+            .into_iter()
+            .map(|p| Vec2 { x: p[0], y: p[1] })
+            .collect();
         return Ok(SeamBandPrep::Analyzed { polygon });
     }
     // TWO clean full-wrap rims are the companion `biperiodic_band_range` case,
@@ -1300,6 +1407,9 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
     // gates below mirror mass integration and tessellation; every other torus
     // face retains the general classifier.
     for p_is_u in [true, false] {
+        if levels.is_some_and(|levels| !levels[usize::from(p_is_u)].into_iter().all(|level| level)) {
+            continue;
+        }
         let (period, q_extent) = if p_is_u {
             (u1 - u0, v_span)
         } else {
@@ -1354,6 +1464,10 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
         let [(q_lo, lower_direction), (q_hi, upper_direction)] = rings.as_slice() else {
             unreachable!()
         };
+        let separation = *q_hi - *q_lo;
+        if true_rims && (separation <= 1e-9 * q_extent || separation >= (1.0 - 1e-9) * q_extent) {
+            continue;
+        }
         let inconclusive =
             *lower_direction == 0 || *upper_direction == 0 || lower_direction == upper_direction;
         let between_is_ccw_uv = if p_is_u {
@@ -1370,6 +1484,19 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
         });
     }
     Ok(SeamBandPrep::Declined)
+}
+
+fn sample_legacy_seam_band_rim(rim: &LoopRecord) -> Result<Vec<[f64; 2]>, String> {
+    let mut points = Vec::new();
+    for coedge in &rim.coedges {
+        let [start, end] = coedge.pcurve.domain()?;
+        let samples = 24;
+        for step in 0..=samples {
+            let point = coedge.pcurve.evaluate(trim_station(start, end, step, samples))?;
+            points.push([point.x, point.y]);
+        }
+    }
+    Ok(points)
 }
 
 fn seam_band_point_in_face(
@@ -1401,6 +1528,7 @@ fn seam_band_point_in_face(
             Some(best)
         }
         SeamBandPrep::Analyzed { polygon } => Some(point_in_polygon(point, polygon, tolerance)),
+        SeamBandPrep::TrueRims(band) => band.classify(point, tolerance),
         SeamBandPrep::Rings { p_is_u, q_lo, q_hi, complement } => {
             let q = if *p_is_u { point.y } else { point.x };
             if (q - q_lo).abs() <= tolerance || (q - q_hi).abs() <= tolerance {
@@ -1425,7 +1553,7 @@ fn seam_band_point_in_face(
 /// missing middle segment). Mirror fragment.rs's proven seam-straddling
 /// fallback: UNWRAP every loop by accumulating period-folded deltas (a
 /// zero-winding loop closes in the covering plane), then even-odd the query at
-/// its −P/0/+P period images across all unwrapped loops. Fires only when the
+/// its whole-turn period images across all unwrapped loops. Fires only when the
 /// face is closed in exactly u, has >2 loops, and at least one loop straddles
 /// the seam (≥1 fold jump); every other face returns None and keeps the plain
 /// classifier bit-identically. Loops that WIND the period (net winding ≠ 0)
@@ -1451,6 +1579,7 @@ fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result
     let debug = brep_geometry::env_read::var("BREP_DEBUG_HORIZON").is_ok();
     let mut loops: Vec<Vec<Vec2>> = Vec::new();
     let mut straddling = false;
+    let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
     for loop_index in 0..face.loops.len() {
         let points = loop_samples(prepared, face, loop_index)?;
         if points.len() < 3 {
@@ -1489,6 +1618,9 @@ fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result
         if jumps > 0 {
             straddling = true;
         }
+        for point in &unwrapped {
+            reach = [reach[0].min(point.x), reach[1].max(point.x)];
+        }
         loops.push(unwrapped);
     }
     if !straddling || loops.is_empty() {
@@ -1497,8 +1629,41 @@ fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result
     Ok(Some(HorizonPrep {
         loops,
         u_period,
+        reach,
         index: std::cell::OnceCell::new(),
     }))
+}
+
+/// The most turns a query is counted at; a loop that needs more is refused, for
+/// one turn to each side is known to answer it wrongly.
+const HORIZON_MOST_TURNS: i64 = 4096;
+/// The farthest turn counted. A shift by more is refused: its rounding would
+/// come near the tolerances asked, and in the end one turn would be another.
+const HORIZON_FARTHEST_TURN: f64 = 8192.0;
+
+/// Whether a loop that winds on past one turn to each side is counted at all
+/// its turns. A thread's wall in one face has such a rim (ABC 00009480 face
+/// #38, seven turns). Read per query, so the prepared face holds no answer to it.
+pub fn horizon_every_turn() -> bool {
+    switch!("BREP_HORIZON_EVERY_TURN", false)
+}
+
+/// The whole turns, first and last, by which `u` can be shifted and still lie
+/// beside or within `tolerance` of a loop whose chords reach over `reach` in u.
+/// Any other image counts nothing: a ray along +u from beyond the loop's far
+/// side meets no chord, from before its near side it meets the closed loop
+/// evenly. First above last: none. `None` past the limits.
+pub fn horizon_turns(u: f64, reach: [f64; 2], u_period: f64, tolerance: f64) -> Option<[i64; 2]> {
+    // A millionth of a turn covers the rounding of a shift.
+    let first = ((reach[0] - tolerance - u) / u_period - 1e-6).ceil();
+    let last = ((reach[1] + tolerance - u) / u_period + 1e-6).floor();
+    let near = -HORIZON_FARTHEST_TURN..=HORIZON_FARTHEST_TURN;
+    // A value that is not a number is in no range.
+    if !near.contains(&first) || !near.contains(&last) {
+        return None;
+    }
+    let (first, last) = (first as i64, last as i64);
+    (last - first + 1 <= HORIZON_MOST_TURNS).then_some([first, last])
 }
 
 fn wrapped_horizon_point_in_face(
@@ -1507,8 +1672,8 @@ fn wrapped_horizon_point_in_face(
     point: Vec2,
     tolerance: f64,
     scan: ChordScan,
-) -> Option<PolygonClass> {
-    let HorizonPrep { loops, u_period, index } = prepared;
+) -> Result<PolygonClass, String> {
+    let HorizonPrep { loops, u_period, reach, index } = prepared;
     let u_period = *u_period;
     let debug = brep_geometry::env_read::var("BREP_DEBUG_HORIZON").is_ok();
     // Even-odd on the QUOTIENT cylinder: each unwrapped loop is tested at
@@ -1528,30 +1693,39 @@ fn wrapped_horizon_point_in_face(
         x: point.x + shift,
         y: point.y,
     });
+    // The turns past those, on a loop that winds on. No allocation without them.
+    let mut further: Vec<Vec2> = Vec::new();
+    if horizon_every_turn() {
+        let [first, last] = horizon_turns(point.x, *reach, u_period, tolerance).ok_or_else(|| {
+            format!("face {}: a trim winds on for more than {HORIZON_MOST_TURNS} turns, or a point has no place in it", face.id)
+        })?;
+        further.extend((first..=last).filter(|turn| !(-1..=1).contains(turn)).map(|turn| Vec2 { x: point.x + turn as f64 * u_period, y: point.y }));
+    }
+    let images = || images.iter().chain(&further).copied();
     let chords: usize = loops.iter().map(Vec::len).sum();
-    let indexed = (scan.indexes(chords) && images.iter().all(|image| in_index_range(*image)))
+    let indexed = (scan.indexes(chords) && images().all(in_index_range))
         .then(|| index.get_or_init(|| ChordIndex::build(loops.as_slice())).as_ref())
         .flatten();
     let mut crossings = 0usize;
     if let Some(index) = indexed {
         // The per-loop parities summed over the images, as the scan below
         // sums them: `Boundary` if any image is within the band of any chord,
-        // otherwise each loop's crossings flipped across all three images.
+        // otherwise each loop's crossings flipped across all the images.
         let loops = loops.as_slice();
-        if images.iter().any(|image| index.any_within(loops, *image, tolerance)) {
-            return Some(PolygonClass::Boundary);
+        if images().any(|image| index.any_within(loops, image, tolerance)) {
+            return Ok(PolygonClass::Boundary);
         }
         let mut odd = vec![false; loops.len()];
-        for image in images {
+        for image in images() {
             index.flip_crossings(loops, image, &mut odd);
         }
         crossings = odd.into_iter().filter(|&parity| parity).count();
     } else {
         for polygon in loops {
             let mut image_hits = 0usize;
-            for image in images {
+            for image in images() {
                 match point_in_polygon(image, polygon, tolerance) {
-                    PolygonClass::Boundary => return Some(PolygonClass::Boundary),
+                    PolygonClass::Boundary => return Ok(PolygonClass::Boundary),
                     PolygonClass::Inside => image_hits += 1,
                     PolygonClass::Outside => {}
                 }
@@ -1572,8 +1746,9 @@ fn wrapped_horizon_point_in_face(
             class
         );
     }
-    Some(class)
+    Ok(class)
 }
+
 
 /// Classify a spherical cap represented by a varying full-wrap contact rim and
 /// the oppositely wound collapsed rim at one sphere pole.  This is the natural
@@ -1733,17 +1908,65 @@ fn winding_sphere_cap_point_in_face(
 ///   - opposite travel directions, disjoint v-hulls, and the material-left
 ///     winding rule confirming the BETWEEN strip (a complement verdict cannot
 ///     be represented on an open-v surface — decline, never guess).
+///
+/// With [`rim_strip_windows`] on, three more shapes are taken, and only when nothing
+/// about them is in doubt; every other face keeps its lane:
+///   - further loops that close without going round, as windows, if each lies wholly
+///     between the levels of the two rims and apart from the others;
+///   - a surface closed in v instead (u and v are exchanged throughout);
+///   - a wall that keeps its seam edge, if a loop is drawn past the seam or jumps
+///     there: its outline is cut at the seam edge into its two rims.
+/// For these a rim spans the period to within `1e-6`. A plain wall of two rims whose
+/// rims do so is closed in the same way (no sample moves by more than `1e-6`) and asked
+/// about each rim's own images; one whose rims do not keeps its answers.
+/// Without them such a face falls to
+/// the generic scan, where a rim that goes round is closed by a chord straight across
+/// the chart and a point is counted against that chord (ABC 00001022 #243: 31 of 36
+/// points beside its loops read on the wrong side).
 fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>, String> {
-    if face.surface.closed_directions()? != (true, false) || face.loops.len() != 2 {
+    let with_windows = rim_strip_windows();
+    let swapped = match face.surface.closed_directions()? {
+        (true, false) => false,
+        (false, true) if with_windows => true,
+        _ => return Ok(None),
+    };
+    if face.loops.is_empty() || (face.loops.len() != 2 && !with_windows) {
         return Ok(None);
     }
-    let [u0, u1] = face.surface.domain_u()?;
-    let [v0, v1] = face.surface.domain_v()?;
+    // From here u is the closed direction and v the open one.
+    let (domain_u, domain_v) = (face.surface.domain_u()?, face.surface.domain_v()?);
+    let ([u0, u1], [v0, v1]) = if swapped { (domain_v, domain_u) } else { (domain_u, domain_v) };
     let period = u1 - u0;
     if !(period > 0.0) {
         return Ok(None);
     }
     let v_span = (v1 - v0).abs().max(1e-30);
+    // The chains of coedges to read: each loop whole, but an outline that runs along its
+    // own seam edge, there and back a period apart, as the two rims that edge joins.
+    let mut chains: Vec<Vec<&crate::CoedgeRecord>> = Vec::with_capacity(face.loops.len() + 1);
+    let mut seams: Vec<Vec<Vec2>> = Vec::new();
+    for loop_record in &face.loops {
+        let coedges = &loop_record.coedges;
+        let twice: Vec<usize> = if with_windows {
+            (0..coedges.len()).filter(|&i| coedges.iter().filter(|other| other.edge_id == coedges[i].edge_id).count() > 1).collect()
+        } else {
+            Vec::new()
+        };
+        let sides = match twice[..] {
+            [first, second] if seams.is_empty() && second > first + 1 && second - first + 1 < coedges.len() => {
+                seam_sides(&coedges[first], &coedges[second], swapped, period, v_span)?.map(|sides| (first, second, sides))
+            }
+            _ => None,
+        };
+        if let Some((first, second, sides)) = sides {
+            seams.extend(sides);
+            chains.push(coedges[first + 1..second].iter().collect());
+            chains.push(coedges[second + 1..].iter().chain(&coedges[..first]).collect());
+        } else {
+            chains.push(coedges.iter().collect());
+        }
+    }
+    let seamed = !seams.is_empty();
     struct Rim {
         points: Vec<Vec2>,
         vmin: f64,
@@ -1751,20 +1974,21 @@ fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>,
         ascending: bool,
     }
     let mut rims: Vec<Rim> = Vec::with_capacity(2);
+    let mut windows: Vec<Vec<Vec2>> = Vec::new();
     let mut out_of_domain = false;
-    for loop_record in &face.loops {
+    let mut across_seam = false;
+    let (mut worst_net, mut worst_gap) = (0.0f64, 0.0f64);
+    for chain in &chains {
         let mut points: Vec<Vec2> = Vec::new();
-        for coedge in &loop_record.coedges {
+        for coedge in chain {
             let curve = &coedge.pcurve;
             let [start, end] = curve.domain()?;
             let sample_count = trim_sample_count(curve);
             for index in 0..=sample_count {
                 let parameter = trim_station(start, end, index, sample_count);
                 let evaluated = curve.evaluate(parameter)?;
-                points.push(Vec2 {
-                    x: evaluated.x,
-                    y: evaluated.y,
-                });
+                let (x, y) = if swapped { (evaluated.y, evaluated.x) } else { (evaluated.x, evaluated.y) };
+                points.push(Vec2 { x, y });
             }
         }
         if points.len() < 3 {
@@ -1772,20 +1996,18 @@ fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>,
         }
         // Covering-plane discriminator: this lane exists for loops drawn PAST
         // the domain; everything in-domain keeps the existing classifiers.
-        for p in &points {
-            if p.x < u0 - 1e-3 * period || p.x > u1 + 1e-3 * period {
-                out_of_domain = true;
-            }
-        }
+        let past = points.iter().any(|p| p.x < u0 - 1e-3 * period || p.x > u1 + 1e-3 * period);
         // Unwrap into the covering plane (period-folded deltas — a no-op for
         // an already-continuous covering-plane representation, and the same
         // fold the horizon lane uses for in-domain seam hops).
         let mut unwrapped: Vec<Vec2> = Vec::with_capacity(points.len());
         let mut cursor = points[0];
         unwrapped.push(cursor);
+        let mut jumps = false;
         for pair in points.windows(2) {
             let du = pair[1].x - pair[0].x;
             let folded = du - period * (du / period).round();
+            jumps |= (du - folded).abs() > 0.25 * period;
             cursor = Vec2 {
                 x: cursor.x + folded,
                 y: pair[1].y,
@@ -1793,10 +2015,19 @@ fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>,
             unwrapped.push(cursor);
         }
         let net = unwrapped[unwrapped.len() - 1].x - unwrapped[0].x;
+        let gap = (unwrapped[unwrapped.len() - 1].y - unwrapped[0].y).abs();
+        across_seam |= past || jumps;
+        if with_windows && net.abs() <= 1e-6 * period && gap <= 1e-6 * v_span {
+            windows.push(unwrapped);
+            continue;
+        }
+        out_of_domain |= past;
         if (net.abs() - period).abs() > 2e-2 * period {
             return Ok(None); // not a clean single full wrap
         }
-        if (unwrapped[unwrapped.len() - 1].y - unwrapped[0].y).abs() > 1e-3 * v_span {
+        worst_net = worst_net.max((net.abs() - period).abs());
+        worst_gap = worst_gap.max(gap);
+        if gap > 1e-3 * v_span {
             return Ok(None); // rim does not close in v
         }
         let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -1811,11 +2042,37 @@ fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>,
             ascending: net > 0.0,
         });
     }
-    if !out_of_domain {
+    // A wall with its seam edge comes here only when the wrapped-horizon lane did not
+    // have it, and is taken for the loop that crosses the seam; a wall without one, for
+    // the rim drawn past it.
+    if rims.len() != 2 || !(out_of_domain || (seamed && across_seam)) {
+        return Ok(None);
+    }
+    // Past the lane's first shapes a rim must go round exactly once, end at the level it
+    // began at, and keep between its two ends: one that turns back past an end lies over one place in two periods, and
+    // is counted in one of them only.
+    let once_round = worst_net <= 1e-6 * period && worst_gap <= 1e-6 * v_span && rims.iter().all(|rim| {
+        let (first, last) = (rim.points[0].x, rim.points[rim.points.len() - 1].x);
+        rim.points.iter().all(|p| p.x >= first.min(last) - 1e-9 * period && p.x <= first.max(last) + 1e-9 * period)
+    });
+    if !once_round && (seamed || swapped || !windows.is_empty()) {
         return Ok(None);
     }
     if rims[0].ascending == rims[1].ascending {
         return Ok(None); // rims must traverse opposite u directions
+    }
+    if once_round && with_windows {
+        // The far end is the near one a period on, to the last digit in both directions,
+        // so that no query falls between two repeats. Neither moves by more than 1e-6.
+        for rim in &mut rims {
+            let last = rim.points.len() - 1;
+            let (near, far) = if rim.ascending { (0, last) } else { (last, 0) };
+            let (from, to) = (rim.points[near].x, rim.points[near].x + period);
+            rim.points[far] = Vec2 { x: to, y: rim.points[near].y };
+            for point in &mut rim.points {
+                point.x = point.x.clamp(from, to);
+            }
+        }
     }
     let (lower, upper) = if rims[0].vmax <= rims[1].vmin {
         (&rims[0], &rims[1])
@@ -1831,14 +2088,85 @@ fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>,
     // the between strip is CCW in uv iff the LOWER rim travels +u; that must
     // match the face sense, else the material would be the complement — which
     // an open-v surface cannot represent. Decline rather than guess.
-    if (lower.ascending) != face.same_sense {
+    // Exchanging u and v turns the sense about.
+    if lower.ascending != (face.same_sense != swapped) {
+        return Ok(None);
+    }
+    if !windows_apart(&windows, (lower.vmax, upper.vmin), period) {
         return Ok(None);
     }
     Ok(Some(RimStripPrep {
         lower: lower.points.clone(),
         upper: upper.points.clone(),
         period,
+        more: (with_windows && once_round).then_some(RimStripMore { windows, seams, swapped }),
     }))
+}
+
+/// Two uses of one edge as the two sides of a seam, the closed direction first: the
+/// second runs back along the first, moved by one period, the open direction alike.
+/// `None` when they do not, at any sample either trim is read at. What is returned is
+/// what was compared, so a point is never tested against a side no one looked at.
+fn seam_sides(first: &crate::CoedgeRecord, second: &crate::CoedgeRecord, swapped: bool, period: f64, v_span: f64) -> Result<Option<[Vec<Vec2>; 2]>, String> {
+    if first.forward == second.forward {
+        return Ok(None);
+    }
+    let counts = [trim_sample_count(&first.pcurve), trim_sample_count(&second.pcurve)];
+    let ([a0, a1], [b0, b1]) = (first.pcurve.domain()?, second.pcurve.domain()?);
+    let mut sides = [Vec::new(), Vec::new()];
+    let mut shift = 0.0;
+    // The finer grid last: it is the one kept.
+    for count in [counts[0].min(counts[1]), counts[0].max(counts[1])] {
+        sides = [Vec::with_capacity(count + 1), Vec::with_capacity(count + 1)];
+        for index in 0..=count {
+            let there = first.pcurve.evaluate(trim_station(a0, a1, index, count))?;
+            let back = second.pcurve.evaluate(trim_station(b0, b1, count - index, count))?;
+            let [there, back] = [there, back].map(|p| if swapped { Vec2 { x: p.y, y: p.x } } else { Vec2 { x: p.x, y: p.y } });
+            if shift == 0.0 {
+                shift = period.copysign(back.x - there.x);
+            }
+            if (back.x - there.x - shift).abs() > 1e-6 * period || (back.y - there.y).abs() > 1e-6 * v_span {
+                return Ok(None);
+            }
+            sides[0].push(there);
+            sides[1].push(back);
+        }
+    }
+    Ok(Some(sides))
+}
+
+/// `x` moved by whole periods to the image in `[base, base + period)`.
+fn image_from(base: f64, x: f64, period: f64) -> f64 {
+    let image = base + (x - base).rem_euclid(period);
+    // A point a rounding error short of `base` comes out a whole period on.
+    if image < base + period { image } else { base }
+}
+
+fn least_x(points: &[Vec2]) -> f64 {
+    points.iter().fold(f64::INFINITY, |least, point| least.min(point.x))
+}
+
+/// Whether every window lies strictly between the two levels, is narrower than the
+/// period, and has a box apart from every other window's, whatever period each is
+/// drawn in. Boxes, not outlines: windows that interlock are left to the other lanes.
+/// This is said of the sampled polygons, the ones a point is counted against.
+fn windows_apart(windows: &[Vec<Vec2>], (above, below): (f64, f64), period: f64) -> bool {
+    let boxes: Vec<[f64; 4]> = windows
+        .iter()
+        .map(|window| {
+            window.iter().fold([f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY], |b, p| {
+                [b[0].min(p.x), b[1].max(p.x), b[2].min(p.y), b[3].max(p.y)]
+            })
+        })
+        .collect();
+    boxes.iter().enumerate().all(|(index, a)| {
+        a[2] > above && a[3] < below && a[1] - a[0] < period
+            && boxes[..index].iter().all(|b| {
+                // The other's image that starts within a period after this one's start.
+                let start = image_from(a[0], b[0], period);
+                a[3] < b[2] || b[3] < a[2] || (start > a[1] && start + (b[1] - b[0]) < a[0] + period)
+            })
+    })
 }
 
 fn covering_rim_strip_point_in_face(
@@ -1846,19 +2174,27 @@ fn covering_rim_strip_point_in_face(
     point: Vec2,
     tolerance: f64,
 ) -> Option<PolygonClass> {
-    let RimStripPrep { lower, upper, period } = prepared;
+    let RimStripPrep { lower, upper, period, more } = prepared;
     let period = *period;
-    // Boundary: proximity to either rim polyline at the query's period images.
+    let point = if more.as_ref().is_some_and(|more| more.swapped) { Vec2 { x: point.y, y: point.x } } else { point };
+    // Boundary: proximity to a loop's polyline at the query's period images; with the
+    // switch on, at the images about that loop, in whatever period it is drawn.
+    let near = |line: &[Vec2], about: f64| {
+        [-period, 0.0, period].iter().any(|shift| {
+            let image = Vec2 { x: about + shift, y: point.y };
+            line.windows(2).any(|pair| point_segment_distance(image, pair[0], pair[1]) <= tolerance)
+        })
+    };
     for rim in [lower, upper] {
-        for shift in [-period, 0.0, period] {
-            let image = Vec2 {
-                x: point.x + shift,
-                y: point.y,
-            };
-            for pair in rim.windows(2) {
-                if point_segment_distance(image, pair[0], pair[1]) <= tolerance {
-                    return Some(PolygonClass::Boundary);
-                }
+        let about = if more.is_some() { image_from(least_x(rim), point.x, period) } else { point.x };
+        if near(rim, about) {
+            return Some(PolygonClass::Boundary);
+        }
+    }
+    if let Some(more) = more {
+        for line in more.windows.iter().chain(&more.seams) {
+            if near(line, image_from(least_x(line), point.x, period)) {
+                return Some(PolygonClass::Boundary);
             }
         }
     }
@@ -1867,7 +2203,7 @@ fn covering_rim_strip_point_in_face(
     let mut crossings = 0usize;
     for rim in [lower, upper] {
         let window_base = rim[0].x.min(rim[rim.len() - 1].x);
-        let x = window_base + (point.x - window_base).rem_euclid(period);
+        let x = if more.is_some() { image_from(window_base, point.x, period) } else { window_base + (point.x - window_base).rem_euclid(period) };
         for pair in rim.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             if (a.x > x) != (b.x > x) {
@@ -1877,6 +2213,12 @@ fn covering_rim_strip_point_in_face(
                 }
             }
         }
+    }
+    // A window, narrower than the period, takes away what it encloses at the one image
+    // of the query that can lie in it.
+    for window in more.iter().flat_map(|more| &more.windows) {
+        let image = Vec2 { x: image_from(least_x(window), point.x, period), y: point.y };
+        crossings += usize::from(polygon_parity_inside(image, window));
     }
     Some(if crossings % 2 == 1 {
         PolygonClass::Inside
@@ -1931,6 +2273,7 @@ pub fn prepare_generic(face: &FaceRecord, prepared: &PreparedFace) -> Result<Gen
         chord_count,
         index: std::cell::OnceCell::new(),
         distance_cutoff: std::cell::OnceCell::new(),
+        reaches: std::cell::OnceCell::new(),
     })
 }
 
@@ -2317,6 +2660,19 @@ fn trace_lane(face: &FaceRecord, point: Vec2, lane: &str, class: PolygonClass) {
     }
 }
 
+/// Count a point the exact torus rims left open, and under `BREP_DEBUG_TORUS_RIMS` (or `BREP_DEBUG_CONTAINMENT`)
+/// say who answered it, with every digit, so that its side can be checked elsewhere.
+fn note_true_rims_left_open(face: &FaceRecord, point: Vec2, tolerance: f64, answer: &Result<Option<PolygonClass>, String>) {
+    containment_profile(|p| p.true_rims_left_open += 1);
+    if debug_flag!("BREP_DEBUG_TORUS_RIMS") || containment_trace_enabled() {
+        let answer = match answer {
+            Ok(Some(class)) => format!("today's band answered {class:?}"),
+            Ok(None) => "no band answer".into(),
+            Err(error) => format!("today's band failed ({error})"),
+        };
+        eprintln!("true rim unresolved, {answer}: face={} uv=({}, {}) tolerance={tolerance}", face.id, point.x, point.y);
+    }
+}
 
 /// A lane [`parameter_point_in_face`] answers in, with what it prepared.
 enum Lane<'a> {
@@ -2340,10 +2696,17 @@ fn lane_from<'a>(
     from: usize,
 ) -> Result<(usize, Lane<'a>), String> {
     if from == 0 {
-        let band = timed_lane(&prepared.seam_band, || prepare_seam_band(face), |p, ms| {
-            p.seam_band_preps += 1;
-            p.seam_band_ms += ms;
-        })?;
+        let true_rims = !matches!(prepared.seam_band.get(), Some(Ok(SeamBandPrep::NotApplicable)))
+            && switch!(TRUE_TORUS_RIMS_SWITCH, false);
+        if true_rims {
+            let band = seam_band(face, prepared, true)?;
+            if !matches!(band, SeamBandPrep::NotApplicable | SeamBandPrep::Declined) {
+                return Ok((0, Lane::SeamBand(band)));
+            }
+        }
+        // A face the exact rims cannot be proven on keeps the reading it has without the switch: the generic scan
+        // has no rule for a loop that winds the chart.
+        let band = seam_band(face, prepared, false)?;
         if !matches!(band, SeamBandPrep::NotApplicable | SeamBandPrep::Declined) {
             return Ok((0, Lane::SeamBand(band)));
         }
@@ -2375,6 +2738,14 @@ fn lane_from<'a>(
     Ok((4, Lane::Generic))
 }
 
+fn seam_band<'a>(face: &FaceRecord, prepared: &'a PreparedFace, true_rims: bool) -> Result<&'a SeamBandPrep, String> {
+    let slot = if true_rims { &prepared.true_seam_band } else { &prepared.seam_band };
+    timed_lane(slot, || prepare_seam_band_with_policy(face, true_rims), |p, ms| {
+        p.seam_band_preps += 1;
+        p.seam_band_ms += ms;
+    })
+}
+
 /// Which lane of [`parameter_point_in_face`] a face's questions go to, read off
 /// the face alone — the kernel's own lane selection, through the same prepared
 /// data the query uses, for a caller that answers some containment questions
@@ -2404,7 +2775,10 @@ fn lane_from<'a>(
 ///    more than `1e-3` period, each loop travelling one period to within `2e-2`
 ///    period and closing in v to within `1e-3` of the v span, opposite
 ///    directions, v hulls apart by more than `1e-6` of the v span, and the lower
-///    rim travelling +u exactly when the face is `same_sense`.
+///    rim travelling +u exactly when the face is `same_sense`. With
+///    `BREP_RIM_STRIP_WINDOWS` on, also closed in exactly v (u and v exchanged), with
+///    further loops as windows between the rims, and a wall that keeps its seam edge
+///    when a loop crosses the seam.
 /// 5. [`Generic`](ContainmentLane::Generic): everything else.
 ///
 /// Sampling is [`trim_sample_count`] chords per pcurve at [`trim_station`]
@@ -2423,6 +2797,7 @@ pub fn containment_lane(face: &FaceRecord) -> Result<ContainmentLane, String> {
         Lane::Horizon(horizon) => ContainmentLane::WrappedHorizon {
             loops: horizon.loops.clone(),
             u_period: horizon.u_period,
+            every_turn: horizon_every_turn().then_some(horizon.reach),
             cross_frame: horizon_cross_frame(),
         },
         Lane::RimStrip(_) => ContainmentLane::CoveringRimStrip,
@@ -2442,15 +2817,20 @@ pub enum ContainmentLane {
     /// goes on to the lanes after it.
     SphereCap,
     /// The wrapped-horizon lane: answers every point. Within the query's
-    /// tolerance of a chord of `loops` at `u − u_period`, `u` or `u + u_period`
-    /// it is `Boundary`; otherwise each loop's even-odd count (crossings of +u,
-    /// half-open in v) at the three images summed mod 2, odd being `Inside`.
+    /// tolerance of a chord of `loops` at `u − u_period`, `u`, `u + u_period`, or
+    /// with `every_turn` also at the further turns of [`horizon_turns`] (`Err` past
+    /// its limit), it is `Boundary`; otherwise each loop's even-odd count
+    /// (crossings of +u, half-open in v) at those images summed mod 2, odd being
+    /// `Inside`.
     /// `cross_frame` is always `true`.
     WrappedHorizon {
         /// Each loop's samples, unwrapped sample to sample across the seam:
         /// the lane's own polygons, closed from last sample to first.
         loops: Vec<Vec<Vec2>>,
         u_period: f64,
+        /// Where a loop that winds on is counted at all its turns: the least and
+        /// the greatest u of `loops`.
+        every_turn: Option<[f64; 2]>,
         cross_frame: bool,
     },
     /// The covering-rim-strip lane: answers every point.
@@ -2530,13 +2910,19 @@ fn point_in_prepared_face(
     loop {
         let (position, lane) = lane_from(face, prepared, from)?;
         let answer = match lane {
-            Lane::SeamBand(band) => {
-                seam_band_point_in_face(band, point, tolerance).map(|class| ("seam_band", class))
-            }
+            Lane::SeamBand(band) => match (band, seam_band_point_in_face(band, point, tolerance)) {
+                (SeamBandPrep::TrueRims(_), Some(class)) => Some(("seam_band (true rims)", class)),
+                // A point the exact rims leave open is answered as without the switch.
+                (SeamBandPrep::TrueRims(_), None) => {
+                    let answer = seam_band(face, prepared, false).map(|band| seam_band_point_in_face(band, point, tolerance));
+                    note_true_rims_left_open(face, point, tolerance, &answer);
+                    answer?.map(|class| ("seam_band (point left open)", class))
+                }
+                (_, answer) => answer.map(|class| ("seam_band", class)),
+            },
             Lane::SphereCap(cap) => winding_sphere_cap_point_in_face(cap, point, tolerance)
                 .map(|class| ("winding_sphere_cap", class)),
-            Lane::Horizon(horizon) => wrapped_horizon_point_in_face(face, horizon, point, tolerance, scan)
-                .map(|class| ("wrapped_horizon", class)),
+            Lane::Horizon(horizon) => Some(("wrapped_horizon", wrapped_horizon_point_in_face(face, horizon, point, tolerance, scan)?)),
             Lane::RimStrip(strip) => covering_rim_strip_point_in_face(strip, point, tolerance)
                 .map(|class| ("covering_rim_strip", class)),
             Lane::Generic => break,
@@ -2551,6 +2937,49 @@ fn point_in_prepared_face(
         p.generic_preps += 1;
         p.generic_ms += ms;
     })?;
+    // The sphere's own lane answers on the ball: a pole is not a matter of parity.
+    if by_curve::enabled() && sphere_chart_atlas(face).is_none() {
+        let read = by_curve::stored_trims(face, generic, point, tolerance);
+        let proved = match read {
+            StoredTrims::Proved(class) => Some(class),
+            StoredTrims::Unproved | StoredTrims::Unread => None,
+        };
+        if containment_profile_started().is_some() {
+            // The older answer is asked for the counters alone: its error is counted, never returned for the proof's.
+            let older = proved.map(|_| generic_point_in_face(face, prepared, generic, point, tolerance, scan));
+            containment_profile(|p| match (read, proved, older) {
+                (StoredTrims::Unread, ..) => p.by_curve_unread += 1,
+                (_, Some(class), Some(older)) => {
+                    p.by_curve_asked += 1;
+                    p.by_curve_boundary += u64::from(class == PolygonClass::Boundary);
+                    p.by_curve_older_failed += u64::from(older.is_err());
+                    p.by_curve_moved += u64::from(older.is_ok_and(|older| older != class));
+                }
+                _ => {
+                    p.by_curve_asked += 1;
+                    p.by_curve_unproved += 1;
+                }
+            });
+        }
+        if let Some(class) = proved {
+            trace_lane(face, point, "stored trims", class);
+            return Ok(class);
+        }
+    }
+    generic_point_in_face(face, prepared, generic, point, tolerance, scan)
+}
+
+/// The generic lane: the parity of the crossings with the chords, overruled by the side of the curve under the nearest
+/// chord where the point is no farther from it than the chord is long. With `BREP_FACE_COUNT_BY_CURVE` on it is asked
+/// only for what [`by_curve`] did not prove: there this answer carries no claim.
+fn generic_point_in_face(
+    face: &FaceRecord,
+    prepared: &PreparedFace,
+    generic: &GenericPrep,
+    point: Vec2,
+    tolerance: f64,
+    scan: ChordScan,
+) -> Result<PolygonClass, String> {
     let (crossings, boundary, nearest) = containment_scan(face, generic, point, tolerance, scan);
     if boundary {
         trace_lane(face, point, "polygon_boundary", PolygonClass::Boundary);
@@ -2662,5 +3091,7 @@ fn point_in_prepared_face(
     trace_lane(face, point, "parity (nearest curve declined)", parity);
     Ok(parity)
 }
+
+
 
 

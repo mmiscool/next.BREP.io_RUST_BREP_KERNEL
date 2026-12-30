@@ -15,6 +15,7 @@
 //! the base contact a patch of the base plane. Only the base leg's length
 //! carries the toe spline's fit, read back and bounded.
 use super::fit::{self, NoFit};
+use crate::feature_pipeline::features::{frame_sides::Sides, weld_names};
 use crate::feature_pipeline::SceneMap;
 use crate::{NurbsCurve, PointClass, PolygonClass, Vec3};
 
@@ -282,9 +283,9 @@ pub(super) fn bead(scene: &SceneMap, id: &str, curve: &NurbsCurve, picks: &[Stri
         Ok(body) => body,
         Err(refusal) => return Ok(Err(format!("the spline bead could not be lofted: {refusal}"))),
     };
-    for (i, face) in body.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
-        face.name = Some(format!("{id}:BeadFace{}", i + 1));
-    }
+    // One wall for each side in order, then the ends: up the wall, across, back.
+    weld_names::label_prism(&mut body, 3)?;
+    weld_names::name_bead(&mut body, id, &Sides::plain(["Leg1", "Cap", "Leg2"].map(str::to_string).to_vec()), Some(0));
     // Exact checks: clear of every body, and each contact backed by a slab
     // just inside its part, lofted on the contact's rails and the same rails
     // moved into the part (deep enough for the loft's patches to stand).

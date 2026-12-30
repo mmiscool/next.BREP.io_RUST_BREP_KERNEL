@@ -92,6 +92,8 @@ pub(in crate::step_import) enum ClosureNote {
     Unreadable { first: String, count: usize },
     /// No closed shell to judge (unreachable after `validate()`; kept as an arm).
     Unjudged,
+    /// A placed copy of a part whose note an earlier copy carries.
+    AsAnEarlierCopy,
     /// The gate would have refused this body and the capture lane asked for
     /// the body regardless.
     Overridden(KernelRefusal),
@@ -105,6 +107,24 @@ impl ClosureNote {
             Self::Overridden(refusal) => Some(refusal),
             _ => None,
         }
+    }
+
+    /// This note of a part where `placement` puts a copy of it.
+    pub(in crate::step_import) fn placed(&self, placement: &crate::AffineTransform, part: &str) -> Self {
+        let Self::Approximate(approximation) = self else { return self.clone() };
+        let mut placed = crate::step_import::placed_approximations(std::slice::from_ref(approximation), placement).remove(0);
+        placed.part = Some(crate::ApproximatedPart { name: part.to_string(), copies: 1 });
+        Self::Approximate(placed)
+    }
+
+    /// Whether `other` says the same of another copy; if so it is counted here.
+    pub(in crate::step_import) fn counts(&mut self, other: &Self) -> bool {
+        let (Self::Approximate(mine), Self::Approximate(other)) = (self, other) else { return true };
+        let alike = mine.code == other.code && (mine.measured - other.measured).abs() <= 1e-9 * mine.measured;
+        if let (true, Some(part)) = (alike, &mut mine.part) {
+            part.copies += 1;
+        }
+        alike
     }
 
     /// The approximation an accepted body carries, if any.
@@ -293,6 +313,7 @@ impl ClosureContext {
             edges,
             budget: None,
             fit_tolerance: None,
+            part: None,
             message,
         }
     }

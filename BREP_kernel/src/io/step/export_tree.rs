@@ -281,13 +281,13 @@ fn add_part(
 
 /// Whether a snapshot holds a component member a weld prepared in context:
 /// a namespaced body carrying a face the weld's cut left, which is named under
-/// the member's component (`ACOMP2:{weld}:Prep{side}Face{n}`). Read from the
+/// the member's component (`ACOMP2:{weld}:PREP{part}:{side}_SW`). Read from the
 /// geometry itself, so a groove that cut nothing (a square or flare groove)
 /// keeps the sub-assembly's structure.
 fn prepared_in_context(solids: &[crate::RestoredSolid], namespace: &crate::ComponentNamespace) -> bool {
     solids.iter().filter(|solid| component_prefix(&solid.name, namespace).is_some()).any(|solid| {
         solid.solid.shells.iter().flat_map(|shell| &shell.faces).any(|face| {
-            face.name.as_deref().is_some_and(|name| component_prefix(name, namespace).is_some() && name.contains(":Prep"))
+            face.name.as_deref().is_some_and(|name| component_prefix(name, namespace).is_some() && crate::feature_pipeline::features::weld_names::is_prepared_face(name))
         })
     })
 }
@@ -299,7 +299,7 @@ fn document_components(
     document: &serde_json::Value,
     part_name: &str,
 ) -> Result<(PartsLibraryMap, Vec<(String, String, Mat4)>), String> {
-    let request: HistoryRequest = serde_json::from_value(document.clone()).map_err(|error| {
+    let request: HistoryRequest = crate::feature_pipeline::request_of(document).map_err(|error| {
         format!("export_step: part '{part_name}' document does not parse: {error}")
     })?;
     let env = Env::build(&request.expressions, &request.configurator).unwrap_or_else(Env::poisoned);

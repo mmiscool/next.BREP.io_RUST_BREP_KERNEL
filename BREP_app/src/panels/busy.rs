@@ -124,8 +124,18 @@ pub fn engine_activities(engine: &EngineState, document: u64, title: Option<&str
     if engine.mesh_imports_pending() {
         push("meshImport", of("Reconstructing mesh"), false);
     }
+    if let Some((file, step)) = engine.scad_import_step() {
+        use brep_render::scad_import::ScadImportStep;
+        let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        let doing = match step {
+            ScadImportStep::Running(_) => "running the program".to_string(),
+            ScadImportStep::Writing(feature) => format!("writing {feature}"),
+            ScadImportStep::Joining => "working out outlines".to_string(),
+        };
+        push("scadImport", format!("Importing {file} — {doing}"), true);
+    }
     if engine.step_probes_pending() {
-        push("stepProbe", of("Reading STEP structure"), false);
+        push("stepProbe", of("Reading STEP file"), true);
     }
     if engine.sheet_lines_pending() {
         push("sheetLines", of("Drawing sheet views"), false);

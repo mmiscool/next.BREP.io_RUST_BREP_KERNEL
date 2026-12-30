@@ -103,12 +103,14 @@
 //! # Name fidelity (contract rule 2)
 //!
 //! Side faces in INPUT-curve order, then bottom cap = START, top cap = END (the
-//! loft order `sweep_profile_along_path` produces):
-//!   - side `i`  → `${edgeName}_SWP`  (missing name → the `"EDGE"` fallback)
-//!   - START cap → `${featureID}_START`
-//!   - END cap   → `${featureID}_END`
-//! There is NO `${id}:` feature tag here (unlike SW) — the
-//! names are bare. Solid name `featureID || "PathSweep"`.
+//! loft order `sweep_profile_along_path` produces): the sweep standard, with
+//! `id = featureID || "PathSweep"` (also the solid's name):
+//!   - side `i`  → `{id}:{edgeName}_SW`  (missing name → the `"EDGE"` fallback)
+//!   - START cap → `{cap_base}:L{loopId}_START`
+//!   - END cap   → `{cap_base}:L{loopId}_END`
+//! where `cap_base` is `{id}:{sketch}:PROFILE` for a sketch profile and
+//! `{id}:{face}` for a face profile, and the un-keyed `{cap_base}_START/_END`
+//! are the containers.
 //!
 //! A RING has no caps, so its faces are the side walls and NOTHING else — the cap
 //! names are not merely unused, they are not registered, because a container
@@ -199,10 +201,14 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     let anchor = crate::profile_anchor(&first_outer.curves)
         .map_err(|error| format!("path sweep: {error}"))?;
 
-    // Per-loop cap names keyed off each region's STABLE loop identity, with the
-    // un-keyed `{feature_id}_START/_END` as the containers standing for all of
-    // them (see `common::CapNames`).
-    let caps = common::CapNames::new(feature_id, &profile.regions);
+    // The sweep standard, as Extrude names its faces: walls `{id}:{edge}_SW`,
+    // caps under `cap_base` = `{id}:{sketch}:PROFILE` for a sketch profile and
+    // `{id}:{face}` for a face profile. Per-loop cap names keyed off each
+    // region's STABLE loop identity, with the un-keyed `{cap_base}_START/_END` as
+    // the containers standing for all of them (see `common::CapNames`).
+    let tag = format!("{feature_id}:");
+    let cap_base = if from_face { format!("{tag}{profile_name}") } else { format!("{tag}{profile_name}:PROFILE") };
+    let caps = common::CapNames::new(&cap_base, &profile.regions);
 
     // One swept solid per REGION, unioned below.
     let mut region_solids = Vec::with_capacity(profile.regions.len());
@@ -268,12 +274,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             }));
         }
 
-        // Face names: `[${edgeName}_SWP..., ${id}_START, ${id}_END]` (INPUT-curve
+        // Face names: `[{id}:{edgeName}_SW..., {cap_base}…_START, …_END]` (INPUT-curve
         // order). A MITRED path — a cornered polyline, built as one exact piece
         // per segment joined on each joint's bisector plane — has a wall per
         // (path segment × profile edge) instead, in that order, so each one is
-        // keyed by its segment as `${edgeName}:${segment}_SWP` with the un-keyed
-        // `${edgeName}_SWP` registered as the CONTAINER standing for that profile
+        // keyed by its segment as `{id}:{edgeName}:{segment}_SW` with the un-keyed
+        // `{id}:{edgeName}_SW` registered as the CONTAINER standing for that profile
         // edge's wall along every segment. Without the key several faces would
         // share one name and a downstream reference would resolve to whichever
         // the boolean happened to order first.
@@ -305,17 +311,17 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             // Only the ONE-wall envelope folds the other edges' names into it.
             envelope_regions[region_index] = walls == 1;
             for index in 0..walls {
-                face_names.push(format!("{}_SWP", wall_base(index)));
+                face_names.push(common::WallNames::wall(&tag, &wall_base(index)));
             }
         } else if mitred {
             for segment in 0..path.len() {
                 for index in 0..side_count {
-                    face_names.push(format!("{}:{}_SWP", wall_base(index), path.name(segment)));
+                    face_names.push(common::WallNames::segment_wall(&tag, &wall_base(index), &path.name(segment)));
                 }
             }
         } else {
             for index in 0..side_count {
-                face_names.push(format!("{}_SWP", wall_base(index)));
+                face_names.push(common::WallNames::wall(&tag, &wall_base(index)));
             }
         }
         // A CLOSED path sweeps a capless RING: the closed loft emits one face per
@@ -394,19 +400,19 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     } else {
         (caps.starts(), caps.ends())
     };
-    common::stamp_sweep_roles_multi(&solid, "_SWP", &cap_starts, &cap_ends);
+    common::stamp_sweep_roles_multi(&solid, common::WallNames::SUFFIX, &cap_starts, &cap_ends);
 
     let mut containers = if path.closed {
         Vec::new()
     } else {
         caps.containers()
     };
-    // A MITRED path names a wall per segment, so the un-keyed `${edgeName}_SWP`
+    // A MITRED path names a wall per segment, so the un-keyed `{id}:{edgeName}_SW`
     // becomes the CONTAINER standing for all of them — the same relationship the
     // per-loop caps have with their un-keyed names, and the spelling a reference
     // stored before the path was given a corner already uses.
     // An ENVELOPE region's one revolved wall is named for profile edge 0; every
-    // other edge's `_SWP` name is registered as a container standing for it, so
+    // other edge's wall name is registered as a container standing for it, so
     // a reference to any edge's wall resolves to the face that is there.
     for (region_index, region) in profile.regions.iter().enumerate() {
         if !envelope_regions[region_index] {
@@ -424,9 +430,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| "EDGE".to_string())
         };
-        let wall = format!("{}_SWP", base(0));
+        let wall = common::WallNames::wall(&tag, &base(0));
         for index in 1..outer.curves.len() {
-            let name = format!("{}_SWP", base(index));
+            let name = common::WallNames::wall(&tag, &base(index));
             if name != wall {
                 containers.push((name, vec![wall.clone()]));
             }
@@ -446,9 +452,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| "EDGE".to_string());
                 let members = (0..path.len())
-                    .map(|segment| format!("{base}:{}_SWP", path.name(segment)))
+                    .map(|segment| common::WallNames::segment_wall(&tag, &base, &path.name(segment)))
                     .collect();
-                containers.push((format!("{base}_SWP"), members));
+                containers.push((common::WallNames::wall(&tag, &base), members));
             }
         }
     }

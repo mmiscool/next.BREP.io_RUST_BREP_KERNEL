@@ -27,13 +27,14 @@ pub use brep_render::brep_kernel::family::{
 };
 
 /// The table a document carries, or an empty one when it has none (or the
-/// block does not parse).
-pub fn read_table(history_json: &str) -> FamilyTable {
-    serde_json::from_str::<serde_json::Value>(history_json)
-        .ok()
-        .and_then(|document| document.get(FAMILY_TABLE_KEY).cloned())
-        .and_then(|block| serde_json::from_value(block).ok())
-        .unwrap_or_default()
+/// document does not parse). An error, the sentence for the user, for a table
+/// that cannot be read.
+pub fn read_table(history_json: &str) -> Result<FamilyTable, String> {
+    let document: serde_json::Value = serde_json::from_str(history_json).unwrap_or_default();
+    match document.get(FAMILY_TABLE_KEY) {
+        None | Some(serde_json::Value::Null) => Ok(FamilyTable::default()),
+        Some(block) => serde_json::from_value(block.clone()).map_err(|_| brep_render::unreadable::sentence(FAMILY_TABLE_KEY)),
+    }
 }
 
 /// `history_json` with its table replaced by `table`. Every other field is
@@ -344,7 +345,10 @@ pub fn generate_family(
     family_identity: Option<&str>,
     family_json: &str,
 ) -> GenerateReport {
-    let table = read_table(family_json);
+    let table = match read_table(family_json) {
+        Ok(table) => table,
+        Err(reason) => return GenerateReport { rows: vec![RowOutcome::Failed { part_number: String::new(), reason }] },
+    };
     let fail_all = |reason: &str| GenerateReport {
         rows: table
             .rows

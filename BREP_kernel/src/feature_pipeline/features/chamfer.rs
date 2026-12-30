@@ -38,7 +38,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             return Ok(result);
         }
         let mut refused =
-            ctx.fail(super::fillet::unresolved_refusal("chamfer", &result.unresolved));
+            ctx.fail(super::fillet::unresolved_refusal("chamfer", ctx.scene, &result.unresolved));
         refused.unresolved = result.unresolved;
         return Ok(refused);
     };
@@ -113,6 +113,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // The blend's refusal keeps its class through the feature's wrap.
     .map_err(|error| error.with_message(|error| format!("chamfer failed: {error}")))?;
 
+    common::note_flat_caps(&mut result, &target, &blend_names, &blended, "Chamfer", "chamfer");
     result.added.push(common::register_added(blended, &target.name));
     result.removed.push(target.name);
     Ok(result)

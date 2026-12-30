@@ -265,7 +265,8 @@ impl RepeatedHierarchy {
                         && (component.symbol != other.symbol
                             || component.gates != other.gates
                             || component.pin_functions != other.pin_functions
-                            || component.value != other.value)
+                            || component.value != other.value
+                            || component.fields != other.fields)
                     {
                         return Err(format!(
                             "Sheet '{name}' component {} differs from its shared symbol",

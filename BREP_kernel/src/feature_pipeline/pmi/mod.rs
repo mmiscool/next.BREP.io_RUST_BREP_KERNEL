@@ -1393,7 +1393,7 @@ fn reference_solid(scene: &SceneMap, reference: &str) -> Option<String> {
         .map(|face| face.handle)
         .or_else(|| scene.resolve_edge(reference).map(|edge| edge.handle))
         .or_else(|| scene.resolve_solid(reference))?;
-    scene.solids.iter().find(|(_, h)| **h == handle).map(|(name, _)| name.clone())
+    scene.name_of_solid(handle).map(str::to_string)
 }
 
 /// Resolve one annotation through its type's resolver into a report row:

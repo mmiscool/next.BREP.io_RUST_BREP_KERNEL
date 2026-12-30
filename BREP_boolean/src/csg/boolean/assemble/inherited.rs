@@ -40,8 +40,9 @@
 //! LOOP and BODY, fail closed: per loop the worst joint gap, read finite at
 //! every joint ([`checked_loop_gap`]), may not grow past `max(before, bar)`
 //! with every accepted override in place; per body every closed shell's trim
-//! vector-area residual must be finite before and after and no worse
-//! ([`shell_residuals_admit`]), or every refit trim goes back. An unread
+//! vector-area residual must be finite before and after and no worse (under
+//! `BREP_REFIT_GROWS_WITHIN_BAR`: by no more than a small part of its bar;
+//! [`shell_residuals_admit`]), or every refit trim goes back. An unread
 //! reading anywhere declines (nothing in here aborts the operation). The
 //! caller's stage transaction (validate, then restore) covers the result too.
 //! `BREP_INHERITED_TRIM_REFIT=0` is a diagnostic A/B hatch: nothing is read
@@ -78,9 +79,61 @@ pub fn loop_admits(before: Option<f64>, after: Option<f64>, bar: f64) -> bool {
 }
 
 /// The body admission on the closed shells' trim residual lengths, in shell
-/// order: the same number, every one finite before and after, none worse.
-pub fn shell_residuals_admit(before: &[f64], after: &[f64]) -> bool {
-    before.len() == after.len() && before.iter().zip(after).all(|(b, a)| b.is_finite() && a.is_finite() && a <= b)
+/// order: the same number, every one finite before and after, none worse; or,
+/// with `part` over 0, worse by no more than that part of the shell's own
+/// closure bar ([`grew_within_bar`]).
+///
+/// A refit moves a trim onto its edge; where the trim's strip cancelled
+/// another in the shell's sum, that sum grows by next to nothing. On one
+/// measured shell eight trims went from 1.07e-4 mm off their edges to
+/// 1.1e-7 and all went back, for a sum of 1.20945e-6 that read 1.20978e-6 mm2
+/// after, under a bar of 5.1e-5.
+pub fn shell_residuals_admit(before: &[ShellResidual], after: &[ShellResidual], part: f64) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(b, a)| {
+            b.residual.is_finite() && a.residual.is_finite() && (a.residual <= b.residual || grew_within_bar(b, a, part))
+        })
+}
+
+/// The same shell, scanned to its end both times, grew by at most `part` of
+/// its bar and stays under it. A refit moves no edge, so the bar is the same
+/// before and after; the smaller is asked, and both have to be numbers.
+fn grew_within_bar(before: &ShellResidual, after: &ShellResidual, part: f64) -> bool {
+    let bar = before.bar.min(after.bar);
+    part > 0.0
+        && before.shell == after.shell
+        && before.whole
+        && after.whole
+        && before.bar.is_finite()
+        && after.bar.is_finite()
+        && bar > 0.0
+        && after.residual <= bar
+        && after.residual - before.residual <= part * bar
+}
+
+/// What the closure scan reads of one closed shell, areas in mm2.
+#[derive(Clone, Copy, Debug)]
+pub struct ShellResidual {
+    pub shell: u64,
+    pub residual: f64,
+    /// The area bar the shell's closure is read against.
+    pub bar: f64,
+    /// The scan's own estimate of its integration error.
+    pub error: f64,
+    /// Every face was read.
+    pub whole: bool,
+}
+
+impl ShellResidual {
+    fn of(shell: &crate::ShellVectorArea) -> Self {
+        Self { shell: shell.shell, residual: shell.trim_residual.length(), bar: shell.bar, error: shell.quadrature_error, whole: !shell.gave_up }
+    }
+}
+
+/// `BREP_REFIT_GROWS_WITHIN_BAR=1`: a batch of refits may raise a shell's
+/// closure residual by this part of its bar. Default off: not at all.
+fn admitted_growth() -> f64 {
+    if crate::switch!("BREP_REFIT_GROWS_WITHIN_BAR", false) { 0.01 } else { 0.0 }
 }
 
 /// The worst joint gap around `face`'s loop `loop_index` with `overrides`
@@ -719,13 +772,13 @@ pub fn challenge_inherited_trims_scoped(
     let (mut read_ms, mut gate_ms) = (0.0f64, 0.0f64);
     let clock = || profile.then(web_time::Instant::now);
     let since = |start: Option<web_time::Instant>| start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
-    let closed_residuals = |solid: &BrepSolid| -> Option<Vec<f64>> {
+    let closed_residuals = |solid: &BrepSolid| -> Option<Vec<ShellResidual>> {
         let started = clock();
         let report = crate::shell_vector_areas(solid);
         scan_ms.set(scan_ms.get() + since(started));
-        report.unreadable.is_empty().then(|| report.shells.iter().filter(|shell| shell.closed).map(|shell| shell.trim_residual.length()).collect())
+        report.unreadable.is_empty().then(|| report.shells.iter().filter(|shell| shell.closed).map(ShellResidual::of).collect())
     };
-    let mut before: Option<Option<Vec<f64>>> = None;
+    let mut before: Option<Option<Vec<ShellResidual>>> = None;
     // INHERITED READ BEFORE FITS: every body is read before its first
     // fit. The read is still lazy (taken only when a pair asks for a fit), and
     // it costs one scan where fits are declined on a readable body. A helmet
@@ -884,7 +937,7 @@ pub fn challenge_inherited_trims_scoped(
     if let Some((centroids, reads_before)) = &traced {
         volume_reference_trace(reads_before, &shell_trace_reads(solid), centroids);
     }
-    let admitted = matches!((&before, &after), (Some(b), Some(a)) if shell_residuals_admit(b, a));
+    let admitted = matches!((&before, &after), (Some(b), Some(a)) if shell_residuals_admit(b, a, admitted_growth()));
     if profile {
         profile_line!("assemble.inherited_gate scan_total_ms={:.2} uses={} admitted={admitted}", scan_ms.get(), replaced.len());
     }

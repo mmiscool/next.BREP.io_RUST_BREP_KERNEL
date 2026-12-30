@@ -143,6 +143,20 @@ fn fillet_edges_with_rim(
             return Err(refusal);
         }
     }
+    // The swallowed face's route rounds a body of its own: the rims are the
+    // ones picked on this one.
+    brep_blend::fillet::picked_rim::with_picked(solid, &points, || round_or_adapt(solid, &points, names.as_deref(), radius, options, name))
+}
+
+/// `fillet_edges_with_rim`'s build of the widened selection.
+fn round_or_adapt(
+    solid: &BrepSolid,
+    points: &[Vec3],
+    names: Option<&[String]>,
+    radius: f64,
+    options: FilletOptions,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     let round = |base: &BrepSolid, points: &[Vec3], names: Option<&[String]>, radius: f64| {
         let refused = match fillet_edges(base, points, names, radius, false, name) {
             Ok(built) => return Ok(built),
@@ -155,12 +169,12 @@ fn fillet_edges_with_rim(
         }
     };
     let notes_mark = brep_blend::blend::blend_notes_mark();
-    let refused = match round(solid, &points, names.as_deref(), radius) {
+    let refused = match round(solid, points, names, radius) {
         Ok(built) => return Ok(built),
         Err(refused) => refused,
     };
     if options.adaptive_radius && crate::fillet_adaptive::answers(&refused) {
-        if let Some(adapted) = crate::fillet_adaptive::adaptive_round(solid, &points, names.as_deref(), names.as_deref(), radius, notes_mark, &refused, &round) {
+        if let Some(adapted) = crate::fillet_adaptive::adaptive_round(solid, points, names, names, radius, notes_mark, &refused, &round) {
             return adapted;
         }
     }

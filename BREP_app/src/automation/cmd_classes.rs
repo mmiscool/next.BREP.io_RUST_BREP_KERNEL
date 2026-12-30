@@ -170,6 +170,7 @@ fn plm_generate(_key: String, _answer: impl Fn(&family_table::GenerateReport, u6
 fn family_table_get(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     let engine = ctx.app.docs.engine();
+    engine.history.block_readable(family_table::FAMILY_TABLE_KEY)?;
     Ok(Outcome::Done(json!({
         "class": document_class::document_class(engine).slug(),
         "table": serde_json::to_value(family_table::engine_table(engine)).unwrap_or(Value::Null),
@@ -190,6 +191,7 @@ fn family_table_set(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
 fn template_inputs_get(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     let engine = ctx.app.docs.engine();
+    engine.history.block_readable(template::TEMPLATE_INPUTS_KEY)?;
     Ok(Outcome::Done(json!({
         "class": document_class::document_class(engine).slug(),
         "inputs": serde_json::to_value(template::engine_inputs(engine)).unwrap_or(Value::Null),

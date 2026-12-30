@@ -6,7 +6,7 @@
 //! Everything is written by `brep_ecad_core::fabrication` from the document's
 //! `pcb` block, the same block the PCB editor stores every edit into. This module
 //! only finds that block and names the files.
-use brep_ecad_core::fabrication::Fabrication;
+use brep_ecad_core::fabrication::{Fabrication, Unfitted};
 use brep_ecad_core::Document;
 use brep_render::engine_state::EngineState;
 
@@ -17,7 +17,8 @@ pub enum Output {
     Bundle,
     /// The pick-and-place (centroid) CSV.
     PickPlace,
-    /// The electronics BOM CSV: references grouped by value and footprint.
+    /// The electronics BOM CSV: references grouped by value, footprint and
+    /// part numbers.
     Bom,
     /// The schematic's netlist as KiCad writes one (`.net`), for another tool.
     /// It needs parts on the schematic, not on the board.
@@ -85,33 +86,52 @@ pub fn board_document(engine: &EngineState) -> Result<Document, String> {
         .history
         .pcb_block()
         .ok_or("this document has no PCB; draw a schematic and place its parts on the board first")?;
-    Document::from_value(block.clone())
+    Document::from_value_of(block.clone(), brep_ecad_core::DocumentKind::Schematic)
 }
 
 /// The whole fabrication bundle for a document named `name`.
-pub fn bundle(engine: &EngineState, name: &str) -> Result<Fabrication, String> {
-    board_document(engine)?.fabrication(base(name))
+pub fn bundle(engine: &EngineState, name: &str, unfitted: Unfitted) -> Result<Fabrication, String> {
+    board_document(engine)?.fabrication_with(base(name), unfitted)
 }
 
-/// One text output: a CSV, or the netlist of a document named `name`.
-pub fn text(engine: &EngineState, output: Output, name: &str) -> Result<String, String> {
+/// Whether a part is set not to be fitted: when the Export dialog asks what
+/// the assembly files do with it.
+pub fn has_unfitted(engine: &EngineState) -> bool {
+    let fitting = |c: &serde_json::Value| c.pointer("/fitting/do_not_populate").and_then(|v| v.as_bool());
+    engine
+        .history
+        .pcb_block()
+        .and_then(|block| block.get("components"))
+        .and_then(|components| components.as_array())
+        .is_some_and(|components| components.iter().any(|c| fitting(c) == Some(true)))
+}
+
+/// One text output, a CSV or the netlist of a document named `name`, and what
+/// to read before ordering with it.
+pub fn text(engine: &EngineState, output: Output, name: &str, unfitted: Unfitted) -> Result<(String, Vec<String>), String> {
     match output {
         Output::Netlist => {
             let document = board_document(engine)?;
             document.validate()?;
-            document.kicad_netlist(base(name))
+            Ok((document.kicad_netlist(base(name))?, vec![]))
         }
-        _ => csv(engine, output),
+        _ => csv(engine, output, unfitted),
     }
 }
 
-/// One CSV on its own.
-pub fn csv(engine: &EngineState, output: Output) -> Result<String, String> {
+/// One CSV on its own, and what to read before ordering with it.
+pub fn csv(engine: &EngineState, output: Output, unfitted: Unfitted) -> Result<(String, Vec<String>), String> {
     let document = board_document(engine)?;
     document.validate()?;
-    Ok(match output {
-        Output::PickPlace => document.pick_and_place_csv(),
-        _ => document.electronics_bom_csv(),
-    })
+    let mut notes = vec![];
+    let text = match output {
+        Output::PickPlace => document.pick_and_place_csv(unfitted),
+        _ => {
+            notes.extend(document.unsettled_notes(unfitted));
+            document.electronics_bom_csv(unfitted)
+        }
+    };
+    notes.extend(document.unfitted_note(unfitted));
+    Ok((text, notes))
 }
 

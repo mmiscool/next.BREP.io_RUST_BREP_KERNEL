@@ -1,7 +1,7 @@
 use super::EngineState;
 use crate::camera::Aabb;
 use crate::scene::{DisplayMesh, SolidDisplay};
-use brep_kernel::{Mesh, MeshChordAudit, MAX_EXPORT_MESH_TRIANGLES};
+use brep_kernel::{Mesh, MeshChordAudit, Numbers, MAX_EXPORT_MESH_TRIANGLES};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -50,6 +50,16 @@ pub enum MeshExportKind {
     Glb,
     ThreeMf,
     ThreeMfBambu,
+}
+
+impl MeshExportKind {
+    /// The numbers its writer puts down for the positions it is given.
+    pub(super) fn numbers(self) -> Numbers {
+        match self {
+            Self::Obj => Numbers::Double,
+            Self::Stl | Self::StlAscii | Self::Glb | Self::ThreeMf | Self::ThreeMfBambu => Numbers::Single,
+        }
+    }
 }
 
 pub enum MeshExportPayload {
@@ -157,6 +167,13 @@ impl MeshExportAccuracy {
     }
 }
 
+/// A finished mesh export with what is said about it.
+struct PreparedExport<'a> {
+    bodies: Vec<ExportMeshBody<'a>>,
+    notes: Vec<String>,
+    report: Option<MeshExportAccuracy>,
+}
+
 pub(super) struct ExportMeshBody<'a> {
     pub(super) name: &'a str,
     pub(super) mesh: Mesh,
@@ -167,23 +184,35 @@ impl EngineState {
     pub(super) fn mesh_export_bodies(
         &self,
         quality: MeshExportQuality,
+        numbers: Numbers,
     ) -> Result<Vec<ExportMeshBody<'_>>, String> {
-        self.prepare_mesh_export::<false>(quality).map(|(bodies, _)| bodies)
+        self.prepare_mesh_export::<false>(quality, numbers).map(|made| made.bodies)
+    }
+
+    /// The bodies of a mesh file and its notices, one a body with a face whose triangles do not have its area.
+    pub(super) fn noted_mesh_export_bodies(
+        &self,
+        quality: MeshExportQuality,
+        numbers: Numbers,
+    ) -> Result<(Vec<ExportMeshBody<'_>>, Vec<String>), String> {
+        self.prepare_mesh_export::<false>(quality, numbers).map(|made| (made.bodies, made.notes))
     }
 
     pub(super) fn audited_mesh_export_bodies(
         &self,
         quality: MeshExportQuality,
-    ) -> Result<(Vec<ExportMeshBody<'_>>, MeshExportAccuracy), String> {
-        let (bodies, report) = self.prepare_mesh_export::<true>(quality)?;
-        Ok((bodies, report.expect("explicit audited mesh export")))
+        numbers: Numbers,
+    ) -> Result<(Vec<ExportMeshBody<'_>>, MeshExportAccuracy, Vec<String>), String> {
+        let made = self.prepare_mesh_export::<true>(quality, numbers)?;
+        Ok((made.bodies, made.report.expect("explicit audited mesh export"), made.notes))
     }
 
     fn prepare_mesh_export<const AUDIT: bool>(
         &self,
         quality: MeshExportQuality,
-    ) -> Result<(Vec<ExportMeshBody<'_>>, Option<MeshExportAccuracy>), String> {
-        self.plugin_export_ready()?;
+        numbers: Numbers,
+    ) -> Result<PreparedExport<'_>, String> {
+        self.export_ready()?;
         quality.validate()?;
         let tools = self.tool_bodies();
         let bodies: Vec<_> = self.scene.solids().iter()
@@ -193,7 +222,16 @@ impl EngineState {
             if AUDIT {
                 return Err("mesh export chord check requires an explicit quality preset".into());
             }
-            return Ok((bodies.into_iter().map(display_body).collect(), None));
+            // The meshes on screen carry their notices; a mesh of another quality is judged by itself below.
+            let mut notes = Vec::new();
+            let bodies = bodies.into_iter().map(|body| {
+                let (prepared, refused) = display_body(body, numbers);
+                notes.extend(body.drawn_off.clone());
+                notes.extend(refused.then(|| picture_refused_note(&body.name)));
+                notes.extend(nothing_left_note(&prepared, numbers));
+                prepared
+            }).collect();
+            return Ok(PreparedExport { bodies, notes, report: None });
         }
         let mut bounds = Aabb::empty();
         for body in &bodies {
@@ -223,27 +261,32 @@ impl EngineState {
         };
         let mut count = 0;
         let mut result = Vec::with_capacity(bodies.len());
+        let mut notes = Vec::new();
         for body in bodies {
             let (prepared, exact) = if body.source_handle == 0 {
                 // The board, planar sketches and other authored triangle-only
                 // bodies have no exact carrier to sample.
-                (display_body(body), None)
+                let (prepared, refused) = display_body(body, numbers);
+                notes.extend(refused.then(|| picture_refused_note(&body.name)));
+                (prepared, None)
             } else {
                 let handle = handles.get(&body.name)
                     .ok_or_else(|| format!("mesh export: exact geometry for '{}' is unavailable", body.name))?;
                 let solid = brep_kernel::registered_solid_clone(*handle)?;
-                let (mesh, captured) = if AUDIT {
-                    brep_kernel::tessellate_brep_for_audited_export(&solid, chord, angle)
-                        .map(|(mesh, captured)| (mesh, Some(captured)))
-                } else {
-                    brep_kernel::tessellate_brep_for_export(&solid, chord, angle)
-                        .map(|mesh| (mesh, None))
-                }.map_err(|e| format!("mesh export of '{}': {e}", body.name))?;
-                let face_names = solid.shells.iter().flat_map(|shell| &shell.faces)
+                let brep_kernel::ExportPicture { mesh, capture, picture_refused } =
+                    brep_kernel::tessellate_brep_picture_for_export(&solid, chord, angle, numbers, AUDIT)
+                        .map_err(|e| format!("mesh export of '{}': {e}", body.name))?;
+                notes.extend(picture_refused.then(|| picture_refused_note(&body.name)));
+                let face_names: Vec<String> = solid.shells.iter().flat_map(|shell| &shell.faces)
                     .map(|face| face.name.clone().unwrap_or_default()).collect();
+                let off = brep_kernel::faces_drawn_off(&solid, &mesh, chord).unwrap_or_default();
+                notes.extend(crate::pipeline::drawn_off_note(
+                    &body.name, &off, |at| face_names.get(at).map(String::as_str),
+                ));
                 let prepared = ExportMeshBody { name: &body.name, mesh, face_names };
-                (prepared, captured.map(|uvs| (solid, uvs)))
+                (prepared, capture.map(|uvs| (solid, uvs)))
             };
+            notes.extend(nothing_left_note(&prepared, numbers));
             count += prepared.mesh.indices.len() / 3;
             if count > MAX_EXPORT_MESH_TRIANGLES {
                 return Err("mesh export exceeds the 2,000,000-triangle limit; choose a coarser export quality".into());
@@ -254,12 +297,35 @@ impl EngineState {
             }
             result.push(prepared);
         }
-        Ok((result, report))
+        Ok(PreparedExport { bodies: result, notes, report })
     }
 }
 
-fn display_body(body: &SolidDisplay) -> ExportMeshBody<'_> {
-    let DisplayMesh { positions, normals, indices, face_ids } = &body.mesh;
+/// The notice for a body whose corrected mesh did not hold, so that the file has the uncorrected one.
+fn picture_refused_note(solid: &str) -> String {
+    format!("{solid}: a corrected mesh was made but did not pass its check, so the file has the ordinary mesh.")
+}
+
+/// The notice for a body of which no triangle with an area is left in a file with these numbers.
+fn nothing_left_note(body: &ExportMeshBody<'_>, numbers: Numbers) -> Option<String> {
+    let written = brep_kernel::Written::of(&body.mesh, numbers)?;
+    (written.left == 0 && written.flat > 0)
+        .then(|| format!("{}: at its size and place no triangle with an area is left in the precision of this file, so the file does not show it.", body.name))
+}
+
+/// The display's body for a file, and whether its picture was refused: judged here, on the numbers and at the place the file has.
+fn display_body(body: &SolidDisplay, numbers: Numbers) -> (ExportMeshBody<'_>, bool) {
+    let mesh = wide_mesh(&body.mesh);
+    let picture = body.picture.as_ref().map(|view| (wide_mesh(&view.mesh), view.points));
+    let refused = body.picture_refused
+        || picture.as_ref().is_some_and(|(picture, points)| !brep_kernel::picture_holds(picture, &mesh, numbers, *points));
+    let mesh = picture.filter(|_| !refused).map_or(mesh, |(picture, _)| picture);
+    let face_names = body.faces.iter().map(|face| face.name.clone()).collect();
+    (ExportMeshBody { name: &body.name, mesh, face_names }, refused)
+}
+
+fn wide_mesh(display: &DisplayMesh) -> Mesh {
+    let DisplayMesh { positions, normals, indices, face_ids } = display;
     let mut mesh = Mesh::default();
     for (position, normal) in positions.iter().zip(normals) {
         mesh.positions.extend(position.iter().map(|value| f64::from(*value)));
@@ -267,6 +333,5 @@ fn display_body(body: &SolidDisplay) -> ExportMeshBody<'_> {
     }
     mesh.indices.clone_from(indices);
     mesh.face_ids.clone_from(face_ids);
-    let face_names = body.faces.iter().map(|face| face.name.clone()).collect();
-    ExportMeshBody { name: &body.name, mesh, face_names }
+    mesh
 }

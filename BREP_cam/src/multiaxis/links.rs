@@ -1,4 +1,4 @@
-//! Between-run traverses for tilted-axis strategies (lane C10b): the rapid
+//! Between-run traverses for tilted-axis strategies: the rapid
 //! from one run's retract point to the next run's approach point is proven
 //! by sampling the chord (axis interpolated) with the tool-frame drop; an
 //! unproven chord falls back to a vertical clearance above the whole mesh

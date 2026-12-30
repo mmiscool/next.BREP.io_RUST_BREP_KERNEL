@@ -101,7 +101,7 @@ pub fn read_svg(text: &str, placement: &SvgPlacement) -> Result<(Vec<Vec<Drawing
     if root.svg_name() != Some("svg") {
         return Err(format!("the root element is <{}>, not <svg>", root.name));
     }
-    if !(placement.dpi.is_finite() && placement.dpi > 0.0) {
+    if !(placement.dpi > 0.0) {
         return Err("dpi is not a positive number".into());
     }
     let viewport = viewport(&root, placement.dpi)?;

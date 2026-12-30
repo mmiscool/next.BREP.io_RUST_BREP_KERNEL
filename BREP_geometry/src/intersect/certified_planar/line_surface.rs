@@ -54,11 +54,11 @@ fn contains(domain: Domain, root: Enclosure) -> bool {
     (0..2).all(|i| domain[i][0].hi < root[i].lo && root[i].hi < domain[i][1].lo)
 }
 
-fn overlaps(a: Enclosure, b: Enclosure) -> bool {
-    (0..2).all(|i| a[i].lo <= b[i].hi && b[i].lo <= a[i].hi)
+fn overlaps<const N: usize>(a: [I; N], b: [I; N]) -> bool {
+    a.into_iter().zip(b).all(|(a, b)| a.lo <= b.hi && b.lo <= a.hi)
 }
 
-fn span_domains(knots: &[f64], degree: usize) -> Option<Vec<[f64; 2]>> {
+pub(super) fn span_domains(knots: &[f64], degree: usize) -> Option<Vec<[f64; 2]>> {
     let hi = knots.len().checked_sub(degree + 1)?;
     let spans = knots.get(degree..=hi)?;
     if spans.first()? >= spans.get(1)? || spans.last()? <= spans.get(spans.len() - 2)? {
@@ -72,7 +72,7 @@ fn span_domains(knots: &[f64], degree: usize) -> Option<Vec<[f64; 2]>> {
     )
 }
 
-fn bezier(knots: &[f64], poles: &[Pole], degree: usize) -> Option<Vec<Vec<Pole>>> {
+pub(super) fn bezier(knots: &[f64], poles: &[Pole], degree: usize) -> Option<Vec<Vec<Pole>>> {
     let zero = I::point(0.0);
     bezier_decompose_with_ratio(
         knots,
@@ -177,6 +177,74 @@ impl<'a> PreparedLineSurface<'a> {
         })
     }
 
+    /// Prove that one exact Bézier-span midpoint on the written curve is
+    /// farther than `radius` from this bounded surface. Each midpoint is
+    /// evaluated in outward-rounded homogeneous coordinates. An undecided
+    /// patch is never evidence of clearance.
+    pub fn clears_curve_sample_box(&self, curve: &NurbsCurve, radius: f64) -> bool {
+        const MAX_STATIONS: usize = 16;
+        const MAX_CURVE_POLES: usize = 1024;
+        if !(radius.is_finite() && radius > 0.0 && (1..=8).contains(&curve.degree))
+            || curve.control_points.len() > MAX_CURVE_POLES
+            || span_domains(&curve.knots, curve.degree).is_none()
+        {
+            return false;
+        }
+        let Some(controls) = curve.control_points.iter().map(|pole| {
+            let values = [pole.x, pole.y, pole.z, pole.w];
+            (pole.w > 0.0 && values.iter().all(|c| c.is_finite() && c.abs() < 1e100))
+                .then_some(values.map(I::point))
+        }).collect::<Option<Vec<_>>>() else { return false };
+        let Some(spans) = bezier(&curve.knots, &controls, curve.degree) else { return false };
+        let count = spans.len().min(MAX_STATIONS);
+        let mut splits = MAX_SPLITS;
+        (0..count).any(|i| {
+            let mut poles = spans[i * spans.len() / count].clone();
+            for next in (1..poles.len()).rev() {
+                for j in 0..next {
+                    poles[j] = half_point(poles[j], poles[j + 1]);
+                }
+            }
+            let p = poles[0];
+            let [Some(x), Some(y), Some(z)] = std::array::from_fn(|axis| p[axis].divide(p[3])) else {
+                return false;
+            };
+            let target = [x, y, z].map(|c| c + I::range(-radius, radius));
+            self.clears_box(target, &mut splits)
+        })
+    }
+
+    fn clears_box(&self, target: [I; 3], splits: &mut usize) -> bool {
+        let mut pending = Vec::new();
+        let mut work = Vec::new();
+        for patch in &self.patches {
+            if !overlaps(patch.bounds, target) {
+                continue;
+            }
+            pending.push((patch.poles.to_vec(), 0));
+            while let Some((poles, depth)) = pending.pop() {
+                // Compare in homogeneous coordinates so a weight interval
+                // stays paired with the numerator it came from.
+                let excluded = target.iter().enumerate().any(|(axis, band)| {
+                    poles.iter().all(|pole| (pole[axis] - I::point(band.lo) * pole[3]).hi < 0.0)
+                        || poles.iter().all(|pole| (pole[axis] - I::point(band.hi) * pole[3]).lo > 0.0)
+                });
+                if excluded {
+                    continue;
+                }
+                if depth == MAX_DEPTH || *splits == 0 {
+                    return false;
+                }
+                *splits -= 1;
+                let axis = usize::from(depth % 2);
+                let (left, right, _) = split_patch(&poles, self.rows, self.cols, axis, None, &mut work);
+                pending.push((left, depth + 1));
+                pending.push((right, depth + 1));
+            }
+        }
+        true
+    }
+
     /// A hull's intersection with the ray can cover several adjacent seed
     /// gaps. Search all of them together, once per patch, and prune again
     /// after subdivision. This also avoids duplicate ownership at a seed.
@@ -270,7 +338,7 @@ impl<'a> PreparedLineSurface<'a> {
                     let margin =
                         [bounds[0], bounds[1]].map(|bound| 256.0 * f64::EPSILON * magnitude(bound));
                     let (left, right, overlap) =
-                        split_patch(&poles, self.rows, self.cols, axis, margin, &mut scratch);
+                        split_patch(&poles, self.rows, self.cols, axis, Some(margin), &mut scratch);
                     let [lo, hi] = domain[axis];
                     let mid = half(lo) + half(hi);
                     let (low_cut, high_cut) = if overlap {
@@ -684,7 +752,7 @@ fn split_patch(
     rows: usize,
     cols: usize,
     axis: usize,
-    margin: [f64; 2],
+    margin: Option<[f64; 2]>,
     work: &mut Vec<Pole>,
 ) -> (Vec<Pole>, Vec<Pole>, bool) {
     let (lines, length, stride, offset) = if axis == 0 {
@@ -731,11 +799,13 @@ fn split_patch(
     // Strict inclusion can fail when a root lies on an artificial cut or
     // too close for further subdivision to separate it. Overlap the children
     // into that space; the guard only decides when extra support is worthwhile.
-    let overlap = boundary[..2]
-        .iter()
-        .zip(margin)
-        .all(|(b, pad)| b.lo <= pad && b.hi >= -pad)
-        && boundary[2..].iter().all(|b| b.hi >= 0.0);
+    let overlap = margin.is_some_and(|margin| {
+        boundary[..2]
+            .iter()
+            .zip(margin)
+            .all(|(b, pad)| b.lo <= pad && b.hi >= -pad)
+            && boundary[2..].iter().all(|b| b.hi >= 0.0)
+    });
     if overlap {
         split_at(0.5625, true, false);
         split_at(0.4375, false, true);

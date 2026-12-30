@@ -2,8 +2,9 @@
 //! for contact and gap; conservative envelopes prove separation over rotation.
 use super::check::{open_obstacles, update_status, validated_links};
 use super::links::{LinkChecks, Obstacles};
+use super::solid_pairs::{sample_pair, Margin, PairResult, SolidAt, MAX_EXACT_CHECKS_PER_PHASE};
 use super::{
-    positioner_pose, Finding, FindingKind, FixtureClearance, Frame, MachineLinkClearance, MotionSource, Phase, PhaseReport,
+    positioner_pose, DepositMotion, DepositedBead, Finding, FindingKind, FixtureClearance, Frame, MachineLinkClearance, MotionSource, Phase, PhaseReport,
     Role, Status, WeldMachine,
 };
 use crate::cancel::Cancelled;
@@ -11,11 +12,10 @@ use crate::kernel_adapter::{snapshot_from_bodies, solid_clearance, BodyInput};
 use crate::model::{Bounds3, Link, LinkSolid, Point3, RigidTransform, RotaryAxis};
 use crate::{Runner, Tolerance};
 use brep_kernel::BrepSolid;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ops::Range};
 
 pub(super) const CHORD_MM: f64 = 0.02;
 const MIN_STEP_DEG: f64 = 0.01;
-pub(super) const MAX_EXACT_CHECKS_PER_PHASE: usize = 256;
 
 pub struct FixtureBody {
     pub name: String,
@@ -28,6 +28,19 @@ pub struct PositionerGeometry<'a> {
     pub stock: &'a [FixtureBody],
     pub missing_stock: &'a [String],
     pub registration: RigidTransform,
+    pub beads: &'a [DepositedBead<'a>],
+}
+
+pub(super) struct RotaryBead {
+    pub body: Body,
+    pub active: Range<usize>,
+    pub motion: Option<DepositMotion>,
+}
+
+impl RotaryBead {
+    pub(super) fn own_at(&self, station: usize) -> Option<&DepositMotion> {
+        self.motion.as_ref().filter(|_| station.checked_add(1) == Some(self.active.start))
+    }
 }
 
 pub(super) struct Body {
@@ -35,6 +48,7 @@ pub(super) struct Body {
     exact: BrepSolid,
     bounds: Bounds3,
     radius: f64,
+    deposit_radius: Option<f64>,
 }
 
 impl Body {
@@ -52,6 +66,7 @@ impl Body {
             exact,
             bounds,
             radius: radius.max(guarded_radius),
+            deposit_radius: None,
         })
     }
 
@@ -129,6 +144,7 @@ pub(super) struct Pair<'a> {
     pub obstacle: &'a Body,
     pub rotate_first: bool,
     pub rotate_second: bool,
+    pub deposit: Option<&'a DepositMotion>,
 }
 
 pub(super) struct Limits<'a> {
@@ -138,22 +154,10 @@ pub(super) struct Limits<'a> {
     pub interval_budget: usize,
 }
 
-pub(super) enum AtAngle {
-    Separate,
-    Possible(String),
-    ExactBudgetExceeded,
-    IntervalBudgetExceeded,
-    Breach {
-        gap: f64,
-        volume: f64,
-        witness: Option<Point3>,
-    },
-}
-
 pub(super) struct SweepFinding {
     pub fraction: f64,
     pub angle: f64,
-    pub result: AtAngle,
+    pub result: PairResult,
 }
 
 #[derive(Default)]
@@ -162,7 +166,7 @@ pub(super) struct Intervals {
     pub clear: usize,
 }
 
-impl Pair<'_> {
+impl<'a> Pair<'a> {
     fn rotates(&self) -> bool {
         self.rotate_first || self.rotate_second
     }
@@ -173,51 +177,34 @@ impl Pair<'_> {
         growth: f64,
         limits: &Limits<'_>,
         remaining_exact: &mut usize,
-    ) -> AtAngle {
-        let [a_pose, b_pose] = poses;
-        let a = self.moving_or_tool;
-        let b = self.obstacle;
-        let ab = a_pose.map_or(a.bounds, |pose| pose.apply_bounds(&a.bounds));
-        let bb = b_pose.map_or(b.bounds, |pose| pose.apply_bounds(&b.bounds));
-        let margin = limits.clearance + limits.numerical + CHORD_MM;
-        if !ab.expanded(margin + growth).intersects(&bb) {
-            return AtAngle::Separate;
-        }
-        if !ab.expanded(margin).intersects(&bb) {
-            return AtAngle::Possible(
-                "motion interval still intersects the clearance envelope".into(),
-            );
-        }
+    ) -> PairResult {
+        self.sample_interval(poses, growth, limits, remaining_exact, [1., 1.])
+    }
 
-        if *remaining_exact == 0 {
-            return AtAngle::ExactBudgetExceeded;
+    fn sample_interval(
+        &self,
+        poses: [Option<RigidTransform>; 2],
+        growth: f64,
+        limits: &Limits<'_>,
+        remaining_exact: &mut usize,
+        progress: [f64; 2],
+    ) -> PairResult {
+        let at = |body: &'a Body, pose| SolidAt {
+            solid: &body.exact,
+            bounds: body.bounds,
+            pose,
+        };
+        let [a_pose, b_pose] = poses;
+        let pair = [at(self.moving_or_tool, a_pose), at(self.obstacle, b_pose)];
+        let margin = Margin { clearance: limits.clearance, numerical: limits.numerical, tessellation: CHORD_MM };
+        let mut result = match self.deposit {
+            Some(motion) => super::own_deposit::sample(motion, progress, pair, growth, margin, remaining_exact),
+            None => sample_pair(pair, growth, margin, remaining_exact),
+        };
+        if let PairResult::Breach { witness, .. } = &mut result {
+            *witness = witness.map(|p| b_pose.map_or(p, |pose| pose.inverse().apply_point(p)));
         }
-        *remaining_exact -= 1;
-        let measured = solid_clearance::measure(
-            (&a.exact, a_pose),
-            (&b.exact, b_pose),
-            limits.clearance,
-            limits.numerical,
-        );
-        match measured {
-            Ok(measured)
-                if measured.volume > 0. || measured.gap <= limits.clearance + limits.numerical =>
-            {
-                AtAngle::Breach {
-                    gap: measured.gap,
-                    volume: measured.volume,
-                    witness: measured
-                        .point_on_second
-                        .map(|p| b_pose.map_or(p, |pose| pose.inverse().apply_point(p))),
-                }
-            }
-            // Surface measurements do not certify a lower bound for arbitrary trims.
-            Ok(measured) => AtAngle::Possible(format!(
-                "exact midpoint gap {:.6} mm, separation of the full interval is unresolved",
-                measured.gap
-            )),
-            Err(reason) => AtAngle::Possible(reason),
-        }
+        result
     }
 
     pub fn review(
@@ -235,7 +222,27 @@ impl Pair<'_> {
             (self.rotate_second, self.obstacle.radius),
         ].into_iter().filter(|(rotates, _)| *rotates).map(|(_, radius)| radius + CHORD_MM).sum::<f64>();
         let mut pending = VecDeque::from([[0., 0.]]);
-        if self.rotates() {
+        if self.deposit.is_some() && !self.rotate_first && self.rotate_second {
+            let axis = limits.axis;
+            let bounds = fixed_poses[0].map_or(self.moving_or_tool.bounds,
+                |pose| pose.apply_bounds(&self.moving_or_tool.bounds));
+            let direction = axis.direction.normalized().expect("verified rotary axis");
+            let inner = bounds.center().sub(axis.origin).cross(direction).length()
+                - bounds.diagonal() * 0.5;
+            let outer = self.obstacle.deposit_radius.unwrap_or(self.obstacle.radius);
+            if inner > outer + limits.clearance + limits.numerical + CHORD_MM {
+                if intervals.tested >= limits.interval_budget {
+                    return Ok(Some(SweepFinding { fraction: 0., angle: start, result: PairResult::IntervalBudgetExceeded }));
+                }
+                runner.work(1, "weld-deposit-radial-clearance", intervals.tested as u64, limits.interval_budget as u64)?;
+                intervals.tested += 1;
+                intervals.clear += 1;
+                return Ok(None);
+            }
+        }
+        if self.deposit.is_some() {
+            pending.extend([[1., 1.], [0., 1.]]);
+        } else if self.rotates() {
             pending.extend([[0., 1.], [1., 1.]]);
         }
         let mut unresolved = None;
@@ -245,7 +252,7 @@ impl Pair<'_> {
             let finding = |result| SweepFinding { fraction, angle, result };
             if intervals.tested == limits.interval_budget {
                 return Ok(Some(unresolved.unwrap_or_else(|| {
-                    finding(AtAngle::IntervalBudgetExceeded)
+                    finding(PairResult::IntervalBudgetExceeded)
                 })));
             }
             intervals.tested += 1;
@@ -264,26 +271,26 @@ impl Pair<'_> {
                 self.rotate_first.then_some(motion).or(fixed_poses[0]),
                 self.rotate_second.then_some(motion).or(fixed_poses[1]),
             ];
-            match self.sample(poses, growth, limits, remaining_exact) {
-                AtAngle::Separate => intervals.clear += 1,
-                AtAngle::ExactBudgetExceeded => {
-                    unresolved.get_or_insert_with(|| finding(AtAngle::ExactBudgetExceeded));
+            match self.sample_interval(poses, growth, limits, remaining_exact, [from, to]) {
+                PairResult::Separate => intervals.clear += 1,
+                PairResult::ExactBudgetExceeded => {
+                    unresolved.get_or_insert_with(|| finding(PairResult::ExactBudgetExceeded));
                 }
-                AtAngle::IntervalBudgetExceeded => unreachable!("a sample does not spend intervals"),
-                result @ AtAngle::Possible(_) if span <= MIN_STEP_DEG => {
+                PairResult::IntervalBudgetExceeded => unreachable!("a sample does not spend intervals"),
+                result @ PairResult::Possible(_) if span <= MIN_STEP_DEG => {
                     unresolved.get_or_insert_with(|| finding(result));
                 }
-                AtAngle::Possible(_) => {
+                PairResult::Possible(_) => {
                     pending.push_back([from, fraction]);
                     pending.push_back([fraction, to]);
                 }
-                result @ AtAngle::Breach { .. } => return Ok(Some(finding(result))),
+                result @ PairResult::Breach { .. } => return Ok(Some(finding(result))),
             }
         }
         Ok(unresolved)
     }
 
-    fn fixture_finding(&self, pass: &str, angle_deg: f64, observation: AtAngle) -> Option<FindingKind> {
+    fn fixture_finding(&self, pass: &str, angle_deg: f64, observation: PairResult) -> Option<FindingKind> {
         let unverified = |reason| FindingKind::FixtureClearanceUnverified {
             pass: pass.into(),
             moving_or_tool: self.moving_or_tool.name.clone(),
@@ -292,11 +299,11 @@ impl Pair<'_> {
             reason,
         };
         Some(match observation {
-            AtAngle::Separate => return None,
-            AtAngle::Possible(reason) => unverified(reason),
-            AtAngle::ExactBudgetExceeded => unverified("exact fixture query budget exhausted".into()),
-            AtAngle::IntervalBudgetExceeded => unverified("clearance interval budget exhausted".into()),
-            AtAngle::Breach { gap, volume, witness } => FindingKind::FixtureClearanceBreach {
+            PairResult::Separate => return None,
+            PairResult::Possible(reason) => unverified(reason),
+            PairResult::ExactBudgetExceeded => unverified("exact fixture query budget exhausted".into()),
+            PairResult::IntervalBudgetExceeded => unverified("clearance interval budget exhausted".into()),
+            PairResult::Breach { gap, volume, witness } => FindingKind::FixtureClearanceBreach {
                 pass: pass.into(),
                 moving_or_tool: self.moving_or_tool.name.clone(),
                 first_carried: self.rotate_first,
@@ -332,6 +339,31 @@ pub fn check_positioner_fixtures(
         .direction
         .normalized()
         .expect("verified axis direction");
+    let mut beads = Vec::new();
+    for bead in geometry.beads {
+        runner.token().check()?;
+        let prepared = match bead.solid {
+            Ok(exact) => match super::deposited::validate_solid(exact)
+                .and_then(|()| solid_clearance::control_envelope(exact, Point3::ZERO, Point3::Z)) {
+                Ok((bounds, _)) => prepare_body(bead.name.unwrap_or(bead.pass), exact, geometry.registration, axis, direction, runner)?
+                    .map(|(body, _)| (body, bounds.max.sub(bounds.min))),
+                Err(reason) => Err(reason),
+            },
+            Err(reason) => Err(reason.into()),
+        };
+        let extent = prepared.map(|(mut body, size)| {
+            if bead.motion.is_some() {
+                body.deposit_radius = solid_clearance::deposit_radius(&body.exact, axis.origin, direction);
+            }
+            beads.push(RotaryBead {
+                body,
+                active: bead.active.clone(),
+                motion: bead.motion.map(|motion| motion.transformed(geometry.registration)),
+            });
+            size
+        });
+        report.deposited_beads.push(bead.coverage(extent));
+    }
     let mut fixed = Vec::new();
     let mut carried = Vec::new();
     let mut missing = Vec::new();
@@ -364,8 +396,10 @@ pub fn check_positioner_fixtures(
     // A solid interference query can cost far more than an envelope test.
     let mut exact_budget = report.limits.max_intervals.min(MAX_EXACT_CHECKS_PER_PHASE);
     for (index, (pass, checked)) in passes.iter().zip(&mut review.passes).enumerate() {
-        if geometry.fixtures.is_empty() {
-            break;
+        let active_beads = beads.iter().filter(|bead| bead.active.contains(&index)).map(|bead| &bead.body);
+        let own = beads.iter().filter_map(|bead| bead.own_at(index).map(|motion| (&bead.body, motion)));
+        if geometry.fixtures.is_empty() && active_beads.clone().next().is_none() && own.clone().next().is_none() {
+            continue;
         }
         let mut summary = new_summary(exact_budget);
         let source = MotionSource {
@@ -426,14 +460,18 @@ pub fn check_positioner_fixtures(
                     obstacle,
                     rotate_first,
                     rotate_second: false,
+                    deposit: None,
                 })
             });
         let rotating_pairs = torch.iter().flat_map(|body| {
-            carried.iter().map(move |obstacle| Pair {
+            carried.iter().chain(active_beads.clone()).map(|obstacle| (obstacle, None))
+                .chain(own.clone().map(|(obstacle, motion)| (obstacle, Some(motion))))
+                .map(move |(obstacle, deposit)| Pair {
                 moving_or_tool: body,
                 obstacle,
                 rotate_first: false,
                 rotate_second: true,
+                deposit,
             })
         });
         let mut intervals = Intervals::default();
@@ -481,10 +519,14 @@ pub fn check_positioner_fixtures(
         machine, torch_solids, missing.clone(), report.limits.max_intervals,
         passes.iter().any(|pass| pass.unwind_before.is_some()), runner,
     )?;
-    links.crown(passes, report, Obstacles { fixed: &fixed, carried: &carried, stock: &stock }, runner)?;
+    links.crown(passes, report, Obstacles { fixed: &fixed, carried: &carried, stock: &stock, beads: &beads, station: 0 }, runner)?;
     report.declaration.push_str(
         " Declared machine link coverage includes pipe stock, fixtures and non-adjacent arm links.",
     );
+    if !geometry.beads.is_empty() {
+        report.declaration.push(' ');
+        report.declaration.push_str(super::deposited::EXCLUSION);
+    }
     let mut tools = Vec::new();
     for solid in torch_solids.iter().filter(|solid| solid.link == Link::Tool) {
         match Body::torch(solid, RigidTransform::identity(), axis, direction) {
@@ -501,11 +543,13 @@ pub fn check_positioner_fixtures(
         fixed,
         carried,
         stock,
+        beads,
+        station: 0,
         links,
         missing,
         exact_budget: report.limits.max_intervals.min(MAX_EXACT_CHECKS_PER_PHASE),
     };
-    super::held::check(phase, report, &mut clearance, runner)?;
+    super::held::check(phase, report, &mut clearance, geometry.beads, runner)?;
     update_status(report);
     Ok(())
 }
@@ -516,6 +560,8 @@ pub(super) struct HeldClearance<'a> {
     fixed: Vec<Body>,
     carried: Vec<Body>,
     stock: Vec<Body>,
+    beads: Vec<RotaryBead>,
+    pub station: usize,
     pub links: LinkChecks<'a>,
     pub missing: Vec<String>,
     exact_budget: usize,
@@ -542,19 +588,20 @@ impl HeldClearance<'_> {
             numerical: Tolerance::default().distance_eps,
             interval_budget,
         };
-        let obstacles = Obstacles { fixed: &self.fixed, carried: &self.carried, stock: &self.stock };
+        let obstacles = Obstacles { fixed: &self.fixed, carried: &self.carried, stock: &self.stock, beads: &self.beads, station: self.station };
         let mut intervals = Intervals::default();
         let mut findings = Vec::new();
         let fixed = &self.fixed;
         let carried = &self.carried;
         let stock = &self.stock;
         let torch_pairs = self.tools.iter().flat_map(|(tool, _)| {
-            fixed.iter().map(|body| (body, false)).chain(carried.iter().chain(stock).map(|body| (body, true)))
+            fixed.iter().map(|body| (body, false)).chain(carried.iter().chain(stock).chain(obstacles.bead_bodies()).map(|body| (body, true)))
                 .map(move |(body, carried)| (Pair {
                     moving_or_tool: tool,
                     obstacle: body,
                     rotate_first: false,
                     rotate_second: carried,
+                    deposit: None,
                 }, Some(frame.tcp)))
         });
         let fixture_pairs = carried.iter().chain(stock).flat_map(|moving| fixed.iter().map(move |fixed| (Pair {
@@ -562,12 +609,13 @@ impl HeldClearance<'_> {
             obstacle: fixed,
             rotate_first: true,
             rotate_second: false,
+            deposit: None,
         }, None)));
         for (pair, tool_pose) in torch_pairs.chain(fixture_pairs) {
             let Some(hit) = pair.review(
                 angles, [tool_pose, None], &limits, &mut intervals, &mut self.exact_budget, runner,
             )? else { continue };
-            let exhausted = matches!(hit.result, AtAngle::IntervalBudgetExceeded);
+            let exhausted = matches!(hit.result, PairResult::IntervalBudgetExceeded);
             if let Some(detail) = pair.fixture_finding(pass, hit.angle, hit.result) {
                 findings.push((hit.fraction, detail));
             }
@@ -576,7 +624,7 @@ impl HeldClearance<'_> {
             }
         }
         let (link_findings, links) = self.links.sweep(
-            pass, angles, frame, obstacles, true, &limits, &mut intervals, &mut self.exact_budget, runner,
+            pass, angles, frame, obstacles, true, false, &limits, &mut intervals, &mut self.exact_budget, runner,
         )?;
         findings.extend(link_findings);
         Ok(ParkedClearance { findings, intervals, links })
@@ -602,7 +650,7 @@ impl HeldClearance<'_> {
         if matches!(torch, Some(FindingKind::FixtureClearanceBreach { .. })) {
             return Ok(torch);
         }
-        let obstacles = Obstacles { fixed: &self.fixed, carried: &self.carried, stock: &self.stock };
+        let obstacles = Obstacles { fixed: &self.fixed, carried: &self.carried, stock: &self.stock, beads: &self.beads, station: self.station };
         let link = self.links.held(pass, angle_deg, frame, axes, obstacles, runner)?;
         if matches!(link, Some(FindingKind::MachineLinkClearanceBreach { .. })) {
             return Ok(link);
@@ -628,6 +676,7 @@ impl HeldClearance<'_> {
             interval_budget: 0,
         };
         let mut uncertain = None;
+        let obstacles = Obstacles { fixed: &self.fixed, carried: &self.carried, stock: &self.stock, beads: &self.beads, station: self.station };
         for (tool, radius) in &self.tools {
             let growth = super::clearance::motion_bound(
                 self.machine, Link::Tool, *radius, axes[0], axes[1],
@@ -640,7 +689,7 @@ impl HeldClearance<'_> {
                 }));
             }
             for (body, carried) in self.fixed.iter().map(|body| (body, false))
-                .chain(self.carried.iter().chain(&self.stock).map(|body| (body, true)))
+                .chain(self.carried.iter().chain(&self.stock).chain(obstacles.bead_bodies()).map(|body| (body, true)))
             {
                 runner.token().check()?;
                 let pair = Pair {
@@ -648,6 +697,7 @@ impl HeldClearance<'_> {
                     obstacle: body,
                     rotate_first: false,
                     rotate_second: carried,
+                    deposit: None,
                 };
                 let measured = pair.sample(
                     [Some(torch_pose), carried.then_some(motion)],

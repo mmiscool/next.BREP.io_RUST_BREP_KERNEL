@@ -1,4 +1,4 @@
-//! The built-in machine library (lane C17c): typical machines as data —
+//! The built-in machine library: typical machines as data —
 //! kinematics, travel and rotary limits, a default post and collision solids
 //! on the chain's links — that a setup picks by id. A custom machine starts
 //! as a copy of one of these under a document id.

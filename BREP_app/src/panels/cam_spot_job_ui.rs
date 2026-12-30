@@ -193,7 +193,9 @@ impl Panel {
                         ui_kit::Button::new("Save station CSV"),
                     );
                     hits.insert("cam:spot-job:export".into(), export.rect);
-                    if export.clicked() {
+                    if let Some(reason) = export.clicked().then(|| state.body_readable().err()).flatten() {
+                        state.push_notice(reason);
+                    } else if export.clicked() {
                         if let Ok((text, _)) = review.csv() {
                             saves.push(SaveRequest {
                                 title: "Export spot station job".into(),

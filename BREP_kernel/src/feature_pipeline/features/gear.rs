@@ -174,24 +174,43 @@ fn place(solid: &BrepSolid, frame: &Frame, phase_degrees: f64) -> Result<BrepSol
     transform_brep(solid, affine, false)
 }
 
-/// Prefix the role names a builder already put on its faces with `{id}_`.
+/// A gear's face name by the sweep standard, from the role its builder gives
+/// the face: the end faces (`F`, a bevel's heel `BACK`) and (`B`, a bevel's toe
+/// `FRONT`) are `{id}_START` and `{id}_END`, a flange's `{id}:FL1_START` /
+/// `_END`, a face with no role `{id}:FACE{n}`, and every other one a wall,
+/// `{id}:{role}_SW`.
+pub(crate) fn face_name(id: &str, role: &str) -> String {
+    let flange = role.split_once('_').filter(|(flange, _)| matches!(*flange, "FL1" | "FL2"));
+    let (body, role) = match flange {
+        Some((flange, role)) => (format!("{id}:{flange}"), role),
+        None => (id.to_string(), role),
+    };
+    match role {
+        "F" | "BACK" => format!("{body}_START"),
+        "B" | "FRONT" => format!("{body}_END"),
+        _ if role.starts_with("FACE") => format!("{body}:{role}"),
+        _ => super::common::WallNames::wall(&format!("{body}:"), role),
+    }
+}
+
+/// Name each face after the role its builder put on it.
 fn prefix_names(solid: &mut BrepSolid, id: &str) -> Result<(), String> {
     for (index, face) in solid.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()).enumerate() {
         // A face a boolean split off without a name gets a stable positional one.
         let role = face.name.take().unwrap_or_else(|| format!("FACE{index}"));
-        face.name = Some(format!("{id}_{role}"));
+        face.name = Some(face_name(id, &role));
     }
     Ok(())
 }
 
-/// Stamp `{id}_{suffix}` on the faces, in the builder's face order.
+/// Name the faces after the builder's roles, in its face order.
 fn stamp_names(solid: &mut BrepSolid, id: &str, suffixes: &[String]) -> Result<(), String> {
     let faces = &mut solid.shells.get_mut(0).ok_or("gear builder produced no shell")?.faces;
     if faces.len() != suffixes.len() {
         return Err(format!("gear builder produced {} faces for {} names", faces.len(), suffixes.len()));
     }
     for (face, suffix) in faces.iter_mut().zip(suffixes) {
-        face.name = Some(format!("{id}_{suffix}"));
+        face.name = Some(face_name(id, suffix));
     }
     Ok(())
 }
@@ -1888,4 +1907,5 @@ pub mod lobed {
         })
     }
 }
+
 

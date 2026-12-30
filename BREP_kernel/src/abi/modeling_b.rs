@@ -285,6 +285,7 @@ pub fn build_pcurve_json(request_json: &str) -> Result<String, JsValue> {
     json_out(&pcurve)
 }
 
+/// A stage of a boolean: `BREP_BENT_RIM_CUT` does not reach it ([`build_imprints`]).
 #[wasm_bindgen]
 pub fn build_imprints_json(request_json: &str) -> Result<String, JsValue> {
     let request: BuildImprintsRequest = json_in(request_json)?;

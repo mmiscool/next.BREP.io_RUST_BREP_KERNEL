@@ -897,6 +897,10 @@ impl FamilyTableEditor {
             self.status.clear();
             self.report = Some(ReportView::of(&report));
         }
+        if let Err(reason) = state.history.block_readable(family_table::FAMILY_TABLE_KEY) {
+            ui.label(reason);
+            return;
+        }
         self.sync_preview(state);
         self.refresh(state);
         let Some(cache) = self.cache.as_ref() else { return };

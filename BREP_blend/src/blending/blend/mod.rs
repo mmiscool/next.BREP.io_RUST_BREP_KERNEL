@@ -469,6 +469,7 @@ pub fn take_blend_approximations(bodies: &[(&str, &crate::BrepSolid)]) -> Vec<cr
                     edges: Vec::new(),
                     budget: Some(report.budget.clone()),
                     fit_tolerance: (!unaccepted).then_some(report.fit_tolerance),
+                    part: None,
                     message,
                 });
             }

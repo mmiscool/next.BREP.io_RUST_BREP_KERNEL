@@ -31,27 +31,21 @@
 //!   always passes through verbatim) and, being single-region with no sketch loop
 //!   behind it, it keeps the UN-KEYED spelling.
 //!
-//! DRAFT path (`draftAngle` != 0, in DEGREES; positive tapers INWARD → smaller
-//! far cap — the draft sign convention): the
-//! kernel `extrude_profile_brep_draft` builds the outer loop's EXACT drafted
-//! walls directly — tilted planes for lines, cone patches for circular arcs,
-//! exact conic wall∧wall junction edges — with the far section the exact
-//! in-plane miter offset (d = distance·tanθ; lines re-intersect at corners,
-//! arcs shrink concentrically). An offset that exceeds the local feature size
-//! (miter/arc intersections vanish) is a loud kernel Err. TWO-SIDED draft
-//! (`distanceBack` > 0) is the MOLD / PARTING-LINE form: the sketch plane is
-//! the parting plane and positive draft tapers inward moving away from it in
-//! EACH direction (one leg by `distance`, one by `distanceBack`, unioned; the
-//! wall-normal break leaves a real ridge edge at the sketch plane). Draft
-//! names follow the established DRAFT convention, NOT the sweep one: walls
-//! `${edgeName}_E` (no feature-id prefix; a two-sided draft has one wall per
-//! leg per edge), caps `${featureID}_START` (at −distanceBack) /
-//! `${featureID}_END` (at +distance) (plain feature id even for a FACE
-//! profile — the draft path never used a source-profile base name).
-//! Combinations the retired draft path never supported are LOUD errors here
-//! instead of the retired silent fallback to a straight extrude: draft + hole
-//! loops (the retired path dropped them on the floor), draft + multiple regions (the retired path could
-//! not ring-order them), draft + zero total span.
+//! DRAFT path (`draftAngle`!= 0, in DEGREES; positive tapers INWARD → smaller far cap — the draft
+//! sign convention): the kernel `extrude_profile_brep_draft` builds the outer loop's EXACT drafted
+//! walls directly — tilted planes for lines, cone patches for circular arcs, exact conic wall∧wall
+//! junction edges — with the far section the exact in-plane miter offset (d = distance·tanθ; lines
+//! re-intersect at corners, arcs shrink concentrically). An offset that exceeds the local feature
+//! size (miter/arc intersections vanish) is a loud kernel Err. TWO-SIDED draft (`distanceBack` > 0)
+//! is the MOLD / PARTING-LINE form: the sketch plane is the parting plane and positive draft tapers
+//! inward moving away from it in EACH direction (one leg by `distance`, one by `distanceBack`,
+//! unioned; the wall-normal break leaves a real ridge edge at the sketch plane). Draft names are
+//! the sweep standard, the same as the straight path: walls `${featureID}:${edgeName}_SW`
+//! ([`common::WallNames`]; a two-sided draft has one wall per leg per edge), caps from
+//! [`common::CapNames`] (`..._START` at −distanceBack, `..._END` at +distance). Combinations the
+//! retired draft path never supported are LOUD errors here instead of the retired silent fallback
+//! to a straight extrude: draft + hole loops (the retired path dropped them on the floor), draft +
+//! multiple regions (the retired path could not ring-order them), draft + zero total span.
 //!
 //! Two-sided extrude (`distanceBack`, the schema DEFAULT): the profile plane is
 //! translated `-distanceBack` along the normal and the solid swept the total
@@ -67,7 +61,7 @@
 //! The optional `boolean` param folds via `common::finalize_solid`.
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult, SketchProfile};
+use crate::feature_pipeline::{rim_halves, FeatureContext, FeatureRefusal, FeatureResult, SketchProfile};
 use crate::{extrude_profile_brep_draft, BrepSolid, NurbsCurve, Vec3};
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
@@ -77,7 +71,26 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     }
 }
 
+/// One wall for a face boundary of one closed edge, or its two halves with
+/// their names: in an Extrude made when it was halved (`rim_halves`), and where
+/// the one wall is refused, by the sweep or by the feature's own union. A CUT
+/// that is refused stays refused: along a bend from the same rim the halves
+/// can give a cut that is off its line with nothing in the body to show it.
 fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
+    let halves = || extrude(ctx, false)?.ok_or_else(|| "extrude: the halves of a round edge were not built".into());
+    if ctx.rim_halves {
+        return halves();
+    }
+    let whole = extrude(ctx, true);
+    if !common::only_adds(ctx) {
+        return whole?.map_or_else(halves, Ok);
+    }
+    rim_halves::whole_or(whole, halves)
+}
+
+/// The feature with its face profile's closed edges read `whole` or in halves.
+/// `None` where there is none to read whole.
+fn extrude(ctx: &FeatureContext, whole: bool) -> Result<Option<FeatureResult>, FeatureRefusal> {
     // Draft angle in DEGREES (`draftAngle`); 0 / absent = straight extrude.
     let draft_deg = optional_number(ctx, "draftAngle")?;
 
@@ -91,11 +104,20 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // cap-name base and skips the consumed-sketch bookkeeping.
     let mut face_profile_storage: Option<SketchProfile> = None;
     let (profile, from_face): (&SketchProfile, bool) = match ctx.scene.resolve_profile(&name) {
+        Some(_) if whole => return Ok(None),
         Some(profile) => (profile, false),
         None => match ctx.scene.resolve_face(&name) {
             Some(face) => {
-                let built = super::face_profile::face_profile(face)
+                // The draft builder takes two curves or more: halves always.
+                if whole && draft_deg.abs() > 1e-12 {
+                    return Ok(None);
+                }
+                let read = if whole { super::face_profile::whole_face_profile } else { super::face_profile::face_profile };
+                let built = read(face)
                     .map_err(|error| format!("extrude: {error}"))?;
+                if whole && built.regions.iter().flatten().all(|outline| outline.curves.len() != 1) {
+                    return Ok(None);
+                }
                 (&*face_profile_storage.insert(built), true)
             }
             None => {
@@ -114,22 +136,22 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     let direction = profile.z_axis;
 
     let mut found = FeatureResult::empty(ctx.id.clone(), ctx.feature_type.clone());
-    let (solid, containers) = if super::extrude_up_to::chosen(ctx) {
+    let (solid, containers, roles) = if super::extrude_up_to::chosen(ctx) {
         if draft_deg.abs() > 1e-12 {
             return Err("extrude: a draft angle cannot be combined with ending on faces".into());
         }
         let Some(target) = super::extrude_up_to::targets(ctx, &mut found)? else {
-            return Ok(found);
+            return Ok(Some(found));
         };
         let tag = if ctx.id.is_empty() { String::new() } else { format!("{}:", ctx.id) };
         let cap_base = if from_face { format!("{tag}{name}") } else { format!("{tag}{name}:PROFILE") };
         super::extrude_up_to::build(ctx, profile, &cap_base, back, target)?
     } else if draft_deg.abs() > 1e-12 {
         let (solid, caps) = build_drafted(ctx, profile, from_face, &name, direction, distance, back, draft_deg)?;
-        (solid, caps.containers())
+        (solid, caps.containers(), None)
     } else {
-        let (solid, caps) = build_straight(ctx, profile, from_face, &name, direction, distance, back)?;
-        (solid, caps.containers())
+        let (solid, caps, roles) = build_straight(ctx, profile, from_face, &name, direction, distance, back)?;
+        (solid, caps.containers(), Some(roles))
     };
 
     // Optional boolean fold + result. The cap CONTAINERS ride along so the
@@ -138,11 +160,13 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // multi-loop one.
     let mut result = common::finalize_solid_grouped(ctx, solid, &ctx.id, &containers);
     result.unresolved.extend(found.unresolved);
-    if result.fulfilment.is_none() {
-        result.fulfilment = found.fulfilment;
-    }
+    result.add_fulfilment(found.fulfilment);
     if result.error.is_some() {
-        return Ok(result);
+        return Ok(Some(result));
+    }
+    // Of the body that ships only. A drafted one has no other, and wrote its own.
+    if let Some(roles) = roles {
+        roles.stamp();
     }
     // Consume the referenced sketch (default true) — signal the caller to drop its display
     // group. Sketches register no scene solid, so this is a no-op in the scene-map
@@ -154,12 +178,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             result.removed.push(sketch_name);
         }
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// STRAIGHT / two-sided extrude: one prism per region (outer swept, holes
 /// subtracted as through prisms), unioned into one solid, with sweep
-/// names (`{id}:{edge}_SW` walls, `{cap_base}_START/_END` caps) + role stamps.
+/// names (`{id}:{edge}_SW` walls, `{cap_base}_START/_END` caps) and its roles.
 fn build_straight(
     ctx: &FeatureContext,
     profile: &SketchProfile,
@@ -168,7 +192,7 @@ fn build_straight(
     direction: Vec3,
     distance: f64,
     back: f64,
-) -> Result<(BrepSolid, common::CapNames), FeatureRefusal> {
+) -> Result<(BrepSolid, common::CapNames, common::SweepRoles), FeatureRefusal> {
     let total = distance + back;
     if total.abs() <= 1e-9 {
         return Err("extrude: total extrusion length (distance + distanceBack) is zero".into());
@@ -203,8 +227,8 @@ fn build_straight(
     for (region_index, region) in profile.regions.iter().enumerate() {
         let outer = region.first().ok_or("extrude: profile has no outer loop")?;
         let count = outer.curves.len();
-        if count < 2 {
-            return Err(format!("extrude: outer loop needs >= 2 curves, got {count}").into());
+        if count == 0 {
+            return Err("extrude: the outer loop has no curve".into());
         }
         let outer_curves: Vec<NurbsCurve> = if back.abs() > 1e-12 {
             outer
@@ -244,13 +268,7 @@ fn build_straight(
                 ).into());
             }
             for (index, face) in faces.iter_mut().take(count).enumerate() {
-                let raw = outer
-                    .edge_names
-                    .get(index)
-                    .cloned()
-                    .flatten()
-                    .unwrap_or_else(|| "EDGE".to_string());
-                face.name = Some(format!("{tag}{raw}_SW"));
+                face.name = Some(common::outer_wall_name(&tag, outer, index));
             }
             let (start, end) = &caps.per_loop[region_index];
             faces[count].name = Some(start.clone());
@@ -286,9 +304,9 @@ fn build_straight(
         .map_err(|error| format!("extrude: {error}"))?;
 
     // Role metadata (the established Sweep sidewall/cap convention the PMI dimension UI
-    // reads) — stamped from the faces that actually survived hole subtraction.
-    common::stamp_sweep_roles_multi(&solid, "_SW", &caps.starts(), &caps.ends());
-    Ok((solid, caps))
+    // reads) — of the faces that actually survived hole subtraction.
+    let roles = common::sweep_roles(&solid, common::WallNames::SUFFIX, &caps.starts(), &caps.ends());
+    Ok((solid, caps, roles))
 }
 
 /// DRAFTED extrude (`draft_deg` != 0, degrees; positive tapers INWARD): the
@@ -382,8 +400,8 @@ fn build_drafted(
         }
         let (start_name, end_name) = caps.per_loop[region_index].clone();
 
-        // One drafted leg: build + stamp draft names — walls `{edge}_E` in input
-        // order, `near_name` on the profile-plane cap, `far_name` on the far cap.
+        // One drafted leg: build + stamp its names — walls `{id}:{edge}_SW` in
+        // input order, `near_name` on the profile-plane cap, `far_name` on the far cap.
         let drafted_leg = |leg_direction: Vec3,
                            leg_distance: f64,
                            near_name: &str,
@@ -418,7 +436,7 @@ fn build_drafted(
                     .cloned()
                     .flatten()
                     .unwrap_or_else(|| "EDGE".to_string());
-                face.name = Some(format!("{tag}{raw}_SW"));
+                face.name = Some(common::WallNames::wall(&tag, &raw));
             }
             faces[count].name = Some(near_name.to_string());
             faces[count + 1].name = Some(far_name.to_string());
@@ -426,7 +444,7 @@ fn build_drafted(
         };
 
         let solid = if !two_sided {
-            // One-sided: caps `{featureID}_START` (profile plane) / `_END` (far).
+            // One-sided: the START cap on the profile plane, END on the far side.
             drafted_leg(direction, distance, &start_name, &end_name)?
         } else if distance.abs() <= 1e-9 {
             // Back-only: one leg along −normal by `back`; its far cap sits at
@@ -465,8 +483,8 @@ fn build_drafted(
         .map_err(|error| format!("extrude: draft {error}"))?;
 
     // Same sidewall/cap role convention as the straight path, keyed on the
-    // draft `_E` suffix (kernel-side scene metadata, like every other port).
-    common::stamp_sweep_roles_multi(&solid, "_SW", &caps.starts(), &caps.ends());
+    // wall suffix (kernel-side scene metadata, like every other port).
+    common::stamp_sweep_roles_multi(&solid, common::WallNames::SUFFIX, &caps.starts(), &caps.ends());
     // The two-sided union carries BOTH legs' walls; the boolean uniquifies the
     // duplicate names to `{...}_SW_1`, which `stamp_sweep_roles_multi`'s suffix match
     // misses — those are sidewalls all the same.

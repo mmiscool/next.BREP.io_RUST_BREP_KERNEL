@@ -16,7 +16,7 @@
 //! source itself and cannot be suppressed here (a note says so).
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureResult};
 use crate::{transform_brep, AffineTransform, BooleanOperation, BooleanOptions, BrepSolid, Vec3};
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
@@ -73,14 +73,17 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     // an `unresolved` ref (→ no-op) or a deferred-FACE hard error.
     let matrices = match compute_matrices(ctx, mode_is_linear, count, &mut result)? {
         Some(matrices) => matrices,
-        None => return Ok(result),
+        None => {
+            result.note_did_nothing(&picks(ctx, &names, mode_is_linear, count));
+            return Ok(result);
+        }
     };
 
     // Count 0: NO bodies. The pattern takes its seeds out (consumed, as a
     // UNION consumes them) and adds nothing, with no error, so a count driven
     // to 0 by an expression empties the pattern without a Suppress anywhere.
     if count == 0 {
-        result.note_partial_resolution(&names);
+        result.note_partial_resolution(&picks(ctx, &names, mode_is_linear, count));
         result.removed = resolved.into_iter().map(|(name, _)| name).collect();
         return Ok(result);
     }
@@ -177,19 +180,15 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 
     // All geometry built — now register handles and collect names.
     for (name, solid) in owned_added {
-        let face_names = common::collect_face_names(&solid);
-        let edge_names = common::collect_edge_names(&solid);
-        let handle = crate::register_solid_value(solid);
-        result.added.push(AddedSolid {
-            handle,
-            name,
-            face_names,
-            edge_names,
-            ..AddedSolid::default()
-        });
+        result.added.push(common::register_added(solid, &name));
     }
 
-    result.note_partial_resolution(&names);
+    // One instance is the source alone: nothing was made.
+    if result.added.is_empty() {
+        result.note_made_nothing(&picks(ctx, &names, mode_is_linear, count));
+    } else {
+        result.note_partial_resolution(&picks(ctx, &names, mode_is_linear, count));
+    }
 
     // UNION consumes each source (`removed: solids`); NONE keeps them (`[]`),
     // unless a name template renamed them (taken out, back under the new name).
@@ -334,7 +333,7 @@ fn resolve_linear_delta(
 
     // "vector distance" → direction (× distance). An EDGE reference is a resident
     // solid edge OR a sketch line axis (both are EDGE objects).
-    let direction = match common::single_reference_name(ctx.param("directionRef")) {
+    let direction = match reference_name(ctx, true) {
         None => Vec3::new(1.0, 0.0, 0.0),
         Some(name) => {
             if let Some(edge_ref) = ctx.scene.resolve_edge(&name) {
@@ -362,6 +361,19 @@ fn resolve_linear_delta(
     Ok(Some(direction.scale(distance / span_divisor)))
 }
 
+/// The picked direction of a linear pattern, or the axis of a circular one,
+/// where the pattern uses it.
+fn reference_name(ctx: &FeatureContext, linear: bool) -> Option<String> {
+    let used = !linear || normalize_option(&option_str(ctx, "linearInputMode", "vector distance")) == "VECTOR_DISTANCE";
+    used.then(|| common::single_reference_name(ctx.param(if linear { "directionRef" } else { "axisRef" }))).flatten()
+}
+
+/// Every pick a pattern of `bodies` asked for: a single instance needs no
+/// direction and no axis ([`compute_matrices`]).
+pub(super) fn picks(ctx: &FeatureContext, bodies: &[String], linear: bool, count: i64) -> Vec<String> {
+    bodies.iter().cloned().chain(reference_name(ctx, linear).filter(|_| count > 1)).collect()
+}
+
 fn circle_axis_enabled() -> bool {
     crate::switch!("BREP_PATTERN_CIRCLE_AXIS", true)
 }
@@ -373,7 +385,7 @@ fn resolve_circular_axis(
     result: &mut FeatureResult,
 ) -> Result<Option<(Vec3, Vec3)>, String> {
     let center_offset = number_param_or(ctx, "centerOffset", 0.0)?;
-    match common::single_reference_name(ctx.param("axisRef")) {
+    match reference_name(ctx, false) {
         None => {
             let axis = Vec3::new(0.0, 1.0, 0.0);
             let center = Vec3::new(0.0, 0.0, 0.0).add(axis.scale(center_offset));

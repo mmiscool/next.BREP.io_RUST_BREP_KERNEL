@@ -66,6 +66,15 @@ fn zoom_at(zoom: &mut f32, pan: &mut Vec2, factor: f32, anchor: Vec2) {
     }
 }
 
+/// How far a canvas pans this frame under a drag. egui calls a press a drag
+/// only once the pointer has left the click radius (6 points; a slow frame can
+/// bring the whole flick at once), so the first frame makes up the way from
+/// where the button went down: the paper stays under the pointer.
+pub fn pan_delta(response: &egui::Response) -> Vec2 {
+    let from_press = response.drag_started().then(|| response.total_drag_delta()).flatten();
+    from_press.unwrap_or_else(|| response.drag_delta())
+}
+
 /// The zoom the wheel and a pinch ask of a 2D canvas this frame, with the
 /// screen point to hold still while it is applied: the pointer, or a touch
 /// pinch's centre. The plain wheel, a ctrl-wheel (which egui turns into
@@ -458,6 +467,8 @@ pub struct Editor {
     value_prompt: Option<Uuid>,
     /// The Properties section's rects (`inspector:value`, `inspector:value_siblings`).
     properties_hits: symbol_editor::InspectorHits,
+    /// The name and value typed for a part's next field, not added yet.
+    new_field: (String, String),
 }
 /// How far the board zone on a sheet reaches past the parts on the board: 5.08 mm.
 pub const ZONE_MARGIN: i32 = 5080;
@@ -525,6 +536,7 @@ impl Default for Editor {
             canvas_pass: 0,
             value_prompt: None,
             properties_hits: Default::default(),
+            new_field: Default::default(),
         }
     }
 }
@@ -680,6 +692,55 @@ impl Editor {
                 d.set_fitting(id, next);
             });
         }
+    }
+    /// A part's own fields, such as its part numbers, each edited in place, and
+    /// a row that adds one. Returns each control with its key: the schematic
+    /// and the board mark them in their own Inspectors.
+    fn part_field_rows(&mut self, ui: &mut egui::Ui, id: Uuid) -> Vec<(String, egui::Response)> {
+        let mut hits = vec![];
+        let fields = self.document.part_fields(id);
+        if fields.is_empty() {
+            ui.small("None. A manufacturer part number added here gets its own column in the parts BOM.");
+        }
+        for (name, value) in &fields {
+            ui.label(name);
+            let mut edited = value.clone();
+            let field = ui.text_edit_singleline(&mut edited);
+            if field.changed() {
+                self.transaction_as(Some(format!("component:{id}:field:{name}")), |d| {
+                    d.set_part_field(id, name, &edited);
+                });
+            }
+            hits.push((format!("field:{name}"), field));
+        }
+        let (name, value) = &mut self.new_field;
+        ui.label("Add field");
+        let named = ui.add(egui::TextEdit::singleline(name).hint_text(brep_ecad_core::part_fields::MANUFACTURER_PART_NUMBER));
+        let valued = ui.add(egui::TextEdit::singleline(value).hint_text("Value"));
+        let trimmed = name.trim();
+        let problem = if trimmed.is_empty() || value.trim().is_empty() {
+            Some("Type a name and a value first")
+        } else if fields.contains_key(trimmed) {
+            Some("The part has this field already; edit it above")
+        } else if !brep_ecad_core::part_fields::is_user_field(trimmed) {
+            Some("KiCad keeps this name for its own use")
+        } else {
+            None
+        };
+        // Never greyed out: pressed too early, it says what is missing.
+        let add = ui.button("Add");
+        if add.clicked() {
+            if let Some(problem) = problem {
+                self.notice = Some(problem.into());
+            } else {
+                let (name, value) = std::mem::take(&mut self.new_field);
+                self.transaction(|d| {
+                    d.set_part_field(id, &name, value.trim());
+                });
+            }
+        }
+        hits.extend([("field_name".into(), named), ("field_value".into(), valued), ("field_add".into(), add)]);
+        hits
     }
     fn transaction(&mut self, f: impl FnOnce(&mut Document)) -> bool {
         self.transaction_as(None, f)
@@ -1482,6 +1543,13 @@ impl Editor {
                 }
                 if c.symbol.power_net.is_none() {
                     self.fitting_rows(ui, id, c.fitting);
+                    if !self.wiring() {
+                        ui.separator();
+                        ui.label("Fields");
+                        for (key, response) in self.part_field_rows(ui, id) {
+                            self.properties_hits.mark(key, &response);
+                        }
+                    }
                 }
                 if ui.button("Duplicate").clicked() {
                     self.duplicate();
@@ -2761,7 +2829,7 @@ impl Editor {
         if response.dragged_by(PointerButton::Middle)
             || response.dragged_by(PointerButton::Secondary)
         {
-            self.pan += ui.input(|i| i.pointer.delta());
+            self.pan += pan_delta(&response);
         }
         if response.secondary_clicked() {
             self.cancel();
@@ -3310,6 +3378,7 @@ impl Editor {
                 rotation: 0,
                 mirror: false,
                 fitting: Default::default(),
+                fields: Default::default(),
                 part: None,
                 pads: None,
                 gates: vec![],
@@ -3379,6 +3448,7 @@ impl Editor {
                     rotation: self.rotation,
                     mirror: self.placing_mirror,
                     fitting: Default::default(),
+                    fields: Default::default(),
                     part: None,
                     pads: None,
                     gates: vec![],
@@ -3421,6 +3491,7 @@ impl Editor {
                     rotation: 0,
                     mirror: false,
                     fitting: Default::default(),
+                    fields: Default::default(),
                     part: None,
                     pads: None,
                     gates: vec![],
@@ -4143,6 +4214,7 @@ impl Spin {
         }
     }
 }
+
 
 
 

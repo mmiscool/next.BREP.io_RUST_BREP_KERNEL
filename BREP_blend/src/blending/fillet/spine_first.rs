@@ -313,6 +313,10 @@ pub(super) fn spine_first_composition(
                 .unwrap_or(edge_points[*index])
         })
         .collect();
+    // A closed rim the spines' rounds cut is not rounded in part.
+    if rest.iter().zip(&points).any(|(index, at)| super::picked_rim::still_whole(solid, edge_points[*index], &staged, *at, "fillet_edges").is_err()) {
+        return None;
+    }
     let mut names = pick_names(&rest);
     for runout in &runouts {
         let Some(bridge) = bridge_point(solid, &staged, runout) else {
@@ -428,6 +432,9 @@ fn split_rest(
                 .unwrap_or(edge_points[rest[*slot]])
         })
         .collect();
+    if other_slots.iter().zip(&other_points).any(|(slot, at)| super::picked_rim::still_whole(input, edge_points[rest[*slot]], &concave_staged, *at, "fillet_edges").is_err()) {
+        return None;
+    }
     for (point, source) in smooth_runs(input, &concave_staged, &other_points) {
         other_points.push(point);
         other_names.push(format!("{}:RUN", name_of(rest[other_slots[source]])));

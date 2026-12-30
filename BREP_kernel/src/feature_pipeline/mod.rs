@@ -48,6 +48,7 @@ pub(crate) mod parts_library;
 pub use parts_library::{
     add_part_to_library, add_part_to_library_impl, install_parts_library, missing_library_parts,
     parts_library_json, parts_library_map, parts_library_revision, refresh_library_entry,
+    unreadable_library_entry, unreadable_part_sentence, unreadable_sentence,
     refresh_library_entry_impl, same_build, follow_saved_rows, follow_saved_rows_known, kernel_source_stamp,
     PartsLibraryEntry, PartsLibraryMap, stable_json_hash, part_pin_geometry, PartPinGeometry,
 };
@@ -69,14 +70,28 @@ pub mod part_mount;
 pub mod frame_corner;
 pub mod frame_section;
 // Rename a feature and every name built from its id, in one document edit.
+pub mod aside;
 pub mod rename;
+mod feature_types;
+pub use feature_types::canonical_type;
+pub mod naming_update;
+mod rim_halves;
+mod held_names;
+pub mod later_features;
+pub mod hold_later;
 // The OpenSCAD import: a program's CSG tree written as a feature history.
 pub mod openscad_history;
 mod openscad_section;
+mod openscad_mesh_flat;
+mod openscad_hull2;
 mod openscad_polyhedron;
+mod openscad_polyhedron_touch;
+mod openscad_taper;
+mod openscad_twist;
 pub mod pmi;
 pub mod ports;
 pub use features::import3d::imported_solid_names;
+pub(crate) use features::import3d::imported_names;
 pub use assembly::{AssemblyState, ConstraintEntry};
 mod expression;
 pub(crate) mod loop_nesting;
@@ -92,6 +107,7 @@ pub use features::member_bend::{
 };
 pub use features::weld::is_weld_type;
 pub use features::gear::is_gear_type;
+pub use features::offset_shell_wall_groups::shell_walls_with_own_thickness;
 pub use features::hole::{standard_hole_size, StandardHoleSize};
 /// The NURBS Solid's cage resolver, which the engine's cage editor reads its
 /// handles through (`resolve_cage`, `primitive_cage`, `has_persisted_cage`).
@@ -176,6 +192,16 @@ pub struct FeatureDescriptor {
     pub input_params: serde_json::Value,
     #[serde(rename = "persistentData", default)]
     pub persistent_data: serde_json::Value,
+    /// The feature's place in the document's [`HistoryRequest::held_later`]:
+    /// it was saved before what follows a feature stopped changing its body
+    /// ([`later_features`]). Kept as it is written, whatever it is: one that
+    /// cannot be read is not the same as none.
+    #[serde(default, rename = "heldAt", deserialize_with = "de_as_written", skip_serializing_if = "Option::is_none")]
+    pub held_at: Option<serde_json::Value>,
+    /// The feature was made when a face boundary of one closed edge was swept
+    /// as two half walls, and is built so still ([`rim_halves`]).
+    #[serde(default, rename = "rimHalves", deserialize_with = "de_as_written", skip_serializing_if = "Option::is_none")]
+    pub rim_halves: Option<serde_json::Value>,
     /// Opaque pass-through (any shape) so one odd saved file cannot fail the parse.
     #[serde(default)]
     pub timestamp: Option<serde_json::Value>,
@@ -190,6 +216,26 @@ pub struct HistoryRequest {
     pub weldment: Option<weldment::State>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<extension::PluginPin>,
+    /// The face-naming version the document's names are spelled in
+    /// ([`naming_update`]); 0 when it carries none. [`execute_history_json`]
+    /// brings an older document up to date before it runs.
+    #[serde(default, rename = "namingVersion", skip_serializing_if = "is_zero")]
+    pub naming_version: u64,
+    /// The number of the rule that says what a feature is told about the
+    /// features after it ([`later_features::LATER_RULE`]); 0 when the document
+    /// was saved before there was one.
+    #[serde(default, rename = "laterRule", skip_serializing_if = "is_zero")]
+    pub later_rule: u64,
+    /// The number of the rule that says which features sweep a face boundary
+    /// of one closed edge as one wall ([`rim_halves`]); 0 when the document
+    /// was saved before there was one.
+    #[serde(default, rename = "rimRule", skip_serializing_if = "is_zero")]
+    pub rim_rule: u64,
+    /// What the followers of the document's older features held when it was
+    /// brought over ([`later_features::HeldLater`]), read by
+    /// [`later_features`] alone.
+    #[serde(default, rename = "heldLater", skip_serializing_if = "Option::is_none")]
+    pub held_later: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "de_string_lenient")]
     pub expressions: String,
     #[serde(default)]
@@ -282,6 +328,15 @@ where
     D: serde::Deserializer<'de>,
 {
     serde::Deserialize::deserialize(deserializer).map(|_: serde::de::IgnoredAny| true)
+}
+
+/// A key that is there reads as `Some`, `null` included.
+fn de_as_written<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// The "Normal" render LOD — the [`HistoryRequest::display_lod`] serde default.
@@ -665,23 +720,43 @@ impl FeatureResult {
     /// resolved. Call it at the point the feature DECIDES to proceed, not at
     /// resolution: a feature that no-ops or refuses on a miss has no partial.
     pub fn note_partial_resolution(&mut self, requested: &[String]) {
-        if self.unresolved.is_empty() {
+        self.note_lost_references(requested, &self.unresolved.clone(), "");
+    }
+
+    /// [`Self::note_partial_resolution`] for a feature that could do nothing at
+    /// all without the references it lost: nothing counts as applied.
+    pub fn note_did_nothing(&mut self, requested: &[String]) {
+        self.note_nothing_done(requested, ", so the feature did nothing");
+    }
+
+    /// [`Self::note_did_nothing`] for a feature that would have made nothing
+    /// with its lost references either.
+    pub fn note_made_nothing(&mut self, requested: &[String]) {
+        self.note_nothing_done(requested, ", and the feature did nothing");
+    }
+
+    fn note_nothing_done(&mut self, requested: &[String], consequence: &str) {
+        self.note_lost_references(requested, &self.unresolved.clone(), consequence);
+        if let Some(fulfilment) = self.fulfilment.as_mut().filter(|fulfilment| fulfilment.is_partial()) {
+            fulfilment.applied.clear();
+        }
+    }
+
+    /// [`Self::note_partial_resolution`] for the names in `lost`, with what
+    /// follows (", so the body stands alone") said once, after the last one.
+    pub fn note_lost_references(&mut self, requested: &[String], lost: &[String], consequence: &str) {
+        if lost.is_empty() {
             return;
         }
         let applied: Vec<String> = requested
             .iter()
-            .filter(|name| !self.unresolved.contains(name))
+            .filter(|name| !lost.contains(name))
             .cloned()
             .collect();
-        let rejected = self
-            .unresolved
-            .iter()
-            .map(|name| Rejected {
-                name: name.clone(),
-                kind: RejectedKind::Unresolved,
-                reason: "resolves to nothing on this model".into(),
-            })
-            .collect();
+        let mut rejected: Vec<Rejected> = lost.iter().map(|name| Rejected::lost(name)).collect();
+        if let Some(last) = rejected.last_mut() {
+            last.reason.push_str(consequence);
+        }
         self.fulfilment = Some(Fulfilment {
             requested: requested.to_vec(),
             applied,
@@ -689,6 +764,17 @@ impl FeatureResult {
             extended: Vec::new(),
             followed: Vec::new(),
         });
+    }
+
+    /// Take in what another part of the same feature could not do.
+    pub fn add_fulfilment(&mut self, other: Option<Fulfilment>) {
+        let Some(other) = other else { return };
+        let own = self.fulfilment.get_or_insert_with(Fulfilment::default);
+        own.requested.extend(other.requested);
+        own.applied.extend(other.applied);
+        own.rejected.extend(other.rejected);
+        own.extended.extend(other.extended);
+        own.followed.extend(other.followed);
     }
 
     /// A hard failure from either kind of producer: `error` carries the text
@@ -878,6 +964,60 @@ pub fn annotate_rename(scene: &SceneMap, name: &str) -> String {
         return name.to_string();
     }
     format!("{name} (renamed: {})", candidates.join(", "))
+}
+
+/// What the model has today where a lost pick was: "these two faces have
+/// `A|B[0]` today" for an edge `A|B[n]` whose two faces still meet, "today there
+/// are `S:L0_END`, `S:L4_END`" for a cap or a hole wall. An edge is answered with
+/// edges of its pair or not at all; a cap counted along the profile (`S_END_1`)
+/// with every cap of that profile, none of which is known to be its successor,
+/// so [`annotate_rename`] does not know this rule. For a refusal, which is
+/// worked out anew on every run: a result that stands is replayed from the
+/// cache, and would name the edges of an older model. Which one was meant is the
+/// user's to say: the last edge left between two faces need not be the one that
+/// was picked.
+pub(crate) fn candidates_of_today(scene: &SceneMap, name: &str) -> Option<String> {
+    if name.contains('|') {
+        let edges = edges_of_the_pair(scene, name);
+        return (!edges.is_empty()).then(|| format!("these two faces have {} today", listed(&edges)));
+    }
+    let uncounted = match name.rsplit_once('_') {
+        Some((cap, count))
+            if (cap.ends_with("_START") || cap.ends_with("_END"))
+                && !count.is_empty()
+                && count.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            cap
+        }
+        _ => name,
+    };
+    let faces = rename_candidates(scene, uncounted);
+    let verb = if faces.len() == 1 { "is" } else { "are" };
+    (!faces.is_empty()).then(|| format!("today there {verb} {}", listed(&faces)))
+}
+
+/// The first four names in backticks, and how many more there are.
+fn listed(names: &[String]) -> String {
+    const LISTED: usize = 4;
+    let shown: Vec<String> = names.iter().take(LISTED).map(|name| format!("`{name}`")).collect();
+    match names.len().saturating_sub(LISTED) {
+        0 => shown.join(", "),
+        more => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// The edges the two faces of `A|B[n]` have today, by number.
+fn edges_of_the_pair(scene: &SceneMap, name: &str) -> Vec<String> {
+    let Some(pair) = crate::edge_name_pair(name) else { return Vec::new() };
+    let number = |edge: &str| edge[pair.len() + 1..edge.len() - 1].parse::<usize>().ok();
+    let mut today: Vec<(usize, &String)> = scene
+        .edges
+        .keys()
+        .filter(|edge| crate::edge_name_pair(edge) == Some(pair))
+        .filter_map(|edge| Some((number(edge)?, edge)))
+        .collect();
+    today.sort();
+    today.into_iter().map(|(_, edge)| edge.clone()).collect()
 }
 
 /// The keyed names that plausibly replaced `name`. A stale reference differs from
@@ -1260,11 +1400,9 @@ impl SceneMap {
                 self.faces.retain(|_, face| face.handle != handle);
                 self.edges.retain(|_, edge| edge.handle != handle);
             }
-            let Ok((face_names, edge_names)) = crate::with_registered_solid_str(link.prior, |solid| {
-                Ok::<_, String>((features::common::collect_face_names(solid), features::common::collect_edge_names(solid)))
-            }) else { continue };
+            let Ok(named) = crate::with_registered_solid_str(link.prior, |solid| Ok(features::common::added_as_named(solid, &name))) else { continue };
             let mut restore = FeatureResult::empty("", "");
-            restore.added.push(AddedSolid { handle: link.prior, name: name.clone(), face_names, edge_names, ..AddedSolid::default() });
+            restore.added.push(AddedSolid { handle: link.prior, ..named });
             self.apply(&restore);
         }
     }
@@ -1676,6 +1814,11 @@ impl SceneMap {
         }
     }
 
+    /// The name the body `handle` stands under in the scene; of several the smallest, as the features themselves choose.
+    pub(crate) fn name_of_solid(&self, handle: u32) -> Option<&str> {
+        self.solids.iter().filter(|(_, other)| **other == handle).map(|(name, _)| name.as_str()).min()
+    }
+
     /// Record a naming-contract collision if `name` (a face when `is_face`, else
     /// an edge) already maps to a DIFFERENT still-RESIDENT solid — an added
     /// solid's name stealing another live solid's. A `prev` handle no longer in
@@ -1699,12 +1842,7 @@ impl SceneMap {
         if prev_handle == handle || !resident.contains(&prev_handle) {
             return;
         }
-        let owner = self
-            .solids
-            .iter()
-            .find(|(_, resident_handle)| **resident_handle == prev_handle)
-            .map(|(owner_name, _)| owner_name.as_str())
-            .unwrap_or("another resident solid");
+        let owner = self.name_of_solid(prev_handle).unwrap_or("another resident solid");
         let kind = if is_face { "face" } else { "edge" };
         // One line PER colliding name; the `namespace_copy_names` hint is appended
         // ONCE per feature error where these lines are joined (execute_history).
@@ -1754,15 +1892,17 @@ pub struct FeatureContext<'a> {
     /// feature might reference them, or a direct `execute_feature` call)
     /// never re-seats.
     pub later_inputs: Option<&'a [String]>,
-    /// `Some` when the history walk knows every reference a later feature
-    /// holds that could name what this feature builds (no later feature
-    /// carries persistent data): each later reference string that spells this
-    /// feature's id or a face name of a solid it consumes. A feature's
-    /// boolean may then join a cylinder wall split only along its seam
-    /// unless one of them would read the joined
-    /// body differently. `None` (a direct `execute_feature` call, an internal
-    /// sub-feature) never joins.
+    /// The references that hold a seam rejoin back. `Some` lets a feature's
+    /// boolean join a cylinder wall split only along its seam, unless one of
+    /// them would read the joined body differently: none for a new feature,
+    /// and for one saved before the rule those its followers held then
+    /// ([`later_features`]). `None` (a direct `execute_feature` call, an
+    /// internal sub-feature, a feature saved with persistent data after it)
+    /// never joins.
     pub rejoin_references: Option<&'a [String]>,
+    /// Sweep a face boundary of one closed edge as two half walls, as when the
+    /// feature was made ([`rim_halves`]).
+    pub rim_halves: bool,
 }
 
 impl<'a> FeatureContext<'a> {
@@ -1843,7 +1983,8 @@ impl Fulfilment {
     }
 
     /// One line for a report or a tree leaf: "2 of 3 selected references
-    /// applied; `ghost` resolves to nothing on this model".
+    /// applied; `ghost` resolves to nothing on this model". Without a list of
+    /// the requested ones there is no count, only what was not acted on.
     pub fn summary(&self) -> String {
         let mut notes: Vec<String> = self
             .rejected
@@ -1866,6 +2007,9 @@ impl Fulfilment {
                 names.join(", ")
             ));
         }
+        if self.requested.is_empty() {
+            return notes.join("; ");
+        }
         format!(
             "{} of {} selected reference{} applied; {}",
             self.applied.len(),
@@ -1882,6 +2026,13 @@ pub struct Rejected {
     pub name: String,
     pub kind: RejectedKind,
     pub reason: String,
+}
+
+impl Rejected {
+    /// A name that resolves to no entity of the scene.
+    fn lost(name: &str) -> Self {
+        Self { name: name.to_string(), kind: RejectedKind::Unresolved, reason: "resolves to nothing on this model".into() }
+    }
 }
 
 /// Why a reference was rejected. Closed; a new kind is a producer that exists.
@@ -1971,7 +2122,7 @@ pub fn execute_feature(
     env: &Env,
     scene: &SceneMap,
 ) -> FeatureResult {
-    execute_feature_with_later(descriptor, env, scene, None, None)
+    execute_feature_with_later(descriptor, env, scene, None, None, rim_halves::marked(descriptor))
 }
 
 /// [`execute_feature`] with what the history walk knows about the features
@@ -1982,6 +2133,7 @@ pub(crate) fn execute_feature_with_later(
     scene: &SceneMap,
     later_inputs: Option<&[String]>,
     rejoin_references: Option<&[String]>,
+    rim_halves: bool,
 ) -> FeatureResult {
     let id = extract_id(&descriptor.input_params);
     let feature_type = descriptor.feature_type.clone();
@@ -2002,54 +2154,54 @@ pub(crate) fn execute_feature_with_later(
         scene,
         later_inputs,
         rejoin_references,
+        rim_halves,
     };
-    // Alias resolution mirrors the caller's feature registry, which matches short name,
-    // LONG name, and class name (all uppercased) — saved files and tests use
-    // long-name type strings like "CHAMFER"/"PLANE".
-    let mut result = match feature_type.as_str() {
+    // A long or class name ("CHAMFER", "PLANE") reads as its short one:
+    // `feature_types` holds the list.
+    let mut result = match canonical_type(&feature_type) {
         // --- Fully implemented (the exemplary pattern) ---
-        "P.CU" | "CUBE" => features::cube::execute(&ctx),
-        "P.S" | "SPHERE" => features::sphere::execute(&ctx),
+        "P.CU" => features::cube::execute(&ctx),
+        "P.S" => features::sphere::execute(&ctx),
         // --- Solid-producing primitives ---
-        "P.CY" | "CYLINDER" => features::cylinder::execute(&ctx),
-        "P.CO" | "CONE" => features::cone::execute(&ctx),
-        "P.T" | "TORUS" => features::torus::execute(&ctx),
-        "P.PY" | "PYRAMID" => features::pyramid::execute(&ctx),
+        "P.CY" => features::cylinder::execute(&ctx),
+        "P.CO" => features::cone::execute(&ctx),
+        "P.T" => features::torus::execute(&ctx),
+        "P.PY" => features::pyramid::execute(&ctx),
         "P.PH" => features::polyhedron::execute(&ctx),
         "HULL" => features::hull::execute(&ctx),
         "MINKOWSKI" => features::minkowski::execute(&ctx),
-        "NS" | "NURBS SOLID" | "NURBSSOLID" => features::nurbs_solid::execute(&ctx),
+        "NS" => features::nurbs_solid::execute(&ctx),
         // --- Add-material ---
-        "E" | "EXTRUDE" => features::extrude::execute(&ctx),
-        "R" | "REVOLVE" => features::revolve::execute(&ctx),
+        "E" => features::extrude::execute(&ctx),
+        "R" => features::revolve::execute(&ctx),
         "LOFT" => features::loft::execute(&ctx),
-        "FILL" | "FILL SURFACE" | "FILLSURFACE" => features::fill::execute(&ctx),
-        "SW" | "SWEEP" => features::sweep::execute(&ctx),
-        "SWP" | "PATH SWEEP" | "PATHSWEEP" => features::path_sweep::execute(&ctx),
+        "FILL" => features::fill::execute(&ctx),
+        "SW" => features::sweep::execute(&ctx),
+        "SWP" => features::path_sweep::execute(&ctx),
         "RIB" => features::rib::execute(&ctx),
-        "TU" | "TUBE" => features::tube::execute(&ctx),
+        "TU" => features::tube::execute(&ctx),
         // --- Edit / boolean / transform ---
-        "B" | "BOOLEAN" => features::boolean::execute(&ctx),
-        "M" | "MIRROR" => features::mirror::execute(&ctx),
-        "SPL" | "SPLIT" => features::split::execute(&ctx),
-        "SPF" | "SPLIT FACE" | "SPLITFACE" => features::split_face::execute(&ctx),
-        "EMB" | "EMBOSS" => features::emboss::execute(&ctx),
-        "XFORM" | "TRANSFORM" => features::transform::execute(&ctx),
+        "B" => features::boolean::execute(&ctx),
+        "M" => features::mirror::execute(&ctx),
+        "SPL" => features::split::execute(&ctx),
+        "SPF" => features::split_face::execute(&ctx),
+        "EMB" => features::emboss::execute(&ctx),
+        "XFORM" => features::transform::execute(&ctx),
         "PATTERN" => features::pattern::execute(&ctx),
         // --- Dressups ---
-        "F" | "FILLET" => features::fillet::execute(&ctx),
-        "CH" | "CHAMFER" => features::chamfer::execute(&ctx),
-        "O.S" | "OFFSET SHELL" | "OFFSETSHELL" => features::offset_shell::execute(&ctx),
-        "O.F" | "OFFSET FACE" | "OFFSETFACE" => features::offset_face::execute(&ctx),
-        "PF" | "PUSHFACE" | "PUSH FACE" => features::push_face::execute(&ctx),
-        "TF" | "TRANSFORMFACE" | "TRANSFORM FACE" => features::transform_face::execute(&ctx),
-        "DF" | "DELETE FACE" | "DELETEFACE" => features::delete_face::execute(&ctx),
-        "RFS" | "REFIT FACES" | "REFITFACES" => features::refit_faces::execute(&ctx),
-        "DFF" | "DEFORM FACE" | "DEFORMFACE" => features::deform_face::execute(&ctx),
+        "F" => features::fillet::execute(&ctx),
+        "CH" => features::chamfer::execute(&ctx),
+        "O.S" => features::offset_shell::execute(&ctx),
+        "O.F" => features::offset_face::execute(&ctx),
+        "PF" => features::push_face::execute(&ctx),
+        "TF" => features::transform_face::execute(&ctx),
+        "DF" => features::delete_face::execute(&ctx),
+        "RFS" => features::refit_faces::execute(&ctx),
+        "DFF" => features::deform_face::execute(&ctx),
         "DRAFT" => features::draft::execute(&ctx),
-        "SEW" | "SEW TO SOLID" | "SEWTOSOLID" => features::sew_to_solid::execute(&ctx),
-        "THK" | "THICKEN" => features::thicken::execute(&ctx),
-        "H" | "HOLE" => features::hole::execute(&ctx),
+        "SEW" => features::sew_to_solid::execute(&ctx),
+        "THK" => features::thicken::execute(&ctx),
+        "H" => features::hole::execute(&ctx),
         // --- No-kernel-op / long tail ---
         "IMPORT3D" => features::import3d::execute(&ctx),
         "SM.TAB" => features::sheet_metal_tab::execute(&ctx),
@@ -2067,19 +2219,19 @@ pub(crate) fn execute_feature_with_later(
         //     fingerprint-mix + GC hooks key on the same strings). ---
         "LINK" => links::execute(&ctx),
         "FRAME_LAYOUT" => links::members::execute(&ctx),
-        "ACOMP" | "ASSEMBLY COMPONENT" => features::assembly_component::execute(&ctx),
+        "ACOMP" => features::assembly_component::execute(&ctx),
         // Pattern Component: instances of placed components that follow a seed.
-        "APAT" | "PATTERN COMPONENT" => features::assembly_pattern::execute(&ctx),
+        "APAT" => features::assembly_pattern::execute(&ctx),
         // --- Construction geometry that registers named plane frames (headless
         //     sketch-plane resolution) ---
-        "D" | "DATUM" | "DATIUM" => features::datum::execute(&ctx),
-        "P" | "PLANE" => features::plane::execute(&ctx),
+        "D" => features::datum::execute(&ctx),
+        "P" => features::plane::execute(&ctx),
         // --- Sketch: solves + extracts a profile the add-material features consume ---
-        "S" | "SKETCH" => features::sketch::execute(&ctx),
+        "S" => features::sketch::execute(&ctx),
         // --- 3D sketch: free-space points/lines/arcs/beziers solved in 3D, published as paths ---
-        "S3D" | "SKETCH3D" | "3D SKETCH" => features::sketch3d::execute(&ctx),
+        "S3D" => features::sketch3d::execute(&ctx),
         // --- Non-solid construction geometry: editor-drawn pass-throughs ---
-        "SP" | "SPLINE" => features::spline::execute(&ctx),
+        "SP" => features::spline::execute(&ctx),
         "FRAME" => features::member::execute(&ctx),
         "FRAME.BEND" => features::member_bend::execute(&ctx),
         "FRAME.PLATE" => features::frame_plate::execute(&ctx),
@@ -2117,8 +2269,8 @@ pub(crate) fn execute_feature_with_later(
         "WELD.EDGE" => features::weld::groove::edge::execute_edge(&ctx),
         "WELD.CORNER" => features::weld::groove::edge::execute_corner(&ctx),
         "WELD.SURF" => features::weld::groove::edge::execute_surfacing(&ctx),
-        "WP" | "WAYPOINT" => features::waypoint::execute(&ctx),
-        "HX" | "HELIX" => features::helix::execute(&ctx),
+        "WP" => features::waypoint::execute(&ctx),
+        "HX" => features::helix::execute(&ctx),
         // --- Scoped extensions cannot replace built-ins. ---
         _ if feature_type.contains('/') => extension::execute(&ctx),
         // --- Genuinely unknown type string ---
@@ -2449,25 +2601,16 @@ fn seam_reseat_references(
     Some(names)
 }
 
-/// Every string value of a later feature's inputs that spells feature `id`,
-/// or a face or edge name of a solid it consumes (every derived edge name
-/// embeds its faces' names; an authored edge name keeps its own), trimmed,
-/// sorted and deduplicated: the references a seam rejoin
-/// (`FeatureContext::rejoin_references`) reads.
+/// The texts of the features after `id` that spell it, or a face or edge name
+/// of a solid it consumes (a body edge's name embeds its faces' names; a
+/// sketch's edge has a name of its own), sorted and deduplicated: the references
+/// a seam rejoin (`FeatureContext::rejoin_references`) reads.
 fn rejoin_references(
     id: &str,
     consumed: &std::collections::BTreeSet<String>,
     scene: &SceneMap,
-    later: &[FeatureDescriptor],
+    later: &[&str],
 ) -> Vec<String> {
-    fn walk(value: &serde_json::Value, out: &mut Vec<String>) {
-        match value {
-            serde_json::Value::String(text) => out.push(text.trim().to_string()),
-            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, out)),
-            serde_json::Value::Object(map) => map.values().for_each(|item| walk(item, out)),
-            _ => {}
-        }
-    }
     let handles: Vec<u32> = consumed.iter().filter_map(|name| scene.solids.get(name).copied()).collect();
     let mut faces: Vec<&str> = scene
         .faces
@@ -2486,35 +2629,21 @@ fn rejoin_references(
     if !id.is_empty() {
         faces.push(id);
     }
-    let mut strings = Vec::new();
-    for descriptor in later {
-        walk(&descriptor.input_params, &mut strings);
-    }
-    strings.retain(|text| !text.is_empty() && faces.iter().any(|face| text.contains(face)));
-    strings.sort();
-    strings.dedup();
-    strings
+    sorted_once(later.iter().filter(|text| faces.iter().any(|face| text.contains(face))))
 }
 
-/// Every string a later feature's inputs spell that names a face or edge of
-/// feature `id`'s blend (`{id}:BLEND:…`), sorted and deduplicated.
-fn later_blend_references(id: &str, later: &[FeatureDescriptor]) -> Vec<String> {
-    fn walk(value: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
-        match value {
-            serde_json::Value::String(text) if text.trim().starts_with(prefix) => out.push(text.trim().to_string()),
-            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, prefix, out)),
-            serde_json::Value::Object(map) => map.values().for_each(|item| walk(item, prefix, out)),
-            _ => {}
-        }
-    }
+/// The later texts that name a face or edge of feature `id`'s blend
+/// (`{id}:BLEND:…`), sorted and deduplicated.
+fn later_blend_references(id: &str, later: &[&str]) -> Vec<String> {
     let prefix = format!("{}:", features::common::blend_face_base(id));
-    let mut names = Vec::new();
-    for descriptor in later {
-        walk(&descriptor.input_params, &prefix, &mut names);
-    }
-    names.sort();
-    names.dedup();
-    names
+    sorted_once(later.iter().filter(|text| text.starts_with(&prefix)))
+}
+
+fn sorted_once<'t>(texts: impl Iterator<Item = &'t &'t str>) -> Vec<String> {
+    let mut texts: Vec<String> = texts.map(|text| text.to_string()).collect();
+    texts.sort();
+    texts.dedup();
+    texts
 }
 
 fn scan_consumed(
@@ -2729,15 +2858,61 @@ fn pass_through_suppressed(
         *result = passed;
         return;
     }
-    if result.error.is_none() && !attributed.is_empty() {
+    if result.error.is_some() {
+        return;
+    }
+    // What was suppressed on purpose is no lost pick, also not the plane of a
+    // sketch at its stored position, which is in no `unresolved` list.
+    if let Some(fulfilment) = &mut result.fulfilment {
+        fulfilment.rejected.retain(|rejected| rejected.kind != RejectedKind::Unresolved || owner(&rejected.name).is_none());
+        if fulfilment.rejected.is_empty() && fulfilment.extended.is_empty() && fulfilment.followed.is_empty() {
+            result.fulfilment = None;
+        }
+    }
+    if !attributed.is_empty() {
         let mut causes: Vec<String> = attributed.iter().filter_map(|name| owner(name)).collect();
         causes.sort();
         causes.dedup();
         result.unresolved = other;
-        if let Some(fulfilment) = &mut result.fulfilment {
-            fulfilment.rejected.retain(|rejected| !attributed.contains(&rejected.name));
-        }
         result.notes.push(format!("left out {}: suppressed", causes.join(", ")));
+    }
+}
+
+/// The last word on lost picks, for every committed history: a feature that went
+/// on without one and has not named it itself names it here, so that no feature
+/// loses a pick in silence. A report the feature made keeps its words and gets
+/// only the names it left out. Where there is none, how many picks the feature
+/// was given is not known, so the lost ones are named and nothing is counted.
+/// Welds make their own reports, and a report on a weld decides what of it is
+/// exported: they are left alone.
+fn say_lost_picks(result: &mut FeatureResult) {
+    if result.error.is_some() || features::weld::is_weld_type(&result.feature_type) {
+        return;
+    }
+    let Some(report) = &mut result.fulfilment else {
+        let lost = result.unresolved.clone();
+        let did_nothing = produced_names(result).is_empty() && result.removed.is_empty();
+        result.note_lost_references(&[], &lost, if did_nothing { ", and the feature did nothing" } else { "" });
+        return;
+    };
+    let mut named: Vec<String> = report.rejected.iter().map(|rejected| rejected.name.clone()).collect();
+    for name in &result.unresolved {
+        if let Some(at) = named.iter().position(|named| named == name) {
+            named.swap_remove(at);
+            continue;
+        }
+        // Its place in the count: one the report left open, else one it called
+        // applied, else a new one.
+        let times = |names: &[String]| names.iter().filter(|other| *other == name).count();
+        let rejected = report.rejected.iter().filter(|rejected| rejected.name == *name).count();
+        if times(&report.requested) <= times(&report.applied) + rejected {
+            if let Some(at) = report.applied.iter().position(|applied| applied == name) {
+                report.applied.remove(at);
+            } else if !report.requested.is_empty() {
+                report.requested.push(name.clone());
+            }
+        }
+        report.rejected.push(Rejected::lost(name));
     }
 }
 
@@ -2830,9 +3005,9 @@ pub fn execute_history(request: &HistoryRequest) -> HistoryResult {
 pub(crate) fn kept_piece_producers(features: &[FeatureDescriptor]) -> std::collections::BTreeSet<String> {
     features
         .iter()
-        .filter(|feature| match feature.feature_type.trim() {
-            "SPF" | "SPLIT FACE" | "SPLITFACE" => features::split_face::keeps_pieces(&feature.input_params),
-            "EMB" | "EMBOSS" => features::emboss::keeps_pieces(&feature.input_params),
+        .filter(|feature| match canonical_type(feature.feature_type.trim()) {
+            "SPF" => features::split_face::keeps_pieces(&feature.input_params),
+            "EMB" => features::emboss::keeps_pieces(&feature.input_params),
             _ => false,
         })
         .map(|feature| extract_id(&feature.input_params))
@@ -2867,7 +3042,13 @@ pub fn execute_history_observed(
     request: &HistoryRequest,
     observe: &mut dyn FnMut(HistoryProgress<'_>) -> bool,
 ) -> HistoryResult {
-    history_pass(request, observe, None)
+    // A request made from a document saved before its features named their
+    // faces the way they do now (a stored case, a script): its references
+    // are brought over first, as on open.
+    match naming_update::brought_over(request) {
+        Some(updated) => history_pass(&updated, observe, None),
+        None => history_pass(request, observe, None),
+    }
 }
 
 pub mod weldment;
@@ -2975,6 +3156,7 @@ fn history_pass(
     for index in (0..total).rev() {
         persistent_after[index] = persistent_after[index + 1] || has_persistent_data(&request.features[index].persistent_data);
     }
+    let later = later_features::LaterFeatures::of(request);
     for (index, descriptor) in request.features.iter().enumerate() {
         let id = extract_id(&descriptor.input_params);
         if let Err(error) = &links {
@@ -3085,8 +3267,9 @@ fn history_pass(
         };
         // A fillet that wraps sharp corners keeps a seam a later feature names
         // (`features::fillet`), so those later names key its cache too.
+        let followed = later.after(index);
         let wrap_seam_references = features::fillet::wraps_corners(descriptor)
-            .then(|| later_blend_references(&id, &request.features[index + 1..]));
+            .then(|| later_blend_references(&id, followed.texts()));
         let fingerprint = match &wrap_seam_references {
             Some(names) if !names.is_empty() => {
                 use std::hash::{Hash, Hasher};
@@ -3099,11 +3282,10 @@ fn history_pass(
         let later_inputs = reseat_references.as_deref().or(wrap_seam_references.as_deref());
         // The references a seam rejoin reads (`FeatureContext::rejoin_references`)
         // change what the feature builds, so they key its cache too.
-        let rejoin_references = (!persistent_after[index + 1])
-            .then(|| rejoin_references(&id, &consumed, &scene, &request.features[index + 1..]));
-        // `None` (a later feature carries persistent data: never join) keys
-        // apart from `Some` with no references (join freely), so a cached
-        // joined body is not reused once persistent data appears after it.
+        let rejoin_references = followed.rejoin_texts()
+            .map(|texts| rejoin_references(&id, &consumed, &scene, texts));
+        // `None` (a feature saved with persistent data after it: never join)
+        // keys apart from `Some` with no references (join freely).
         let fingerprint = match &rejoin_references {
             Some(names) if names.is_empty() => fingerprint,
             _ => {
@@ -3112,6 +3294,44 @@ fn history_pass(
                 (fingerprint, "seam-rejoin", &rejoin_references).hash(&mut hasher);
                 hasher.finish()
             }
+        };
+        let rim_halves = rim_halves::of(request, descriptor);
+        let fingerprint = if rim_halves {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (fingerprint, "rim-halves").hash(&mut hasher);
+            hasher.finish()
+        } else {
+            fingerprint
+        };
+        // Followers that cannot be read key apart from every list that can:
+        // the feature is built as cut, unwrapped, and says so.
+        let unknown = followed == later_features::Followed::Unknown;
+        let fingerprint = if unknown {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (fingerprint, "later-unknown").hash(&mut hasher);
+            hasher.finish()
+        } else {
+            fingerprint
+        };
+        // A result carries its notes: one built while the off-centre note was off is not replayed while it is on, nor the other way round.
+        let fingerprint = if brep_boolean::off_centre::enabled() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (fingerprint, "off-centre-note").hash(&mut hasher);
+            hasher.finish()
+        } else {
+            fingerprint
+        };
+        // So with the note of a lost cut.
+        let fingerprint = if brep_boolean::lost_cut::enabled() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (fingerprint, "lost-cut-note").hash(&mut hasher);
+            hasher.finish()
+        } else {
+            fingerprint
         };
         // Merkle input hash over this feature + its consumed producers' versions.
         // Computed for EVERY feature (cacheable or not) so its produced names can
@@ -3189,6 +3409,8 @@ fn history_pass(
         // The feature is ONE blend operation however many blend calls it
         // makes: none of them drops another's reports before the consume below.
         let blend_operation = crate::blend::BlendOperation::enter();
+        let off_centre = brep_boolean::off_centre::OffCentreNotes::listen();
+        let lost_cut = brep_boolean::lost_cut::LostCutNotes::listen();
         let feature_profile = crate::boolean::profile::Feature::begin();
         let feat_start = web_time::Instant::now();
         // A finishing cutter lives in solved assembly coordinates. Reserve its
@@ -3199,8 +3421,13 @@ fn history_pass(
             } else {
                 FeatureResult::empty(&id,&descriptor.feature_type)
             }
+        } else if unknown && features::fillet::wraps_corners(descriptor) {
+            // Wrapping could take away the sharp seam a follower named.
+            let mut sharp = descriptor.clone();
+            sharp.input_params["wrapCorners"] = serde_json::Value::Bool(false);
+            execute_feature_with_later(&sharp, &env, &scene, None, None, rim_halves)
         } else {
-            execute_feature_with_later(descriptor, &env, &scene, later_inputs, rejoin_references.as_deref())
+            execute_feature_with_later(descriptor, &env, &scene, later_inputs, rejoin_references.as_deref(), rim_halves)
         };
         let feature_ms = feat_start.elapsed().as_secs_f64() * 1000.0;
         if !suppressed_refs.is_empty() {
@@ -3213,6 +3440,9 @@ fn history_pass(
             }
         }
         refuse_emptied_references(&mut result, &scene.emptied);
+        if unknown && later_features::builds_by_followers(descriptor) {
+            result.notes.push(later_features::UNKNOWN_NOTE.to_string());
+        }
         feature_profile.finish(&id, feature_ms);
         timings.push((id.clone(), feature_ms));
         // A result the soundness acceptance REPAIRED rather than returned as
@@ -3228,6 +3458,13 @@ fn history_pass(
         // that ran out with its rails still off their carriers), by the same
         // route.
         result.notes.extend(crate::take_blend_notes());
+        // Round walls of two bodies that are nearly one, where the Boolean's answer cannot be confirmed. A feature that was refused has said why.
+        let off_centre = off_centre.take();
+        let lost_cut = lost_cut.take();
+        if result.error.is_none() {
+            result.notes.extend(off_centre);
+            result.notes.extend(lost_cut);
+        }
         // A fillet wall that shipped short of its construction request says so
         // TYPED, on the body that carries it: ONE snapshot of the ledger read
         // against EVERY body this feature returned. A report whose wall no
@@ -3260,6 +3497,7 @@ fn history_pass(
                 &scene.name_collisions[collisions_before..],
             ));
         }
+        say_lost_picks(&mut result);
 
         // Kernel-owned topology metadata: every face/edge this feature produced
         // records its producer (the `_seedSourceFeatureMetadata` step, moved here).
@@ -3695,16 +3933,38 @@ fn pose_weld_outputs(request: &HistoryRequest, env: &Env, results: &mut [Feature
 // wasm boundary
 // ===========================================================================
 
+/// A part document as a run request. Its annotations, wire harness, weldment
+/// stage and connection points are left out where they cannot be read: a part
+/// with annotations or a weldment stage of a newer version is still built and
+/// shown. What may not go on without them asks first (the host's exports).
+pub(crate) fn request_of(document: &serde_json::Value) -> Result<HistoryRequest, serde_json::Error> {
+    let mut document = document.clone();
+    if let Some(blocks) = document.as_object_mut() {
+        blocks.retain(|key, block| !matches!(key.as_str(), "pmi" | "wireHarness" | "weldment" | "ports") || aside::block_reads(key, block));
+        blocks.retain(|key, block| !aside::empty_misfit(key, block));
+    }
+    serde_json::from_value(document)
+}
+
 /// Deserialize a history request, run it, and serialize the per-feature results.
 /// The handles in the result are `u32`s the caller tessellates / pulls names
 /// from via the existing `*_handle` wasm exports.
 #[wasm_bindgen]
 pub fn execute_history_json(request_json: &str) -> Result<String, JsValue> {
-    let request: HistoryRequest = serde_json::from_str(request_json)
-        .map_err(|error| JsValue::from_str(&format!("execute_history_json: bad request: {error}")))?;
+    let bad = |error: serde_json::Error| JsValue::from_str(&format!("execute_history_json: bad request: {error}"));
+    let mut request: HistoryRequest = serde_json::from_str(request_json).map_err(bad)?;
+    // A document saved before its features named their faces the way they do
+    // now: its stored references are brought over first, as on open.
+    if request.naming_version < naming_update::NAMING_VERSION && request.features.iter().any(|f| naming_update::covers_feature_type(&f.feature_type)) {
+        let mut document: serde_json::Value = serde_json::from_str(request_json).map_err(bad)?;
+        naming_update::update_face_names(&mut document);
+        request = serde_json::from_value(document).map_err(bad)?;
+    }
     let result = execute_history(&request);
     serde_json::to_string(&result).map_err(|error| JsValue::from_str(&error.to_string()))
 }
+
+
 
 
 

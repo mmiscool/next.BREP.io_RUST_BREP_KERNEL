@@ -660,6 +660,24 @@ fn join(a: &Piece, b: &Piece, stay: [bool; 2], tol: f64) -> Option<P2> {
     meetings.into_iter().min_by(|x, y| length(sub(*x, hint)).total_cmp(&length(sub(*y, hint))))
 }
 
+/// Whether all of `piece` lies in the slab the straight piece `flat` sweeps
+/// moved `distance` along its outward normal (`ccw`: the meridian's sense).
+fn in_swept_slab(flat: &Piece, distance: f64, ccw: bool, piece: &Piece, tol: f64) -> bool {
+    if flat.arc.is_some() {
+        return false;
+    }
+    let d = sub(flat.end, flat.start);
+    let len = length(d);
+    if len <= tol {
+        return false;
+    }
+    let out = if ccw { [d[1] / len, -d[0] / len] } else { [-d[1] / len, d[0] / len] };
+    piece_polyline(piece).into_iter().all(|q| {
+        let along = dot(sub(q, flat.start), out) * distance.signum();
+        along >= -tol && along <= distance.abs() + tol
+    })
+}
+
 /// Whether the piece `new`, moved and re-trimmed, has run past itself: a line
 /// turned round or shrunk to nothing, an arc whose ends crossed.
 fn turned_over(old: &Piece, new: &Piece, tol: f64) -> bool {
@@ -696,9 +714,9 @@ pub fn offset_turned_faces(solid: &BrepSolid, face_ids: &[u64], distance: f64) -
     offset_meridian(solid, face_ids, distance, false, "offset_faces")
 }
 
-/// `BREP_MOVE_TURNED_SHOULDER`: [`move_turned_shoulder`] (off by default).
+/// `BREP_MOVE_TURNED_SHOULDER`: [`move_turned_shoulder`] (on by default).
 fn move_shoulder_on() -> bool {
-    crate::switch!("BREP_MOVE_TURNED_SHOULDER", false)
+    crate::switch!("BREP_MOVE_TURNED_SHOULDER", true)
 }
 
 /// The flats `face_ids` of a turned part moved by `translation` along its axis,
@@ -825,9 +843,15 @@ fn offset_meridian(solid: &BrepSolid, face_ids: &[u64], distance: f64, stay: boo
                 None => {
                     // A piece the moved one no longer reaches goes; two moved
                     // pieces that no longer meet are not this lane's.
+                    // A moved flat goes only past what it sweeps: a piece it
+                    // left standing outside that slab (a round under a cap
+                    // pushed out) would be deleted without a word, so the
+                    // shoulder move does not take the part.
+                    let swept = |flat: usize, gone: usize| !stay || in_swept_slab(&meridian[flat], distance, ccw, &meridian[gone], tol);
                     match (moved[a], moved[b]) {
-                        (true, false) => alive[b] = false,
-                        (false, true) => alive[a] = false,
+                        (true, false) if swept(a, b) => alive[b] = false,
+                        (false, true) if swept(b, a) => alive[a] = false,
+                        (true, false) | (false, true) => return None,
                         _ => {
                             return Some(Err(KernelRefusal::unsupported(
                                 KernelStage::Refine,

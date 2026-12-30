@@ -1,4 +1,4 @@
-//! Deviation of multi-axis results (lane C10c, row 3) through C7's verify
+//! Deviation of multi-axis results through the `verify`
 //! module, not a fork of it: each tri-dexel grid is a Z-dexel in a frame
 //! rotated by a cyclic axis permutation (a proper rotation), so
 //! `verify::deviation_map` runs three times — on the Z grid as is, and on

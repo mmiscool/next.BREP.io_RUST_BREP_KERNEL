@@ -1,7 +1,9 @@
-use super::{Frame, Profile, WeldMachine};
+#[cfg(feature = "kernel")]
+use super::{Profile, WeldMachine};
 use crate::geom::segment_triangle_distance;
-use crate::model::{Bounds3, Link, LinkShape, LinkSolid, Point3, RigidTransform};
-use crate::multiaxis::sim::machine::LinkShapeGeometry;
+#[cfg(feature = "kernel")]
+use crate::model::Link;
+use crate::model::{Bounds3, LinkShape, LinkSolid, Point3, RigidTransform};
 use crate::{MeshSnapshot, ProjectionMode, Runner, TreeIndex, TriangleIndex};
 
 #[derive(Clone, Debug)]
@@ -9,13 +11,6 @@ pub(super) struct Contact {
     pub link: String,
     pub obstacle: String,
     pub point: Option<Point3>,
-}
-
-pub(super) struct Clearance<'a> {
-    pub machine: &'a WeldMachine,
-    pub solids: &'a [LinkSolid],
-    pub obstacles: MeshClearance<'a>,
-    pub part_in_base: RigidTransform,
 }
 
 pub(super) struct MeshClearance<'a> {
@@ -30,74 +25,6 @@ struct Placed<'a> {
     pose: RigidTransform,
     bounds: Bounds3,
     movement: f64,
-}
-
-impl Clearance<'_> {
-    pub fn check(
-        &self,
-        frame: &Frame,
-        from: &[f64],
-        to: &[f64],
-        runner: &mut Runner<'_>,
-    ) -> Result<Option<Contact>, crate::cancel::Cancelled> {
-        let placed: Vec<_> = self
-            .solids
-            .iter()
-            .map(|solid| {
-                let pose = match solid.link {
-                    Link::Base => RigidTransform::identity(),
-                    Link::Part => self.part_in_base,
-                    Link::Joint { index } => frame.links[index],
-                    Link::Tool => frame.tcp,
-                };
-                Placed {
-                    solid,
-                    pose,
-                    bounds: pose.apply_bounds(&bounds(&solid.shape)),
-                    movement: motion_bound(self.machine, solid.link, shape_radius(&solid.shape), from, to),
-                }
-            })
-            .collect();
-
-        let mut possible = None;
-        for (i, body) in placed.iter().enumerate() {
-            runner.token().check()?;
-            if matches!(body.solid.link, Link::Joint { .. } | Link::Tool) {
-                if let Some(contact) = self.obstacles.against_mesh(body, self.machine.clearance_mm, runner)? {
-                    if contact.point.is_some() {
-                        return Ok(Some(contact));
-                    }
-                    possible.get_or_insert(contact);
-                }
-            }
-            for other in &placed[i + 1..] {
-                if body.solid.link == other.solid.link
-                    || matches!(body.solid.link, Link::Base | Link::Part)
-                        && matches!(other.solid.link, Link::Base | Link::Part)
-                {
-                    continue;
-                }
-                if !body
-                    .bounds
-                    .expanded(body.movement + self.machine.clearance_mm)
-                    .intersects(&other.bounds.expanded(other.movement))
-                {
-                    continue;
-                }
-                let witness = inclusion(body, other).or_else(|| inclusion(other, body));
-                let contact = Contact {
-                    link: body.solid.name.clone(),
-                    obstacle: other.solid.name.clone(),
-                    point: witness,
-                };
-                if contact.point.is_some() {
-                    return Ok(Some(contact));
-                }
-                possible.get_or_insert(contact);
-            }
-        }
-        Ok(possible)
-    }
 }
 
 impl MeshClearance<'_> {
@@ -194,6 +121,7 @@ pub(super) fn shape_radius(shape: &LinkShape) -> f64 {
     })).length()
 }
 
+#[cfg(feature = "kernel")]
 pub(super) fn motion_bound(
     machine: &WeldMachine, link: Link, radius: f64, from: &[f64], to: &[f64],
 ) -> f64 {
@@ -261,46 +189,6 @@ fn center(shape: &LinkShape) -> Point3 {
                 .scale(height * 0.5),
         ),
     }
-}
-
-fn inclusion(body: &Placed<'_>, container: &Placed<'_>) -> Option<Point3> {
-    let inverse = container.pose.inverse();
-    let mut points = vec![center(&body.solid.shape)];
-    match body.solid.shape {
-        LinkShape::Box { min, max } => {
-            points.extend((0..8).map(|mask| {
-                Point3::from(std::array::from_fn(|i| {
-                    if mask & (1 << i) == 0 {
-                        min.axis(i)
-                    } else {
-                        max.axis(i)
-                    }
-                }))
-            }));
-        }
-        LinkShape::Cylinder {
-            base,
-            axis,
-            radius,
-            height,
-        } => {
-            let axis = axis.normalized().expect("validated cylinder");
-            let x = crate::geom::perpendicular(axis).scale(radius);
-            let y = axis.cross(x);
-            for cap in [base, base.add(axis.scale(height))] {
-                points.extend([cap, cap.add(x), cap.sub(x), cap.add(y), cap.sub(y)]);
-            }
-        }
-    }
-    points
-        .into_iter()
-        .map(|local| body.pose.apply_point(local))
-        .find(|&world| {
-            container
-                .solid
-                .shape
-                .contains_local(inverse.apply_point(world))
-        })
 }
 
 fn clip(polygon: &[Point3], axis: Point3, threshold: f64) -> Vec<Point3> {

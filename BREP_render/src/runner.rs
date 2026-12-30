@@ -17,6 +17,7 @@
 //! `EngineState::pump` caller never changes.
 
 pub use crate::engine_state::weld_clash::{WeldClashReply, WeldClashWork};
+use crate::scad_import::{ScadImportJob, ScadImportProgress, ScadImportReply, ScadImportStep};
 
 /// A completed history run, tagged with the [`generation`](Self::generation) it
 /// was submitted under so the applier can drop stale replies (a newer run that
@@ -64,6 +65,11 @@ pub struct StepProbeRequest {
     /// text only; an IGES text is always read in full.
     #[serde(default)]
     pub outline_only: bool,
+    /// With `outline_only`: choose the ball faces of the file to be held as well
+    /// (`brep_kernel::choose_ball_holds`), which builds the bodies that have one
+    /// with an edge at a pole.
+    #[serde(default)]
+    pub choose_balls: bool,
 }
 
 /// The probe's answer: the parsed assembly (`Some`), no structure (`None`),
@@ -78,6 +84,9 @@ pub struct StepProbeReply {
     /// `None` for a full read.
     #[serde(default)]
     pub outline: Option<Result<Option<brep_kernel::StepAssemblyOutline>, String>>,
+    /// The answer to `choose_balls`; `None` where there is nothing to keep.
+    #[serde(default)]
+    pub ball_holds: Option<brep_kernel::BallHolds>,
 }
 
 /// Which exact measurement a [`MeasureQuery`] wants, mirroring the object-info
@@ -284,7 +293,7 @@ pub struct CamProgress {
     pub total: u64,
 }
 
-/// A CAM SIMULATION request (lane C17b). The runner keeps ONE simulation
+/// A CAM SIMULATION request. The runner keeps ONE simulation
 /// session resident (its stock and checkpoints live runner-side; a thread
 /// local, so the native thread and the wasm worker hold it the same way);
 /// the main side loads it once and then asks it to advance in bounded
@@ -944,6 +953,19 @@ pub trait HistoryRunner {
     fn poll_apply_region_choices(&mut self) -> Option<ApplyRegionChoicesReply> {
         None
     }
+    /// Submit a round of an OpenSCAD import; `false` when this runner takes
+    /// none. Ended by dropping or replacing the runner.
+    fn submit_scad_import(&mut self, _job: ScadImportJob) -> bool {
+        false
+    }
+    /// The next answered [`Self::submit_scad_import`].
+    fn poll_scad_import(&mut self) -> Option<ScadImportReply> {
+        None
+    }
+    /// What the import under way is doing (the newest report).
+    fn poll_scad_import_progress(&mut self) -> Option<ScadImportProgress> {
+        None
+    }
     /// Submit a STEP product-structure probe (see [`StepProbeRequest`]).
     fn submit_step_probe(&mut self, request: StepProbeRequest);
     /// Non-blocking: the next completed STEP probe, if any.
@@ -1198,6 +1220,7 @@ pub struct InlineRunner {
     region_fit_pending: std::collections::VecDeque<RegionFitReply>,
     apply_choices_pending: std::collections::VecDeque<ApplyRegionChoicesReply>,
     step_probe_pending: std::collections::VecDeque<StepProbeReply>,
+    scad_import_pending: std::collections::VecDeque<ScadImportReply>,
     topology_pending: std::collections::VecDeque<TopologyReply>,
     sheet_lines_pending: std::collections::VecDeque<SheetLinesReply>,
     plugin_action_pending: std::collections::VecDeque<PluginActionReply>,
@@ -1215,6 +1238,7 @@ impl InlineRunner {
             region_fit_pending: std::collections::VecDeque::new(),
             apply_choices_pending: std::collections::VecDeque::new(),
             step_probe_pending: std::collections::VecDeque::new(),
+            scad_import_pending: std::collections::VecDeque::new(),
             topology_pending: std::collections::VecDeque::new(),
             sheet_lines_pending: std::collections::VecDeque::new(),
             plugin_action_pending: std::collections::VecDeque::new(),
@@ -1322,6 +1346,15 @@ impl HistoryRunner for InlineRunner {
         self.apply_choices_pending.pop_front()
     }
 
+    fn submit_scad_import(&mut self, job: ScadImportJob) -> bool {
+        self.scad_import_pending.push_back(crate::scad_import::scad_import_reply(job, &mut |_| true));
+        true
+    }
+
+    fn poll_scad_import(&mut self) -> Option<ScadImportReply> {
+        self.scad_import_pending.pop_front()
+    }
+
     fn submit_step_probe(&mut self, request: StepProbeRequest) {
         self.step_probe_pending.push_back(probe_step(request));
     }
@@ -1408,6 +1441,8 @@ pub enum Command {
     WeldClash(WeldClashWork),
     ApplyRegionChoices(ApplyRegionChoicesJob),
     StepProbe(StepProbeRequest),
+    /// One round of an OpenSCAD import (never coalesced: every job answers).
+    ScadImport(ScadImportJob),
     Topology(TopologyRequest),
     SheetLines(SheetLinesRequest),
     /// Generate ONE CAM operation (never coalesced: every job answers).
@@ -1434,6 +1469,9 @@ pub enum Reply {
     WeldClash(WeldClashReply),
     ApplyRegionChoices(ApplyRegionChoicesReply),
     StepProbe(StepProbeReply),
+    ScadImport(ScadImportReply),
+    /// What an OpenSCAD import is doing, posted from inside it.
+    ScadImportProgress(ScadImportProgress),
     Topology(TopologyReply),
     SheetLines(SheetLinesReply),
     CamGenerate(CamReply),
@@ -1466,11 +1504,14 @@ fn probe_step(request: StepProbeRequest) -> StepProbeReply {
             id: request.id,
             result: Ok(None),
             outline: Some(brep_kernel::read_step_assembly_outline(&request.text)),
+            // A file it cannot be chosen for is imported as it always was.
+            ball_holds: request.choose_balls.then(|| brep_kernel::choose_ball_holds(&request.text).ok().flatten()).flatten(),
         };
     }
     StepProbeReply {
         id: request.id,
         outline: None,
+        ball_holds: None,
         // The same probe answers an IGES file, whose structure is subfigure
         // instances; the app's choice and import consume either alike.
         result: if iges {
@@ -1793,6 +1834,7 @@ pub fn process_command(
         Command::WeldClash(work) => Some(Reply::WeldClash(crate::engine_state::weld_clash::run_weld_clash(work))),
         Command::ApplyRegionChoices(job) => Some(Reply::ApplyRegionChoices(apply_region_choices_reply(job))),
         Command::StepProbe(request) => Some(Reply::StepProbe(probe_step(request))),
+        Command::ScadImport(job) => Some(Reply::ScadImport(crate::scad_import::scad_import_reply(job, progress))),
         Command::Topology(request) => Some(Reply::Topology(topology_reply(request))),
         Command::SheetLines(request) => Some(Reply::SheetLines(sheet_lines_reply(request))),
         Command::CamGenerate(job) => Some(Reply::CamGenerate(cam_generate_reply(job, progress))),
@@ -1868,6 +1910,9 @@ pub struct ThreadRunner {
     weld_clash_buf: std::collections::VecDeque<WeldClashReply>,
     apply_choices_buf: std::collections::VecDeque<ApplyRegionChoicesReply>,
     step_probe_buf: std::collections::VecDeque<StepProbeReply>,
+    scad_import_buf: std::collections::VecDeque<ScadImportReply>,
+    /// The newest report of the import under way.
+    scad_progress: Option<ScadImportProgress>,
     topology_buf: std::collections::VecDeque<TopologyReply>,
     sheet_lines_buf: std::collections::VecDeque<SheetLinesReply>,
     cam_buf: std::collections::VecDeque<CamReply>,
@@ -1932,6 +1977,8 @@ impl ThreadRunner {
             weld_clash_buf: std::collections::VecDeque::new(),
             apply_choices_buf: std::collections::VecDeque::new(),
             step_probe_buf: std::collections::VecDeque::new(),
+            scad_import_buf: std::collections::VecDeque::new(),
+            scad_progress: None,
             topology_buf: std::collections::VecDeque::new(),
             sheet_lines_buf: std::collections::VecDeque::new(),
             cam_buf: std::collections::VecDeque::new(),
@@ -1988,6 +2035,8 @@ impl ThreadRunner {
             Reply::WeldClash(reply) => self.weld_clash_buf.push_back(reply),
             Reply::ApplyRegionChoices(reply) => self.apply_choices_buf.push_back(reply),
             Reply::StepProbe(reply) => self.step_probe_buf.push_back(reply),
+            Reply::ScadImport(reply) => self.scad_import_buf.push_back(reply),
+            Reply::ScadImportProgress(progress) => self.scad_progress = Some(progress),
             Reply::Topology(reply) => self.topology_buf.push_back(reply),
             Reply::SheetLines(reply) => self.sheet_lines_buf.push_back(reply),
             Reply::CamGenerate(reply) => self.cam_buf.push_back(reply),
@@ -2140,7 +2189,12 @@ fn thread_main(
             let is_sim = matches!(command, Command::CamSimulate(_));
             let mut progress = |reply: Reply| {
                 let epoch = RUN_HOLD_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
-                let held = matches!(&reply, Reply::Progress(at) if take_run_hold(&at.feature_id));
+                let held = match &reply {
+                    Reply::Progress(at) => take_run_hold(&at.feature_id),
+                    // An import is held by its file's name, before the program runs.
+                    Reply::ScadImportProgress(ScadImportProgress { step: ScadImportStep::Running(name), .. }) => take_run_hold(name.rsplit(['/', '\\']).next().unwrap_or(name)),
+                    _ => false,
+                };
                 // A lost receiver means the main side abandoned this thread:
                 // stop at this boundary rather than finishing for nobody.
                 let sent = reply_tx.send(reply).is_ok();
@@ -2349,6 +2403,35 @@ impl HistoryRunner for ThreadRunner {
         self.apply_choices_buf.pop_front()
     }
 
+    fn submit_scad_import(&mut self, job: ScadImportJob) -> bool {
+        let mut command = Command::ScadImport(job);
+        if self.worker_like {
+            // The worker's wire: the command crosses as JSON.
+            let json = serde_json::to_string(&command).expect("serialize worker command");
+            command = serde_json::from_str(&json).expect("parse worker command");
+        }
+        self.scad_progress = None;
+        self.tx.as_ref().is_some_and(|tx| tx.send(command).is_ok())
+    }
+
+    fn poll_scad_import(&mut self) -> Option<ScadImportReply> {
+        self.drain();
+        let reply = self.scad_import_buf.pop_front()?;
+        if !self.worker_like {
+            return Some(reply);
+        }
+        let json = serde_json::to_string(&Reply::ScadImport(reply)).expect("serialize worker reply");
+        match serde_json::from_str(&json).expect("parse worker reply") {
+            Reply::ScadImport(reply) => Some(reply),
+            _ => unreachable!("an import's reply parses back as one"),
+        }
+    }
+
+    fn poll_scad_import_progress(&mut self) -> Option<ScadImportProgress> {
+        self.drain();
+        self.scad_progress.take()
+    }
+
     fn submit_step_probe(&mut self, request: StepProbeRequest) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Command::StepProbe(request));
@@ -2495,6 +2578,8 @@ impl HistoryRunner for ThreadRunner {
         self.weld_clash_buf.clear();
         self.apply_choices_buf.clear();
         self.step_probe_buf.clear();
+        self.scad_import_buf.clear();
+        self.scad_progress = None;
         self.topology_buf.clear();
         self.sheet_lines_buf.clear();
         self.progress_buf.clear();

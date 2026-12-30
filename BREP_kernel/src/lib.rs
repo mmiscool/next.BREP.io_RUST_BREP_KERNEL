@@ -113,7 +113,7 @@ pub use brep_surface_offset::offset::{
     MeasuredOffsetSurface, OffsetFaceCarrier, OffsetSurfaceLane,
 };
 pub use brep_boolean::split::{
-    split_solid_by_face_surface, solid_piece_by_plane, split_solid_by_plane, split_solid_by_surface, SplitSurface,
+    split_solid_by_face_surface, split_solid_by_face_surface_named, solid_piece_by_plane, split_solid_by_plane, split_solid_by_plane_named, split_solid_by_surface, SplitSurface,
 };
 pub use brep_boolean::imprint::{
     build_imprints, EdgeSplitRecord, FaceImprints, FaceKey, FacePcurve, ImprintOptions,
@@ -164,8 +164,8 @@ pub use brep_construction::{make_oloid_brep, Oloid};
 pub use brep_construction::planar_region::{cut_planar_sweep_from_prism, swept_region_holds, target_outline_holds};
 pub use brep_construction::surface_faces::{face_from_surface, face_from_surface_trimmed, sheet_from_sheets, solid_from_sheets, SURFACE_FACE_REFUSAL};
 pub use brep_construction::slab::{make_slab_brep, SLAB_REFUSAL};
-pub use brep_construction::polyhedron::{make_polyhedron_brep, POLYHEDRON_REFUSAL};
-pub use brep_construction::convex_hull::{convex_hull_brep, convex_hull_polyhedron, CONVEX_HULL_REFUSAL};
+pub use brep_construction::polyhedron::{make_pierced_polyhedron_brep, make_polyhedron_brep, POLYHEDRON_REFUSAL};
+pub use brep_construction::convex_hull::{convex_hull_brep, convex_hull_corners, convex_hull_polyhedron, CONVEX_HULL_REFUSAL};
 pub use brep_construction::polygon_solids::{make_pyramid_on_polygon, solid_from_polygons};
 pub use brep_construction::loft_guide_chain::loft_profile_brep_guided_chain;
 pub use brep_construction::loft_guides::{loft_profile_brep_on_guide_chains, loft_profile_brep_on_guides, loft_profile_brep_on_loose_guide_chains, GuideLoftWall, LOFT_ON_GUIDES_REFUSAL};
@@ -177,7 +177,7 @@ pub use brep_construction::sweep_topology::{
     extrude_profile_brep, extrude_profile_brep_draft, extrude_profile_brep_per_curve, fit_helix_curve, helix_sample_points,
     profile_anchor, rib_from_profile, sweep_bend_profile, sweep_closure, BendStation,
     JointContinuity, PathJoint, SweepClosure,
-    RibExtrusion, RibNames, SweepPath, MAX_JOINT_TANGENT_BREAK, SWEEP_TIGHT_BEND_REFUSAL,
+    RibExtrusion, RibNames, SweepPath, WallNames, MAX_JOINT_TANGENT_BREAK, SWEEP_TIGHT_BEND_REFUSAL,
     SWEEP_TWIST_CLOSURE_REFUSAL,
     build_swept_envelope, recognize_swept_envelope, swept_envelope_volume, SweptEnvelope,
     SWEEP_ENVELOPE_REFUSAL, sweep_envelope_bodies,
@@ -192,7 +192,7 @@ pub use brep_construction::sweep_topology::{
     StationBudget, SweepStationReport, SweptChain, SWEEP_DEFAULT_TOLERANCE, SWEEP_MAX_STATIONS,
     SWEEP_REFINEMENT_ROUNDS,
 };
-pub use brep_construction::revolve_topology::{revolve_profile_brep, revolve_profile_brep_named, revolve_profile_brep_named_seamed, revolve_profile_brep_seamed};
+pub use brep_construction::revolve_topology::{revolve_profile_brep, revolve_profile_brep_labelled, revolve_profile_brep_named, revolve_profile_brep_named_seamed, revolve_profile_brep_seamed};
 pub use brep_construction::loft_topology::{
     loft_profile_brep, loft_profile_brep_closed, loft_profile_brep_guided,
     loft_profile_brep_guided_frame, loft_profile_brep_tangent,
@@ -215,7 +215,7 @@ pub use brep_offset::thicken_faces::{extrude_curves_to_sheet, thicken_sheet_face
 pub use brep_offset::shell_rounded::{offset_shell_rounded, SHELL_ROUNDED_REFUSAL};
 pub use brep_offset::thicken::{thicken_face_sheet, thicken_trimmed_sheet, thicken_trimmed_sheet_proved_regular};
 pub use brep_offset::offset_shell::{
-    offset_shell, offset_shell_by_boolean, offset_shell_closed, offset_shell_with_diagnostics, offset_shell_with_options, offset_solid, OffsetCorners, ShellOptions,
+    offset_shell, offset_shell_by_boolean, offset_shell_closed, offset_shell_walls, offset_shell_with_diagnostics, offset_shell_with_options, offset_solid, OffsetCorners, ShellOptions,
     OffsetFaceRole, OffsetShellFaceImageRecord, OffsetShellResultRecord,
 };
 pub use brep_direct_edit::direct_edit::{
@@ -246,6 +246,7 @@ use brep_topology::*;
 
 // The public root API of the kernel, from the crates below.
 pub use brep_topology::{display_chord_tolerance, solid_model_scale, solid_scale};
+pub use brep_topology::face_names::edge_name_pair;
 pub use brep_topology::{
     nearest_boundary_point, solid_closest_points, solid_gap, solid_least_box, solid_outward_normals, solid_principal_curvatures, solid_separation, BoundaryFoot,
     BoundaryPlace, Separation,
@@ -263,7 +264,7 @@ pub use brep_geometry::tolerance::{
     VERTEX_MATCH_FLOOR, VOLUME_DRIFT_ABS, VOLUME_DRIFT_REL,
 };
 pub use brep_geometry::diagnostics::{
-    Approximation, ApproximationBudget, Backing, BudgetMechanism, BudgetReason, MeasuredComponent, DiagnosticEvent, DiagnosticSeverity, EdgeOrigin, KernelDiagnostics,
+    ApproximatedPart, Approximation, ApproximationBudget, Backing, BudgetMechanism, BudgetReason, MeasuredComponent, DiagnosticEvent, DiagnosticSeverity, EdgeOrigin, KernelDiagnostics,
     KernelOutcome, KernelRefusal, OffCarrierEdge,
     KernelStage, OrRefuse, RefusalClass, SoundnessDefect, UndecidedCause,
 };
@@ -396,19 +397,21 @@ pub use brep_topology::tessellation::{tessellate_brep, tessellate_face, Tessella
 pub use brep_topology::watertight_tessellation::{
     sample_edge_polyline_checked, EdgeChordError, EdgeChordFailure, TessellationError,
     tessellate_brep_for_export, tessellate_brep_watertight_checked, MAX_EXPORT_MESH_TRIANGLES,
-    sample_edge_polylines, sample_edges_encoded, tessellate_brep_watertight,
+    drawn_area::{faces_drawn_off, FaceDrawnOff}, tessellate_brep_picture_for_export, distinct_points, picture_holds, ExportPicture, Numbers, Written, PartialRevolutionDisplay, sample_edge_polylines, sample_edges_encoded, tessellate_brep_watertight,
     tessellate_brep_watertight_face_stride, tessellate_brep_watertight_face_stride_with_samples,
 };
 pub use brep_topology::watertight_tessellation::chord_audit::{
-    audit_mesh_chord, tessellate_brep_for_audited_export, ExportChordCapture, MeshChordAudit,
+    audit_mesh_chord, ExportChordCapture, MeshChordAudit,
 };
 pub use brep_topology::classification::{
-    classify_point, containment_lane, horizon_cross_frame, parameter_point_in_face,
+    classify_point, containment_lane, horizon_cross_frame, horizon_turns, parameter_point_in_face,
     trim_sample_count, trim_station, ContainmentLane, PointClass, PointClassification,
     PolygonClass, SolidClassifier, NO_SPHERE_CHART_TRIM_SWITCH,
 };
 #[doc(hidden)]
 pub use brep_topology::classification::parameter_point_in_face_scan;
+#[doc(hidden)]
+pub use brep_topology::classification::{read_stored_trims, read_stored_trims_over, trim_chord_reaches, StoredTrims};
 pub use brep_topology::pair_classification::{
     classify_surface_pair, classify_surface_pair_cached, SurfaceClassifyData,
     SurfacePairClassification, SurfacePairRelation,
@@ -449,12 +452,18 @@ pub fn boolean_operation(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
-    guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation(first, second, operation, options))
+    let result = guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation(first, second, operation, options))?;
+    brep_boolean::off_centre::note([first, second], &result);
+    brep_boolean::lost_cut::note([first, second]);
+    Ok(result)
 }
 
 /// [`brep_boolean::boolean::boolean_operation_nary`].
 pub fn boolean_operation_nary(operands: &[BrepSolid], operation: BooleanOperation) -> Result<BrepSolid, KernelRefusal> {
-    guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation_nary(operands, operation))
+    let result = guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation_nary(operands, operation))?;
+    brep_boolean::off_centre::note(operands, &result);
+    brep_boolean::lost_cut::note(operands);
+    Ok(result)
 }
 
 /// [`brep_boolean::boolean::boolean_operation_nary_with_options`].
@@ -463,7 +472,10 @@ pub fn boolean_operation_nary_with_options(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
-    guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation_nary_with_options(operands, operation, options))
+    let result = guarded(Entry::Boolean, || brep_boolean::boolean::boolean_operation_nary_with_options(operands, operation, options))?;
+    brep_boolean::off_centre::note(operands, &result);
+    brep_boolean::lost_cut::note(operands);
+    Ok(result)
 }
 
 /// [`brep_blend::fillet::fillet_edges`].
@@ -559,6 +571,8 @@ pub fn sweep_profile_twisted_within(
 }
 #[path = "blending/fillet_adaptive.rs"]
 mod fillet_adaptive;
+#[path = "blending/flat_cap_note.rs"]
+mod flat_cap_note;
 pub use fillet_tangent_chains::{fillet_edges_tangent_chains, ChamferOptions, FilletCornerStyle, FilletOptions, FilletRim};
 pub use draft_roof::{extrude_profile_brep_draft_roof, DRAFT_ROOF_REFUSAL};
 // The Rust feature-history execution engine (migration-plan Stage 4/5 foundation).
@@ -569,7 +583,10 @@ pub use draft_roof::{extrude_profile_brep_draft_roof, DRAFT_ROOF_REFUSAL};
 pub mod feature_pipeline;
 pub use feature_pipeline::execute_history_json;
 pub use feature_pipeline::{feature_ref_id, first_reference_name, imported_solid_names, is_gear_type, is_weld_type, reference_names, FEATURE_REF_PREFIX};
-pub use feature_pipeline::rename::{rename_feature_in_document, rename_name, rename_name_in, validate_name as validate_feature_name, RenameOutcome};
+pub use feature_pipeline::aside::{block_reads, empty_block, empty_misfit, Aside, Readable};
+pub use feature_pipeline::rename::{rename_feature_in_document, rename_name, rename_name_in, sheet_anchor_parts, validate_name as validate_feature_name, RenameOutcome, SheetAnchorParts};
+pub use feature_pipeline::hold_later::{before_held, hold_later, Held};
+pub use feature_pipeline::naming_update::{update_face_names, update_face_names_beside, to_compare, NamingUpdate, NAMING_VERSION, NAMING_VERSION_KEY};
 pub use feature_pipeline::{component_namespace, component_namespace_with_library};
 // Transform Face's default pivot (the selection's boundary centre) over the
 // results of a replayed prefix, so the gizmo and the stored `pivot` agree with
@@ -668,6 +685,7 @@ pub use feature_pipeline::family;
 pub use feature_pipeline::{
     add_part_to_library, add_part_to_library_impl, install_parts_library, missing_library_parts,
     parts_library_json, parts_library_map, parts_library_revision, refresh_library_entry,
+    unreadable_library_entry, unreadable_part_sentence, unreadable_sentence,
     refresh_library_entry_impl, same_build, follow_saved_rows, follow_saved_rows_known, kernel_source_stamp, stable_json_hash, PartsLibraryEntry, PartsLibraryMap,
     part_pin_geometry, PartPinGeometry,
 };
@@ -786,8 +804,9 @@ pub(crate) use plane_section::solid_section_loops;
 #[path = "io/step_import/mod.rs"]
 mod step_import;
 pub use step_import::{
-    import_step, import_step_bodies, import_step_report, import_step_solid_set, sew_step, import_step_trim_readings, import_step_with_appearance,
-    occurrence_ref_parts, read_step_assembly, read_step_assembly_outline, read_step_pmi, rewrite_occurrence_refs,
+    APPROXIMATION_AS_DEFINED,
+    import_step, choose_ball_holds, may_choose_ball_holds, import_step_bodies_as_chosen, BallHolds, BALL_HOLDS_PARAM, import_step_bodies, import_step_report, import_step_solid_set, sew_step, import_step_trim_readings, import_step_with_appearance,
+    occurrence_ref_parts, read_step_assembly, read_step_assembly_outline, read_step_pmi, read_step_pmi_report, rewrite_occurrence_refs,
     ImportedStep, StepAssembly, StepBodyError, StepBodyTrimReadings, StepEdgeReading, StepFaceReading, StepImportReport,
     StepAssemblyOutline, StepOccurrence, StepProduct, StepSuppliedTrim, StepTrimReadings, OCCURRENCE_REF_PREFIX,
     STATED_PRECISION_INCONSISTENCY_RATIO,

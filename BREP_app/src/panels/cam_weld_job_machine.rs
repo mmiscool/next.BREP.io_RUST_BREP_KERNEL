@@ -10,7 +10,7 @@ use crate::panels::cam_sim::snapshot_of_solids;
 use brep_cam::cancel::{CancelToken, Progress, ProgressSink, WorkBudget};
 use brep_cam::post::weld::Event as ReviewEvent;
 use brep_cam::weld::machine::{
-    self, CheckOptions, Event, FixtureBody, Leg, MotionSource, ParkedUnwind, Phase, PhaseReport, PositionerPass, Role,
+    self, CheckOptions, DepositMotion, DepositedBead, Event, FixedObstacle, FixtureBody, Leg, MachineLinkObstacle, MotionSource, ParkedUnwind, Phase, PhaseGeometry, PhaseReport, PositionerPass, Role,
     TravelPlan, TravelPlanStatus,
 };
 use brep_cam::weld::Pose;
@@ -19,6 +19,7 @@ use brep_cam::{
     Machine, MachineKind, MeshSnapshot, RigidTransform, Runner, Setup, Stock, Tolerance,
 };
 use brep_render::engine_state::EngineState;
+use brep_render::brep_kernel::BrepSolid;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -28,7 +29,7 @@ use std::sync::{mpsc, Arc, Mutex};
 #[path = "cam_weld_job_machine_ui.rs"]
 pub(in crate::panels::cam) mod ui;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[cfg_attr(feature = "automation", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -164,11 +165,33 @@ pub(super) fn unwind_pairs<'a>(rows: impl Iterator<Item = (Option<&'a str>, &'a 
 
 struct SetupInput {
     machine: Machine,
-    mesh: MeshSnapshot,
-    missing: Vec<String>,
-    fixtures: Vec<FixtureBody>,
-    rotating_stock: Vec<FixtureBody>,
-    model_in_base: RigidTransform,
+    geometry: SetupGeometry,
+}
+
+enum SetupGeometry {
+    Fixed {
+        obstacles: Vec<FixedObstacle>,
+        missing: Vec<String>,
+    },
+    Rotary {
+        mesh: MeshSnapshot,
+        missing: Vec<String>,
+        fixtures: Vec<FixtureBody>,
+        stock: Vec<FixtureBody>,
+        registration: RigidTransform,
+    },
+}
+
+impl SetupInput {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exact_names(&self) -> impl Iterator<Item = &str> {
+        let (fixed, fixtures, stock) = match &self.geometry {
+            SetupGeometry::Fixed { obstacles, .. } => (obstacles.as_slice(), &[][..], &[][..]),
+            SetupGeometry::Rotary { fixtures, stock, .. } => (&[][..], fixtures.as_slice(), stock.as_slice()),
+        };
+        fixed.iter().map(|body| body.name.as_str())
+            .chain(fixtures.iter().chain(stock).map(|body| body.name.as_str()))
+    }
 }
 
 struct Inputs {
@@ -177,6 +200,88 @@ struct Inputs {
     binding: Binding,
     setups: BTreeMap<String, SetupInput>,
     phases: Vec<Phase>,
+    deposits: Vec<PlannedDeposit>,
+    bead_solids: BTreeMap<String, Option<BrepSolid>>,
+}
+
+impl Inputs {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn exact_names(&self) -> impl Iterator<Item = &str> {
+        self.setups.values().flat_map(SetupInput::exact_names)
+            .chain(self.bead_solids.keys().map(String::as_str))
+    }
+}
+
+struct PlannedDeposit {
+    weld: String,
+    pass: String,
+    name: Option<String>,
+    participants: BTreeSet<String>,
+    phase: usize,
+    completed_at: usize,
+    superseded_at: Option<(usize, usize)>,
+    revisits_at: Option<usize>,
+    motion: Option<DepositMotion>,
+}
+
+const PARTIAL_BEAD: &str = "several passes share this solid; the partially deposited bead has no separate model";
+
+fn phase_deposits(
+    state: &EngineState,
+    participants: &BTreeMap<String, BTreeSet<String>>,
+    phase: usize,
+    rows: &[JobMotion],
+    rotating: bool,
+    model_from_setup: RigidTransform,
+) -> Result<Vec<PlannedDeposit>, String> {
+    let mut planned = Vec::new();
+    let mut event_index = 0;
+    for row in rows {
+        let weld = &row.row.weld;
+        let review = &row.motion.review;
+        let mut add = |pass: &str, name: Option<String>, review: &brep_cam::post::weld::Review| {
+            let off = review.events.iter().position(|event| matches!(event, ReviewEvent::Off))
+                .ok_or_else(|| format!("{pass}: missing process-off event"))?;
+            let roots: Vec<_> = review.events.iter().enumerate().filter_map(|(at, event)| match event {
+                ReviewEvent::Approach(pose) | ReviewEvent::Deposit(pose) => Some((at, pose.root)),
+                _ => None,
+            }).skip(1).collect();
+            if roots.len() < 2 {
+                return Err(format!("{pass}: missing solved deposition motion"));
+            }
+            let revisits_at = roots.iter().enumerate().find_map(|(i, &(at, root))| {
+                roots[..i.saturating_sub(1)].iter().any(|&(_, earlier)| {
+                    root.distance(earlier) <= Tolerance::default().distance_eps
+                }).then_some(if rotating { planned.len() } else { event_index + at })
+            });
+            let completed_at = if rotating { planned.len() + 1 } else { event_index + off + 1 };
+            planned.push(PlannedDeposit {
+                weld: weld.clone(), pass: pass.into(), name,
+                participants: participants.get(&review.source).or_else(|| participants.get(weld))
+                    .cloned().unwrap_or_default(),
+                phase, completed_at, superseded_at: None, revisits_at,
+                motion: DepositMotion::from_review(review, event_index, model_from_setup),
+            });
+            event_index += review.events.len();
+            Ok::<_, String>(())
+        };
+        match review {
+            super::weld::WeldReview::Single(review) => {
+                let names: BTreeSet<_> = state.fitted_fillet_runs().iter()
+                    .filter(|run| run.joint.id == review.source)
+                    .map(|run| run.bead.clone()).collect();
+                let name = (names.len() == 1).then(|| names.into_iter().next()).flatten();
+                add(&review.source, name, review)?;
+            }
+            _ => {
+                let sequence = review.sequence().expect("non-single weld review has segments");
+                for segment in &sequence.segments {
+                    add(&segment.key, Some(segment.bead.clone()), &segment.review)?;
+                }
+            }
+        }
+    }
+    Ok(planned)
 }
 
 fn job_revision(doc: &CamDocument, job: &JobRef) -> Result<String, String> {
@@ -414,23 +519,18 @@ pub fn apply_travel_proposal(state: &EngineState, mut request: TravelPlanRequest
     Ok(request.settings)
 }
 
-fn obstacle_mesh(
+fn fixed_obstacles(
     state: &EngineState,
     setup: &Setup,
+    beads: &BTreeSet<String>,
     model_in_base: RigidTransform,
     indexed_model_in_base: RigidTransform,
     model_revision: &str,
-) -> Result<(MeshSnapshot, Vec<String>, String), String> {
-    let beads: BTreeSet<_> = state
-        .weld_joint_rows()
-        .into_iter()
-        .flat_map(|joint| joint.bodies)
-        .collect();
-    let fixtures: BTreeSet<_> = setup
-        .protected
-        .iter()
-        .map(|target| target.solid.to_string())
-        .collect();
+) -> (Vec<FixedObstacle>, Vec<String>, String) {
+    let fixed: BTreeSet<_> = setup.protected.iter()
+        .map(|target| target.solid.to_string()).collect();
+    let carried: BTreeSet<_> = setup.positioner_fixtures.iter()
+        .map(|fixture| fixture.solid.to_string()).collect();
     let mut names: BTreeSet<_> = state
         .scene
         .solids()
@@ -438,15 +538,28 @@ fn obstacle_mesh(
         .filter(|solid| !solid.is_sketch && !beads.contains(&solid.name))
         .map(|solid| solid.name.clone())
         .chain(setup.targets.iter().map(|target| target.solid.to_string()))
-        .chain(setup.positioner_fixtures.iter().map(|fixture| fixture.solid.to_string()))
-        .chain(fixtures.iter().cloned())
+        .chain(carried.iter().cloned())
+        .chain(fixed.iter().cloned())
         .collect();
     if let Stock::FromSolid { solid } = &setup.stock {
         names.insert(solid.clone());
     }
-    registered_mesh(state, names, |name| {
-        if fixtures.contains(name) { model_in_base } else { indexed_model_in_base }
-    }, stock_geometry_issue(&setup.stock).into_iter().collect(), model_revision)
+    let missing: Vec<_> = stock_geometry_issue(&setup.stock).into_iter().collect();
+    let key = fingerprint(json!([
+        model_revision, setup.stock, setup.targets, names, fixed, carried,
+        model_in_base, indexed_model_in_base, missing
+    ]));
+    let bodies = names.into_iter().map(|name| {
+        let (kind, in_base) = if fixed.contains(&name) {
+            (MachineLinkObstacle::FixedFixture, model_in_base)
+        } else if carried.contains(&name) {
+            (MachineLinkObstacle::CarriedFixture, indexed_model_in_base)
+        } else {
+            (MachineLinkObstacle::Stock, indexed_model_in_base)
+        };
+        FixedObstacle { name, solid: None, in_base, kind }
+    }).collect();
+    (bodies, missing, key)
 }
 
 fn rotating_stock_mesh(
@@ -579,6 +692,7 @@ fn mesh_coordinate_key(value: f64) -> u64 {
 }
 
 fn capture(state: &EngineState, job: JobRef, settings: Settings) -> Result<Inputs, String> {
+    state.body_readable()?;
     let doc = cam_document(state)?;
     let revision = job_revision(&doc, &job)?;
     let model_revision = fingerprint(crate::panels::weld_inspections::inputs(
@@ -586,9 +700,16 @@ fn capture(state: &EngineState, job: JobRef, settings: Settings) -> Result<Input
         state.history.parts_library(),
     ));
     let (transfer_rate, rows) = motion_rows(state, &doc, &job)?;
+    let joints = state.weld_joint_rows();
+    let participants = joints.iter().map(|joint| {
+        (joint.id.clone(), joint.participants.iter()
+            .map(|part| part.solid.clone()).collect())
+    }).collect();
+    let modelled_beads = joints.into_iter().flat_map(|joint| joint.bodies).collect();
     let mut bindings = Vec::new();
     let mut setups = BTreeMap::new();
     let mut phases = Vec::new();
+    let mut deposits = Vec::new();
     for group in rows.chunk_by(|a, b| a.setup == b.setup) {
         let id = &group[0].setup;
         let setup = doc
@@ -613,30 +734,27 @@ fn capture(state: &EngineState, job: JobRef, settings: Settings) -> Result<Input
                 passes.extend(positioner_passes(placement, row, transfer_rate)?);
             }
         }
+        let frame = super::weld::resolved_frame(state, &doc, id)?;
         if !setups.contains_key(id) {
             let machine = welding_machine(&doc, setup)?;
             let MachineKind::Welding { model } = &machine.kind else { unreachable!("validated welding profile") };
-            let frame = super::weld::resolved_frame(state, &doc, id)?;
             let model_in_base = frame.then(&placement.base_from_setup);
-            let fixtures = if rotating {
-                [(false, &setup.protected), (true, &setup.positioner_fixtures)]
+            let (indexed_model_in_base, geometry, geometry_fingerprint) = if rotating {
+                let fixtures = [(false, &setup.protected), (true, &setup.positioner_fixtures)]
                     .into_iter()
                     .flat_map(|(carried, refs)| refs.iter().map(move |fixture| (carried, fixture.solid.to_string())))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .map(|(carried, name)| FixtureBody { name, carried, solid: None })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let (indexed_model_in_base, mesh, missing, geometry_fingerprint, rotating_stock) = if rotating {
+                    .collect();
                 let (mesh, missing, key, stock) = rotating_stock_mesh(state, setup, group, model_in_base, &model_revision)?;
-                (None, mesh, missing, key, stock)
+                let geometry = SetupGeometry::Rotary { mesh, missing, fixtures, stock, registration: model_in_base };
+                (None, geometry, key)
             } else {
                 let index = model.indexed_part(placement.index_deg).map_err(|e| format!("{id}: {e}"))?;
                 let indexed_model = model_in_base.then(&index);
-                let (mesh, missing, key) = obstacle_mesh(state, setup, model_in_base, indexed_model, &model_revision)?;
-                (Some(indexed_model), mesh, missing, key, Vec::new())
+                let (obstacles, missing, key) = fixed_obstacles(state, setup, &modelled_beads, model_in_base, indexed_model, &model_revision);
+                (Some(indexed_model), SetupGeometry::Fixed { obstacles, missing }, key)
             };
             bindings.push(SetupBinding {
                 setup: id.clone(),
@@ -646,19 +764,10 @@ fn capture(state: &EngineState, job: JobRef, settings: Settings) -> Result<Input
                 profile_fingerprint: fingerprint(json!(&machine)),
                 geometry_fingerprint,
             });
-            setups.insert(
-                id.clone(),
-                SetupInput {
-                    machine,
-                    mesh,
-                    missing,
-                    fixtures,
-                    rotating_stock,
-                    model_in_base,
-                },
-            );
+            setups.insert(id.clone(), SetupInput { machine, geometry });
         }
         let events = if rotating { Vec::new() } else { phase_motion(placement, group, transfer_rate)? };
+        deposits.extend(phase_deposits(state, &participants, phases.len(), group, rotating, frame.inverse())?);
         phases.push(machine_phase(id, placement, events, passes));
     }
     if phases.is_empty() {
@@ -673,6 +782,38 @@ fn capture(state: &EngineState, job: JobRef, settings: Settings) -> Result<Input
             "{setup}: machine placement has no phase in this weld job"
         ));
     }
+    let mut after = BTreeMap::new();
+    let mut shared = BTreeSet::new();
+    for bead in deposits.iter_mut().rev() {
+        if let Some(name) = &bead.name {
+            bead.superseded_at = after.insert(name.clone(), (bead.phase, bead.completed_at));
+            if bead.superseded_at.is_some() {
+                shared.insert(name.clone());
+            }
+        }
+    }
+    for bead in &mut deposits {
+        if bead.name.as_ref().is_some_and(|name| shared.contains(name)) {
+            bead.motion = None;
+        }
+    }
+    let bead_solids: BTreeMap<_, _> = after.into_keys().map(|name| (name, None)).collect();
+    for (id, input) in &mut setups {
+        let declared: Vec<_> = match &mut input.geometry {
+            SetupGeometry::Fixed { obstacles, .. } => {
+                let setup = doc.setup(id).expect("captured setup");
+                let stock = match &setup.stock { Stock::FromSolid { solid } => Some(solid.as_str()), _ => None };
+                // A target can identify a deposit. Its presence is governed by the job's pass order.
+                obstacles.retain(|body| !bead_solids.contains_key(&body.name)
+                    || body.kind != MachineLinkObstacle::Stock || stock == Some(body.name.as_str()));
+                obstacles.iter().map(|body| body.name.as_str()).collect()
+            }
+            SetupGeometry::Rotary { fixtures, stock, .. } => fixtures.iter().chain(stock.iter()).map(|body| body.name.as_str()).collect(),
+        };
+        if let Some(name) = declared.into_iter().find(|name| bead_solids.contains_key(*name)) {
+            return Err(format!("{id}: {name} is both a deposited bead and declared stock or fixture"));
+        }
+    }
     let settings_fingerprint = fingerprint(json!(&settings));
     Ok(Inputs {
         job,
@@ -685,7 +826,40 @@ fn capture(state: &EngineState, job: JobRef, settings: Settings) -> Result<Input
         },
         setups,
         phases,
+        deposits,
+        bead_solids,
     })
+}
+
+fn beads_in_phase<'a>(inputs: &'a Inputs, phase: usize, geometry: &SetupGeometry) -> Vec<DepositedBead<'a>> {
+    inputs.deposits.iter().filter_map(|deposit| {
+        if deposit.phase > phase || deposit.superseded_at.is_some_and(|(end, _)| end < phase) {
+            return None;
+        }
+        let start = if deposit.phase == phase { deposit.completed_at } else { 0 };
+        let end = deposit.superseded_at.filter(|(end, _)| *end == phase)
+            .map_or(usize::MAX, |(_, station)| station);
+        let carried = match geometry {
+            SetupGeometry::Fixed { .. } => true,
+            SetupGeometry::Rotary { stock, .. } => !deposit.participants.is_empty()
+                && deposit.participants.iter().all(|name| stock.iter().any(|body| &body.name == name && body.solid.is_some())),
+        };
+        let solid = if !carried {
+            Err("this setup does not identify the earlier bead as positioner-carried")
+        } else if deposit.superseded_at.is_some() {
+            Err(PARTIAL_BEAD)
+        } else if let Some(name) = &deposit.name {
+            inputs.bead_solids[name].as_ref().ok_or("exact model bead solid unavailable")
+        } else {
+            Err("this pass does not identify one unique model bead")
+        };
+        Some(DepositedBead {
+            weld: &deposit.weld, pass: &deposit.pass, name: deposit.name.as_deref(), solid,
+            active: start..end,
+            motion: deposit.motion.as_ref().filter(|_| solid.is_ok() && deposit.phase == phase),
+            revisits_at: deposit.revisits_at.filter(|_| deposit.phase == phase),
+        })
+    }).collect()
 }
 
 fn solve(
@@ -695,29 +869,36 @@ fn solve(
 ) -> Result<Report, String> {
     let mut runner = Runner::new(token, sink, WorkBudget::new(512));
     let mut reports = Vec::new();
-    for phase in &inputs.phases {
+    for (phase_index, phase) in inputs.phases.iter().enumerate() {
         let setup = &inputs.setups[&phase.setup];
         let MachineKind::Welding { model } = &setup.machine.kind else {
             unreachable!()
         };
+        let beads = beads_in_phase(&inputs, phase_index, &setup.geometry);
+        let geometry = match &setup.geometry {
+            SetupGeometry::Fixed { missing, obstacles } => {
+                let beads_in_base = inputs.binding.setups.iter().find(|item| item.setup == phase.setup)
+                    .and_then(|item| item.indexed_model_in_base).expect("fixed phase registration");
+                PhaseGeometry::Fixed { missing, obstacles, beads: &beads, beads_in_base }
+            }
+            SetupGeometry::Rotary { mesh, missing, .. } => PhaseGeometry::Rotary { mesh, missing },
+        };
         let mut report = machine::check_phase(
                 model,
                 &setup.machine.collision.solids,
-                &setup.mesh,
-                &setup.missing,
+                geometry,
                 phase,
                 inputs.settings.limits,
                 &mut runner,
             ).map_err(|e| e.to_string())?;
-        machine::check_positioner_fixtures(
-            model, &setup.machine.collision.solids, machine::PositionerGeometry {
-                fixtures: &setup.fixtures,
-                stock: &setup.rotating_stock,
-                missing_stock: &setup.missing,
-                registration: setup.model_in_base,
-            },
-            phase, &mut report, &mut runner,
-        ).map_err(|e| e.to_string())?;
+        if let SetupGeometry::Rotary { fixtures, stock, missing, registration, .. } = &setup.geometry {
+            machine::check_positioner_fixtures(
+                model, &setup.machine.collision.solids, machine::PositionerGeometry {
+                    fixtures, stock, missing_stock: missing, registration: *registration, beads: &beads,
+                },
+                phase, &mut report, &mut runner,
+            ).map_err(|e| e.to_string())?;
+        }
         reports.push(report);
     }
     let token = fingerprint(json!([
@@ -806,14 +987,28 @@ impl Run {
     #[cfg(not(target_arch = "wasm32"))]
     fn dispatch(&mut self, state: &EngineState) -> Result<(), String> {
         let Some(pending) = &self.waiting else { return Ok(()) };
-        if state.topology_pending() && pending.setups.values().flat_map(|s| s.fixtures.iter().chain(&s.rotating_stock))
-            .any(|fixture| state.scene.exact_solid(&fixture.name).is_none())
+        if state.topology_pending() && pending.exact_names()
+            .any(|name| state.scene.exact_solid(name).is_none())
         {
             return Ok(());
         }
         let mut inputs = self.waiting.take().expect("pending machine check");
-        for fixture in inputs.setups.values_mut().flat_map(|s| s.fixtures.iter_mut().chain(&mut s.rotating_stock)) {
-            fixture.solid = state.scene.exact_solid(&fixture.name).cloned();
+        for (name, solid) in &mut inputs.bead_solids {
+            *solid = state.scene.exact_solid(name).cloned();
+        }
+        for setup in inputs.setups.values_mut() {
+            match &mut setup.geometry {
+                SetupGeometry::Fixed { obstacles, .. } => {
+                    for body in obstacles {
+                        body.solid = state.scene.exact_solid(&body.name).cloned();
+                    }
+                }
+                SetupGeometry::Rotary { fixtures, stock, .. } => {
+                    for body in fixtures.iter_mut().chain(stock) {
+                        body.solid = state.scene.exact_solid(&body.name).cloned();
+                    }
+                }
+            }
         }
         let (sender, receiver) = mpsc::channel();
         let token = self.stop.clone();
@@ -868,8 +1063,7 @@ impl Runtime {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let inputs = capture(state, job.clone(), settings)?;
-            state.request_exact_solids(inputs.setups.values().flat_map(|s| s.fixtures.iter().chain(&s.rotating_stock))
-                .map(|fixture| fixture.name.as_str()));
+            state.request_exact_solids(inputs.exact_names());
             let mut run = Run {
                 id: self.next_id + 1,
                 job,
@@ -957,7 +1151,7 @@ impl Runtime {
             report,
             reason,
             phase: progress.as_ref().map(|p| p.phase.clone())
-                .or_else(|| run.waiting.is_some().then(|| "Fetching exact fixture bodies".into())),
+                .or_else(|| run.waiting.is_some().then(|| "Fetching exact stock, fixtures and weld beads".into())),
             current: progress.as_ref().map(|p| p.current),
             total: progress.map(|p| p.total),
         })

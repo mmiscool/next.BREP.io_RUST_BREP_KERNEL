@@ -105,8 +105,11 @@ impl EngineState {
             return Err("finish the open sketch before renaming".into());
         }
         let old = self.rename_target(kind, id)?;
+        if let Some(name) = self.metadata.rename_blocked_by(&old, new, &self.renaming_namespace(&old, new)) {
+            return Err(crate::metadata::kept_row_sentence(&name));
+        }
         let mut document = self.history.request_value();
-        let outcome = brep_kernel::rename_feature_in_document(&mut document, &old, new)?;
+        let outcome = brep_kernel::rename_feature_in_document(&mut document, &old, new, &crate::unreadable::reads)?;
         let run = self.edit_document(document)?;
         self.history.note_rename(&old, new);
         self.rename_held_names(&old, new);
@@ -120,18 +123,25 @@ impl EngineState {
         }), run))
     }
 
-    /// Move the names the engine holds outside the document: object metadata
-    /// keys and the selection.
-    pub(super) fn rename_held_names(&mut self, old: &str, new: &str) {
-        // The document's components, with the two ids of a renamed component
-        // standing for one, so what follows either is its part's and stays.
+    /// The document's components, with the two ids of a renamed component
+    /// standing for one, so what follows either is its part's and stays.
+    fn renaming_namespace(&self, old: &str, new: &str) -> brep_kernel::ComponentNamespace {
         let mut namespace = (*self.component_namespace()).clone();
         if let Some(inner) = namespace.inner(old).or(namespace.inner(new)).cloned() {
             namespace.insert(old, inner.clone());
             namespace.insert(new, inner);
         }
+        namespace
+    }
+
+    /// Move the names the engine holds outside the document: object metadata
+    /// keys and the selection.
+    pub(super) fn rename_held_names(&mut self, old: &str, new: &str) {
+        let namespace = self.renaming_namespace(old, new);
         let map = |name: &String| brep_kernel::rename_name_in(name, old, new, &namespace).unwrap_or_else(|| name.clone());
-        self.metadata.rename_names(old, new, &namespace);
+        for name in self.metadata.rename_names(old, new, &namespace) {
+            self.push_notice(crate::metadata::kept_row_sentence(&name));
+        }
         let solids: Vec<String> = self.emphasis.selected_solids.iter().map(map).collect();
         let faces: Vec<String> = self.emphasis.selected_faces.iter().map(map).collect();
         let edges: Vec<String> = self.emphasis.selected_edges.iter().map(map).collect();

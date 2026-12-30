@@ -562,7 +562,71 @@ fn crosses_seam_at(surface: &NurbsSurface, point: Vec3, along_u: bool) -> Result
     Ok(off <= 2.0 * IMPORT_IDENTITY_TOLERANCE + seam.sub(far_side).length() && seam.sub(across).length() > IMPORT_IDENTITY_TOLERANCE)
 }
 
-/// Stations for `seam_crossing_parameter` when 32 skip the windings of
+/// Parameter where an open `edge` passes through a pole of `surface`, a domain
+/// end whose iso row is one point, within `band` of it, and goes on: or None.
+/// One coedge's trim cannot run through a pole, where the trim's angle
+/// changes by half a turn at a point, so an edge kept whole through one (a
+/// half ball's rim through both of its poles) bounds the other half of the
+/// face. An edge that only reaches a pole at an end is not cut.
+pub(super) fn pole_passage_parameter(surface: &NurbsSurface, edge: &EdgeRecord, band: f64) -> Result<Option<f64>, String> {
+    let ([u0, u1], [v0, v1]) = (surface.domain_u()?, surface.domain_v()?);
+    let mut poles: Vec<Vec3> = Vec::new();
+    for row in [surface.iso_curve_v(v0)?, surface.iso_curve_v(v1)?, surface.iso_curve_u(u0)?, surface.iso_curve_u(u1)?] {
+        let first = row.control_points[0].point()?;
+        let mut size = 0.0_f64;
+        for control in &row.control_points {
+            size = size.max(control.point()?.sub(first).length());
+        }
+        if size <= band {
+            poles.push(first);
+        }
+    }
+    if poles.is_empty() {
+        return Ok(None);
+    }
+    // As many stations as the search for a seam crossing takes on an edge of
+    // many windings.
+    let count = dense_seam_samples(edge)?.unwrap_or(0).max(64);
+    let station = |index: usize| edge.t0 + (edge.t1 - edge.t0) * index as f64 / count as f64;
+    let points = (0..=count).map(|index| edge.curve.evaluate(station(index))).collect::<Result<Vec<_>, String>>()?;
+    let step = points.windows(2).fold(0.0_f64, |most, pair| most.max(pair[1].sub(pair[0]).length()));
+    for pole in poles {
+        let distances: Vec<f64> = points.iter().map(|point| point.sub(pole).length()).collect();
+        if distances[0] <= band || distances[count] <= band {
+            continue;
+        }
+        let at = |t: f64| -> Result<f64, String> { Ok(edge.curve.evaluate(t)?.sub(pole).length()) };
+        // Every station no farther from the pole than its neighbours, the ends
+        // among them, has a nearest point beside it: on a closed edge whose
+        // vertex lies near the pole both ends are such, and only one of them
+        // has the pole on its side. A station many steps off has no passage
+        // beside it (a circle about the pole is as near at all of them).
+        for index in 0..=count {
+            let (before, after) = (index.saturating_sub(1), (index + 1).min(count));
+            let here = distances[index];
+            if here > distances[before] || here > distances[after] || here > 4.0 * step + band {
+                continue;
+            }
+            let (mut lo, mut hi) = (station(before), station(after));
+            let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+            for _ in 0..100 {
+                let (a, b) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
+                if at(a)? <= at(b)? {
+                    hi = b;
+                } else {
+                    lo = a;
+                }
+            }
+            let t = 0.5 * (lo + hi);
+            if at(t)? <= band && split_parameter_is_strictly_interior(t, edge.t0, edge.t1) {
+                return Ok(Some(t));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Stations for a search along an edge when 32 skip the windings of
 /// `edge`: 8 per knot span within its range (32..=4096), when the 3D polyline
 /// through that many points is more than half as long again as the one
 /// through 32; else None.
@@ -1763,14 +1827,29 @@ pub(super) fn pcurve_tracks_edge(
     forward: bool,
     tolerance: f64,
 ) -> Result<bool, String> {
+    pcurve_tracks_edge_with(
+        pcurve, edge, [edge_start, edge_end], forward,
+        |u, v| surface.evaluate(u, v),
+        |distance| !(distance > tolerance),
+    )
+}
+
+pub(super) fn pcurve_tracks_edge_with(
+    pcurve: &NurbsCurve,
+    edge: &NurbsCurve,
+    [edge_start, edge_end]: [f64; 2],
+    forward: bool,
+    evaluate: impl Fn(f64, f64) -> Result<Vec3, String>,
+    accepts_distance: impl Fn(f64) -> bool,
+) -> Result<bool, String> {
     let [p0, p1] = pcurve.domain()?;
     for index in 0..=64 {
         let fraction = index as f64 / 64.0;
         let uv = pcurve.evaluate(p0 + (p1 - p0) * fraction)?;
-        let represented = surface.evaluate(uv.x, uv.y)?;
+        let represented = evaluate(uv.x, uv.y)?;
         let edge_fraction = if forward { fraction } else { 1.0 - fraction };
         let point = edge.evaluate(edge_start + (edge_end - edge_start) * edge_fraction)?;
-        if represented.sub(point).length() > tolerance {
+        if !accepts_distance(represented.sub(point).length()) {
             return Ok(false);
         }
     }

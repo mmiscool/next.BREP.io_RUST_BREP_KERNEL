@@ -104,7 +104,7 @@ impl Travel {
         }
     }
 
-    fn reversed(self) -> Travel {
+    pub(crate) fn reversed(self) -> Travel {
         match self {
             Travel::Line { a, b } => Travel::Line { a: b, b: a },
             Travel::Arc { center, radius, a, b, ccw } => Travel::Arc { center, radius, a: b, b: a, ccw: !ccw },
@@ -176,7 +176,29 @@ impl Travel {
         }
     }
 
-    fn segment(&self) -> DrawingSegment {
+    /// Whether `x` lies on it, its ends included.
+    fn holds(&self, x: P, tol: f64) -> bool {
+        let on = match *self {
+            Travel::Line { a, b } => cross(unit(sub(b, a)), sub(x, a)).abs() <= tol,
+            Travel::Arc { center, radius, .. } => (length(sub(x, center)) - radius).abs() <= tol,
+        };
+        let (at, near) = (self.position(x), |p: P| length(sub(x, p)) <= tol);
+        on && (near(self.start()) || near(self.end()) || (at > 0.0 && at < self.extent()))
+    }
+
+    /// How deep the stretch from `joint`, one of its ends, to `x` bows out
+    /// from the straight line between them: nothing for a line.
+    fn depth(&self, joint: P, x: P, tol: f64) -> f64 {
+        match *self {
+            Travel::Line { .. } => 0.0,
+            Travel::Arc { radius, .. } => {
+                let from = if length(sub(joint, self.start())) <= tol { 0.0 } else { self.extent() };
+                radius * (1.0 - ((self.position(x) - from).abs() / 2.0).cos())
+            }
+        }
+    }
+
+    pub(crate) fn segment(&self) -> DrawingSegment {
         match *self {
             Travel::Line { a, b } => DrawingSegment::Line { a, b },
             Travel::Arc { center, radius, a, b, ccw: true } => DrawingSegment::Arc { center, radius, a, b },
@@ -219,6 +241,125 @@ fn crossings(g: &Travel, h: &Travel) -> Vec<P> {
             vec![add(foot, mul(n, half)), sub(foot, mul(n, half))]
         }
     }
+}
+
+/// Whether two segments that follow one another, one of them an arc and
+/// neither more than a line or arc, meet again away from their joint: deeper
+/// than a thousandth of the arc's radius, which no rounding of the ends of a
+/// line tangent to it leaves.
+pub(crate) fn neighbours_cross(g: &DrawingSegment, h: &DrawingSegment) -> bool {
+    let travel = |g: &DrawingSegment| match *g {
+        DrawingSegment::Line { a, b } => Some((Travel::Line { a, b }, f64::INFINITY)),
+        DrawingSegment::Arc { center, radius, a, b } => Some((Travel::Arc { center, radius, a, b, ccw: true }, radius)),
+        _ => None,
+    };
+    let (Some((g, r)), Some((h, q))) = (travel(g), travel(h)) else { return false };
+    let radius = r.min(q);
+    if !radius.is_finite() {
+        return false;
+    }
+    let tol = 1e-9 * radius;
+    let joints: Vec<P> = [g.start(), g.end()].into_iter().filter(|&p| near_both(p, h.start(), tol) || near_both(p, h.end(), tol)).collect();
+    !joints.is_empty() && crossings(&g, &h).into_iter().any(|x| {
+        g.holds(x, tol) && h.holds(x, tol) && joints.iter().all(|&p| length(sub(p, x)) > tol && g.depth(p, x, tol).max(h.depth(p, x, tol)) > 1e-3 * radius)
+    })
+}
+
+/// A closed outline of lines and arcs that crosses or touches itself, as
+/// outlines that do not: cut wherever it meets itself, each run from such a
+/// point round to it again is an outline of its own. A point's crossings of
+/// the runs add up to its crossings of the whole, so the runs' even-odd fill,
+/// taken together, is the whole's; a stretch run there and back encloses
+/// nothing and is left out. `None` when it does not meet itself, or holds a
+/// curve that is neither line nor arc.
+///
+/// `tol` is the length within which two points are one. Neighbours that cross
+/// again close to their joint, less than `least` deep, are left as they are:
+/// a line tangent to an arc does so once its file has rounded their ends.
+pub(super) fn uncrossed(outline: &[DrawingSegment], tol: f64, least: f64) -> Option<Vec<Vec<DrawingSegment>>> {
+    let n = outline.len();
+    // The outline as it is travelled, from the end of the first segment that
+    // the second does not share.
+    let mut travels = Vec::with_capacity(n);
+    let shared = |p: P| n > 1 && (outline[1].start() == p || outline[1].end() == p);
+    let first = outline.first()?;
+    let mut here = if shared(first.end()) { first.start() } else { first.end() };
+    for g in outline {
+        let t = match *g {
+            DrawingSegment::Line { a, b } => Travel::Line { a, b },
+            DrawingSegment::Arc { center, radius, a, b } => Travel::Arc { center, radius, a, b, ccw: true },
+            _ => return None,
+        };
+        travels.push(if t.start() == here { t } else { t.reversed() });
+        here = travels[travels.len() - 1].end();
+    }
+    let near = |p: P, q: P| length(sub(p, q)) <= tol;
+    // Pieces that do not follow one another count only where the outline is
+    // not one as it stands: short pieces lie near each other in any outline.
+    let size = travels.iter().flat_map(|t| t.start()).fold(1.0f64, |m, v| m.max(v.abs()));
+    let meets_itself = path_crosses_itself(outline, 1e-12 * size);
+    // The points where it is cut, and where along each travel.
+    let mut points: Vec<P> = Vec::new();
+    let mut cuts: Vec<Vec<(f64, P)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in i + 1..n {
+            let joints: Vec<P> = [(j == i + 1).then_some(travels[i].end()), (i == 0 && j == n - 1).then_some(travels[i].start())].into_iter().flatten().collect();
+            if joints.is_empty() && !meets_itself {
+                continue;
+            }
+            let (g, h) = (travels[i], travels[j]);
+            let mut met: Vec<P> = Vec::new();
+            for x in [g.start(), g.end(), h.start(), h.end()].into_iter().chain(crossings(&g, &h)) {
+                if g.holds(x, tol) && h.holds(x, tol) && !met.iter().any(|&y| near(x, y)) {
+                    met.push(x);
+                }
+            }
+            for x in met {
+                let straight = matches!((g, h), (Travel::Line { .. }, Travel::Line { .. }));
+                if joints.iter().any(|&p| near(p, x) || (!straight && g.depth(p, x, tol).max(h.depth(p, x, tol)) <= least)) {
+                    continue;
+                }
+                let x = points.iter().copied().find(|&p| near(p, x)).unwrap_or(x);
+                points.push(x);
+                for (k, t) in [(i, g), (j, h)] {
+                    cuts[k].push((t.position(x), x));
+                }
+            }
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    // There and back again: two lines, or one arc both ways.
+    let back = |run: &[Travel]| match run {
+        [Travel::Line { .. }, Travel::Line { .. }] => true,
+        [Travel::Arc { center: c, radius: r, ccw, .. }, Travel::Arc { center: d, radius: q, ccw: other, .. }] => ccw != other && near(*c, *d) && (r - q).abs() <= tol,
+        _ => false,
+    };
+    // Round the outline once more: back at a point it was cut at, what was
+    // travelled since is an outline of its own.
+    let at_cut = |p: P| points.iter().copied().find(|&q| near(p, q)).unwrap_or(p);
+    let mut out = Vec::new();
+    let mut run: Vec<Travel> = Vec::new();
+    for (t, mut cuts) in travels.into_iter().zip(cuts) {
+        cuts.retain(|&(_, x)| !near(x, t.start()) && !near(x, t.end()));
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut from = at_cut(t.start());
+        for to in cuts.into_iter().map(|(_, x)| x).chain([at_cut(t.end())]) {
+            if to == from {
+                continue;
+            }
+            run.push(t.with_ends(from, to));
+            from = to;
+            if let Some(k) = run.iter().position(|g| g.start() == to) {
+                let round = run.split_off(k);
+                if !back(&round) {
+                    out.push(round.iter().map(Travel::segment).collect());
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Segments end to end from a start point, in user units; a segment shorter

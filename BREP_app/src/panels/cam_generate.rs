@@ -289,6 +289,7 @@ pub fn job_for(state: &EngineState, doc: &CamDocument, op_id: &str) -> Result<(C
 /// results of the operations generated before it in the same queue (the
 /// pre-operation stock) and any edit made while it waited.
 pub fn job_at_dispatch(state: &EngineState, op_id: &str) -> Result<(CamJob, u64), String> {
+    state.body_readable()?;
     let doc = crate::panels::cam::cam_document(state)?;
     job_for(state, &doc, op_id)
 }

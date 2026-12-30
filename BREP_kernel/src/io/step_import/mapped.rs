@@ -60,9 +60,8 @@ use super::*;
 /// What is left is the mapping no consumer could place: a SINGULAR composed
 /// transform, which has no inverse, no rigid part and no factor. Its edge is
 /// dropped — so nothing is instantiated for it, and nothing under it — and the
-/// reason is reported through the import's `first_error`, which the app appends
-/// to its import notice (`BREP_app/src/panels/file.rs`), so a missing instance is
-/// stated rather than silent. It takes a malformed file to reach:
+/// reason reaches the structured import notice through `first_error` and the
+/// flat import feature as a placement note. It takes a malformed file to reach:
 /// `cartesian_transformation_operator`'s own WR1 requires `scale > 0`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StepMappedItemError {

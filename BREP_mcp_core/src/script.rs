@@ -357,7 +357,8 @@ fn default_max_diff() -> f64 {
 }
 
 /// One expectation: a JSON pointer into the tool result plus exactly one
-/// operator. `near` takes a relative tolerance `tol` (default 1e-6).
+/// operator. `near` takes a relative tolerance `tol` (default 1e-6, below
+/// 0.5); `within` takes an absolute `distance`, for a place on the screen.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
@@ -378,6 +379,10 @@ pub struct Expect {
     pub near: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contains: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -496,6 +501,7 @@ impl Expect {
             self.lt.is_some(),
             self.lte.is_some(),
             self.near.is_some(),
+            self.within.is_some(),
             self.contains.is_some(),
             self.matches.is_some(),
             self.exists.is_some(),
@@ -550,9 +556,22 @@ impl Expect {
         }
         if let Some(b) = self.near {
             let tol = self.tol.unwrap_or(1e-6);
+            if !(tol < 0.5) {
+                let allows = tol * b.abs().max(1.0);
+                return fail(&format!("near's tolerance is relative, and {tol} allows {allows} either way of {b}: use within {b} with a distance"));
+            }
             return match num(actual) {
                 Some(a) if (a - b).abs() <= tol * b.abs().max(1.0) => Ok(()),
                 _ => fail(&format!("expected within {tol} (relative) of {b}")),
+            };
+        }
+        if let Some(b) = self.within {
+            let Some(distance) = self.distance.filter(|d| *d >= 0.0) else {
+                return fail(&format!("within {b} needs a distance"));
+            };
+            return match num(actual) {
+                Some(a) if (a - b).abs() <= distance => Ok(()),
+                _ => fail(&format!("expected within {distance} of {b}")),
             };
         }
         if let Some(needle) = &self.contains {

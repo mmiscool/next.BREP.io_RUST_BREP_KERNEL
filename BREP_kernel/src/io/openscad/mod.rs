@@ -15,21 +15,25 @@ mod eval;
 mod functions;
 mod lex;
 mod modules;
+mod object;
 mod parse;
 mod print;
+mod random;
 mod svg;
 mod offset_curve;
 mod surface;
 mod svg_xml;
+mod text;
 mod value;
 
 pub use csg::{CsgKind, CsgNode, MeshFormat, ModuleCall, Num, OffsetCorners, Provenance, Resolution, TransformOp};
 pub use drawing::{DrawingLoop, DrawingSegment};
 pub(crate) use drawing::{ellipse_arc_span, ellipse_point, principal_axes};
-pub(crate) use offset_curve::{offset_closed, swept_side, Join as OffsetJoin, Travel};
+pub(crate) use offset_curve::{neighbours_cross, offset_closed, swept_side, Join as OffsetJoin, Travel};
 pub use dxf::{read_dxf, DrawingPlacement};
 pub use surface::{read_surface, Heights, SurfaceUnread, MAX_SURFACE_POINTS};
 pub use svg::{read_svg, SvgPlacement};
+pub use text::{font_names, same_style};
 
 /// Supplies the text of `include` and `use` files.
 pub trait OpenScadResolver {
@@ -41,6 +45,18 @@ pub trait OpenScadResolver {
     /// refuses by name, and the import makes nothing with a warning.
     fn load_data(&self, _from: &str, path: &str) -> Result<(String, Vec<u8>), String> {
         Err(format!("no data file source for '{path}'"))
+    }
+    /// A font where the import runs, by family and style as OpenSCAD names
+    /// them (`"Liberation Sans"`, `"Regular"`): its origin and bytes; `None`
+    /// when it is not there (a resolver with no fonts has none).
+    fn font(&self, _family: &str, _style: &str) -> Option<(String, Vec<u8>)> {
+        None
+    }
+    /// The font `text()` uses in place of a missing one: the host's own font
+    /// in that style (or its regular one), its origin and bytes. `None` when
+    /// the host has none, and `text()` is then refused by name.
+    fn fallback_font(&self, _style: &str) -> Option<(String, Vec<u8>)> {
+        None
     }
 }
 
@@ -152,9 +168,9 @@ pub struct OpenScadEvaluation {
     pub files: Vec<String>,
     /// Top-level variables of the main file, in program order.
     pub variables: Vec<TopVariable>,
-    /// Calls that read a value from a file that loads, which OpenSCAD would
-    /// read and the importer does not yet (`dxf_dim`, `dxf_cross`): each read
-    /// as undef here, so a solid built after one may not be OpenSCAD's.
+    /// Calls whose value OpenSCAD would read and the importer does not
+    /// (`textmetrics` of a text it cannot lay out, `dxf_dim` or `dxf_cross` of a
+    /// drawing it cannot read): each undef here, so a solid built after one may not be OpenSCAD's.
     pub unread: Vec<OpenScadMessage>,
 }
 

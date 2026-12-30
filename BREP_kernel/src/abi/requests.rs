@@ -53,8 +53,8 @@ impl RibRequest {
         let feature = self.name.as_deref().unwrap_or("RIB");
         match &self.segment_names {
             Some(segments) => crate::RibNames {
-                feature: feature.to_string(),
                 segments: segments.clone(),
+                ..crate::RibNames::positional(feature, 0)
             },
             None => crate::RibNames::positional(feature, self.profile.len()),
         }

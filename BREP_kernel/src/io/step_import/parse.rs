@@ -99,6 +99,9 @@ pub(super) fn bspline_curve_declares_closed(entity: &Entity) -> bool {
             .find("B_SPLINE_CURVE_WITH_KNOTS")
             .and_then(|args| args.get(4))
             .is_some_and(|value| value.enum_is("T"))
+        || matches!(entity.records.as_slice(), [(name, args)]
+            if matches!(name.as_str(), "UNIFORM_CURVE" | "QUASI_UNIFORM_CURVE")
+                && args.get(4).is_some_and(|value| value.enum_is("T")))
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +420,8 @@ pub(super) struct Resolver<'a> {
     /// surface models stay skipped and counted; the Parasolid lane turns it
     /// on for sheet bodies, which its translation writes as open shells.
     pub(super) sheets: bool,
+    /// The ball faces whose trims are held at the poles, and those known wrong.
+    pub(super) balls: std::sync::Arc<super::BallHolds>,
     /// The inputs of [`Self::unstated_identity_band`], read from the whole file
     /// on first use and shared with every resolver derived from this one: the
     /// loosest stated precision in mm (`None` when the file states none) and
@@ -434,6 +439,7 @@ impl<'a> Resolver<'a> {
             angle_scale: std::sync::Arc::default(),
             trim_readings: true,
             sheets: false,
+            balls: std::sync::Arc::default(),
             identity_inputs: std::sync::Arc::default(),
         }
     }
@@ -446,8 +452,14 @@ impl<'a> Resolver<'a> {
             angle_scale: self.angle_scale.clone(),
             trim_readings: false,
             sheets: self.sheets,
+            balls: self.balls.clone(),
             identity_inputs: self.identity_inputs.clone(),
         }
+    }
+
+    /// The same context with the trims of the ball faces `held` held at the poles.
+    pub(super) fn holding(&self, held: &[usize]) -> Self {
+        Self { balls: std::sync::Arc::new(super::BallHolds::of_faces(held)), ..self.with_length_scale(self.length_scale) }
     }
 
     /// The same context read at another length unit: a product of a mixed-unit
@@ -460,6 +472,7 @@ impl<'a> Resolver<'a> {
             angle_scale: self.angle_scale.clone(),
             trim_readings: self.trim_readings,
             sheets: self.sheets,
+            balls: self.balls.clone(),
             identity_inputs: self.identity_inputs.clone(),
         }
     }
@@ -1085,7 +1098,7 @@ impl<'a> Resolver<'a> {
         }
         if entity.has("B_SPLINE_CURVE")
             || entity.has("B_SPLINE_CURVE_WITH_KNOTS")
-            || IMPLIED_KNOT_CURVES.iter().any(|kind| entity.has(kind))
+            || IMPLIED_KNOT_CURVES.iter().any(|kind| entity.has(kind) && implied_curve_kind_applies(entity, kind))
         {
             let curve = self.curve(id)?;
             let authored_closed = bspline_curve_declares_closed(entity);
@@ -1389,11 +1402,18 @@ impl<'a> Resolver<'a> {
         // B_SPLINE_CURVE record carries (degree, points, ...) beside the empty kind record.
         for kind in IMPLIED_KNOT_CURVES {
             let Some(own) = entity.find(kind) else { continue };
-            let (degree, point_refs) = match entity.find("B_SPLINE_CURVE") {
+            if !implied_curve_kind_applies(entity, kind) {
+                continue;
+            }
+            let spline = entity.find("B_SPLINE_CURVE");
+            check_standard_implied_knot_record(kind, own, spline, 6)?;
+            let (degree, point_refs) = match spline {
                 Some(spline) => (arg(spline, 0, "B_SPLINE_CURVE")?.as_int()? as usize, arg(spline, 1, "B_SPLINE_CURVE")?.as_list()?),
                 None => (arg(own, 1, kind)?.as_int()? as usize, arg(own, 2, kind)?.as_list()?),
             };
-            let weights = match entity.find("RATIONAL_B_SPLINE_CURVE") {
+            let rational = entity.find("RATIONAL_B_SPLINE_CURVE");
+            check_standard_rational_record(kind, rational)?;
+            let weights = match rational {
                 Some(rational) => rational
                     .first()
                     .ok_or("step_import: RATIONAL_B_SPLINE_CURVE missing weights")?
@@ -1403,6 +1423,11 @@ impl<'a> Resolver<'a> {
                     .collect::<Result<Vec<_>, _>>()?,
                 None => vec![1.0; point_refs.len()],
             };
+            if is_standard_uniform_kind(kind)
+                && (weights.len() != point_refs.len() || !weights.iter().all(|&w| positive_weight(w)))
+            {
+                return Err(format!("step_import: {kind} needs one finite positive weight per control point"));
+            }
             let mut knots = implied_knots(kind, degree, point_refs.len())?;
             let mut control_points = self.control_points(point_refs, &weights)?;
             clamp_spline(degree, &mut knots, &mut control_points)?;
@@ -1566,16 +1591,29 @@ impl<'a> Resolver<'a> {
         // form, u_closed, v_closed, self_intersect) or the complex form with B_SPLINE_SURFACE.
         for kind in IMPLIED_KNOT_SURFACES {
             let Some(own) = entity.find(kind) else { continue };
-            let (degree_u, degree_v, grid) = match entity.find("B_SPLINE_SURFACE") {
+            let spline = entity.find("B_SPLINE_SURFACE");
+            check_standard_implied_knot_record(kind, own, spline, 8)?;
+            let (degree_u, degree_v, grid) = match spline {
                 Some(spline) => (arg(spline, 0, "B_SPLINE_SURFACE")?.as_int()? as usize, arg(spline, 1, "B_SPLINE_SURFACE")?.as_int()? as usize, arg(spline, 2, "B_SPLINE_SURFACE")?.as_list()?),
                 None => (arg(own, 1, kind)?.as_int()? as usize, arg(own, 2, kind)?.as_int()? as usize, arg(own, 3, kind)?.as_list()?),
             };
-            args::check_net(grid)?;
+            let standard = is_standard_uniform_kind(kind);
             let rows = grid.len();
-            let columns = grid.first().ok_or("step_import: empty control net")?.as_list()?.len();
+            let columns = if standard {
+                let columns = grid.first().and_then(|row| row.as_list().ok()).map_or(0, <[_]>::len);
+                if !has_rectangular_net(grid, rows, columns) {
+                    return Err(format!("step_import: {kind} has a ragged or empty control net"));
+                }
+                columns
+            } else {
+                args::check_net(grid)?;
+                grid.first().ok_or("step_import: empty control net")?.as_list()?.len()
+            };
             let knots_u = implied_knots(kind, degree_u, rows)?;
             let knots_v = implied_knots(kind, degree_v, columns)?;
-            let weight_grid = match entity.find("RATIONAL_B_SPLINE_SURFACE") {
+            let rational = entity.find("RATIONAL_B_SPLINE_SURFACE");
+            check_standard_rational_record(kind, rational)?;
+            let weight_grid = match rational {
                 Some(rational) => Some(
                     rational
                         .first()
@@ -1584,6 +1622,14 @@ impl<'a> Resolver<'a> {
                 ),
                 None => None,
             };
+            if standard && weight_grid.is_some_and(|weights| {
+                !has_rectangular_net(weights, rows, columns)
+                    || weights.iter().any(|row| !row.as_list().is_ok_and(|values| {
+                        values.iter().all(|value| value.as_real().is_ok_and(positive_weight))
+                    }))
+            }) {
+                return Err(format!("step_import: {kind} needs one finite positive weight per control point"));
+            }
             return self.build_surface_on_knots(degree_u, degree_v, grid, knots_u, knots_v, weight_grid);
         }
         Err(format!(
@@ -1662,26 +1708,81 @@ fn entity_label(entity: &Entity) -> String {
         .join("|")
 }
 
-/// The spline curve kinds that carry no knot list (ISO 10303-42): the kind implies it.
-const IMPLIED_KNOT_CURVES: [&str; 3] = ["UNIFORM_B_SPLINE_CURVE", "QUASI_UNIFORM_B_SPLINE_CURVE", "BEZIER_CURVE"];
-/// The same for surfaces.
-const IMPLIED_KNOT_SURFACES: [&str; 3] =
-    ["UNIFORM_B_SPLINE_SURFACE", "QUASI_UNIFORM_B_SPLINE_SURFACE", "BEZIER_SURFACE"];
+/// Keep the established spellings first. The ISO 10303-42 uniform and
+/// quasi-uniform entities omit `B_SPLINE` in their names.
+const IMPLIED_KNOT_CURVES: [&str; 5] = [
+    "UNIFORM_B_SPLINE_CURVE", "QUASI_UNIFORM_B_SPLINE_CURVE", "BEZIER_CURVE",
+    "UNIFORM_CURVE", "QUASI_UNIFORM_CURVE",
+];
+const IMPLIED_KNOT_SURFACES: [&str; 5] = [
+    "UNIFORM_B_SPLINE_SURFACE", "QUASI_UNIFORM_B_SPLINE_SURFACE", "BEZIER_SURFACE",
+    "UNIFORM_SURFACE", "QUASI_UNIFORM_SURFACE",
+];
+
+fn is_standard_uniform_kind(kind: &str) -> bool {
+    matches!(kind, "UNIFORM_CURVE" | "QUASI_UNIFORM_CURVE" | "UNIFORM_SURFACE" | "QUASI_UNIFORM_SURFACE")
+}
+
+fn implied_curve_kind_applies(entity: &Entity, kind: &str) -> bool {
+    !is_standard_uniform_kind(kind) || !["LINE", "POLYLINE", "CIRCLE", "ELLIPSE", "HYPERBOLA", "PARABOLA"]
+        .iter().any(|legacy| entity.has(legacy))
+}
+
+fn has_rectangular_net(grid: &[Value], rows: usize, columns: usize) -> bool {
+    rows > 0 && columns > 0 && grid.len() == rows
+        && grid.iter().all(|row| row.as_list().is_ok_and(|values| values.len() == columns))
+}
+
+fn positive_weight(weight: f64) -> bool {
+    weight.is_finite() && weight > 0.0
+}
+
+fn check_standard_rational_record(kind: &str, rational: Option<&[Value]>) -> Result<(), String> {
+    if is_standard_uniform_kind(kind) && rational.is_some_and(|args| !matches!(args, [Value::List(_)])) {
+        return Err(format!("step_import: {kind} rational spline record needs exactly one weight list"));
+    }
+    Ok(())
+}
+
+fn check_standard_implied_knot_record(
+    kind: &str,
+    args: &[Value],
+    base: Option<&[Value]>,
+    simple_arity: usize,
+) -> Result<(), String> {
+    if is_standard_uniform_kind(kind) {
+        let valid = match base {
+            Some(base) => args.is_empty() && base.len() == simple_arity - 1,
+            None => args.len() == simple_arity,
+        };
+        if !valid {
+            return Err(format!(
+                "step_import: {kind} has an invalid argument count and carries no explicit knots"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// The knot vector a spline of an implied-knot kind has, for `count` control points of `degree`:
 /// uniform, every knot single and one apart (the curve runs over the middle `count − degree`
 /// spans); quasi-uniform, the same with each end knot `degree + 1` deep, so the spline ends at
 /// its end points; Bezier, a piecewise Bezier of `(count − 1)/degree` pieces, each interior knot
-/// `degree` deep and each end knot `degree + 1` deep. Only the spacing matters to the shape, so the
-/// values start where convenient.
+/// `degree` deep and each end knot `degree + 1` deep. The standard uniform knot list starts at
+/// `-degree`, putting the active domain start at zero. Retain the historical origin for the
+/// uniform spellings that the reader already supported.
 pub(super) fn implied_knots(kind: &str, degree: usize, count: usize) -> Result<Vec<f64>, String> {
+    if is_standard_uniform_kind(kind) && (degree == 0 || degree >= count) {
+        return Err(format!("step_import: {kind} has invalid degree {degree} for {count} control points"));
+    }
     args::check_degree(degree, count)?;
     if degree == 0 || count < degree + 1 {
         return Err(format!("step_import: {kind} of degree {degree} needs more than {count} control points"));
     }
     let deep = |value: f64, depth: usize| std::iter::repeat(value).take(depth);
     Ok(if kind.starts_with("UNIFORM") {
-        (0..count + degree + 1).map(|index| index as f64).collect()
+        let origin = if is_standard_uniform_kind(kind) { -(degree as f64) } else { 0.0 };
+        (0..count + degree + 1).map(|index| origin + index as f64).collect()
     } else if kind.starts_with("QUASI_UNIFORM") {
         let spans = count - degree;
         deep(0.0, degree + 1)

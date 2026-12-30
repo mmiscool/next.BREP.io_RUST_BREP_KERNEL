@@ -371,7 +371,9 @@ impl EngineState {
             self.cam.results.insert(op, CamOutcome { turning_profile: reply.turning_profile, setup_start: reply.setup_start, toolpath, error, inputs_hash: hash, work_units: reply.work_units });
             self.dirty = true;
         }
-        while self.cam.in_flight.is_none() {
+        // What a job is built from is the scene of the run that is on its way:
+        // it waits for that run in the queue.
+        while self.cam.in_flight.is_none() && !self.run_pending() {
             let Some((job, hash)) = self.cam.queue.pop_front() else { break };
             let id = job.id;
             let op = job.operation.id.as_str().to_string();

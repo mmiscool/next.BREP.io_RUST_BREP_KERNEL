@@ -86,6 +86,8 @@ pub struct IgesImportReport {
     /// Each solid's level (layer) number from its directory entry, parallel to
     /// `solids`; 0 when unset, negative for a 406 list of levels.
     pub levels: Vec<i64>,
+    /// `(index into solids, approximation)`, as [`crate::StepImportReport::approximations`].
+    pub approximations: Vec<(usize, crate::Approximation)>,
     /// The file's stated minimum resolution in mm (Global field 19), when it
     /// states one.
     pub stated_resolution_mm: Option<f64>,
@@ -107,10 +109,13 @@ pub fn import_iges_report(text: &str) -> Result<IgesImportReport, String> {
         names: Vec::with_capacity(bodies.len()),
         appearances: Vec::with_capacity(bodies.len()),
         levels: Vec::with_capacity(bodies.len()),
+        approximations: Vec::new(),
         stated_resolution_mm: (stated > 0.0 && stated.is_finite()).then_some(stated),
         diagnostics,
     };
     for body in bodies {
+        let index = report.solids.len();
+        report.approximations.extend(body.approximations.into_iter().map(|approximation| (index, approximation)));
         report.solids.push(body.solid);
         report.names.push(body.name.unwrap_or_default());
         report.appearances.push(BodyAppearance { body: body.color, faces: body.faces });
@@ -128,24 +133,35 @@ struct Body {
     /// the body has one.
     faces: FaceColors,
     level: i64,
+    approximations: Vec<crate::Approximation>,
 }
 
 impl Body {
-    fn bare(solid: BrepSolid) -> Self {
-        Self { solid, name: None, color: None, faces: Vec::new(), level: 0 }
+    fn bare((solid, approximations): SewnSolid) -> Self {
+        Self { solid, name: None, color: None, faces: Vec::new(), level: 0, approximations }
     }
 }
 
 /// A body's per-face colours, as [`BodyAppearance::faces`] holds them.
 type FaceColors = Vec<Option<crate::ImportedColor>>;
 
+/// What the STEP lane said about a solid it built.
+#[derive(Clone)]
+struct Told {
+    faces: FaceColors,
+    approximations: Vec<crate::Approximation>,
+}
+
+/// A set of trimmed surfaces sewn into a solid or a sheet.
+type SewnSolid = (BrepSolid, Vec<crate::Approximation>);
+
 /// Each 186 built once, through the STEP lane, in its definition frame, with
-/// the colours its faces carry.
-type SolidCache = HashMap<i64, Vec<(BrepSolid, FaceColors)>>;
+/// what the lane said about it.
+type SolidCache = HashMap<i64, Vec<(BrepSolid, Told)>>;
 
 /// Each subfigure's (308) trimmed-surface sets, sewn once in its own frame,
 /// keyed by the 308.
-type SetCache = HashMap<i64, Vec<BrepSolid>>;
+type SetCache = HashMap<i64, Vec<SewnSolid>>;
 
 fn built_solid<'c>(
     cache: &'c mut SolidCache,
@@ -153,7 +169,7 @@ fn built_solid<'c>(
     pointer: i64,
     scale: f64,
     diagnostics: &mut crate::KernelDiagnostics,
-) -> Result<&'c [(BrepSolid, FaceColors)], String> {
+) -> Result<&'c [(BrepSolid, Told)], String> {
     if !cache.contains_key(&pointer) {
         let (built, measured) = manifold_solid(file, pointer, scale)?;
         merge_diagnostics(diagnostics, measured);
@@ -173,6 +189,15 @@ pub(super) fn place(solid: &BrepSolid, placement: &Matrix) -> Result<BrepSolid, 
     crate::transform_brep(solid, transform, mirrored)
 }
 
+/// [`crate::step_import::placed_approximations`] for a placement of [`place`].
+fn copied_approximations(approximations: &[crate::Approximation], placement: &Matrix) -> Result<Vec<crate::Approximation>, String> {
+    if approximations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let transform = crate::AffineTransform::new(*placement)?;
+    Ok(crate::step_import::placed_approximations(approximations, &transform))
+}
+
 fn solids_with_diagnostics(
     file: &IgesFile,
     scale: f64,
@@ -187,8 +212,9 @@ fn solids_with_diagnostics(
         let mut cache = SolidCache::default();
         let mut bodies = Vec::new();
         for Placed { solid, placement, name, color, level } in structure::placed_solids(file, scale)? {
-            for (built, faces) in built_solid(&mut cache, file, solid, scale, diagnostics)? {
-                bodies.push(Body { solid: place(built, &placement)?, name: name.clone(), color, faces: faces.clone(), level });
+            for (built, told) in built_solid(&mut cache, file, solid, scale, diagnostics)? {
+                let approximations = copied_approximations(&told.approximations, &placement)?;
+                bodies.push(Body { solid: place(built, &placement)?, name: name.clone(), color, faces: told.faces.clone(), level, approximations });
             }
         }
         bodies.extend(free_shell_bodies(file, scale, diagnostics)?);
@@ -245,7 +271,7 @@ fn loose_set_solids(
     file: &IgesFile,
     scale: f64,
     diagnostics: &mut crate::KernelDiagnostics,
-) -> Result<Vec<BrepSolid>, String> {
+) -> Result<Vec<SewnSolid>, String> {
     let loose = loose_surfaces(file)?;
     if loose.is_empty() {
         return Ok(Vec::new());
@@ -266,7 +292,7 @@ fn subfigure_set_solids<'c>(
     pointer: i64,
     scale: f64,
     diagnostics: &mut crate::KernelDiagnostics,
-) -> Result<&'c [BrepSolid], String> {
+) -> Result<&'c [SewnSolid], String> {
     if !cache.contains_key(&pointer) {
         let mut surfaces = Vec::new();
         for member in structure::subfigure_members(file.entity(pointer)?)? {
@@ -302,8 +328,9 @@ fn placed_face_set_bodies(
     let mut bodies: Vec<Body> = loose_set_solids(file, scale, diagnostics)?.into_iter().map(Body::bare).collect();
     let mut cache = SetCache::default();
     for Placed { solid: definition, placement, name, color, level } in placed {
-        for built in subfigure_set_solids(&mut cache, file, definition, scale, diagnostics)? {
-            bodies.push(Body { solid: place(built, &placement)?, name: name.clone(), color, faces: Vec::new(), level });
+        for (built, approximations) in subfigure_set_solids(&mut cache, file, definition, scale, diagnostics)? {
+            let approximations = copied_approximations(approximations, &placement)?;
+            bodies.push(Body { solid: place(built, &placement)?, name: name.clone(), color, faces: Vec::new(), level, approximations });
         }
     }
     Ok(bodies)
@@ -359,9 +386,9 @@ pub fn read_iges_assembly(text: &str) -> Result<Option<StepAssembly>, String> {
     for (pointer, solid) in file.pointers_of_type(186) {
         if !members.contains(&pointer) {
             let color = structure::entity_color(&file, solid);
-            for (built, faces) in built_solid(&mut cache, &file, pointer, scale, &mut diagnostics)? {
+            for (built, told) in built_solid(&mut cache, &file, pointer, scale, &mut diagnostics)? {
                 assembly.products[0].bodies.push(built.clone());
-                assembly.products[0].appearances.push(BodyAppearance { body: color, faces: faces.clone() });
+                assembly.products[0].appearances.push(BodyAppearance { body: color, faces: told.faces.clone() });
             }
         }
     }
@@ -416,7 +443,7 @@ fn face_set_assembly(file: &IgesFile, scale: f64, top_instances: Vec<i64>) -> Re
         // cannot apply (singular, or one taking the geometry out of range) is
         // refused here with its words, not carried as an occurrence that
         // cannot be built.
-        for solid in subfigure_set_solids(&mut sets, file, each.solid, scale, &mut diagnostics)? {
+        for (solid, _) in subfigure_set_solids(&mut sets, file, each.solid, scale, &mut diagnostics)? {
             place(solid, &each.placement)?;
             any = true;
         }
@@ -425,7 +452,7 @@ fn face_set_assembly(file: &IgesFile, scale: f64, top_instances: Vec<i64>) -> Re
         return Err(nothing_to_import(file));
     }
     let mut assembly = root_only_assembly(file);
-    for solid in loose {
+    for (solid, _) in loose {
         assembly.products[0].bodies.push(solid);
         assembly.products[0].appearances.push(BodyAppearance { body: None, faces: Vec::new() });
     }
@@ -473,7 +500,7 @@ fn add_instance(
             });
             // The subfigure's own trimmed surfaces, sewn in its frame.
             let color = structure::entity_color(file, definition);
-            for solid in subfigure_set_solids(sets, file, definition_pointer, scale, diagnostics)?.to_vec() {
+            for (solid, _) in subfigure_set_solids(sets, file, definition_pointer, scale, diagnostics)?.to_vec() {
                 assembly.products[index].bodies.push(solid);
                 assembly.products[index].appearances.push(BodyAppearance { body: color, faces: Vec::new() });
             }
@@ -484,9 +511,9 @@ fn add_instance(
                         let color = structure::entity_color(file, entity);
                         let built = built_solid(cache, file, member, scale, diagnostics)?.to_vec();
                         let product = &mut assembly.products[index];
-                        for (solid, faces) in built {
+                        for (solid, told) in built {
                             product.bodies.push(solid);
-                            product.appearances.push(BodyAppearance { body: color, faces });
+                            product.appearances.push(BodyAppearance { body: color, faces: told.faces });
                         }
                     }
                     408 => add_instance(
@@ -591,7 +618,7 @@ fn face_set_solids(
     file: &IgesFile,
     scale: f64,
     surfaces: &[i64],
-) -> Result<(Vec<BrepSolid>, Vec<crate::KernelDiagnostics>), String> {
+) -> Result<(Vec<SewnSolid>, Vec<crate::KernelDiagnostics>), String> {
     let sets = analyse_face_sets(file, scale, surfaces)?;
     // A set that does not close bounds no volume: it comes in as the sheet it
     // is, every face of it.
@@ -653,13 +680,13 @@ fn face_set_solids(
             continue;
         }
         if cavities[index].is_empty() {
-            solids.push(built[index].solid.clone());
+            solids.push((built[index].solid.clone(), built[index].approximations.clone()));
             measured.push(built[index].diagnostics.clone());
             continue;
         }
         let voids: Vec<(&[usize], bool)> = cavities[index].iter().map(|&cavity| (closed[cavity], !built[cavity].flip)).collect();
         let with_cavities = face_set_body(&sets, file, scale, closed[index], &voids)?;
-        solids.push(with_cavities.solid);
+        solids.push((with_cavities.solid, with_cavities.approximations));
         measured.push(with_cavities.diagnostics);
     }
     solids.extend(sheets);
@@ -675,7 +702,7 @@ fn face_set_sheet(
     file: &IgesFile,
     scale: f64,
     body: &[usize],
-) -> Result<(BrepSolid, crate::KernelDiagnostics), String> {
+) -> Result<(SewnSolid, crate::KernelDiagnostics), String> {
     let mut first_failure = None;
     for split in [false, true] {
         let text = sets.to_step_sheet(file, scale, body, split)?;
@@ -690,9 +717,10 @@ fn face_set_sheet(
             });
         match built {
             Ok(mut report) => {
+                let approximations = crate::step_import::approximations_of(&report, 0);
                 let sheet = report.solids.remove(0);
                 collapsed_face_refusal(&sheet)?;
-                return Ok((sheet, report.diagnostics));
+                return Ok(((sheet, approximations), report.diagnostics));
             }
             Err(error) => {
                 first_failure.get_or_insert(error);
@@ -706,6 +734,7 @@ struct BuiltBody {
     solid: BrepSolid,
     flip: bool,
     diagnostics: crate::KernelDiagnostics,
+    approximations: Vec<crate::Approximation>,
 }
 
 /// One closed face set through the STEP lane as one solid (the builder turns
@@ -729,10 +758,10 @@ fn face_set_body(
                     // its volume's sign; only that sign is read again here (the
                     // exact integral was a fifth of a 4236-face import), so a
                     // shell enclosing nothing is still refused.
-                    let (solid, _) = solids.remove(0);
+                    let (solid, told) = solids.remove(0);
                     let sign = crate::solid_signed_volume_for_sign(&solid, 0.0).or_else(|_| crate::solid_signed_volume(&solid))?;
                     if sign > 0.0 {
-                        return Ok(BuiltBody { solid, flip, diagnostics });
+                        return Ok(BuiltBody { solid, flip, diagnostics, approximations: told.approximations });
                     }
                 }
                 Ok(_) => {}
@@ -841,15 +870,16 @@ fn free_shell_bodies(
             // geometry without counting it; here it is counted with the sheets.
             diagnostics.count_n(crate::step_import::SHEETS_SKIPPED, 1);
         }
-        let faces = face_colors(&report);
+        let told = told(&report);
         merge_diagnostics(diagnostics, report.diagnostics);
-        for (solid, faces) in report.solids.into_iter().zip(faces) {
+        for (solid, told) in report.solids.into_iter().zip(told) {
             bodies.push(Body {
                 solid,
                 name: structure::entity_name(file, entity),
                 color: structure::entity_color(file, entity),
-                faces,
+                faces: told.faces,
                 level: entity.de.level,
+                approximations: told.approximations,
             });
         }
     }
@@ -892,26 +922,27 @@ fn manifold_solid(file: &IgesFile, pointer: i64, scale: f64) -> Result<Built, St
 /// Import translated STEP, refusing when the body did not build. The STEP lane
 /// skips a body that fails with text and returns the rest, but a file that
 /// comes in short looks like a complete import.
-/// Solids that built, each with its faces' colours, and the diagnostics the
+/// Solids that built, each with what the lane said about it, and the diagnostics the
 /// STEP lane measured on them.
-type Built = (Vec<(BrepSolid, FaceColors)>, crate::KernelDiagnostics);
+type Built = (Vec<(BrepSolid, Told)>, crate::KernelDiagnostics);
 
-/// Each built solid's per-face colours as the STEP lane paired them: one list
-/// per solid, as long as its faces where any face has a colour, else empty.
-/// A list of another length is not a pairing and is dropped.
-fn face_colors(report: &crate::StepImportReport) -> Vec<FaceColors> {
+/// Each built solid's approximations and per-face colours as the STEP lane
+/// paired them: one list per solid, as long as its faces where any face has a
+/// colour, else empty. A list of another length is not a pairing and is dropped.
+fn told(report: &crate::StepImportReport) -> Vec<Told> {
     report
         .solids
         .iter()
         .enumerate()
         .map(|(index, solid)| {
             let faces: usize = solid.shells.iter().map(|shell| shell.faces.len()).sum();
-            match report.appearances.get(index) {
+            let faces = match report.appearances.get(index) {
                 Some(appearance) if appearance.faces.len() == faces && appearance.faces.iter().any(Option::is_some) => {
                     appearance.faces.clone()
                 }
                 _ => Vec::new(),
-            }
+            };
+            Told { faces, approximations: crate::step_import::approximations_of(report, index) }
         })
         .collect()
 }
@@ -930,8 +961,8 @@ fn solids_or_refusal(step: &str) -> Result<Built, String> {
     for solid in &report.solids {
         collapsed_face_refusal(solid)?;
     }
-    let faces = face_colors(&report);
-    Ok((report.solids.into_iter().zip(faces).collect(), report.diagnostics))
+    let told = told(&report);
+    Ok((report.solids.into_iter().zip(told).collect(), report.diagnostics))
 }
 
 /// Area over boundary length squared below which a face has collapsed. Measured

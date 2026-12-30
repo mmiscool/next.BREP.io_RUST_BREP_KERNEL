@@ -99,6 +99,7 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
             result.axes = output.axes;
             result.points = output.points;
             result.unresolved = output.unresolved;
+            note_lost_links(ctx, &mut result);
             result.notes.extend(output.notes);
             result
         }
@@ -153,6 +154,25 @@ struct Output {
     points: Vec<(String, ScenePoint)>,
     unresolved: Vec<String>,
     notes: Vec<String>,
+}
+
+/// Say on the feature which of its linked references are gone or no longer
+/// what was linked; the notes beside it say what that holds in place.
+fn note_lost_links(ctx: &FeatureContext, result: &mut FeatureResult) {
+    let mut requested = common::reference_names(ctx.param(SKETCH3D_REFERENCES_PARAM));
+    for entry in ctx.persistent.get(SKETCH3D_REFS_KEY).and_then(Value::as_array).into_iter().flatten() {
+        if let Some(name) = entry.get("name").and_then(Value::as_str) {
+            if !requested.iter().any(|other| other == name) {
+                requested.push(name.to_string());
+            }
+        }
+    }
+    result.note_partial_resolution(&requested);
+    for rejected in result.fulfilment.iter_mut().flat_map(|fulfilment| &mut fulfilment.rejected) {
+        if resolve_reference(ctx.scene, &rejected.name).is_some() {
+            rejected.reason = "is no longer what the sketch was linked to".into();
+        }
+    }
 }
 
 fn build(ctx: &FeatureContext) -> Result<Output, String> {

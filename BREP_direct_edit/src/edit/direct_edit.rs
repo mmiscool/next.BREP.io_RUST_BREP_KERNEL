@@ -146,6 +146,10 @@ mod face_move_carrier;
 mod face_move_recut;
 #[path = "direct_edit/face_move_redrill.rs"]
 mod face_move_redrill;
+#[path = "direct_edit/redrill_end_runs_on.rs"]
+mod redrill_end_runs_on;
+#[path = "direct_edit/face_move_cavity.rs"]
+mod face_move_cavity;
 #[path = "direct_edit/face_move_convex.rs"]
 mod face_move_convex;
 #[path = "direct_edit/blend_rebuild.rs"]
@@ -306,6 +310,7 @@ pub use face_move_carrier::{route_reading, RouteReading};
 // The RE-CUT road: the same edit performed from the original body and the
 // motion, for a translation whose answer needs the topology to change.
 pub use face_move_redrill::redrill_moved_bore;
+pub use face_move_cavity::{resink_cavity, CavityEdit};
 pub use face_move_convex::recut_convex_body;
 pub use face_move_recut::{recut_moved_planes, recut_moved_planes_rigid, recut_moved_planes_unchecked, reblend_lost_fillets};
 // A face edit beside a variable-radius fillet: the fillet is set aside, the

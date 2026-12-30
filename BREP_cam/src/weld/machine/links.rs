@@ -1,8 +1,9 @@
 //! Exact clearance of declared machine envelopes for rotating pipe phases.
 use super::clearance::{motion_bound, shape_radius};
 use super::workholding::{
-    prepare_body, AtAngle, Body, Intervals, Limits, Pair, CHORD_MM, MAX_EXACT_CHECKS_PER_PHASE,
+    prepare_body, Body, Intervals, Limits, Pair, RotaryBead, CHORD_MM,
 };
+use super::solid_pairs::{arm_self_pair, PairResult, MAX_EXACT_CHECKS_PER_PHASE};
 use super::{
     positioner_pose, CrownReach, Finding, FindingKind, Frame, MachineLinkClearance,
     MachineLinkCoverage, MachineLinkObstacle, MotionSource, PhaseReport, PositionerPass, Profile,
@@ -35,6 +36,8 @@ pub(super) struct Obstacles<'a> {
     pub fixed: &'a [Body],
     pub carried: &'a [Body],
     pub stock: &'a [Body],
+    pub beads: &'a [RotaryBead],
+    pub station: usize,
 }
 
 impl<'a> Obstacles<'a> {
@@ -52,23 +55,19 @@ impl<'a> Obstacles<'a> {
                     .iter()
                     .map(|body| (body, MachineLinkObstacle::Stock)),
             )
+            .chain(self.bead_bodies().map(|body| (body, MachineLinkObstacle::DepositedBead)))
+    }
+
+    pub(super) fn bead_bodies(self) -> impl Iterator<Item = &'a Body> {
+        self.beads.iter().filter(move |bead| bead.active.contains(&self.station)).map(|bead| &bead.body)
     }
 }
 
 fn is_carried(kind: MachineLinkObstacle) -> bool {
     matches!(
         kind,
-        MachineLinkObstacle::CarriedFixture | MachineLinkObstacle::Stock
+        MachineLinkObstacle::CarriedFixture | MachineLinkObstacle::Stock | MachineLinkObstacle::DepositedBead
     )
-}
-
-fn rank(link: Link, count: usize) -> usize {
-    match link {
-        Link::Base => 0,
-        Link::Joint { index } => index + 1,
-        Link::Tool => count + 1,
-        Link::Part => unreachable!("workpieces are obstacles"),
-    }
 }
 
 pub(super) struct LinkChecks<'a> {
@@ -154,7 +153,7 @@ impl<'a> LinkChecks<'a> {
         if arm {
             for (i, first) in envelopes.iter().enumerate() {
                 for (j, second) in envelopes.iter().enumerate().skip(i + 1) {
-                    if rank(first.link, axes.len()).abs_diff(rank(second.link, axes.len())) > 1 {
+                    if arm_self_pair(first.link, second.link, axes.len()) {
                         self_pairs.push((i, j));
                     }
                 }
@@ -235,6 +234,7 @@ impl<'a> LinkChecks<'a> {
         frame: &Frame,
         obstacles: Obstacles<'_>,
         include_base: bool,
+        depositing: bool,
         limits: &Limits<'_>,
         intervals: &mut Intervals,
         remaining_exact: &mut usize,
@@ -245,23 +245,28 @@ impl<'a> LinkChecks<'a> {
         let external = self.envelopes.iter().filter(|link| {
             matches!(link.link, Link::Joint { .. }) || include_base && link.link == Link::Base
         }).flat_map(|link| {
-            obstacles.bodies().map(move |(body, kind)| (link, body, kind, None))
+            obstacles.bodies().map(move |(body, kind)| (link, body, kind, None, None))
+                .chain(obstacles.beads.iter().filter_map(move |bead| {
+                    let motion = depositing.then(|| bead.own_at(obstacles.station)).flatten()?;
+                    Some((link, &bead.body, MachineLinkObstacle::DepositedBead, None, Some(motion)))
+                }))
         });
         let internal = self.self_pairs.iter().map(|&(i, j)| {
             let [a, b] = [&self.envelopes[i], &self.envelopes[j]];
-            (a, &b.body, MachineLinkObstacle::MachineLink, Some(b.pose(frame)))
+            (a, &b.body, MachineLinkObstacle::MachineLink, Some(b.pose(frame)), None)
         });
-        for (link, body, kind, pose) in external.chain(internal) {
+        for (link, body, kind, pose, deposit) in external.chain(internal) {
             let pair = Pair {
                 moving_or_tool: &link.body,
                 obstacle: body,
                 rotate_first: false,
                 rotate_second: is_carried(kind),
+                deposit,
             };
             let Some(hit) = pair.review(
                 angles, [Some(link.pose(frame)), pose], limits, intervals, remaining_exact, runner,
             )? else { continue };
-            let exhausted = matches!(hit.result, AtAngle::IntervalBudgetExceeded);
+            let exhausted = matches!(hit.result, PairResult::IntervalBudgetExceeded);
             if let Some(detail) = finding(&pair, pass, hit.angle, kind, pose, hit.result) {
                 findings.push((hit.fraction, detail));
             }
@@ -314,7 +319,7 @@ impl<'a> LinkChecks<'a> {
                         report.limits.max_intervals.saturating_sub(report.intervals_tested),
                     );
                     let (findings, checked) = self.sweep(
-                        &pass.key, angles, &frame, obstacles, false, &limits,
+                        &pass.key, angles, &frame, Obstacles { station: index, ..obstacles }, false, true, &limits,
                         &mut Intervals::default(), &mut remaining_exact, runner,
                     )?;
                     report.findings.extend(findings.into_iter().map(|(fraction, detail)| Finding {
@@ -361,6 +366,7 @@ impl<'a> LinkChecks<'a> {
                     obstacle: b,
                     rotate_first: false,
                     rotate_second: is_carried(kind),
+                    deposit: None,
                 };
                 let result = if growth.is_finite() {
                     pair.sample(
@@ -370,7 +376,7 @@ impl<'a> LinkChecks<'a> {
                         &mut self.held_exact,
                     )
                 } else {
-                    AtAngle::Possible("link motion exceeds the numeric range".into())
+                    PairResult::Possible("link motion exceeds the numeric range".into())
                 };
                 Ok::<_, Cancelled>(finding(&pair, pass, angle, kind, b_pose, result))
             };
@@ -434,7 +440,7 @@ fn finding(
     angle_deg: f64,
     obstacle_kind: MachineLinkObstacle,
     obstacle_pose: Option<RigidTransform>,
-    result: AtAngle,
+    result: PairResult,
 ) -> Option<FindingKind> {
     let unknown = |reason| FindingKind::MachineLinkClearanceUnverified {
         pass: pass.into(),
@@ -445,11 +451,11 @@ fn finding(
         reason,
     };
     Some(match result {
-        AtAngle::Separate => return None,
-        AtAngle::Possible(reason) => unknown(reason),
-        AtAngle::ExactBudgetExceeded => unknown("exact link query budget exhausted".into()),
-        AtAngle::IntervalBudgetExceeded => unknown("clearance interval budget exhausted".into()),
-        AtAngle::Breach {
+        PairResult::Separate => return None,
+        PairResult::Possible(reason) => unknown(reason),
+        PairResult::ExactBudgetExceeded => unknown("exact link query budget exhausted".into()),
+        PairResult::IntervalBudgetExceeded => unknown("clearance interval budget exhausted".into()),
+        PairResult::Breach {
             gap,
             volume,
             witness,

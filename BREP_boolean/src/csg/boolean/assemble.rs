@@ -8,13 +8,26 @@ pub mod finalize;
 mod joints;
 mod image;
 pub mod inherited;
+mod carrier_corner;
+mod nearest_corner;
 mod off_carriers;
+pub(super) mod edge_off_carriers;
+pub use edge_off_carriers::EdgesOffFaces;
+
+/// How far the edges of `solid` stand off the faces they bound, with the resolution and the own
+/// inexactness of the bodies it was made from (`edge_off_carriers`): a reading only, nothing is
+/// refused here.
+#[doc(hidden)]
+pub fn edges_off_faces(solid: &crate::BrepSolid, operands: &[&crate::BrepSolid]) -> Option<EdgesOffFaces> {
+    edge_off_carriers::reading(solid, operands)
+}
 mod pipeline;
 mod polish;
 mod refusal_bands;
 mod refusal_welds;
 mod short_section;
 mod vertices;
+mod weld_ends;
 
 pub use builder::{Assembler, SourceEdge};
 pub use edge_conform::edge_interior_lies_on;

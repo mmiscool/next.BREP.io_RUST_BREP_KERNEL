@@ -113,21 +113,34 @@ pub fn lex(text: &str, origin: u32, diag: &mut Diagnostics) -> Result<Vec<Token>
             let word: String = chars[start..i].iter().collect();
             if word == "include" || word == "use" {
                 let mut j = i;
-                while j < chars.len() && chars[j].is_whitespace() && chars[j] != '\n' {
+                while j < chars.len() && chars[j].is_whitespace() {
                     j += 1;
                 }
                 if chars.get(j) == Some(&'<') {
-                    let close = (j + 1..chars.len()).find(|&k| chars[k] == '>' || chars[k] == '\n');
-                    match close {
-                        Some(k) if chars[k] == '>' => {
-                            let path: String = chars[j + 1..k].iter().collect();
-                            i = k + 1;
-                            let tok = if word == "include" { Tok::Include(path) } else { Tok::Use(path) };
-                            out.push(Token { tok, line: at });
-                            continue;
+                    let Some(close) = (j + 1..chars.len()).find(|&k| chars[k] == '>') else {
+                        return Err(format!("unterminated {word} path on line {at}"));
+                    };
+                    // Line ends and tabs part the path. As OpenSCAD reads it,
+                    // the last folder and the last name given count.
+                    let (mut folder, mut name) = (String::new(), String::new());
+                    for part in chars[j + 1..close].split(|c| matches!(c, '\n' | '\r' | '\t')) {
+                        let slash = part.iter().rposition(|&c| c == '/').map_or(0, |k| k + 1);
+                        if slash > 0 {
+                            folder = part[..slash].iter().collect();
                         }
-                        _ => return Err(format!("unterminated {word} path on line {at}")),
+                        if slash < part.len() {
+                            name = part[slash..].iter().collect();
+                        }
                     }
+                    let path = folder + &name;
+                    if chars[j + 1..close].contains(&'\n') {
+                        diag.warn(origin, at, format!("the {word} path runs over several lines; '{path}' is read"));
+                    }
+                    line += chars[i..close].iter().filter(|&&c| c == '\n').count() as u32;
+                    i = close + 1;
+                    let tok = if word == "include" { Tok::Include(path) } else { Tok::Use(path) };
+                    out.push(Token { tok, line: at });
+                    continue;
                 }
             }
             let tok = match word.as_str() {

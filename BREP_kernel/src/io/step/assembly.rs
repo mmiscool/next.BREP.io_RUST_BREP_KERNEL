@@ -339,10 +339,15 @@ pub fn export_step_assembly_report(
             .iter()
             .map(|(name, solid)| (name.clone(), solid))
             .collect();
+        // The part's own annotations, and the document's, which name it
+        // through the paths that place it.
+        let own = product.pmi.as_ref().map(|(_, report)| report);
+        let references = pmi::referenced_names(own.into_iter().chain(pmi.map(|pmi| pmi.report)));
         geometries.push(write_product_geometry(
             &mut writer,
             &contexts,
             &bodies,
+            &references,
             &mut report,
         )?);
     }

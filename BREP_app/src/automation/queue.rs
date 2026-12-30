@@ -801,7 +801,10 @@ impl AutomationQueue {
         let before = refused_counts(&ctx.app.docs);
         let route = bound.as_ref().and_then(|b| b.route).map(|index| ctx.app.docs.route_begin(index));
         let retry_args = args.clone();
-        let result = f(ctx, args);
+        let result = match refused_area(&ctx.app.docs, phase, &p.envelope.cmd) {
+            Some(refusal) => Err(refusal),
+            None => f(ctx, args),
+        };
         if let Some(visible) = route {
             ctx.app.docs.route_end(visible);
         }
@@ -1119,6 +1122,22 @@ fn refused_counts(docs: &crate::document::Documents) -> Vec<(u64, u64)> {
     docs.iter().map(|d| (d.id(), d.engine.history.refused_user_edits())).collect()
 }
 
+/// The refusal of a command that edits an area of the document this version
+/// cannot read (its drawings, PMI or wire harness): answered before the command
+/// runs, which would find the area empty and say "no such sheet".
+fn refused_area(docs: &crate::document::Documents, phase: Phase, command: &str) -> Option<String> {
+    if phase != Phase::Mutate {
+        return None;
+    }
+    let area = [
+        ("sheet_", brep_render::sheets::SHEETS),
+        ("pmi_", brep_render::unreadable::PMI),
+        ("wire_harness_", brep_render::unreadable::WIRE_HARNESS),
+    ];
+    let (_, key) = area.into_iter().find(|(prefix, _)| command.starts_with(prefix))?;
+    docs.engine().history.block_readable(key).err()
+}
+
 /// A command that tried to change a read-only document (a PLM revision this
 /// user has not checked out, or a released one) did not change it — the
 /// document's history refused the write — so its reply is that refusal, not
@@ -1137,6 +1156,9 @@ fn refused_by_lock(
         if was.is_some_and(|was| doc.engine.history.refused_user_edits() > was) {
             if let crate::document::Access::ReadOnly { reason } = doc.access() {
                 return Err(format!("{} is read-only: {reason}", doc.title()));
+            }
+            if let Some(reason) = doc.engine.history.block_refusal() {
+                return Err(reason.to_string());
             }
         }
     }

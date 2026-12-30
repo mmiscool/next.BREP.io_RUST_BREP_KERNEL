@@ -1,7 +1,7 @@
 //! Rolling-ball edge blends, with optional taper through `radiusEnd`.
 //!
 //! Edge and face selections resolve to one solid and are blended together,
-//! including shared convex corners. Cross-solid selections return no changes.
+//! including shared convex corners. A selection across several bodies is refused by name.
 //!
 //! The result retains the target's name. Generated faces use the shared
 //! `{featureID || 'F'}:BLEND:{edgeName}` naming scheme, with corner patches
@@ -41,9 +41,9 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
     let mut result = FeatureResult::empty(ctx.id.clone(), ctx.feature_type.clone());
     result.unresolved = selection.unresolved;
 
-    // A cross-solid selection is a SOFT abort (warn + return empty).
+    // A cross-solid selection is refused by name, as Chamfer refuses it.
     if selection.multi_solid {
-        return Ok(result);
+        return Err("fillet: the selected edges belong to more than one body; pick the edges of one body and give each other body a fillet of its own".into());
     }
     // A selection in which NOTHING resolves is refused by name.  Until
     // 2026-09-26 the misses rode along in `unresolved` and the feature
@@ -61,7 +61,7 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
         if result.unresolved.is_empty() {
             return Ok(result);
         }
-        let mut refused = ctx.fail(unresolved_refusal("fillet", &result.unresolved));
+        let mut refused = ctx.fail(unresolved_refusal("fillet", ctx.scene, &result.unresolved));
         refused.unresolved = result.unresolved;
         return Ok(refused);
     };
@@ -284,6 +284,7 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
                     });
                     match adapted {
                         Ok(Some(Ok(blended))) => {
+                            common::note_flat_caps(&mut result, &target, &blend_names, &blended, "Fillet", "round");
                             result.added.push(common::register_added(blended, &target.name));
                             result.removed.push(target.name);
                             return Ok(result);
@@ -305,6 +306,7 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
         }
     };
 
+    common::note_flat_caps(&mut result, &target, &blend_names, &blended, "Fillet", "round");
     result.added.push(common::register_added(blended, &target.name));
     result.removed.push(target.name);
     Ok(result)
@@ -568,19 +570,24 @@ fn along_tangent_chain(
 /// The refusal for a blend selection none of whose references resolve on
 /// the model, shared with the chamfer feature: an invalid input, class
 /// `unresolved_reference`, typed at the feature boundary.
-pub(super) fn unresolved_refusal(feature: &str, unresolved: &[String]) -> KernelRefusal {
-    let names: Vec<String> = unresolved.iter().map(|name| format!("`{name}`")).collect();
+pub(super) fn unresolved_refusal(feature: &str, scene: &crate::feature_pipeline::SceneMap, unresolved: &[String]) -> KernelRefusal {
+    let names: Vec<String> = unresolved
+        .iter()
+        .map(|name| match crate::feature_pipeline::candidates_of_today(scene, name) {
+            Some(today) => format!("`{name}`: {today}"),
+            None => format!("`{name}`"),
+        })
+        .collect();
     KernelRefusal::input(
         KernelStage::Collect,
         "unresolved_reference",
         format!(
             "{feature}: none of the {} selected reference{} resolves on this model ({}); a blend \
-             of nothing is not a result, so the selection is refused — repair the reference{} \
-             and rerun",
+             of nothing is not a result, so the selection is refused; pick {} again",
             unresolved.len(),
             if unresolved.len() == 1 { "" } else { "s" },
             names.join(", "),
-            if unresolved.len() == 1 { "" } else { "s" },
+            if unresolved.len() == 1 { "the edge" } else { "the edges" },
         ),
     )
 }

@@ -216,9 +216,10 @@ pub(super) fn delete_face_and_heal_impl(
             KernelStage::Classify,
             "side_count",
             format!(
-                "delete_face_and_heal: face {face_id} has {} boundary edges; only 4-sided \
+                "delete_face_and_heal: {} has {} boundary edges; only 4-sided \
                  transition faces (a single chamfer/fillet edge) are supported \
                  (deferred: multi-face gaps)",
+                super::delete_faces::face_label(&solid.shells[shell_index].faces[face_index]),
                 if sides != boundary.len() { sides } else { boundary.len() }
             ),
         ));

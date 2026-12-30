@@ -22,6 +22,7 @@ use brep_render::runner::{
     RunProgress, RunReply, SheetLinesReply, SheetLinesRequest, StepProbeReply, StepProbeRequest,
     TopologyReply, TopologyRequest, PluginActionRequest, PluginActionReply, PluginInstallRequest, PluginInstallReply,
 };
+use brep_render::scad_import::{ScadImportJob, ScadImportProgress, ScadImportReply};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::MessageEvent;
@@ -59,6 +60,9 @@ pub struct WorkerRunner {
     apply_choices_buf: VecDeque<ApplyRegionChoicesReply>,
     /// Answered STEP structure probes awaiting the engine pump.
     step_probe_buf: VecDeque<StepProbeReply>,
+    /// Answered rounds of an OpenSCAD import, and its newest report.
+    scad_import_buf: VecDeque<ScadImportReply>,
+    scad_progress: Option<ScadImportProgress>,
     /// Answered topology requests awaiting the engine pump.
     topology_buf: VecDeque<TopologyReply>,
     /// Answered sheet exact passes awaiting the engine pump.
@@ -175,6 +179,8 @@ impl WorkerRunner {
             weld_clash_buf: VecDeque::new(),
             apply_choices_buf: VecDeque::new(),
             step_probe_buf: VecDeque::new(),
+            scad_import_buf: VecDeque::new(),
+            scad_progress: None,
             topology_buf: VecDeque::new(),
             sheet_lines_buf: VecDeque::new(),
             cam_buf: VecDeque::new(),
@@ -242,6 +248,8 @@ impl WorkerRunner {
                 Reply::WeldClash(reply) => self.weld_clash_buf.push_back(reply),
                 Reply::ApplyRegionChoices(reply) => self.apply_choices_buf.push_back(reply),
                 Reply::StepProbe(reply) => self.step_probe_buf.push_back(reply),
+                Reply::ScadImport(reply) => self.scad_import_buf.push_back(reply),
+                Reply::ScadImportProgress(progress) => self.scad_progress = Some(progress),
                 Reply::Topology(reply) => self.topology_buf.push_back(reply),
                 Reply::SheetLines(reply) => self.sheet_lines_buf.push_back(reply),
                 Reply::CamGenerate(reply) => self.cam_buf.push_back(reply),
@@ -454,6 +462,21 @@ impl HistoryRunner for WorkerRunner {
         self.apply_choices_buf.pop_front()
     }
 
+    fn submit_scad_import(&mut self, job: ScadImportJob) -> bool {
+        self.scad_progress = None;
+        self.post(&Command::ScadImport(job)).is_ok()
+    }
+
+    fn poll_scad_import(&mut self) -> Option<ScadImportReply> {
+        self.drain();
+        self.scad_import_buf.pop_front()
+    }
+
+    fn poll_scad_import_progress(&mut self) -> Option<ScadImportProgress> {
+        self.drain();
+        self.scad_progress.take()
+    }
+
     fn submit_step_probe(&mut self, request: StepProbeRequest) {
         let _ = self.post(&Command::StepProbe(request));
     }
@@ -571,6 +594,8 @@ impl HistoryRunner for WorkerRunner {
         self.weld_clash_buf.clear();
         self.apply_choices_buf.clear();
         self.step_probe_buf.clear();
+        self.scad_import_buf.clear();
+        self.scad_progress = None;
         self.topology_buf.clear();
         self.sheet_lines_buf.clear();
         self.progress_buf.clear();
@@ -604,6 +629,8 @@ impl HistoryRunner for WorkerRunner {
         self.weld_clash_buf.clear();
         self.apply_choices_buf.clear();
         self.step_probe_buf.clear();
+        self.scad_import_buf.clear();
+        self.scad_progress = None;
         self.topology_buf.clear();
         self.sheet_lines_buf.clear();
         self.progress_buf.clear();

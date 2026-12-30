@@ -758,7 +758,8 @@ pub fn candidates(
     if let (Some(family), Some(key)) = (crate::family_table::family_source(&document), source_key.as_deref()) {
         let family_identity = crate::store::sibling_identity(key, &family.family);
         if let crate::store::ReadNow::Ready(text) = crate::store::read_now(store, &family_identity) {
-            let table = crate::family_table::read_table(&text);
+            // One that cannot be read offers no members.
+            let table = crate::family_table::read_table(&text).unwrap_or_default();
             for row in &table.rows {
                 if let Some(member) = crate::family_table::member_identity(Some(&family_identity), &row.part_number) {
                     if store.read(&member).is_some() {

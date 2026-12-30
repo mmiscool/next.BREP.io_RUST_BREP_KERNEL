@@ -84,6 +84,7 @@ pub fn program_input(state: &EngineState, doc: &CamDocument, id: &str) -> Result
 
 /// Post NC program `id` through its post.
 pub fn post_program(state: &EngineState, doc: &CamDocument, id: &str) -> Result<Posted, String> {
+    state.bodies_settled()?;
     let input = program_input(state, doc, id)?;
     let program = doc.program(id).expect("checked by program_input");
     let operations: Vec<String> = program.operations.iter().map(|o| o.to_string()).collect();
@@ -169,8 +170,13 @@ impl CamPostPanel {
         }
     }
 
-    /// Hand the shown program to the shell as a file.
-    pub fn save(&mut self) -> Option<&SaveRequest> {
+    /// Hand the shown program to the shell as a file. It was posted earlier: a
+    /// model that lost a component since then stops the file too.
+    pub fn save(&mut self, state: &EngineState) -> Option<&SaveRequest> {
+        self.error = state.bodies_settled().err();
+        if self.error.is_some() {
+            return None;
+        }
         let p = self.posted.as_ref()?;
         self.pending_save = Some(SaveRequest { title: format!("Save NC program {}", p.file_name), file_name: p.file_name.clone(), body: SaveBody::Text(p.text.clone()) });
         self.pending_save.as_ref()
@@ -205,7 +211,7 @@ impl CamPostPanel {
     /// Draw the preview (nothing when no program was posted) and the
     /// program's post properties. Returns a property edit `(program, patch)`
     /// for the caller to write and re-post.
-    pub fn show(&mut self, ui: &mut egui::Ui, doc: &CamDocument) -> Option<(String, BTreeMap<String, Value>)> {
+    pub fn show(&mut self, ui: &mut egui::Ui, state: &EngineState, doc: &CamDocument) -> Option<(String, BTreeMap<String, Value>)> {
         self.hits.clear();
         if self.posted.is_none() && self.error.is_none() {
             return None;
@@ -293,7 +299,7 @@ impl CamPostPanel {
         });
         self.hits.insert("cam:post".into(), header.header_response.rect);
         if save {
-            self.save();
+            self.save(state);
         }
         if close {
             self.close();

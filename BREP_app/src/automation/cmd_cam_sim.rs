@@ -312,13 +312,14 @@ fn cam_post_text(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let doc = cam::cam_document(ctx.app.docs.engine())?;
     let posted = ctx.app.cam.post.open(ctx.app.docs.engine(), &doc, &a.id)?.to_json();
     if a.save {
-        ctx.app.cam.post.save();
+        ctx.app.cam.post.save(ctx.app.docs.engine());
     }
     Ok(Outcome::Done(posted))
 }
 
 fn cam_sim_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
+    ctx.app.docs.engine().body_readable()?;
     let stl = ctx.app.cam.sim.export_stl().ok_or_else(|| "no simulation loaded (cam_sim_load first)".to_string())?;
     let triangles = stl.matches("facet normal").count();
     Ok(Outcome::Done(json!({ "stl": stl, "triangles": triangles })))

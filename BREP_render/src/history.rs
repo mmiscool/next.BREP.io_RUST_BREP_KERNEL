@@ -123,6 +123,15 @@ pub struct History {
     /// still lists them, so whatever puts this document's library back into
     /// that store must put these back too ([`Self::resident_parts_library`]).
     unplaced_parts: std::rc::Rc<Value>,
+    /// The blocks of the document that are there but cannot be read
+    /// ([`crate::unreadable`]). They can only arrive with a whole document (a
+    /// load, an adoption, a step of undo): the block writers refuse them.
+    unreadable: Vec<&'static str>,
+    /// What the latest edit of such a block was told ([`Self::block_refusal`]).
+    block_refusal: Option<String>,
+    /// What outputs miss of the parts library (`[Body, Whole]`), as last read
+    /// and for which library: the view asks every frame.
+    library_missing: std::cell::RefCell<(std::rc::Weak<Value>, [Option<String>; 2])>,
     /// Why the latest edit of a part's pins or ports was not followed to the
     /// other side, naming the label that blocks it (see the pins-and-ports
     /// block below). `None` once an edit binds, and after undo, redo or a
@@ -202,7 +211,19 @@ impl Default for History {
             busy: None,
             refuse_next: false,
             busy_refused: 0,
+            unreadable: Vec::new(),
+            block_refusal: None,
+            library_missing: Default::default(),
         }
+    }
+}
+
+/// A document whose features are there but are no list is not opened at all:
+/// there is nothing of it to show, and it would be saved without them.
+pub(crate) fn no_feature_list(document: &Value) -> Result<(), String> {
+    match document.get("features") {
+        Some(features) if !features.is_array() && !features.is_null() => Err(brep_kernel::unreadable_sentence("The features", true)),
+        _ => Ok(()),
     }
 }
 
@@ -239,6 +260,7 @@ impl History {
         }
         self.checkpoint(None);
         *self.document_mut() = staged.document.clone();
+        self.unreadable = staged.unreadable.clone();
         self.parts_library = staged.parts_library.clone();
         self.unplaced_parts = staged.unplaced_parts.clone();
         self.feature_counter = staged.feature_counter;
@@ -252,7 +274,8 @@ impl History {
     pub fn from_request_json(json: &str) -> Result<Self, String> {
         let mut request: Value =
             serde_json::from_str(json).map_err(|e| format!("history parse: {e}"))?;
-        if !request.get("features").map(Value::is_array).unwrap_or(false) {
+        no_feature_list(&request)?;
+        if request.get("features").is_none_or(Value::is_null) {
             if let Some(obj) = request.as_object_mut() {
                 obj.insert("features".into(), Value::Array(Vec::new()));
             } else {
@@ -281,6 +304,7 @@ impl History {
             parts_library: std::rc::Rc::new(parts_library),
             ..Self::default()
         };
+        history.unreadable = crate::unreadable::blocks(&history.document);
         history.rollback = history.len().saturating_sub(1);
         // Safe init when unstored: start ABOVE the largest numeric suffix already
         // present among feature ids so the next mint (`{shortName}{counter+1}`)
@@ -381,6 +405,154 @@ impl History {
     /// so a host tells the user about THIS count, not [`Self::refused_edits`].
     pub fn refused_user_edits(&self) -> u64 {
         self.refused_user
+    }
+
+    /// Whether block `key` of this document can be read, and so written: an
+    /// error, the sentence for the user, where it is there but cannot be. ONE
+    /// answer for an edit, an import and an export.
+    pub fn block_readable(&self, key: &str) -> Result<(), String> {
+        let unreadable = if key == crate::unreadable::PARTS_LIBRARY {
+            crate::unreadable::library(&self.parts_library)
+        } else {
+            self.unreadable.contains(&key)
+        };
+        if unreadable { Err(crate::unreadable::sentence(key)) } else { Ok(()) }
+    }
+
+    /// The blocks of this document that cannot be read.
+    pub(crate) fn unreadable(&self) -> &[&'static str] {
+        &self.unreadable
+    }
+
+    /// Whether an output that needs `needs` can be made whole from this document.
+    pub(crate) fn content_readable(&self, needs: crate::unreadable::Needs) -> Result<(), String> {
+        use crate::unreadable::missing;
+        missing(self.document(), &self.unreadable, needs).or_else(|| self.library_missing(needs)).map_or(Ok(()), Err)
+    }
+
+    /// [`Self::content_readable`] of the parts library alone, remembered for
+    /// as long as it is the same one.
+    fn library_missing(&self, needs: crate::unreadable::Needs) -> Option<String> {
+        use crate::unreadable::{missing_in, Needs};
+        let mut read = self.library_missing.borrow_mut();
+        // The weak reference holds the address: it cannot be another library's.
+        if !std::ptr::eq(read.0.as_ptr(), std::rc::Rc::as_ptr(&self.parts_library)) {
+            let found = [Needs::Body, Needs::Whole].map(|needs| missing_in(&self.parts_library, needs));
+            *read = (std::rc::Rc::downgrade(&self.parts_library), found);
+        }
+        read.1[usize::from(needs == Needs::Whole)].clone()
+    }
+
+    /// Why the bodies on the screen may not be the ones that were saved, if
+    /// so: the view says it for as long as it holds, and asks every frame. The
+    /// document's own board has a notice of its own (`UNREADABLE_BOARD_NOTICE`).
+    pub fn body_notice(&self) -> Option<String> {
+        let needs = crate::unreadable::Needs::Body;
+        let own: Vec<&str> = self.unreadable.iter().copied().filter(|key| *key != PCB).collect();
+        crate::unreadable::missing(self.document(), &own, needs).or_else(|| self.library_missing(needs))
+    }
+
+    /// The blocks of `document`, which is about to take the place of this one,
+    /// that cannot be read. Only a changed block is read again.
+    fn unreadable_in(&self, document: &Value) -> Vec<&'static str> {
+        crate::unreadable::BLOCKS
+            .into_iter()
+            .filter(|key| match (self.document.get(*key), document.get(*key)) {
+                (old, new) if old == new => self.unreadable.contains(key),
+                (_, new) => new.is_some_and(|block| !crate::unreadable::reads(key, block)),
+            })
+            .collect()
+    }
+
+    /// Whether the pins and pads can follow an edit of what they stand for.
+    fn pins_readable(&self) -> bool {
+        use crate::unreadable::{PADS, SYMBOL};
+        self.block_readable(SYMBOL).is_ok() && self.block_readable(PADS).is_ok()
+    }
+
+    /// [`Self::block_readable`] for a write that is made elsewhere (the
+    /// object attributes are held beside this document): a refusal is counted.
+    pub(crate) fn block_writable(&mut self, key: &str) -> bool {
+        !self.unreadable_refused(key)
+    }
+
+    /// A sentence for everything of this document that cannot be read.
+    pub fn unreadable_sentences(&self) -> Vec<String> {
+        // The view says it of a board (`UNREADABLE_BOARD_NOTICE`), until the
+        // circuit editor does, which offers the repair.
+        let blocks = self.unreadable.iter().copied().filter(|key| *key != PCB);
+        let library = crate::unreadable::library(&self.parts_library).then_some(crate::unreadable::PARTS_LIBRARY);
+        let parts = crate::unreadable::parts(&self.parts_library);
+        blocks
+            .chain(library)
+            .map(crate::unreadable::sentence)
+            .chain(parts.into_iter().map(brep_kernel::unreadable_part_sentence))
+            .collect()
+    }
+
+    /// What the latest user edit of an unreadable block or part was told. Such
+    /// an edit is counted in [`Self::refused_user_edits`].
+    pub fn block_refusal(&self) -> Option<&str> {
+        self.block_refusal.as_deref()
+    }
+
+    /// Refuse a user's write, with `reason`.
+    pub(crate) fn refuse_block(&mut self, reason: String) {
+        self.refused += 1;
+        self.refused_user += 1;
+        self.block_refusal = Some(reason);
+    }
+
+    /// Whether a user's write to block `key` is refused because the block
+    /// cannot be read (counted as such).
+    fn unreadable_refused(&mut self, key: &str) -> bool {
+        match self.block_readable(key) {
+            Ok(()) => false,
+            Err(reason) => {
+                self.refuse_block(reason);
+                true
+            }
+        }
+    }
+
+    /// Whether `document` brings a readable block `key`.
+    fn replaced(document: &Value, key: &str) -> bool {
+        document.get(key).is_some_and(|block| !block.is_null() && crate::unreadable::reads(key, block))
+    }
+
+    /// Whether `document` may take the place of this one: an unreadable block
+    /// may be missing or passed through (it is put back as it was), but not
+    /// replaced by another. A board that reads is the repair of one that does
+    /// not, as when the circuit editor writes it.
+    fn adoptable(&self, document: &Value) -> Result<(), String> {
+        if let Some(key) = self.unreadable.iter().find(|key| **key != PCB && Self::replaced(document, key)) {
+            return Err(crate::unreadable::sentence(key));
+        }
+        let library = document.get(crate::unreadable::PARTS_LIBRARY).and_then(Value::as_object);
+        let Some(library) = library.filter(|parts| !parts.is_empty()) else { return Ok(()) };
+        self.block_readable(crate::unreadable::PARTS_LIBRARY)?;
+        let replaced = |name: &&str| library.get(*name).is_some_and(|entry| brep_kernel::unreadable_library_entry(entry).is_none());
+        match crate::unreadable::parts(&self.parts_library).into_iter().find(replaced) {
+            Some(name) => Err(brep_kernel::unreadable_part_sentence(name)),
+            None => Ok(()),
+        }
+    }
+
+    /// Put the parts of this document that cannot be read back into `library`,
+    /// which is about to replace it, as they are stored.
+    fn keep_unreadable_parts(&self, library: &mut Value) {
+        let names = crate::unreadable::parts(&self.parts_library);
+        if names.is_empty() {
+            return;
+        }
+        if !library.is_object() {
+            *library = Value::Object(Default::default());
+        }
+        if let Some(entries) = library.as_object_mut() {
+            for name in names {
+                entries.insert(name.to_string(), self.parts_library[name].clone());
+            }
+        }
     }
 
     /// Count a refused write that does not pass [`Self::document_mut`], and
@@ -670,6 +842,7 @@ impl History {
     /// the roll-to-step request the pipeline runs. Empty history → empty request.
     pub fn prefix_request(&self) -> Value {
         let mut request = self.document().clone();
+        crate::unreadable::strip(&mut request, &self.unreadable);
         if let Some(id) = self.feature_id(self.rollback()) {
             if let Some(obj) = request.as_object_mut() {
                 obj.insert("stopAtId".into(), Value::String(id));
@@ -684,6 +857,7 @@ impl History {
     pub fn request_before(&self, index: usize) -> Option<Value> {
         let id = self.feature_id(index)?;
         let mut request = self.document().clone();
+        crate::unreadable::strip(&mut request, &self.unreadable);
         request.as_object_mut()?.insert("stopBeforeId".into(), Value::String(id));
         Some(request)
     }
@@ -705,6 +879,15 @@ impl History {
         serde_json::json!({ "step": self.rollback(), "features": features }).to_string()
     }
 
+    /// Whether a save writes the parts library: one with parts in it, or one
+    /// that cannot be read, which is written as it was.
+    fn has_library(&self) -> bool {
+        match &*self.parts_library {
+            Value::Object(entries) => !entries.is_empty(),
+            other => !other.is_null(),
+        }
+    }
+
     /// The whole request document (for persistence / debugging), with the
     /// persistent global feature counter folded back in under `"featureCounter"`
     /// so it round-trips through save/load (the twin of [`Self::from_request_json`],
@@ -712,11 +895,7 @@ impl History {
     /// never minted a feature persists byte-for-byte as before (mirrors the
     /// metadata field's "un-annotated model persists unchanged" convention).
     pub fn request_json(&self) -> String {
-        let has_library = self
-            .parts_library
-            .as_object()
-            .map(|map| !map.is_empty())
-            .unwrap_or(false);
+        let has_library = self.has_library();
         if self.feature_counter == 0 && !has_library {
             return self.document().to_string();
         }
@@ -741,7 +920,7 @@ impl History {
             if self.feature_counter != 0 {
                 obj.insert("featureCounter".into(), Value::from(self.feature_counter));
             }
-            if self.parts_library.as_object().is_some_and(|map| !map.is_empty()) {
+            if self.has_library() {
                 obj.insert("partsLibrary".into(), (*self.parts_library).clone());
             }
         }
@@ -794,6 +973,7 @@ impl History {
                 library = std::rc::Rc::new(value);
             }
         }
+        self.unreadable = self.unreadable_in(&request);
         *self.document_mut() = request;
         self.parts_library = library;
         self.unplaced_parts = snap.unplaced_parts;
@@ -981,6 +1161,13 @@ impl History {
         if !document.is_object() {
             return Err("adopt document: not a JSON object".into());
         }
+        no_feature_list(&document)?;
+        self.adoptable(&document)?;
+        for key in &self.unreadable {
+            if !Self::replaced(&document, key) {
+                document[*key] = self.document[*key].clone();
+            }
+        }
         let mut adopted_library = None;
         if let Some(obj) = document.as_object_mut() {
             obj.remove("featureCounter");
@@ -989,13 +1176,14 @@ impl History {
             // document by `request_json_without_parts_library` and must not
             // silently drop the library on the way back).
             adopted_library = obj.remove("partsLibrary");
-            if !obj.get("features").map(Value::is_array).unwrap_or(false) {
+            if obj.get("features").is_none_or(Value::is_null) {
                 obj.insert("features".into(), Value::Array(Vec::new()));
             }
         }
         // Attributes the part's source locked stay as they were
         // (crate::attribute_locks): a script's or a fold's document cannot drop them.
         crate::attribute_locks::carry(self.document(), &mut document);
+        self.unreadable = self.unreadable_in(&document);
         *self.document_mut() = document;
         // A replaced document is not the one a pin or port edit was held on.
         self.pin_port_hold = None;
@@ -1015,6 +1203,7 @@ impl History {
         if !probe.is_object() {
             return Err("adopt document: not a JSON object".into());
         }
+        self.adoptable(&probe)?;
         self.checkpoint(None);
         self.adopt_document_value(probe)
     }
@@ -1024,6 +1213,7 @@ impl History {
         if !document.is_object() {
             return Err("adopt document: not a JSON object".into());
         }
+        self.adoptable(&document)?;
         self.checkpoint(None);
         self.adopt_document_value(document)
     }
@@ -1038,10 +1228,13 @@ impl History {
     /// `self.document`; [`Self::request_json`] folds it back into the saved
     /// document. The on-disk shape is unchanged.
     pub fn set_parts_library(&mut self, mut library: Value) {
-        if self.refuse() {
+        // A library that cannot be read is no mirror of the kernel's store:
+        // that one is empty beside it, and nothing it holds replaces the block.
+        if self.refuse() || crate::unreadable::library(&self.parts_library) {
             return;
         }
         crate::attribute_locks::carry_library(&self.parts_library, &mut library);
+        self.keep_unreadable_parts(&mut library);
         let empty = library.as_object().map(|m| m.is_empty()).unwrap_or(true);
         self.parts_library = std::rc::Rc::new(if empty { Value::Null } else { library });
         // The block is part of the saved document, so this is a document
@@ -1059,7 +1252,15 @@ impl History {
     /// never seen it. `coalesce_key` follows the `param:{index}` rule so a run
     /// of keystrokes into one attribute is one undo entry.
     pub fn set_parts_library_edited(&mut self, mut library: Value, coalesce_key: Option<&str>) {
-        if self.refuse_user() {
+        if self.refuse_user() || self.unreadable_refused(crate::unreadable::PARTS_LIBRARY) {
+            return;
+        }
+        let changed = crate::unreadable::parts(&self.parts_library)
+            .into_iter()
+            .find(|name| library.get(*name) != self.parts_library.get(*name))
+            .map(brep_kernel::unreadable_part_sentence);
+        if let Some(reason) = changed {
+            self.refuse_block(reason);
             return;
         }
         crate::attribute_locks::carry_library(&self.parts_library, &mut library);
@@ -1078,7 +1279,7 @@ impl History {
         let mut library = (*self.parts_library).clone();
         if let Some(entries) = library.as_object_mut() {
             let (kept, dropped): (serde_json::Map<_, _>, serde_json::Map<_, _>) =
-                std::mem::take(entries).into_iter().partition(|(_, entry)| keep(entry));
+                std::mem::take(entries).into_iter().partition(|(_, entry)| keep(entry) || brep_kernel::unreadable_library_entry(entry).is_some());
             *entries = kept;
             if !dropped.is_empty() {
                 let mut unplaced = self.unplaced_parts.as_object().cloned().unwrap_or_default();
@@ -1147,6 +1348,9 @@ impl History {
     /// result is not a user edit and must never mint an undo entry — undoing a
     /// user action then re-running re-solves and re-folds anyway.
     pub fn set_assembly_block(&mut self, block: Value, checkpoint: bool) {
+        if self.unreadable_refused(crate::unreadable::ASSEMBLY) {
+            return;
+        }
         if checkpoint {
             self.checkpoint(None);
         }
@@ -1165,6 +1369,9 @@ impl History {
     /// snapshotted for undo, never coalesced — each add / edit / remove of a
     /// connection is its own undo step, like a feature add or delete.
     pub fn set_wire_harness_block(&mut self, block: Option<Value>) {
+        if self.unreadable_refused(crate::unreadable::WIRE_HARNESS) {
+            return;
+        }
         self.checkpoint(None);
         if let Some(object) = self.document_mut().as_object_mut() {
             match block {
@@ -1195,6 +1402,9 @@ impl History {
     /// makes the edit its own step (a view capture, an annotation add / edit
     /// / delete).
     pub fn set_pmi_block(&mut self, block: Option<Value>, coalesce_key: Option<&str>) {
+        if self.unreadable_refused(crate::unreadable::PMI) {
+            return;
+        }
         self.checkpoint(coalesce_key);
         self.put_pmi_block(block);
     }
@@ -1203,6 +1413,9 @@ impl History {
     /// belongs to the checkpoint just taken (an import lifting a file's PMI
     /// beside the feature it added, so one undo removes both).
     pub fn set_pmi_block_no_undo(&mut self, block: Option<Value>) {
+        if self.unreadable_refused(crate::unreadable::PMI) {
+            return;
+        }
         self.put_pmi_block(block);
     }
 
@@ -1250,6 +1463,9 @@ impl History {
     /// into ONE undo entry; `None` makes the edit its own step (a setup, tool
     /// or operation add / delete, a pick committed).
     pub fn set_cam_block(&mut self, block: Option<Value>, coalesce_key: Option<&str>) {
+        if self.unreadable_refused(crate::unreadable::CAM) {
+            return;
+        }
         let coalesce_key = coalesce_key.map(|change| format!("cam:{change}"));
         self.checkpoint(coalesce_key.as_deref());
         self.put_cam_block(block);
@@ -1259,6 +1475,9 @@ impl History {
     /// belongs to the checkpoint just taken (an import lifting a file's CAM
     /// data beside the feature it added, so one undo removes both).
     pub fn set_cam_block_no_undo(&mut self, block: Option<Value>) {
+        if self.unreadable_refused(crate::unreadable::CAM) {
+            return;
+        }
         self.put_cam_block(block);
     }
 
@@ -1297,6 +1516,9 @@ impl History {
     /// edits (dragging a placed view: `sheet:view:{id}`) into ONE undo entry,
     /// exactly as the PMI label drag's does.
     pub fn set_sheets_block(&mut self, block: Option<Value>, coalesce_key: Option<&str>) {
+        if self.unreadable_refused(crate::sheets::SHEETS) {
+            return;
+        }
         self.checkpoint(coalesce_key);
         if let Some(object) = self.document_mut().as_object_mut() {
             match block {
@@ -1343,6 +1565,10 @@ impl History {
     /// of edits to ONE field (a typing run in the Properties dialog) into a
     /// single undo entry, exactly as the PMI block's does.
     pub fn set_part_attributes_block(&mut self, block: Option<Value>, coalesce_key: Option<&str>) {
+        // Neither the attributes nor what is locked of them may be guessed at.
+        if self.unreadable_refused(crate::engine_state::PART_ATTRIBUTES) || self.unreadable_refused(crate::attribute_locks::LOCKS) {
+            return;
+        }
         // A locked attribute keeps its value whatever the new block says.
         let mut block = block;
         let locked = crate::attribute_locks::locks(self.document());
@@ -1395,6 +1621,9 @@ impl History {
     /// shared `"expressions"` coalesce key, so a distinct add/edit/roll starts a
     /// fresh entry. A no-op re-set (same text) still records under the same key.
     pub fn set_expressions(&mut self, expressions: &str) {
+        if self.unreadable_refused(crate::unreadable::EXPRESSIONS) {
+            return;
+        }
         self.checkpoint(Some("expressions"));
         if let Some(obj) = self.document_mut().as_object_mut() {
             obj.insert(
@@ -1646,6 +1875,9 @@ impl History {
     /// USER edit. The caller passes `None` for identity
     /// (`brep_kernel::mount_block_of`), so an identity mount leaves no key.
     pub fn set_mount_block(&mut self, block: Option<Value>, coalesce_key: Option<&str>) {
+        if self.unreadable_refused(MOUNT) {
+            return;
+        }
         self.set_ecad_block(MOUNT, block, coalesce_key);
     }
 
@@ -1729,6 +1961,9 @@ impl History {
     /// follow it to the part's pins in the same undo step (see
     /// `Self::follow_ports`).
     pub fn set_ports_block(&mut self, mut block: Option<Value>, coalesce_key: Option<&str>) {
+        if self.unreadable_refused(PORTS) {
+            return;
+        }
         if let Some(block) = block.as_mut() {
             settle_unset_points(block);
         }
@@ -1740,6 +1975,9 @@ impl History {
     /// The `ports` twin of [`Self::set_symbol_block_no_undo`] — for a write
     /// that belongs to the checkpoint just taken (the KiCad import).
     pub fn set_ports_block_no_undo(&mut self, block: Option<Value>) {
+        if self.unreadable_refused(PORTS) {
+            return;
+        }
         self.put_ecad_block(PORTS, block);
         self.ports_followed = true;
     }
@@ -1758,6 +1996,11 @@ impl History {
     }
 
     fn put_ecad_block(&mut self, key: &str, block: Option<Value>) {
+        // The circuit editors guard their own blocks; what they write over one
+        // that cannot be read is its repair.
+        if self.unreadable.contains(&key) && block.as_ref().is_none_or(|block| crate::unreadable::reads(key, block)) {
+            self.unreadable.retain(|unreadable| *unreadable != key);
+        }
         if let Some(object) = self.document_mut().as_object_mut() {
             match block {
                 Some(block) => {
@@ -1850,7 +2093,7 @@ impl History {
     /// and pads. Only an edit that changed the declared points is followed, so
     /// an unrelated edit neither binds nor clears a standing hold.
     fn follow_ports(&mut self) {
-        if self.symbol_block().is_none() {
+        if self.symbol_block().is_none() || !self.pins_readable() {
             return;
         }
         if brep_kernel::declared_points(self.run_base()) == brep_kernel::declared_points(self.document()) {
@@ -1871,6 +2114,7 @@ impl History {
     fn follow_expressions(&mut self) {
         // Most parts declare no range: nothing an expression says moves a pin.
         if self.symbol_block().is_none()
+            || !self.pins_readable()
             || !(brep_kernel::declares_range_point(self.document())
                 || brep_kernel::declares_range_point(self.run_base()))
         {
@@ -1954,6 +2198,9 @@ impl History {
     /// snapshotted for undo. `coalesce_key` groups a typing run into one step,
     /// namespaced by the block so a run in one never swallows another's.
     pub fn set_document_block(&mut self, key: &str, block: Option<Value>, coalesce_key: Option<&str>) {
+        if self.unreadable_refused(key) {
+            return;
+        }
         let coalesce_key = coalesce_key.map(|change| format!("block:{key}:{change}"));
         self.checkpoint(coalesce_key.as_deref());
         self.set_document_block_no_undo(key, block);
@@ -1961,6 +2208,9 @@ impl History {
 
     /// [`Self::set_document_block`] with no undo step.
     pub fn set_document_block_no_undo(&mut self, key: &str, block: Option<Value>) {
+        if self.unreadable_refused(key) {
+            return;
+        }
         if let Some(object) = self.document_mut().as_object_mut() {
             match block {
                 Some(block) => {

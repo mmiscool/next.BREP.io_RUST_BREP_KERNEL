@@ -323,8 +323,9 @@ impl EngineState {
         let object = serde_json::to_string(&self.sheet_open_object).unwrap_or_else(|_| "null".into());
         let selected = serde_json::to_string(&self.sheet_selected_object()).unwrap_or_else(|_| "null".into());
         let weld_callout = serde_json::to_string(&self.sheet_selected_weld_callout()).unwrap_or_else(|_| "null".into());
+        let unreadable = serde_json::json!(self.history.block_readable(crate::sheets::SHEETS).err());
         format!(
-            "{{\"sheets\":{sheets},\"idCounter\":{},\"openSheet\":{open},\"openObject\":{object},\"selectedObject\":{selected},\"selectedWeldCallout\":{weld_callout},\"drawing\":{drawing}}}",
+            "{{\"unreadable\":{unreadable},\"sheets\":{sheets},\"idCounter\":{},\"openSheet\":{open},\"openObject\":{object},\"selectedObject\":{selected},\"selectedWeldCallout\":{weld_callout},\"drawing\":{drawing}}}",
             state.id_counter
         )
     }
@@ -513,9 +514,17 @@ impl EngineState {
         self.sheet_cache.as_ref().map(|cache| &cache.drawing)
     }
 
+    /// [`Self::export_ready`] for a drawing, which also needs the sheets and
+    /// the saved views they place.
+    fn drawing_export_ready(&self) -> Result<(), String> {
+        self.export_ready()?;
+        self.history.block_readable(crate::sheets::SHEETS)?;
+        self.history.block_readable(crate::unreadable::PMI)
+    }
+
     /// Sheet `id` as SVG — one of the sheet export's two output contracts.
     pub fn export_sheet_svg(&mut self, id: &str) -> Result<String, String> {
-        self.plugin_export_ready()?;
+        self.drawing_export_ready()?;
         let id = self.resolve_sheet(id)?;
         let drawing = self
             .sheet_drawing_exact(&id)
@@ -525,7 +534,7 @@ impl EngineState {
 
     /// The saved drawing table's scope, using the same row source as the sheet.
     pub fn export_sheet_bend_schedule_csv(&self, id: &str) -> Result<(String, usize), String> {
-        self.plugin_export_ready()?;
+        self.drawing_export_ready()?;
         let id = self.resolve_sheet(id)?;
         let state = self.sheet_state();
         let sheet = state.find_sheet(&id).ok_or_else(|| format!("no sheet '{id}'"))?;
@@ -606,6 +615,7 @@ impl EngineState {
     }
 
     fn export_document_pdf_with(&mut self, three_d: bool) -> Result<Vec<u8>, String> {
+        self.drawing_export_ready()?;
         let state = self.sheet_state();
         if state.sheets.is_empty() {
             return Err("the document has no sheets".into());
@@ -634,7 +644,7 @@ impl EngineState {
     /// file is [`crate::sheets::pdf::write_pdf`]'s, byte for byte, whatever
     /// the placements say.
     pub fn export_sheets_pdf_with(&mut self, ids: &[String], title: &str, three_d: bool) -> Result<Vec<u8>, String> {
-        self.plugin_export_ready()?;
+        self.drawing_export_ready()?;
         let state = self.sheet_state();
         for id in ids {
             if let Some(sheet) = state.find_sheet(id) {
@@ -808,6 +818,7 @@ impl EngineState {
     /// The sheet an export writes: the named one, else the OPEN one, else the
     /// first in the block.
     pub fn resolve_sheet(&self, id: &str) -> Result<String, String> {
+        self.history.block_readable(crate::sheets::SHEETS)?;
         let state = self.sheet_state();
         let id = id.trim();
         if !id.is_empty() {

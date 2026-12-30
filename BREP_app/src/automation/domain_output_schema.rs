@@ -101,7 +101,7 @@ pub(super) fn wire_harness_state() -> Value {
     let bundle=closed_object_optional(json!({"segment_id":text,"solid_name":text,"wire_count":count,"diameter":number,"length":number,
         "connection_ids":strings,"status":{"enum":["built","bundles-off","tight-bend","build-failed"]},"error":text}),&[]);
     let report=closed_object_optional(json!({"endpoints":array(endpoint),"segments":array(segment),"routes":array(route),"bundles":array(bundle),"segment_problems":strings}),&[]);
-    closed_object_optional(json!({"connections":array(connection),"buildBundles":boolean,"cutMargin":number,"report":nullable(report)}),&[])
+    closed_object_optional(json!({"unreadable":nullable(text.clone()),"connections":array(connection),"buildBundles":boolean,"cutMargin":number,"report":nullable(report)}),&[])
 }
 
 /// The active editor variants in viewport::ecad::state_json, plus command-only fields.
@@ -137,9 +137,10 @@ pub(super) fn ecad_state() -> Value {
     symbol["selected"]=item(&["pin","pin-index","graphic"]);
     let mut pads=common.clone();pads["target"]=json!({"const":"pads"});pads["pads"]=array(pad.clone());
     pads["pinsWithoutPads"]=strings.clone();pads["silk"]=array(array(point.clone()));
-    let graphic=closed_object_optional(json!({"layer":{"enum":["F.SilkS","B.SilkS","F.Fab","B.Fab","F.CrtYd","B.CrtYd"]},
+    let graphic=closed_object_optional(json!({"layer":{"enum":["F.SilkS","B.SilkS","F.Fab","B.Fab","F.CrtYd","B.CrtYd","F.Paste","B.Paste","F.Mask","B.Mask","F.Cu","B.Cu"]},
         "kind":{"enum":["polyline","arc","circle","text"]},"width":count,"filled":boolean,"points":array(point.clone()),
-        "radius":count,"text":text,"height":count,"angle":count}),&["radius","text","height","angle"]);
+        "radius":count,"text":text,"height":count,"angle":count,
+        "mask":closed_object_optional(json!({"margin":nullable(integer.clone())}),&[])}),&["radius","text","height","angle","mask"]);
     pads["graphics"]=array(graphic.clone());
     pads["selection"]=nullable(json!({"oneOf":[
         closed_object_optional(json!({"kind":{"const":"pad"},"number":text}),&[]),closed_object_optional(json!({"kind":{"const":"silk"},"index":count}),&[]),
@@ -159,7 +160,7 @@ pub(super) fn ecad_state() -> Value {
     sheet["harnessTools"]=boolean.clone();
     sheet["boardZone"]=nullable(array(point.clone()));
     sheet["subBoards"]=array(closed_object_optional(json!({"occurrence":text,"reference":text,"zone":nullable(array(point.clone())),"parts":strings,"declared":strings}),&[]));
-    sheet["components"]=array(closed_object_optional(json!({"id":text,"reference":text,"value":text,"symbol":text,"at":point,"rotation":integer,"mirror":boolean,"excludeFromBom":boolean,"doNotPopulate":boolean,"excludeFromPositionFiles":boolean,"pins":count,"offBoard":boolean,"subBoard":maybe,
+    sheet["components"]=array(closed_object_optional(json!({"id":text,"reference":text,"value":text,"symbol":text,"at":point,"rotation":integer,"mirror":boolean,"excludeFromBom":boolean,"doNotPopulate":boolean,"excludeFromPositionFiles":boolean,"fields":{"type":"object","additionalProperties":text},"pins":count,"offBoard":boolean,"subBoard":maybe,
         "pinFunctions":{"type":"object","additionalProperties":text},"gates":array(closed_object_optional(json!({"gate":count,"name":text,"at":point,"rotation":integer}),&[]))}),&[]));
     sheet["wires"]=array(closed_object_optional(json!({"id":text,"from":maybe,"to":maybe,"connectionId":text,"stockPartNumber":text,"harness":boolean}),&[]));
     sheet["labels"]=array(closed_object_optional(json!({"id":text,"name":text,"at":point,"rotation":integer}),&[]));
@@ -172,9 +173,22 @@ pub(super) fn ecad_state() -> Value {
     sheet["erc"]=closed_object_optional(json!({"run":boolean,"findings":array(closed_object_optional(json!({"severity":text,"kind":text,"message":text,"at":point,"pins":strings,"fix":maybe}),&[])),
         "noConnects":strings,"powerFlags":strings}),&[]);
     let dictionary=json!({"type":"object","additionalProperties":text});
+    // A placement's reference or value as printed; a value it keeps no text
+    // for is only `visible` and `own`, both false.
+    let field_text=closed_object_optional(json!({"at":point,"angle":count,"layer":text,"height":integer,"width":integer,"justify":json!({"enum":["left","centre","right"]}),
+        "vertical":json!({"enum":["top","bottom"]}),"visible":boolean,"upright":boolean,"mirrored":boolean,"own":boolean}),&["at","angle","layer","height","width","justify","vertical","upright","mirrored"]);
+    // A footprint's own text and a part's other field, each with its look
+    // as printed; listed only for a part that has any.
+    let printed=|extra:Value|{
+        let mut properties=json!({"at":point,"angle":count,"layer":text,"height":integer,"width":integer,"justify":json!({"enum":["left","centre","right"]}),
+            "vertical":json!({"enum":["top","bottom"]}),"visible":boolean,"upright":boolean,"mirrored":boolean,"own":boolean});
+        properties.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        closed_object_optional(properties,&["vertical"])
+    };
+    let texts=array(printed(json!({"text":text,"shown":text})));
+    let fields=array(printed(json!({"name":text,"value":text})));
     sheet["board"]=closed_object_optional(json!({"layers":count,"placements":array(closed_object_optional(json!({"reference":maybe,"at":point,"bottom":boolean,"pads":array(pad),
-        "referenceText":closed_object_optional(json!({"at":point,"angle":count,"layer":text,"height":integer,"width":integer,"justify":json!({"enum":["left","centre","right"]}),
-            "visible":boolean,"upright":boolean,"mirrored":boolean,"own":boolean}),&[])}),&[])),
+        "referenceText":field_text.clone(),"valueText":field_text,"texts":texts,"fields":fields}),&["texts","fields"])),
         "tracks":count,"trackPaths":array(closed_object_optional(json!({"net":maybe,"layer":count,"width":integer,"points":array(point.clone())}),&[])),"vias":count,
         "zones":array(closed_object_optional(json!({"net":text,"layer":count,"outline":array(point.clone()),"pieces":count,"holes":count,"vertices":count,"area":number,
             "padConnection":json!({"enum":["through_hole","every","solid"]}),"spokes":nullable(array(closed_object_optional(json!({"pad":text,"spokes":count}),&[])))}),&[])),"zonesStale":boolean,
@@ -186,6 +200,6 @@ pub(super) fn ecad_state() -> Value {
         "findings":nullable(array(closed_object_optional(json!({"kind":text,"message":text,"at":point}),&[]))),"selectedZone":nullable(count.clone()),"drawings":array(graphic),"selectedDrawing":nullable(count.clone()),"cutouts":array(array(point.clone())),"selectedCutout":nullable(count.clone()),
         "selectedPad":nullable(closed_object_optional(json!({"reference":maybe,"number":text}),&[])),
         "selectedSilk":nullable(closed_object_optional(json!({"reference":maybe,"index":count}),&[])),"message":text,
-        "selectedItems":item(&["part","pad","silk","reference","track","via","zone","drawing","cutout"])}),&[]);
+        "selectedItems":item(&["part","pad","silk","reference","value","track","via","zone","drawing","cutout"])}),&[]);
     json!({"type":"object","oneOf":[closed_object_optional(json!({"target":{"type":"null"}}),&[]),closed_object_optional(symbol,&[]),closed_object_optional(pads,&[]),closed_object_optional(sheet,&[])]})
 }

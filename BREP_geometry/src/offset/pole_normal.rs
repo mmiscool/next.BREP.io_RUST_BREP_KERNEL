@@ -9,9 +9,9 @@ use super::*;
 use crate::Vec4;
 
 /// `BREP_OFFSET_POLE_NORMAL`: the face-stable normal at such a pole is its
-/// tangent plane's (off by default).
+/// tangent plane's (on by default).
 pub fn pole_normal_on() -> bool {
-    crate::switch!("BREP_OFFSET_POLE_NORMAL", false)
+    crate::switch!("BREP_OFFSET_POLE_NORMAL", true)
 }
 
 /// A boundary row that is one point with one tangent plane.

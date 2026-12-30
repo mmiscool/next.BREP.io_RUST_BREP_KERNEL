@@ -63,7 +63,10 @@ fn reseamed_round(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[
     let _timing = crate::blend::BlendTimer::start("timing.periodic_reseam_round_ms");
     let round = || {
         super::consumed_edge_trim::with_extents(&extents, || {
-            super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true)
+            // A closed rim starts at the moved seam on the scratch body.
+            super::picked_rim::on_a_scratch(solid, edge_points, radius, false, || {
+                super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true)
+            })
         })
     };
     let mode = rescue_stop_mode();

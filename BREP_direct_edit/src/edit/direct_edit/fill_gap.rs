@@ -229,7 +229,9 @@ pub fn heal_by_filling_the_gap(solid: &BrepSolid, face_ids: &[u64]) -> Option<Br
                 planes.push((*origin, normal));
                 continue;
             }
-            Some(AnalyticSurface::RuledRevolution { frame, rho0, rho1, height }) if *height > 0.0 => {
+            // A mirrored cylinder or cone runs down its axis: its height is
+            // negative, and its radius still goes by axial / height.
+            Some(AnalyticSurface::RuledRevolution { frame, rho0, rho1, height }) if height.is_finite() && *height != 0.0 => {
                 (frame.clone(), Some((*rho0, *rho1, *height)), 0.0)
             }
             Some(AnalyticSurface::Sphere { frame, radius }) => (frame.clone(), None, *radius),

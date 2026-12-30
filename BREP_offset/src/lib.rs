@@ -77,12 +77,12 @@ pub use shell_rounded::{offset_shell_rounded, SHELL_ROUNDED_REFUSAL};
 #[path = "offset/thicken.rs"]
 #[doc(hidden)]
 pub mod thicken;
-pub use thicken::{thicken_face_sheet, thicken_trimmed_sheet, thicken_trimmed_sheet_proved_regular};
+pub use thicken::{thicken_face_sheet, thicken_trimmed_sheet, thicken_trimmed_sheet_proved_regular, thicken_trimmed_sheet_with_far_side};
 #[path = "offset/offset_shell.rs"]
 #[doc(hidden)]
 pub mod offset_shell;
 pub use offset_shell::{
-    offset_shell, offset_shell_by_boolean, offset_shell_closed, offset_shell_with_diagnostics, offset_shell_with_options, offset_solid, OffsetCorners, ShellOptions,
+    offset_shell, offset_shell_by_boolean, offset_shell_closed, offset_shell_walls, offset_shell_with_diagnostics, offset_shell_with_options, offset_solid, OffsetCorners, ShellOptions,
     OffsetFaceRole, OffsetShellFaceImageRecord, OffsetShellResultRecord,
 };
 pub use offset_shell::{is_offset_shell_no_retained_face, is_offset_shell_open_curved_rim};

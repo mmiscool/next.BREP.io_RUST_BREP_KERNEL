@@ -324,12 +324,13 @@ fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> 
     // derived angle unit instead of each sweeping the file for it.
     let base = Resolver::new(&entities, global_scale).without_trim_readings();
     let build_part = |(body, scale_key): (StepBody, u64)| {
-        // The readings are dropped below, so the build does not take them.
+        // The trim readings are dropped, so the build does not take them.
         let resolver = base.with_length_scale(f64::from_bits(scale_key));
         build_step_body(&resolver, body)
-            .map(|(solid, _readings)| {
+            .map(|(solid, readings)| {
                 let appearance = step_body_appearance(&resolver, &styles, body, &solid);
-                (solid, appearance)
+                let source = super::pmi::BodySource::of(&resolver, body, &solid, &readings);
+                (solid, appearance, source)
             })
             .map_err(|error| format!("step_import: part body {body:?} failed to build: {error}"))
     };
@@ -364,7 +365,7 @@ fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> 
         }
         built
     };
-    let mut solid_cache: HashMap<(StepBody, u64), Result<(BrepSolid, BodyAppearance), String>> =
+    let mut solid_cache: HashMap<(StepBody, u64), Result<(BrepSolid, BodyAppearance, super::pmi::BodySource), String>> =
         build_distinct_bodies(
             part_keys,
             |(body, _)| step_body_face_count(&base, body),
@@ -386,12 +387,12 @@ fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> 
         }
     }
     let mut products: Vec<StepProduct> = Vec::with_capacity(pd_refs.len());
-    // The face refs of every body that built, in `bodies` order — the pairing
-    // an annotation's `ADVANCED_FACE` is mapped to `IMPORT3D1_Face_i` through
+    // The file's own entities of every body that built, in `bodies` order — what
+    // an annotation's face or edge is mapped to the part's names through
     // (`assembly_pmi.rs`). Collected only when the file mentions PMI at all,
     // so a plain assembly pays nothing for it.
     let wants_pmi = super::pmi::file_mentions_pmi(text);
-    let mut face_refs: super::assembly_pmi::ProductFaceRefs = Vec::with_capacity(pd_refs.len());
+    let mut sources: super::assembly_pmi::ProductSources = Vec::with_capacity(pd_refs.len());
     // Each product's built bodies as the entities a style can name them by,
     // parallel to its `bodies`: what an occurrence's own colours are read
     // against.
@@ -400,7 +401,7 @@ fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> 
         let resolver = Resolver::new(&entities, scale);
         let mut bodies = Vec::new();
         let mut appearances = Vec::new();
-        let mut product_face_refs = Vec::new();
+        let mut product_sources = Vec::new();
         let mut failed_bodies = 0usize;
         let mut items = Vec::new();
         let owners = node_representations(&structure, &resolver, pd);
@@ -412,9 +413,9 @@ fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> 
             match built {
                 // Pushed together, so `bodies` and `appearances` stay parallel
                 // through every skip arm below.
-                Ok((solid, appearance)) => {
+                Ok((solid, appearance, source)) => {
                     if wants_pmi {
-                        product_face_refs.push(super::pmi::body_face_refs(&resolver, body, solid));
+                        product_sources.push(source.clone());
                     }
                     bodies.push(solid.clone());
                     appearances.push(appearance.clone());
@@ -432,7 +433,7 @@ fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> 
                 }
             }
         }
-        face_refs.push(product_face_refs);
+        sources.push(product_sources);
         body_items.push(items);
         products.push(StepProduct {
             pd_ref: pd,
@@ -516,7 +517,7 @@ fn read_step_assembly_inner(text: &str) -> Result<Option<StepAssembly>, String> 
             text,
             &entities,
             &products,
-            &face_refs,
+            &sources,
             &occurrences,
             &roots,
             global_scale,

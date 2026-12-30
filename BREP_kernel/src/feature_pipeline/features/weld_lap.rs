@@ -6,6 +6,7 @@
 //! sheets rather than clear of them.
 use super::common;
 use super::fit::{self, Side};
+use crate::feature_pipeline::features::{frame_sides::Sides, weld_names};
 use crate::feature_pipeline::{FeatureContext, FeatureResult, SceneMap, ScenePoint, SelectionProbe};
 use crate::{BrepSolid, PointClass, PolygonClass, Vec2, Vec3};
 
@@ -81,11 +82,8 @@ fn clear(scene: &SceneMap, id: &str, metal: &BrepSolid) -> Result<(), String> {
 }
 
 fn register(result: &mut FeatureResult, id: &str, bodies: Vec<BrepSolid>, colour: &str) {
-    for (n, mut body) in bodies.into_iter().enumerate() {
-        let name = if n == 0 { id.to_string() } else { format!("{id}:Bead{}", n + 1) };
-        for (i, face) in body.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
-            face.name = Some(format!("{name}:BeadFace{}", i + 1));
-        }
+    for (n, body) in bodies.into_iter().enumerate() {
+        let name = weld_names::bead_name(id, n);
         result.added.push(common::register_added(body, &name));
         super::paint_bead(&name, colour);
     }
@@ -119,6 +117,8 @@ struct Hole {
     /// The bottom outline's part and edges: the same for every wall of one hole.
     key: (u32, Vec<u64>),
     outline: Vec<crate::NurbsCurve>,
+    /// The name of each outline curve's edge.
+    edges: Vec<String>,
     normal: Vec3,
     thickness: f64,
     plate: String,
@@ -132,7 +132,7 @@ fn hole(ctx: &FeatureContext, name: &str) -> Result<Hole, String> {
     let plate = body_of(ctx.scene, wall.handle).ok_or_else(|| format!("face '{name}' belongs to no resident part"))?;
     // Every planar face next to the wall bounds the hole with one of its
     // loops: the plate's two faces the hole runs between.
-    let loops: Vec<(Vec3, Vec3, Vec<crate::NurbsCurve>, Vec3, Vec<u64>)> = crate::with_registered_solid_str(wall.handle, |body| {
+    let loops: Vec<(Vec3, Vec3, Vec<crate::NurbsCurve>, Vec3, Vec<u64>, Vec<String>)> = crate::with_registered_solid_str(wall.handle, |body| {
         let faces: Vec<_> = body.shells.iter().flat_map(|shell| &shell.faces).collect();
         let record = faces.iter().find(|face| face.id == wall.face_id).ok_or_else(|| format!("face '{name}' is no longer resident"))?;
         let wall_edges: Vec<u64> = record.loops.iter().flat_map(|l| &l.coedges).map(|c| c.edge_id).collect();
@@ -144,6 +144,7 @@ fn hole(ctx: &FeatureContext, name: &str) -> Result<Hole, String> {
             for lp in &face.loops {
                 if !lp.coedges.iter().any(|c| wall_edges.contains(&c.edge_id)) { continue; }
                 let mut curves = Vec::new();
+                let mut names = Vec::new();
                 let mut points = Vec::new();
                 for coedge in &lp.coedges {
                     let edge = body.edges.iter().find(|e| e.id == coedge.edge_id).ok_or("a loop edge is missing")?;
@@ -153,6 +154,7 @@ fn hole(ctx: &FeatureContext, name: &str) -> Result<Hole, String> {
                     points.push(curve.evaluate((t0 + t1) * 0.5)?);
                     points.push(curve.evaluate(t0)?);
                     curves.push(curve);
+                    names.push(edge.name.clone().unwrap_or_else(|| common::WallNames::unnamed_edge(names.len())));
                 }
                 let Some(&first) = points.first() else { continue };
                 let Ok((on, outward)) = crate::fillet::face_plane_normal(face, first) else { continue };
@@ -168,7 +170,7 @@ fn hole(ctx: &FeatureContext, name: &str) -> Result<Hole, String> {
                 let centre = points.iter().fold(Vec3::ZERO, |sum, p| sum.add(*p)).scale(1.0 / points.len() as f64);
                 let mut ids: Vec<u64> = lp.coedges.iter().map(|c| c.edge_id).collect();
                 ids.sort_unstable();
-                found.push((on, outward, curves, centre, ids));
+                found.push((on, outward, curves, centre, ids, names));
             }
         }
         Ok(found)
@@ -178,7 +180,7 @@ fn hole(ctx: &FeatureContext, name: &str) -> Result<Hole, String> {
     }
     // The bottom: the face whose far side, past the hole's middle, is metal.
     let mut bottom = None;
-    for (index, (on, outward, _, centre, _)) in loops.iter().enumerate() {
+    for (index, (on, outward, _, centre, _, _)) in loops.iter().enumerate() {
         // Just past the face's plane, in the hole's middle.
         let probe = centre.sub(outward.scale(centre.sub(*on).dot(*outward))).add(outward.scale(1e-4));
         for (other, handle) in &ctx.scene.solids {
@@ -194,11 +196,11 @@ fn hole(ctx: &FeatureContext, name: &str) -> Result<Hole, String> {
     let Some((index, under)) = bottom else {
         return Err(format!("no plate lies under the hole of '{name}'; a plug weld fills a hole down to the plate under it"));
     };
-    let (on, outward, curves, centre, ids) = loops[index].clone();
-    let (top_on, _, _, _, _) = &loops[1 - index];
+    let (on, outward, curves, centre, ids, edges) = loops[index].clone();
+    let (top_on, ..) = &loops[1 - index];
     let thickness = top_on.sub(on).dot(outward).abs();
     let level = centre.sub(on).dot(outward);
-    Ok(Hole { key: (wall.handle, ids), outline: curves, normal: outward, thickness, plate, under, centre: centre.sub(outward.scale(level)) })
+    Ok(Hole { key: (wall.handle, ids), outline: curves, edges, normal: outward, thickness, plate, under, centre: centre.sub(outward.scale(level)) })
 }
 
 fn plug(ctx: &FeatureContext) -> Result<FeatureResult, String> {
@@ -233,7 +235,10 @@ fn plug(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             if !joints.contains(body) { joints.push(body.clone()); }
         }
         if !generate { continue; }
-        let metal = crate::extrude_profile_brep_per_curve(&hole.outline, hole.normal.scale(-1.0), fill).map_err(|error| error.to_string())?;
+        let mut metal = crate::extrude_profile_brep_per_curve(&hole.outline, hole.normal.scale(-1.0), fill).map_err(|error| error.to_string())?;
+        // The hole's outline swept up from the plate under it: walls on its edges.
+        weld_names::label_prism(&mut metal, hole.outline.len())?;
+        weld_names::name_bead(&mut metal, &weld_names::bead_name(&ctx.id, bodies.len()), &Sides::plain(hole.edges.clone()), None);
         clear(ctx.scene, &ctx.id, &metal).map_err(|reason| format!("hole '{name}': {reason}"))?;
         // The plate under it backs the whole bottom: a thin slab under it
         // lies wholly in that plate.
@@ -469,7 +474,9 @@ fn spot(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         // of each sheet's thickness into it.
         let top = point.sub(line.normal.scale(lap.upper * (1.0 - penetration)));
         let height = penetration * (lap.upper + lap.lower);
-        let nugget = crate::make_cylinder_brep(top, line.normal.scale(-1.0), diameter * 0.5, height)?;
+        let mut nugget = crate::make_cylinder_brep(top, line.normal.scale(-1.0), diameter * 0.5, height)?;
+        weld_names::label_cylinder(&mut nugget, top, height)?;
+        weld_names::name_bead(&mut nugget, &weld_names::bead_name(&ctx.id, bodies.len()), &Sides::plain(vec!["Side".into()]), None);
         let under = crate::registered_solid_clone(ctx.scene.solids[&lap.under])?;
         let left = outside(&nugget, &[&plate_body, &under])?;
         if left > 1e-9 {
@@ -550,12 +557,14 @@ fn seam(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         let trims = line.chain.trims(width * 0.5 + 100.0 * crate::tolerance::WELD_FLOOR)?;
         let (top, bottom) = (-lap.upper * (1.0 - penetration), -lap.upper - lap.lower * penetration);
         let mut strip: Option<BrepSolid> = None;
-        for (run, trim) in line.chain.runs.iter().zip(&trims) {
+        let around = Sides::plain(["Top", "Right", "Bottom", "Left"].map(str::to_string).to_vec());
+        for (k, (run, trim)) in line.chain.runs.iter().zip(&trims).enumerate() {
             let across = line.normal.cross(run.tangent).normalized()?.scale(width * 0.5);
             let at = |side: f64, level: f64| run.start.add(across.scale(side)).add(line.normal.scale(level));
             let corners = [at(-1.0, top), at(1.0, top), at(1.0, bottom), at(-1.0, bottom)];
             let sides: Vec<Side> = (0..4).map(|i| Side::Line(corners[i], corners[(i + 1) % 4])).collect();
-            let piece = fit::sweep_outline(run, &sides, trim)?;
+            let mut piece = fit::sweep_outline(run, &sides, trim)?;
+            weld_names::name_bead(&mut piece, &ctx.id, &around, Some(k));
             strip = Some(match strip {
                 None => piece,
                 Some(sum) => crate::boolean_operation(&sum, &piece, crate::BooleanOperation::Union, &crate::BooleanOptions::default())

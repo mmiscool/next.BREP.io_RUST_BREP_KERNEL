@@ -22,7 +22,7 @@ pub(super) fn chosen(ctx: &FeatureContext) -> bool {
 }
 
 /// A built extrude and the names that stand for groups of its faces.
-pub(super) type Built = (BrepSolid, Vec<(String, Vec<String>)>);
+pub(super) type Built = (BrepSolid, Vec<(String, Vec<String>)>, Option<common::SweepRoles>);
 
 /// The faces to end on: their solid and ids. A name that resolves to nothing is left in `result`
 /// for the caller to repair; `None` when none resolves.
@@ -78,7 +78,7 @@ pub(super) fn build(ctx: &FeatureContext, profile: &SketchProfile, cap_base: &st
     let mut containers: Vec<(String, Vec<String>)> = Vec::new();
     for (region, (start, end)) in profile.regions.iter().zip(&caps.per_loop) {
         let outer = region.first().ok_or("extrude: profile has no outer loop")?;
-        let wall = |index: usize| format!("{tag}{}_SW", outer.edge_names.get(index).cloned().flatten().unwrap_or_else(|| "EDGE".into()));
+        let wall = |index: usize| common::outer_wall_name(&tag, outer, index);
         let mut post = crate::extrude_profile_up_to_faces(&outer.curves, along, &target, &ids)?;
         let ends = name_faces(&mut post, &outer.curves, along, &wall, start, end)?;
         if back > 1e-12 {
@@ -101,13 +101,13 @@ pub(super) fn build(ctx: &FeatureContext, profile: &SketchProfile, cap_base: &st
     }
     let solid = common::union_region_solids(solids).map_err(|error| format!("extrude: {error}"))?;
     let ends: Vec<String> = containers.iter().flat_map(|(_, members)| members.clone()).collect();
-    common::stamp_sweep_roles_multi(&solid, "_SW", &caps.starts(), &ends);
+    let roles = common::sweep_roles(&solid, "_SW", &caps.starts(), &ends);
     // The un-keyed names stand for every region's caps, as in a plain extrude.
     for (name, members) in caps.containers() {
         let of_ends = members == caps.ends();
         containers.push((name, if of_ends { ends.clone() } else { members }));
     }
-    Ok((solid, containers))
+    Ok((solid, containers, Some(roles)))
 }
 
 fn start_of(curve: &NurbsCurve) -> Vec3 {

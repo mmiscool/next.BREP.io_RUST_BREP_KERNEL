@@ -598,7 +598,7 @@ fn build_pcurve_walking(
     // closed form, so it is fitted through the inverted samples, refined until
     // it is comfortably inside the band rather than merely inside it, and then
     // held to the same gate as everything else.
-    let mut best: Option<(Pcurve2d, f64)> = None;
+    let mut levels: Vec<Level> = Vec::new();
     for &count in &REFINEMENT_SAMPLES {
         let dense: Vec<f64> = (0..count)
             .map(|index| s0 + (s1 - s0) * index as f64 / (count - 1) as f64)
@@ -616,22 +616,26 @@ fn build_pcurve_walking(
         let Some(candidate) = fitted_candidate(&points, &dense)? else {
             break;
         };
-        let deviation = verify(
-            stored_surface,
-            emitted_surface,
-            emitted_curve,
-            &candidate,
-            s0,
-            s1,
-        )?;
-        let improved = best.as_ref().is_none_or(|(_, best)| deviation < *best);
-        if improved {
-            best = Some((candidate, deviation));
+        // The even samples alone read no more than the full walk does, so a
+        // level they put past the target cannot stop the refinement, and is
+        // left to be measured in full only if it can still be the best.
+        let target = tolerance * REFINEMENT_TARGET;
+        let (mut deviation, _) = verify_even(stored_surface, emitted_surface, emitted_curve, &candidate, s0, s1, None)?;
+        let mut whole = !between_knots_on();
+        if !whole && (walk_refused || deviation <= target) {
+            let limit = (!walk_refused).then_some(target);
+            let (between, complete) = between_knots_until(stored_surface, emitted_surface, &candidate, emitted_curve, limit)?;
+            deviation = deviation.max(between);
+            whole = complete;
         }
-        if deviation <= tolerance * REFINEMENT_TARGET {
+        levels.push(Level { candidate, deviation, whole });
+        if whole && deviation <= target {
             break;
         }
     }
+    let mut best = closest_level(levels, |candidate, limit| {
+        between_knots_until(stored_surface, emitted_surface, candidate, emitted_curve, limit)
+    })?;
     // Even samples cut the corner of a turn shorter than their step; the edge's
     // own knots crowd there.
     if between_knots_on() && best.as_ref().is_some_and(|(_, best)| *best > tolerance) {
@@ -671,6 +675,47 @@ fn build_pcurve_walking(
         deviation: best_rejected,
         bound: None,
     })
+}
+
+/// One fit of the refinement: its curve and what has been read of its
+/// deviation. Unless `whole`, that is a part of the walk, and so no more than
+/// the full deviation.
+struct Level {
+    candidate: Pcurve2d,
+    deviation: f64,
+    whole: bool,
+}
+
+/// The level of least full deviation, the coarsest of equals, and that
+/// deviation. `measure` reads a candidate between the knots, up to a limit. A
+/// level is passed over only when the part of its walk already read is past
+/// the full deviation of another.
+fn closest_level(
+    levels: Vec<Level>,
+    measure: impl Fn(&Pcurve2d, Option<f64>) -> Result<(f64, bool), String>,
+) -> Result<Option<(Pcurve2d, f64)>, String> {
+    let mut order: Vec<usize> = (0..levels.len()).collect();
+    order.sort_by(|&a, &b| levels[a].deviation.total_cmp(&levels[b].deviation));
+    let mut best: Option<(usize, f64)> = None;
+    for index in order {
+        let Level { candidate, deviation, whole } = &levels[index];
+        let limit = best.map(|(_, least)| least);
+        if limit.is_some_and(|least| *deviation > least) {
+            break;
+        }
+        let mut deviation = *deviation;
+        if !whole {
+            let (between, complete) = measure(candidate, limit)?;
+            if !complete {
+                continue;
+            }
+            deviation = deviation.max(between);
+        }
+        if best.is_none_or(|(at, least)| deviation < least || deviation == least && index < at) {
+            best = Some((index, deviation));
+        }
+    }
+    Ok(best.and_then(|(index, deviation)| levels.into_iter().nth(index).map(|level| (level.candidate, deviation))))
 }
 
 /// The emitted (u,v) of every sample of the emitted 3D curve, periodic
@@ -1194,17 +1239,32 @@ pub(crate) fn between_knots(
     found: &Pcurve2d,
     curve: &EmittedCurve,
 ) -> Result<f64, String> {
+    between_knots_until(stored, surface, found, curve, None).map(|(worst, _)| worst)
+}
+
+/// [`between_knots`], stopping at the first station past `limit`, as
+/// [`verify_until`] does.
+fn between_knots_until(
+    stored: &NurbsSurface,
+    surface: &EmittedSurface,
+    found: &Pcurve2d,
+    curve: &EmittedCurve,
+    limit: Option<f64>,
+) -> Result<(f64, bool), String> {
     let own: &[f64] = if let EmittedCurve::Spline { curve } = curve { &curve.knots } else { &[] };
     let flat: &[f64] = if let Pcurve2d::Spline(found) = found { &found.knots } else { &[] };
     if own.is_empty() && flat.is_empty() {
-        return Ok(0.0);
+        return Ok((0.0, true));
     }
     let mut worst = 0.0f64;
     for t in stations(curve.domain()?, &[own, flat]) {
         let (u, v) = found.evaluate(t)?;
         worst = worst.max(surface.evaluate(stored, u, v)?.sub(curve.evaluate(t)?).length());
+        if limit.is_some_and(|limit| worst > limit) {
+            return Ok((worst, false));
+        }
     }
-    Ok(worst)
+    Ok((worst, true))
 }
 
 /// [`verify`], stopping at the first sample whose running maximum passes
@@ -1212,6 +1272,25 @@ pub(crate) fn between_knots(
 /// passes it, the full maximum and `true`. The running maximum only grows, so
 /// a walk stopped here is one whose full maximum is past the limit too.
 fn verify_until(
+    stored_surface: &NurbsSurface,
+    emitted_surface: &EmittedSurface,
+    emitted_curve: &EmittedCurve,
+    candidate: &Pcurve2d,
+    s0: f64,
+    s1: f64,
+    limit: Option<f64>,
+) -> Result<(f64, bool), String> {
+    let (worst, complete) = verify_even(stored_surface, emitted_surface, emitted_curve, candidate, s0, s1, limit)?;
+    // A sharp turn of either curve can lie whole between two even samples.
+    if !complete || !between_knots_on() {
+        return Ok((worst, complete));
+    }
+    let (between, complete) = between_knots_until(stored_surface, emitted_surface, candidate, emitted_curve, limit)?;
+    Ok((worst.max(between), complete))
+}
+
+/// The part of [`verify_until`] at even samples: at most what the whole reads.
+fn verify_even(
     stored_surface: &NurbsSurface,
     emitted_surface: &EmittedSurface,
     emitted_curve: &EmittedCurve,
@@ -1241,13 +1320,6 @@ fn verify_until(
         let on_surface = emitted_surface.evaluate(stored_surface, u, v)?;
         let on_curve = emitted_curve.evaluate(parameter)?;
         worst = worst.max(on_surface.sub(on_curve).length());
-        if limit.is_some_and(|limit| worst > limit) {
-            return Ok((worst, false));
-        }
-    }
-    // A sharp turn of either curve can lie whole between two even samples.
-    if between_knots_on() {
-        worst = worst.max(between_knots(stored_surface, emitted_surface, candidate, emitted_curve)?);
         if limit.is_some_and(|limit| worst > limit) {
             return Ok((worst, false));
         }

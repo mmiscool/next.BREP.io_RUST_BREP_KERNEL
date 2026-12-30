@@ -126,6 +126,7 @@ fn cut(
         scene: nominal,
         later_inputs: None,
         rejoin_references: None,
+        rim_halves: false,
     };
     groove::preparation(&ctx, member).map_err(|e| format!("{weld}: {e}"))
 }
@@ -433,7 +434,7 @@ pub fn create(
         cache(f, &solved, &fingerprint)?;
     }
     let mut entry = PartsLibraryEntry {
-        document: json!({"featureCounter":history.len(),"features":history}),
+        document: json!({"featureCounter":history.len(),"features":history,"laterRule":crate::feature_pipeline::later_features::LATER_RULE,"rimRule":crate::feature_pipeline::rim_halves::RIM_RULE}),
         ..Default::default()
     };
     rebuild(&mut entry).map_err(|e| format!("{member}: linked variant did not rebuild: {e}"))?;

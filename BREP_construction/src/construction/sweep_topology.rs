@@ -18,6 +18,8 @@ mod envelope;
 mod path;
 #[path = "sweep_topology/draft.rs"]
 mod draft;
+#[path = "sweep_topology/wall_names.rs"]
+mod wall_names;
 #[path = "sweep_topology/miter.rs"]
 pub mod miter;
 #[path = "sweep_topology/twist.rs"]
@@ -60,6 +62,7 @@ use twist::{closing_twist, ClosingTwist};
 pub use draft::extrude_profile_brep_draft;
 
 pub use rib::{rib_from_profile, RibExtrusion, RibNames};
+pub use wall_names::WallNames;
 use rib::{
     arc_window_subrange, junction_edge_curve, offset_junction,
     ruled_between, SegGeom,

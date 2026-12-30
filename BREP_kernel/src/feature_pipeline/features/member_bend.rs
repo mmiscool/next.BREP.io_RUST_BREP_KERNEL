@@ -1,4 +1,5 @@
 //! Members carried along a centreline with circular bends.
+use super::frame_sides::Sides;
 use super::{common, weld};
 use crate::feature_pipeline::{FeatureContext, FeatureResult};
 use crate::feature_pipeline::Frame;
@@ -317,13 +318,14 @@ fn single_arc(
     // A single circle keeps the section square to the arc everywhere. The
     // section axes are the start radial and the fixed bend-plane normal.
     let circle = |radius| section_circle(start, arc.x_axis, arc.axis, radius);
-    let body = crate::revolve_profile_with_holes(&circle(outer_radius)?,
+    let mut body = crate::revolve_profile_with_holes(&circle(outer_radius)?,
         &[circle(outer_radius - wall)?], arc.center, arc.axis, arc.sweep)
         .map_err(|error| error.to_string())?;
     let length = arc.radius * arc.sweep;
     let stock_plan = stock_plan(allowance, length, length)?;
     let expected = PI * wall * (diameter - wall) * length;
-    let mut result = finish_body(ctx, body, expected, Some(path))?;
+    let bends = name_bend(&mut body, &ctx.id, &Sides::round(true), path);
+    let mut result = finish_body(ctx, body, expected, bends)?;
     result.member_bend = Some(MemberBend {
         id: ctx.id.clone(), path: path.into(),
         profile: MemberBendProfile::Hollow {
@@ -346,21 +348,29 @@ fn section_circle(start: Vec3, across: Vec3, normal: Vec3, radius: f64) -> Resul
         f64::from(i) * FRAC_PI_2, f64::from(i + 1) * FRAC_PI_2)).collect()
 }
 
-const BEND_FACE_PREFIX: &str = "member-bend-path:";
+/// The names of the faces each bend sweeps, by its path edge.
+type BendFaces = std::collections::BTreeMap<String, Vec<String>>;
+
+/// Name a body that is one bend along `path`; every face of it is the bend's.
+fn name_bend(body: &mut crate::BrepSolid, id: &str, sides: &Sides, path: &str) -> BendFaces {
+    sides.name(body, id, Some(path), id);
+    let names = body.shells.iter().flat_map(|shell| &shell.faces).filter_map(|face| face.name.clone());
+    BendFaces::from([(path.to_owned(), names.collect())])
+}
 
 fn finish_body(
     ctx: &FeatureContext,
     body: crate::BrepSolid,
     expected: f64,
-    whole_bend_path: Option<&str>,
+    bends: BendFaces,
 ) -> Result<FeatureResult, String> {
     finish_body_checked(ctx, body, expected,
-        "the pipe must form one valid shell with the expected annular volume", whole_bend_path)
+        "the pipe must form one valid shell with the expected annular volume", bends)
 }
 
 fn finish_body_checked(
     ctx: &FeatureContext, mut body: crate::BrepSolid, expected: f64, invalid_message: &str,
-    whole_bend_path: Option<&str>,
+    bends: BendFaces,
 ) -> Result<FeatureResult, String> {
     let measured = brep_topology::solid_mass_properties(&body)?.volume.abs();
     if body.shells.len() != 1 || !body.validate().is_empty() || !measured.is_finite()
@@ -370,13 +380,15 @@ fn finish_body_checked(
     }
     weld::member_clear(ctx.scene, &body, &ctx.id)?;
     let mut result = FeatureResult::empty(&ctx.id, &ctx.feature_type);
-    for (index, face) in body.shells[0].faces.iter_mut().enumerate() {
-        let name = format!("{}:Face{}", ctx.id, index + 1);
-        let bend_path = whole_bend_path.or_else(|| face.name.as_deref()?.strip_prefix(BEND_FACE_PREFIX));
-        if let Some(path) = bend_path {
-            result.member_bend_faces.entry(path.to_owned()).or_default().push(name.clone());
-        }
-        face.name = Some(name);
+    // A side whose surface comes in several faces is numbered here rather than
+    // on registering, so that the bend's list holds the names the body keeps.
+    let before: Vec<Option<String>> = body.shells[0].faces.iter().map(|face| face.name.clone()).collect();
+    common::ensure_unique_face_names(&mut body);
+    for (path, names) in bends {
+        let faces = body.shells[0].faces.iter().zip(&before)
+            .filter(|(_, before)| before.as_ref().is_some_and(|before| names.contains(before)))
+            .filter_map(|(face, _)| face.name.clone());
+        result.member_bend_faces.entry(path).or_default().extend(faces);
     }
     result.added.push(common::register_added(body, &ctx.id));
     Ok(result)

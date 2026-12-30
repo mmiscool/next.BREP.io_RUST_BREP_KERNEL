@@ -55,7 +55,7 @@ enum Round {
 impl Round {
     fn of(face: &FaceRecord) -> Option<Round> {
         match face.surface.analytic()? {
-            AnalyticSurface::RuledRevolution { frame, rho0, rho1, height } if *height > 0.0 => {
+            AnalyticSurface::RuledRevolution { frame, rho0, rho1, height } if *height != 0.0 => {
                 Some(Round::Ruled { origin: frame.origin, axis: frame.axis, rho0: *rho0, slope: (rho1 - rho0) / height })
             }
             AnalyticSurface::Sphere { frame, radius } if *radius > 0.0 => {

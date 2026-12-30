@@ -1,5 +1,17 @@
 use super::*;
 
+mod seam_endpoints;
+
+const SEAM_BOUNDARY_FRACTION: f64 = 0.05;
+
+struct Placed {
+    edge_id: u64,
+    forward: bool,
+    pcurve: NurbsCurve,
+    start: (f64, f64),
+    end: (f64, f64),
+}
+
 thread_local! {
     /// Profile only: `build_loop`'s coedge time by step (ask fit, floor refit,
     /// projected-feet refine, readings, supplied, analytic precision), ms.
@@ -296,15 +308,11 @@ impl<'a> SolidBuilder<'a> {
             V,
         }
 
-        struct Placed {
-            edge_id: u64,
-            forward: bool,
-            pcurve: NurbsCurve,
-            start: (f64, f64),
-            end: (f64, f64),
-        }
-
         let mut placed: Vec<Placed> = Vec::new();
+        let mut seam_pins = Vec::new();
+        // A pair of doubly periodic corner lifts needs a separate chart choice.
+        let repair_seam_endpoints = switch!("BREP_STEP_INTERIOR_SEAM_ENDPOINTS", false)
+            && closed_u != closed_v;
         let mut cursor: Option<(f64, f64)> = None;
         // edge_id → boundary value chosen for its first seam coedge.
         let mut seam_boundary: HashMap<u64, f64> = HashMap::default();
@@ -590,10 +598,10 @@ impl<'a> SolidBuilder<'a> {
                 // Pinning tolerance: generous (a wrong-branch projection puts
                 // the fit a whole period off, never a fraction), but strict
                 // enough to leave interior doubled meridians alone.
-                let on_u_boundary = (u_mid - u0).abs() <= 0.05 * u_span.max(1e-9)
-                    || (u1 - u_mid).abs() <= 0.05 * u_span.max(1e-9);
-                let on_v_boundary = (v_mid - v0).abs() <= 0.05 * v_span.max(1e-9)
-                    || (v1 - v_mid).abs() <= 0.05 * v_span.max(1e-9);
+                let on_u_boundary = (u_mid - u0).abs() <= SEAM_BOUNDARY_FRACTION * u_span.max(1e-9)
+                    || (u1 - u_mid).abs() <= SEAM_BOUNDARY_FRACTION * u_span.max(1e-9);
+                let on_v_boundary = (v_mid - v0).abs() <= SEAM_BOUNDARY_FRACTION * v_span.max(1e-9)
+                    || (v1 - v_mid).abs() <= SEAM_BOUNDARY_FRACTION * v_span.max(1e-9);
                 let u_seam = closed_u && u_const && on_u_boundary;
                 let v_seam = closed_v && v_const && on_v_boundary;
                 if u_seam && !(v_seam && v_span < u_span) {
@@ -699,6 +707,18 @@ impl<'a> SolidBuilder<'a> {
                     lo
                 };
                 seam_boundary.entry(*edge_id).or_insert(boundary);
+                if repair_seam_endpoints
+                    && occurrence.get(edge_id) == Some(&2)
+                    && !pole_vertices.contains(&edge.start_vertex_id)
+                    && !pole_vertices.contains(&edge.end_vertex_id)
+                {
+                    seam_pins.push(seam_endpoints::Pin {
+                        index: placed.len(),
+                        axis: if seam == Seam::U { 0 } else { 1 },
+                        boundary,
+                        fitted: pcurve.clone(),
+                    });
+                }
                 pin_pcurve(&mut pcurve, seam == Seam::U, boundary)?;
             }
 
@@ -999,6 +1019,18 @@ impl<'a> SolidBuilder<'a> {
             }
         }
 
+        let gap_tol = 1e-6 * u_span.max(v_span).max(1.0);
+        if !seam_pins.is_empty() {
+            self.repair_seam_endpoint_pairs(
+                surface,
+                face_ref,
+                &mut placed,
+                &seam_pins,
+                gap_tol,
+                pcurve_tol,
+            );
+        }
+
         if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
             for (index, item) in placed.iter().enumerate() {
                 let edge = self.edge_record(item.edge_id);
@@ -1072,7 +1104,6 @@ impl<'a> SolidBuilder<'a> {
             }
         }
         // Fill parameter-domain gaps (dropped degenerate pole edges).
-        let gap_tol = 1e-6 * u_span.max(v_span).max(1.0);
         // A periodic SEAM wrap is recognised much more loosely than a pole gap.
         // A dropped pole edge leaves a near-ZERO parameter gap (tight gap_tol),
         // but a seam wrap leaves a near-FULL-PERIOD gap: the loop's consecutive
@@ -1226,6 +1257,12 @@ impl<'a> SolidBuilder<'a> {
         })
     }
 
+    fn loop_vertex_identity_band(&self, scale: f64) -> f64 {
+        crate::KernelTolerances::for_scale(scale, 1e-7)
+            .heal_band(2.0 * solid_like_scale(&self.vertices), 2e-5)
+            .max(crate::VERTEX_MATCH_FLOOR)
+    }
+
     /// A parameter-space gap between consecutive coedges must lie on a collapsed
     /// (pole) boundary — the exporter drops those degenerate edges. Re-create
     /// the degenerate edge + coedge that closes the domain there.
@@ -1300,9 +1337,7 @@ impl<'a> SolidBuilder<'a> {
         // tolerance charter size-couples with the part at the site, while the
         // raw `pcurve_consistency` field stays tight because fit targets read
         // it.
-        let coincidence_band = crate::KernelTolerances::for_scale(scale, 1e-7)
-            .heal_band(2.0 * solid_like_scale(&self.vertices), 2e-5)
-            .max(crate::VERTEX_MATCH_FLOOR);
+        let coincidence_band = self.loop_vertex_identity_band(scale);
         // Worst excursion of the bridged row (endpoints included) away from the
         // shared vertex it is supposed to collapse onto.
         //

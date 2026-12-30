@@ -9,12 +9,19 @@ pub struct DisplaySolidPayload {
     pub mesh: Mesh,
     /// Alternate mesh and edge polylines for the interactive viewport only.
     pub viewport: Option<brep_topology::watertight_tessellation::PartialCylinderDisplay>,
+    /// `mesh` and its edge polylines drawn as a picture, only where a cure changes them (`MeshPurpose::Picture`): for a
+    /// file or a sheet, and for the screen where there is no `viewport`. Calculations read `mesh`.
+    pub picture: Option<brep_topology::watertight_tessellation::PartialRevolutionDisplay>,
+    /// The cures changed the mesh, but it did not hold: `mesh` is all there is.
+    pub picture_refused: bool,
     /// Non-degenerate edges `(edge_id, name, polyline)`, sorted by edge id.
     pub edges: Vec<(u64, Option<String>, Vec<Vec3>)>,
     /// Topology vertices `(vertex_id, point)`.
     pub vertices: Vec<(u64, Vec3)>,
     /// The chord tolerance actually used.
     pub chord_tolerance: f64,
+    /// The faces whose triangles in `picture`, else `mesh`, do not have the face's area (`drawn_area.rs`), by index into `faces`.
+    pub drawn_off: Vec<brep_topology::watertight_tessellation::drawn_area::FaceDrawnOff>,
 }
 use crate::solid_tolerance::display_chord_tolerance;
 
@@ -407,7 +414,8 @@ fn posed_payload(base: &DisplaySolidPayload, pose: &RigidPose, solid: &BrepSolid
         .map(|(id, _, points)| (*id, edge_names.get(id).map(|name| (*name).clone()), points.iter().map(|p| pose.point(*p)).collect()))
         .collect();
     let vertices = solid.vertices.iter().map(|vertex| (vertex.id, vertex.point)).collect();
-    let viewport = base.viewport.clone().map(|mut view| {
+    let posed = |view: &brep_topology::watertight_tessellation::PartialRevolutionDisplay| {
+        let mut view = view.clone();
         for p in view.mesh.positions.chunks_exact_mut(3) {
             let q = pose.point(Vec3::new(p[0], p[1], p[2]));
             p.copy_from_slice(&[q.x, q.y, q.z]);
@@ -422,14 +430,16 @@ fn posed_payload(base: &DisplaySolidPayload, pose: &RigidPose, solid: &BrepSolid
             }
         }
         view
-    });
-    DisplaySolidPayload { faces, mesh, viewport, edges, vertices, chord_tolerance: base.chord_tolerance }
+    };
+    let (viewport, picture) = (base.viewport.as_ref().map(posed), base.picture.as_ref().map(posed));
+    let picture_refused = base.picture_refused;
+    DisplaySolidPayload { faces, mesh, viewport, picture, picture_refused, edges, vertices, chord_tolerance: base.chord_tolerance, drawn_off: base.drawn_off.clone() }
 }
 
 /// The display payload of one solid; see [`display_payload_handle_native`].
 pub(crate) fn display_payload_of_solid(solid: &BrepSolid, lod_factor: f64) -> Result<DisplaySolidPayload, String> {
     let chord = display_chord_tolerance(solid, lod_factor);
-    let brep_topology::watertight_tessellation::ViewportTessellation { mesh, viewport, ordinary_edges } =
+    let brep_topology::watertight_tessellation::ViewportTessellation { mesh, viewport, ordinary_edges, picture, picture_refused } =
         brep_topology::watertight_tessellation::tessellate_native_viewport(solid, chord)?;
     let mut faces = Vec::new();
     for shell in &solid.shells {
@@ -442,10 +452,7 @@ pub(crate) fn display_payload_of_solid(solid: &BrepSolid, lod_factor: f64) -> Re
         .iter()
         .filter_map(|edge| edge.name.as_ref().map(|name| (edge.id, name.clone())))
         .collect();
-    let edges = match ordinary_edges {
-        Some(edges) => edges,
-        None => sample_edge_polylines(solid, chord)?,
-    }
+    let edges = ordinary_edges
         .into_iter()
         .map(|(id, points)| (id, edge_names.get(&id).cloned(), points))
         .collect();
@@ -454,10 +461,15 @@ pub(crate) fn display_payload_of_solid(solid: &BrepSolid, lod_factor: f64) -> Re
         .iter()
         .map(|vertex| (vertex.id, vertex.point))
         .collect();
+    let drawn = picture.as_ref().map_or(&mesh, |view| &view.mesh);
+    let drawn_off = brep_topology::watertight_tessellation::drawn_area::faces_drawn_off(solid, drawn, chord).unwrap_or_default();
     Ok(DisplaySolidPayload {
+        drawn_off,
         faces,
         mesh,
         viewport,
+        picture,
+        picture_refused,
         edges,
         vertices,
         chord_tolerance: chord,
@@ -481,8 +493,9 @@ pub(crate) fn display_payload_of_solid(solid: &BrepSolid, lod_factor: f64) -> Re
 pub fn sketch_profile_display_payload(
     profile: &crate::feature_pipeline::SketchProfile,
 ) -> DisplaySolidPayload {
-    /// Samples per boundary curve — enough to resolve arcs/circles; straight
-    /// segments oversample harmlessly.
+    /// Samples per boundary curve — enough to resolve arcs/circles. The
+    /// triangulation takes a straight line by its corner alone: its time grows
+    /// with the square of the samples.
     const SEGMENTS: usize = 24;
     let origin = profile.origin;
     let x_axis = profile.x_axis;
@@ -510,8 +523,9 @@ pub fn sketch_profile_display_payload(
             let mut out = Vec::new();
             for curve in &lp.curves {
                 let Ok([t0, t1]) = curve.domain() else { continue };
-                for step in 0..SEGMENTS {
-                    let t = t0 + (t1 - t0) * step as f64 / SEGMENTS as f64;
+                let samples = if curve.degree == 1 && curve.control_points.len() == 2 { 1 } else { SEGMENTS };
+                for step in 0..samples {
+                    let t = t0 + (t1 - t0) * step as f64 / samples as f64;
                     if let Ok(p) = curve.evaluate(t) {
                         out.push((to_uv(p), p));
                     }
@@ -572,9 +586,12 @@ pub fn sketch_profile_display_payload(
         faces,
         mesh,
         viewport: None,
+        picture: None,
+        picture_refused: false,
         edges,
         vertices,
         chord_tolerance: 0.0,
+        drawn_off: Vec::new(),
     }
 }
 
@@ -630,9 +647,12 @@ pub fn sketch_display_payload(
             faces: Vec::new(),
             mesh: Mesh::default(),
             viewport: None,
+            picture: None,
+            picture_refused: false,
             edges: Vec::new(),
             vertices: Vec::new(),
             chord_tolerance: 0.0,
+            drawn_off: Vec::new(),
         },
     };
 

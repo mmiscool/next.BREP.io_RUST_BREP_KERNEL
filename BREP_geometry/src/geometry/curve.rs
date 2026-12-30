@@ -1764,7 +1764,12 @@ fn binomial(n: usize, k: usize) -> f64 {
 
 
 
-/// Piegl–Tiller A5.6 with caller-selected homogeneous arithmetic.
+/// Knot insertion's blend for [`bezier_decompose_raw`], which hands the UPPER control first: `share` belongs to `upper`.
+pub fn upper_first(upper: f64, lower: f64, share: f64) -> f64 {
+    share * upper + (1.0 - share) * lower
+}
+
+/// Piegl–Tiller A5.6 with caller-selected homogeneous arithmetic. `blend` is called with the upper control first (see [`upper_first`]).
 pub fn bezier_decompose_raw<T: Copy>(knots: &[f64], points: &[T], degree: usize, zero: T, blend: impl Fn(T, T, f64) -> T) -> Option<Vec<Vec<T>>> {
     bezier_decompose_with_ratio(knots, points, degree, zero, 0.0,
         |knot, lower, upper| Some((knot - lower) / (upper - lower)), blend)

@@ -315,11 +315,20 @@ pub struct EdgeSamples {
     /// converged (the overwhelmingly common case, where the chain is within
     /// tolerance by construction and the floor must stay inert).
     pub worst_sag: f64,
+    /// The edge's own record makes it one point: degenerate, from a vertex to itself. Two equal samples do not say
+    /// so: a closed edge can be sampled at its ends only.
+    pub one_vertex: bool,
+}
+
+/// What [`EdgeSamples::one_vertex`] tells of `edge`.
+fn is_one_vertex(edge: &EdgeRecord) -> bool {
+    edge.degenerate && edge.start_vertex_id == edge.end_vertex_id
 }
 
 impl EdgeSamples {
     pub(super) fn same_bits(&self, other: &Self) -> bool {
-        self.worst_sag.to_bits() == other.worst_sag.to_bits()
+        self.one_vertex == other.one_vertex
+            && self.worst_sag.to_bits() == other.worst_sag.to_bits()
             && self.fractions.len() == other.fractions.len()
             && self.fractions.iter().zip(&other.fractions).all(|(a, b)| a.to_bits() == b.to_bits())
             && self.positions.len() == other.positions.len()
@@ -667,6 +676,7 @@ fn sample_all_edges_banded(
                 fractions: chain.iter().map(|p| p.0).collect(),
                 positions: chain.into_iter().map(|p| p.1).collect(),
                 worst_sag,
+                one_vertex: is_one_vertex(edge),
             });
             continue;
         }
@@ -718,6 +728,7 @@ fn sample_all_edges_banded(
                 fractions,
                 positions,
                 worst_sag,
+                one_vertex: is_one_vertex(edge),
             },
         );
     }

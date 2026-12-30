@@ -6,7 +6,7 @@
 //! weld's root reinforcement.)
 use super::super::fit::{self, Side, Trim};
 use super::{arc_flat, slab, slab_depth, Flat};
-use crate::feature_pipeline::features::common;
+use crate::feature_pipeline::features::{common, frame_sides::Sides, weld_names as names};
 use crate::feature_pipeline::{FeatureContext, FeatureResult, SceneMap, ScenePoint};
 use crate::{BrepSolid, PointClass, Vec3};
 
@@ -66,11 +66,8 @@ fn outside(body: &BrepSolid, parts: &[BrepSolid]) -> Result<f64, String> {
 }
 
 fn finish(ctx: &FeatureContext, result: &mut FeatureResult, bodies: Vec<BrepSolid>, colour: &str) {
-    for (n, mut body) in bodies.into_iter().enumerate() {
-        let name = if n == 0 { ctx.id.clone() } else { format!("{}:Bead{}", ctx.id, n + 1) };
-        for (i, face) in body.shells.iter_mut().flat_map(|shell| &mut shell.faces).enumerate() {
-            face.name = Some(format!("{name}:BeadFace{}", i + 1));
-        }
+    for (n, body) in bodies.into_iter().enumerate() {
+        let name = names::bead_name(&ctx.id, n);
         result.added.push(common::register_added(body, &name));
         super::super::paint_bead(&name, colour);
     }
@@ -119,6 +116,10 @@ fn flat_face(ctx: &FeatureContext, name: &str) -> Result<Flat3, String> {
 
 fn extent(points: &[Vec3], origin: Vec3, axis: Vec3) -> (f64, f64) {
     points.iter().map(|p| p.sub(origin).dot(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)))
+}
+
+fn sides(named: &[&str]) -> Sides {
+    Sides::plain(named.iter().map(|side| side.to_string()).collect())
 }
 
 /// Sweep a section outline (in its own x, y) placed by `at` along a straight
@@ -219,7 +220,8 @@ fn edge(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     if generate(ctx)? {
         // The cap: across both faces, from the first's far side to the second's.
         let outline = vec![Flat::Line([b1, 0.0], [a0, 0.0]), arc_flat([a0, 0.0], [b1, 0.0], height)];
-        let bead = sweep(&outline, &at, origin, d, d1 - d0)?;
+        let mut bead = sweep(&outline, &at, origin, d, d1 - d0)?;
+        names::name_bead(&mut bead, &ctx.id, &sides(&["Root", "Cap"]), None);
         if let Err(reason) = fit::clear_of(ctx.scene, &bead, &ctx.id, &[], tolerance)? {
             return Err(reason);
         }
@@ -266,7 +268,7 @@ fn corner(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             params["legSize"] = size.into();
             params["placement"] = "FITTED".into();
             let fillet = FeatureContext { id: ctx.id.clone(), feature_type: ctx.feature_type.clone(), params: &params,
-                persistent: ctx.persistent, env: ctx.env, scene: ctx.scene, later_inputs: ctx.later_inputs, rejoin_references: ctx.rejoin_references };
+                persistent: ctx.persistent, env: ctx.env, scene: ctx.scene, later_inputs: ctx.later_inputs, rim_halves: ctx.rim_halves, rejoin_references: ctx.rejoin_references };
             let mut result = super::super::build(&fillet, None)?;
             result.feature_type = ctx.feature_type.clone();
             return Ok(result);
@@ -342,7 +344,8 @@ fn corner(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     result.weld_joint_solids = parts.iter().map(|(name, _)| name.clone()).collect();
     if generate(ctx)? {
         let colour = colour(ctx)?;
-        let bead = sweep(&outline, &at, start, d, length)?;
+        let mut bead = sweep(&outline, &at, start, d, length)?;
+        names::name_bead(&mut bead, &ctx.id, &sides(&["Leg1", "Leg2", "Cap"]), None);
         let tolerance = 1e-9 * (1.0 + length);
         if let Err(reason) = fit::clear_of(ctx.scene, &bead, &ctx.id, &[], tolerance)? {
             return Err(reason);
@@ -361,7 +364,7 @@ fn corner(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 /// a bend's outside, inward in a bore), revolved exactly about the axis over
 /// the face's angle; with the support slab the same depth inside the part
 /// and the callout's point. `None` when the face is not cylindrical.
-fn round_layer(ctx: &FeatureContext, name: &str, thickness: f64) -> Result<Option<(BrepSolid, BrepSolid, Vec3)>, String> {
+fn round_layer(ctx: &FeatureContext, name: &str, bead: &str, thickness: f64) -> Result<Option<(BrepSolid, BrepSolid, Vec3)>, String> {
     use super::flare::{face, on_face, Shape};
     let Ok(picked) = face(ctx, name) else { return Ok(None) };
     let Shape::Round { centre, axis, radius, convex } = picked.shape.clone() else { return Ok(None) };
@@ -425,9 +428,13 @@ fn round_layer(ctx: &FeatureContext, name: &str, thickness: f64) -> Result<Optio
     let shell = |from: f64, to: f64| -> Result<BrepSolid, String> {
         let corners = [at(start, z0, from), at(start, z0, to), at(start, z1, to), at(start, z1, from)];
         let profile = (0..4).map(|k| crate::make_line(corners[k], corners[(k + 1) % 4])).collect::<Result<Vec<_>, _>>()?;
-        crate::revolve_profile_brep_seamed(&profile, centre, axis, sweep)
+        let (walls, ends) = names::revolved_labels(profile.len());
+        crate::revolve_profile_brep_labelled(&profile, centre, axis, sweep, &walls, &ends, true)
     };
-    let layer = shell(inner, outer)?;
+    let mut layer = shell(inner, outer)?;
+    // The profile runs out along the first rim, back along the second.
+    let faces = if convex { ["Rim1", "Cap", "Rim2", "Root"] } else { ["Rim1", "Root", "Rim2", "Cap"] };
+    names::name_bead(&mut layer, bead, &sides(&faces), None);
     let slab = if convex { shell(radius - slab_depth(), radius)? } else { shell(radius, radius + slab_depth())? };
     let callout = at(start + sweep * 0.5, middle, if convex { outer } else { inner });
     Ok(Some((layer, slab, callout)))
@@ -454,19 +461,20 @@ pub fn execute_surfacing(ctx: &FeatureContext) -> FeatureResult {
 
 fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     let thickness = number(ctx, "thickness", 2.0, "thickness", true)?;
-    let names = common::unique_reference_names(ctx.param("seam"));
-    if names.is_empty() {
+    let picked = common::unique_reference_names(ctx.param("seam"));
+    if picked.is_empty() {
         return Err("select the faces to surface".into());
     }
     let mut result = FeatureResult::empty(&ctx.id, &ctx.feature_type);
     let mut bodies = Vec::new();
     let build = generate(ctx)?;
-    for (n, name) in names.iter().enumerate() {
+    for (n, name) in picked.iter().enumerate() {
+        let bead = names::bead_name(&ctx.id, bodies.len());
         let group = ctx.scene.resolve_face_group(name);
         let [face] = group.as_slice() else { return Err(format!("face '{name}' stands for several faces; select one")) };
         let solid = body_of(ctx.scene, face.handle).ok_or_else(|| format!("face '{name}' belongs to no resident part"))?;
         if !result.weld_joint_solids.contains(&solid) { result.weld_joint_solids.push(solid.clone()); }
-        if let Some((layer, slab, callout)) = round_layer(ctx, name, thickness)? {
+        if let Some((layer, slab, callout)) = round_layer(ctx, name, &bead, thickness)? {
             if n == 0 {
                 result.points.push((format!("{}:Callout", ctx.id), ScenePoint::model(callout)));
                 result.weld_source_seam = Some(name.clone());
@@ -478,7 +486,7 @@ fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             for (k, earlier) in bodies.iter().enumerate() {
                 let shared = fit::common_volume(&layer, earlier)?;
                 if shared > 1e-9 {
-                    return Err(format!("the layers on '{name}' and '{}' overlap by {shared}; surface them as separate welds", names[k]));
+                    return Err(format!("the layers on '{name}' and '{}' overlap by {shared}; surface them as separate welds", picked[k]));
                 }
             }
             let left = outside(&slab, &[crate::registered_solid_clone(face.handle)?])?;
@@ -495,20 +503,24 @@ fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             error
         })?;
         // The face's loops, each as its curves head to tail.
-        let loops: Vec<Vec<crate::NurbsCurve>> = crate::with_registered_solid_str(face.handle, |body| {
+        let (loops, edges): (Vec<Vec<crate::NurbsCurve>>, Vec<Vec<String>>) = crate::with_registered_solid_str(face.handle, |body| {
             let record = body.shells.iter().flat_map(|shell| &shell.faces).find(|f| f.id == face.face_id)
                 .ok_or_else(|| format!("face '{name}' is no longer resident"))?;
             let mut loops = Vec::new();
+            let mut names = Vec::new();
             for lp in &record.loops {
                 let mut curves = Vec::new();
+                let mut edges = Vec::new();
                 for coedge in &lp.coedges {
                     let edge = body.edges.iter().find(|e| e.id == coedge.edge_id).ok_or("a loop edge is missing")?;
                     let curve = common::trimmed_curve(&edge.curve, edge.t0, edge.t1)?;
                     curves.push(if coedge.forward { curve } else { curve.reversed()? });
+                    edges.push(edge.name.clone().unwrap_or_else(|| common::WallNames::unnamed_edge(edges.len())));
                 }
                 loops.push(curves);
+                names.push(edges);
             }
-            Ok(loops)
+            Ok((loops, names))
         })?;
         // The outer loop encloses every other, so its extent in the face's
         // plane is the largest (read from points densely on the curves,
@@ -541,6 +553,10 @@ fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         if !build { continue; }
         let layer_of = |depth: f64, direction: Vec3| -> Result<BrepSolid, String> {
             let mut layer = crate::extrude_profile_brep_per_curve(&loops[outer], direction, depth).map_err(|error| error.to_string())?;
+            // A flat layer is its face swept: walls on the face's edges.
+            let walls = |k: usize| Sides::plain(edges[k].clone());
+            names::label_prism(&mut layer, loops[outer].len())?;
+            names::name_bead(&mut layer, &bead, &walls(outer), None);
             for (k, inner) in loops.iter().enumerate() {
                 if k == outer { continue; }
                 // A hole's plug, a hair longer than the layer at both ends.
@@ -549,7 +565,9 @@ fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 let shift = crate::AffineTransform::new([1., 0., 0., back.x, 0., 1., 0., back.y, 0., 0., 1., back.z, 0., 0., 0., 1.])?;
                 let moved: Vec<crate::NurbsCurve> = inner.iter().map(|c| crate::transform_topology::transform_curve(c, shift))
                     .collect::<Result<_, _>>()?;
-                let plug = crate::extrude_profile_brep_per_curve(&moved, direction, depth + 2.0 * hair).map_err(|error| error.to_string())?;
+                let mut plug = crate::extrude_profile_brep_per_curve(&moved, direction, depth + 2.0 * hair).map_err(|error| error.to_string())?;
+                names::label_prism(&mut plug, moved.len())?;
+                names::name_bead(&mut plug, &bead, &walls(k), None);
                 layer = common::subtract_solid(layer, plug).map_err(|refusal| format!("could not open a hole in the layer: {refusal}"))?;
             }
             Ok(layer)
@@ -562,7 +580,7 @@ fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         for (k, earlier) in bodies.iter().enumerate() {
             let shared = fit::common_volume(&layer, earlier)?;
             if shared > 1e-9 {
-                return Err(format!("the layers on '{name}' and '{}' overlap by {shared}; surface them as separate welds", names[k]));
+                return Err(format!("the layers on '{name}' and '{}' overlap by {shared}; surface them as separate welds", picked[k]));
             }
         }
         let slab = layer_of(slab_depth(), flat.normal.scale(-1.0))?;

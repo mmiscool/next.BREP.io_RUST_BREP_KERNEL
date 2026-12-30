@@ -39,13 +39,23 @@
 //! hard-errors ONLY if NOTHING thickened; a
 //! reference miss records `unresolved` (contract rule 1) and is skipped.
 //!
-//! Naming RESIDUAL: the kernel's thickened solid leaves its faces UNNAMED
-//! (`thicken_trimmed_sheet` stamps `name: None`), so the slab's individual faces
-//! carry no names — the original source/offset/wall per-face labeling
-//! is not replicated here.
+//! Face names follow the sweep standard. A picked face `F` gives the side on the
+//! face `{id}:F_START`, the offset side `{id}:F_END`, and a wall on each of the
+//! face's edges named after it, `{id}:{edge}:F_SW` (`{id}:EDGE_{n}:F_SW` for one
+//! the thickener made, such as a carved fold's; the face is in the name because
+//! each picked face is its own solid, and two that meet along an edge each stand a
+//! wall on it): [`slab_faces`] sorts the slab's faces, the same sort Emboss names
+//! its slabs by. The pieces of one face a fold band splits take `::{piece}`
+//! (`::01`, `::02`); the band's far side stands on no part of the face, and its
+//! builder says which of its faces are the offset side and which side of the
+//! face's trim each wall belongs to. A sketch profile is named as Extrude names
+//! one: caps `{id}:{sketch}:PROFILE:L{k}_START` / `_END` under the containers
+//! `{id}:{sketch}:PROFILE_START` / `_END`, walls `{id}:{sketch}:G{g}_SW`, hole
+//! walls `{id}:HOLE:L{k}`. Before 2026-12-24 a Thicken's faces had no names, so no
+//! saved pick can hold one and no document needs bringing over.
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureResult};
 use crate::topology::{FaceRecord, LoopRecord};
 use crate::{BrepSolid, NurbsCurve, NurbsSurface};
 
@@ -86,6 +96,8 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     } else {
         ctx.id.clone()
     };
+    // The sweep standard's tag: walls `{tag}{edge}_SW`, caps `{tag}{F}_START`.
+    let tag = if ctx.id.is_empty() { String::new() } else { format!("{}:", ctx.id) };
     let multiple = faces.len() > 1;
     let width = faces.len().to_string().len().max(2);
 
@@ -105,11 +117,12 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
             feature_id.clone()
         };
         let built = match face {
-            Source::Face(face) => thicken_face(face.handle, face.face_id, distance),
-            Source::Profile(_, profile) => thicken_profile(profile, distance, &ctx.id).map(|solid| vec![solid]),
+            Source::Face(face) => thicken_face(face.handle, face.face_id, distance, &tag, face_name).map(|bodies| (bodies, Vec::new())),
+            Source::Profile(base, profile) => thicken_profile(profile, distance, &ctx.id, &tag, base)
+                .map(|(solid, caps)| (vec![solid], caps.containers())),
         };
         match built {
-            Ok(bodies) => {
+            Ok((bodies, containers)) => {
                 if let Source::Profile(base, _) = face {
                     common::consume_sketch(ctx, base, &mut result);
                 }
@@ -122,24 +135,18 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
                 let bodies_width = bodies.len().to_string().len().max(2);
                 let split = bodies.len() > 1;
                 for (piece, solid) in bodies.into_iter().enumerate() {
-                    let face_names = common::collect_face_names(&solid);
-                    let edge_names = common::collect_edge_names(&solid);
-                    let handle = crate::register_solid_value(solid);
-                    result.added.push(AddedSolid {
-                        handle,
-                        name: if split {
-                            format!(
-                                "{result_name}_{:0>width$}",
-                                piece + 1,
-                                width = bodies_width
-                            )
-                        } else {
-                            result_name.clone()
-                        },
-                        face_names,
-                        edge_names,
-                        ..AddedSolid::default()
-                    });
+                    let name = if split {
+                        format!("{result_name}_{:0>width$}", piece + 1, width = bodies_width)
+                    } else {
+                        result_name.clone()
+                    };
+                    // The pieces of one face carry the same names; each is
+                    // its own solid, so each takes its piece number.
+                    let mut solid = solid;
+                    if split {
+                        common::namespace_copy_names(&mut solid, &format!("{:0>width$}", piece + 1, width = bodies_width));
+                    }
+                    result.added.push(common::register_added_grouped(solid, &name, &containers));
                 }
             }
             Err(error) => {
@@ -179,16 +186,32 @@ fn thicken_profile(
     profile: &crate::feature_pipeline::SketchProfile,
     distance: f64,
     id: &str,
-) -> Result<BrepSolid, crate::KernelRefusal> {
+    tag: &str,
+    sketch: &str,
+) -> Result<(BrepSolid, common::CapNames), crate::KernelRefusal> {
     use crate::OrRefuse;
     let direction = profile.z_axis;
+    // Named as Extrude names a sketch profile: caps keyed by loop, under the
+    // containers `{tag}{sketch}:PROFILE_START` / `_END`; walls by sketch edge.
+    let caps = common::CapNames::new(&format!("{tag}{sketch}:PROFILE"), &profile.regions);
     let mut region_solids = Vec::with_capacity(profile.regions.len());
-    for region in &profile.regions {
+    for (region_index, region) in profile.regions.iter().enumerate() {
         let outer = region
             .first()
             .ok_or_else(|| "thicken: sketch profile region has no outer loop".to_string())
             .or_refuse(crate::KernelStage::Collect, "thicken_profile_outer")?;
         let mut solid = crate::extrude_profile_brep_per_curve(&outer.curves, direction, distance)?;
+        // The builder's face order: the walls in loop order, then the base, then the top.
+        let count = outer.curves.len();
+        if let Some(faces) = solid.shells.get_mut(0).map(|shell| &mut shell.faces).filter(|faces| faces.len() == count + 2) {
+            for (index, face) in faces.iter_mut().take(count).enumerate() {
+                let edge = outer.edge_names.get(index).cloned().flatten().unwrap_or_else(|| "EDGE".to_string());
+                face.name = Some(common::WallNames::wall(tag, &edge));
+            }
+            let (start, end) = &caps.per_loop[region_index];
+            faces[count].name = Some(start.clone());
+            faces[count + 1].name = Some(end.clone());
+        }
         for (loop_index, hole) in region.iter().enumerate().skip(1) {
             solid = common::subtract_hole_prism(
                 "thicken",
@@ -207,7 +230,9 @@ fn thicken_profile(
         return Err("thicken: sketch profile has no closed region".to_string())
             .or_refuse(crate::KernelStage::Collect, "thicken_profile_empty");
     }
-    common::union_region_solids(region_solids).or_refuse(crate::KernelStage::Sew, "thicken_profile_union")
+    let solid = common::union_region_solids(region_solids).or_refuse(crate::KernelStage::Sew, "thicken_profile_union")?;
+    common::stamp_sweep_roles_multi(&solid, common::WallNames::SUFFIX, &caps.starts(), &caps.ends());
+    Ok((solid, caps))
 }
 
 /// Token sanitization: disallowed characters collapse to
@@ -236,7 +261,7 @@ fn sanitize_token(value: &str) -> String {
 }
 
 /// Thicken one face (by resident handle + face id) into a slab solid.
-fn thicken_face(handle: u32, face_id: u64, distance: f64) -> Result<Vec<BrepSolid>, crate::KernelRefusal> {
+fn thicken_face(handle: u32, face_id: u64, distance: f64, tag: &str, face_name: &str) -> Result<Vec<BrepSolid>, crate::KernelRefusal> {
     crate::with_registered_solid_typed(handle, |solid| {
         let face = solid
             .shells
@@ -266,8 +291,149 @@ fn thicken_face(handle: u32, face_id: u64, distance: f64) -> Result<Vec<BrepSoli
         // Propagate the real reason instead: a capability gap must present as
         // a refusal, never as a different solid.
         let loops = crate::OrRefuse::or_refuse(build_trim_loops(face), crate::KernelStage::Collect, "build_trim_loops")?;
-        crate::thicken_trimmed_sheet(&face.surface, &loops, thickness, false)
+        let (mut bodies, mut far_side) = brep_offset::thicken_trimmed_sheet_with_far_side(&face.surface, &loops, thickness, false)?;
+        let count = bodies.len();
+        for (index, body) in bodies.iter_mut().enumerate() {
+            let faces = match far_side.take_if(|_| index + 1 == count) {
+                Some(far_side) => SlabFaces {
+                    bases: Vec::new(),
+                    walls: far_side.walls.iter().map(|(id, side)| (*id, side_edge(face, solid, *side))).collect(),
+                    caps: far_side.offset,
+                },
+                // A slab it cannot sort, or one with no face on the picked face,
+                // keeps the builder's unnamed faces: naming never refuses.
+                None => match slab_faces(body, face, solid, || 1e3 * super::split_face::snap_tolerance(solid).max(1e-9)) {
+                    Ok(faces) if !faces.bases.is_empty() => faces,
+                    _ => continue,
+                },
+            };
+            name_face_slab(body, faces, tag, face_name);
+        }
+        Ok(bodies)
     })
+}
+
+/// Name a slab grown from the face `face_name` of `source` by the sweep
+/// standard's face-profile rule: the side on the face `{tag}{F}_START`, the
+/// offset side `{tag}{F}_END`, and each wall after the face's edge it stands
+/// on and the face, `{tag}{edge}:{F}_SW` (`EDGE_{n}` for an edge the thickener
+/// made, such as a carved fold's). The face is in the wall's name because each
+/// picked face is its own solid and two live solids may not share a name: two
+/// picked faces that meet along an edge each stand a wall on it. The far side
+/// of a fold band has no face on the picked face, so no `_START`.
+fn name_face_slab(slab: &mut BrepSolid, faces: SlabFaces, tag: &str, face_name: &str) {
+    let start = format!("{tag}{face_name}_START");
+    let end = format!("{tag}{face_name}_END");
+    let mut names: std::collections::BTreeMap<u64, String> = faces.bases.iter().map(|id| (*id, start.clone())).collect();
+    names.extend(faces.caps.iter().map(|id| (*id, end.clone())));
+    for (index, (id, stands_on)) in faces.walls.iter().enumerate() {
+        let edge = match stands_on.and_then(|edge| edge.name.clone()) {
+            Some(name) => name,
+            None => common::WallNames::unnamed_edge(index + 1),
+        };
+        names.insert(*id, common::WallNames::segment_wall(tag, &edge, face_name));
+    }
+    for record in slab.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()) {
+        if let Some(name) = names.remove(&record.id) {
+            record.name = Some(name);
+        }
+    }
+    common::stamp_sweep_roles_multi(slab, common::WallNames::SUFFIX, &[start], &[end]);
+}
+
+/// The faces of a slab [`crate::thicken_trimmed_sheet`] grew from `region`, a
+/// face of `source`, by their place in the slab.
+pub(crate) struct SlabFaces<'a> {
+    /// The faces on the region's surface (one, but for a sheet the thickener
+    /// rebuilt in pieces).
+    pub bases: Vec<u64>,
+    /// The faces standing on a base edge, in face order, each with the edge of
+    /// the region it stands on (none for an edge the thickener made, such as
+    /// a carved fold's).
+    pub walls: Vec<(u64, Option<&'a crate::topology::EdgeRecord>)>,
+    /// Every other face: the offset side.
+    pub caps: Vec<u64>,
+}
+
+/// Sort the faces of `slab`, grown from `region` of `source`, into base, walls
+/// and caps.
+///
+/// The base lies on the region's carrier. A freeform sheet's base is a fitted
+/// copy of the carrier, not the carrier itself: then the base is every face
+/// whose corners all lie on the region within `fitted_reach()`, asked for only
+/// in that case. A wall shares an edge with a base, and stands on the region
+/// edge nearest that edge's middle (the nearest, not the first within reach:
+/// on a large body the reach spans neighbouring edges).
+pub(crate) fn slab_faces<'a>(
+    slab: &BrepSolid,
+    region: &FaceRecord,
+    source: &'a BrepSolid,
+    fitted_reach: impl FnOnce() -> f64,
+) -> Result<SlabFaces<'a>, String> {
+    use super::split_face;
+    use std::collections::BTreeSet;
+    let faces: Vec<(u64, bool, BTreeSet<u64>)> = slab
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .map(|face| {
+            let edges: BTreeSet<u64> = face.loops.iter().flat_map(|l| &l.coedges).map(|c| c.edge_id).collect();
+            (face.id, split_face::same_carrier(&face.surface, &region.surface), edges)
+        })
+        .collect();
+    let mut bases: Vec<&(u64, bool, BTreeSet<u64>)> = faces.iter().filter(|(_, on_carrier, _)| *on_carrier).collect();
+    if bases.len() != 1 {
+        let reach = fitted_reach();
+        let on_region = |edges: &BTreeSet<u64>| {
+            edges.iter().all(|id| {
+                slab.edges.iter().find(|edge| edge.id == *id).is_some_and(|edge| {
+                    [edge.start_vertex_id, edge.end_vertex_id].iter().all(|v| {
+                        slab.vertices.iter().find(|vertex| vertex.id == *v).is_some_and(|vertex| split_face::on_face(region, vertex.point, reach).unwrap_or(false))
+                    })
+                })
+            })
+        };
+        bases = faces.iter().filter(|(_, _, edges)| on_region(edges)).collect();
+    }
+    let base_edges: BTreeSet<u64> = bases.iter().flat_map(|(_, _, edges)| edges.iter().copied()).collect();
+    let region_edges: Vec<&crate::topology::EdgeRecord> = region
+        .loops
+        .iter()
+        .flat_map(|l| &l.coedges)
+        .filter_map(|coedge| source.edges.iter().find(|edge| edge.id == coedge.edge_id))
+        .collect();
+    let snap = split_face::snap_tolerance(source).max(1e-7);
+    let mut out = SlabFaces { bases: bases.iter().map(|(id, _, _)| *id).collect(), walls: Vec::new(), caps: Vec::new() };
+    for (id, _, edges) in &faces {
+        if out.bases.contains(id) {
+            continue;
+        }
+        let Some(shared) = edges.intersection(&base_edges).next() else {
+            out.caps.push(*id);
+            continue;
+        };
+        let edge = slab.edges.iter().find(|edge| edge.id == *shared).ok_or("a slab edge is missing")?;
+        let middle = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1))?;
+        let stands_on = region_edges
+            .iter()
+            .filter_map(|candidate| {
+                let projection = crate::project_point_to_curve(&candidate.curve, middle).ok()?;
+                let (low, high) = (candidate.t0.min(candidate.t1), candidate.t0.max(candidate.t1));
+                (projection.distance <= 1e3 * snap && projection.u >= low - 1e-9 && projection.u <= high + 1e-9).then_some((projection.distance, *candidate))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, edge)| edge);
+        out.walls.push((*id, stands_on));
+    }
+    Ok(out)
+}
+
+/// The edge of `region`, a face of `source`, that is the whole of `side` of its
+/// trim: none where the side is several edges.
+fn side_edge<'a>(region: &FaceRecord, source: &'a BrepSolid, side: brep_offset::thicken::band::TrimSide) -> Option<&'a crate::topology::EdgeRecord> {
+    let mut along = region.loops.iter().flat_map(|l| &l.coedges).filter(|coedge| side.is_whole(&region.surface, &coedge.pcurve));
+    let (Some(coedge), None) = (along.next(), along.next()) else { return None };
+    source.edges.iter().find(|edge| edge.id == coedge.edge_id)
 }
 
 /// The face's trim loops as `thicken_trimmed_sheet` wants them: outer loop first,

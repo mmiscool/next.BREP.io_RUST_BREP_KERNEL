@@ -1997,6 +1997,7 @@ fn fragment_face_arranged(
                 && !exact_end_off_edge(snapped, points[0], piece.start_vertex_id)
                 && resolution.is_none_or(|r| r.rim(solid, index, face, points[0], snapped, piece))
                 && !super::curved_end_snap::keeps_place(face, face_key, piece, index, points[0], snapped)
+                && !super::curved_end_snap::keeps_place_round(face, piece, index, points[0], snapped)
             {
                 points[0] = snapped;
             }
@@ -2007,6 +2008,7 @@ fn fragment_face_arranged(
                 && !exact_end_off_edge(snapped, points[last], piece.end_vertex_id)
                 && resolution.is_none_or(|r| r.rim(solid, index, face, points[last], snapped, piece))
                 && !super::curved_end_snap::keeps_place(face, face_key, piece, index, points[last], snapped)
+                && !super::curved_end_snap::keeps_place_round(face, piece, index, points[last], snapped)
             {
                 points[last] = snapped;
             }
@@ -3239,6 +3241,12 @@ fn fragment_face_arranged(
         crate::env_read::Mode::Off
     };
     let mut region_queries = local_loops::Queries::new(face, mode);
+    // Two trims arranged apart may have two nodes within the tolerance: none is solved there.
+    let solved = if lens_pairs.is_empty() {
+        super::crossing_on_trims::Solved::of_face(&regions, reverse_loops, &chains, arrangement_tolerance, &face.surface)
+    } else {
+        Default::default()
+    };
     for mut region in regions {
         super::loops::detach_touched_closed_boundaries(&mut region, &chains, arrangement_tolerance)?;
         let order = FragmentOrder {
@@ -3260,7 +3268,7 @@ fn fragment_face_arranged(
                 // built, so loops that do not build here are a doubt, never a refusal.
                 let curves = std::iter::once(&region.outer)
                     .chain(&region.holes)
-                    .map(|cycle| build_loop(cycle, reverse_loops, &chains, arrangement_tolerance, &face.surface).ok().flatten())
+                    .map(|cycle| build_loop(cycle, reverse_loops, &chains, arrangement_tolerance, &face.surface, &solved).ok().flatten())
                     .collect::<Option<Vec<_>>>();
                 if let Some(points) = curves.and_then(|loops| super::true_point::replacement(&loops, test, arrangement_tolerance)) {
                     candidates = points;
@@ -3321,6 +3329,7 @@ fn fragment_face_arranged(
             &chains,
             arrangement_tolerance,
             &face.surface,
+            &solved,
         )?
         else {
             // Spurious zero-area antenna region (e.g. a seam-grazing fold on a
@@ -3341,6 +3350,7 @@ fn fragment_face_arranged(
                 &chains,
                 arrangement_tolerance,
                 &face.surface,
+                &solved,
             )? {
                 loops.push(hole_loop);
             }

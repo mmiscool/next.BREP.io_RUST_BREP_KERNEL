@@ -655,6 +655,17 @@ pub fn thicken_trimmed_sheet(
     thickness: f64,
     symmetric: bool,
 ) -> Result<Vec<BrepSolid>, KernelRefusal> {
+    thicken_trimmed_sheet_with_far_side(surface, loops, thickness, symmetric).map(|(bodies, _)| bodies)
+}
+
+/// [`thicken_trimmed_sheet`], and for a fold band across a partial revolution
+/// what the faces of its last body, the band's far side, are to the sheet.
+pub fn thicken_trimmed_sheet_with_far_side(
+    surface: &NurbsSurface,
+    loops: &[Vec<NurbsCurve>],
+    thickness: f64,
+    symmetric: bool,
+) -> Result<(Vec<BrepSolid>, Option<band::FarSide>), KernelRefusal> {
     if !thickness.is_finite() || thickness.abs() <= 1e-12 {
         return Err(KernelRefusal::input(KernelStage::Collect, "thicken_thickness", "thickenSheet: thickness must be a nonzero finite value"));
     }
@@ -681,14 +692,17 @@ pub fn thicken_trimmed_sheet(
     //     recognition wants a revolution with a circular generatrix whose offset
     //     really does reach the axis, in a BAND strictly inside the trim.
     match band::recognize(surface, loops, distance_bottom, distance_top)? {
-        Some(band::Recognized::Full(recognized)) => return Ok(vec![band::build(&recognized)?]),
+        Some(band::Recognized::Full(recognized)) => return Ok((vec![band::build(&recognized)?], None)),
         // A PARTIAL revolution of at most half a turn: the same union is two
         // bodies, the far side of the band landing half a turn away.
-        Some(band::Recognized::Partial(partial)) => return Ok(band::build_partial(&partial)?),
+        Some(band::Recognized::Partial(partial)) => {
+            let (bodies, far_side) = band::build_partial(&partial)?;
+            return Ok((bodies, Some(far_side)));
+        }
         None => {}
     }
     if let Some(solid) = periodic::build(surface, loops, distance_bottom, distance_top)? {
-        return Ok(vec![solid]);
+        return Ok((vec![solid], None));
     }
     let (closed_u, closed_v) = surface.closed_directions().or_refuse(KernelStage::Refine, "closed_directions")?;
     let [u0, u1] = surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
@@ -866,7 +880,7 @@ pub fn thicken_trimmed_sheet(
             )));
         }
     }
-    Ok(bodies)
+    Ok((bodies, None))
 }
 
 /// Build ONE slab body over one region's loops: both offset caps, the ruled

@@ -8,6 +8,12 @@ pub mod ruling;
 #[path = "certified_planar/line_surface.rs"]
 #[doc(hidden)]
 pub mod line_surface;
+#[path = "certified_planar/curve_displacement.rs"]
+#[doc(hidden)]
+pub mod curve_displacement;
+#[path = "certified_planar/straight_planar_trim.rs"]
+#[doc(hidden)]
+pub mod straight_planar_trim;
 
 use crate::{CurveCurveIntersection, NurbsCurve};
 use std::ops::{Add, Sub, Mul, Neg};

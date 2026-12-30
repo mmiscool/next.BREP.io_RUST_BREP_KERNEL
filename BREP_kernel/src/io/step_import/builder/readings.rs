@@ -72,12 +72,32 @@ pub(in crate::step_import) struct BoundedTrim {
     pub(in crate::step_import) clamped_distance: f64,
 }
 
+/// A wall (`ADVANCED_FACE` ref) whose added seam stays where it is though not
+/// proven clear there, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::step_import) enum SeamKept {
+    /// It meets a rim, and no other place on its line is proven clear (`clear_seam`).
+    MeetsRim(usize),
+    /// It meets a window, and the wall is no cylinder, which alone is turned (`seam_azimuth`).
+    NotTurned(usize),
+    /// It meets a window, and windows and rims leave no line free.
+    NoFreeLine(usize),
+    /// It meets a window, and the seam on the free line was not proven clear.
+    Unproven(usize),
+}
+
 /// What one ACCEPTED body carries beside its solid: the trims accepted off the
 /// fit bar, and what the shell-closure gate read.
 #[derive(Clone, Debug)]
 pub(in crate::step_import) struct BodyReadings {
     pub(in crate::step_import) bounded: Vec<BoundedTrim>,
+    pub(in crate::step_import) crossed_seams: Vec<SeamKept>,
     pub(in crate::step_import) closure: super::ClosureNote,
+    pub(in crate::step_import) edge_replacements: super::edge_replacements::EdgeReplacements,
+    /// Edge id -> the file's `EDGE_CURVE` it is, or is a piece of.
+    pub(in crate::step_import) edge_refs: HashMap<u64, usize>,
+    /// Built face id -> `(ADVANCED_FACE ref, surface ref)`.
+    pub(in crate::step_import) face_refs: HashMap<u64, (usize, usize)>,
 }
 
 impl<'a> SolidBuilder<'a> {

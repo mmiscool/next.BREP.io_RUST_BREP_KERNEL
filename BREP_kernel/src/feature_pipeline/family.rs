@@ -180,11 +180,12 @@ pub const NOT_THE_MODEL: [&str; 7] = [
 
 /// A content hash of the family's model: the whole document less the keys in
 /// [`NOT_THE_MODEL`]. Key order does not matter ([`stable_json_hash`]).
-/// Changing it regenerates every member.
+/// Changing it regenerates every member; what opening an older family writes
+/// down about it ([`super::hold_later`]) does not.
 ///
 /// [`stable_json_hash`]: crate::stable_json_hash
 pub fn history_hash(family: &Value) -> String {
-    let mut model = family.clone();
+    let mut model = super::hold_later::before_held(family).into_owned();
     if let Some(object) = model.as_object_mut() {
         for key in NOT_THE_MODEL {
             object.remove(key);

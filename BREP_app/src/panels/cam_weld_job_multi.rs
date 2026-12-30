@@ -226,6 +226,7 @@ fn resolve(
     if state.run_pending() || state.expression_preview().is_some() {
         return Err("Finish rebuilding and close any expression preview before reviewing the assembly job".into());
     }
+    state.body_readable()?;
     let saved = load(doc, id)?;
     let pinned = if draft.is_none() { saved.as_ref() } else { None };
     let mut settings = draft.or_else(|| saved.as_ref().map(|job| job.settings.clone())).unwrap_or_default();

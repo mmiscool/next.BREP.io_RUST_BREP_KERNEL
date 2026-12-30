@@ -9,7 +9,8 @@
 //! for deletion). All of it is read off the same Jacobian and null space the
 //! totals come from, at the solved configuration.
 
-use super::dof_polish::{rank_and_nullspace, DOF_MOBILITY_TOL};
+use super::dof_polish::{DOF_MOBILITY_TOL, DOF_RANK_REL_TOL};
+use super::null_space::{rank_of, ColumnGroups, Direction};
 use super::*;
 use serde_json::json;
 
@@ -32,23 +33,27 @@ pub(super) struct FreedomReport {
 
 impl Engine {
     /// The freedom report for the solved sketch. `basis` is the Jacobian's null
-    /// space over the free columns (`point_cols`), `jac` its rows (one per entry of
+    /// space over the free columns (`point_cols`) in `groups`, `of_group` each
+    /// group's directions in it, `jac` its rows (one per entry of
     /// `row_owner`, the index of the constraint each row states), and `conflicting`
     /// the constraint ids already named as conflicting (never also named redundant).
     pub(super) fn freedom_report(
         &self,
-        basis: &[Vec<f64>],
+        basis: &[Direction],
+        of_group: &[Vec<usize>],
+        groups: &ColumnGroups,
         point_cols: &[Option<(usize, usize)>],
         jac: &[Vec<f64>],
         row_owner: &[usize],
         conflicting: &[Value],
     ) -> FreedomReport {
         // Each basis vector scaled to unit max-norm, so no one vector dominates.
-        let unit: Vec<Vec<f64>> = basis
+        let unit: Vec<Direction> = basis
             .iter()
             .map(|v| {
-                let m = v.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
-                if m > 0.0 { v.iter().map(|x| x / m).collect() } else { v.clone() }
+                let m = v.values.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
+                let values = if m > 0.0 { v.values.iter().map(|x| x / m).collect() } else { v.values.clone() };
+                Direction { group: v.group, values }
             })
             .collect();
 
@@ -58,10 +63,15 @@ impl Engine {
             // The 2x2 Gram matrix of the point's motion over the null space: its
             // eigenvectors are the point's free directions, its rank their count.
             let (mut gxx, mut gxy, mut gyy) = (0.0f64, 0.0f64, 0.0f64);
-            for v in &unit {
-                gxx += v[cx] * v[cx];
-                gxy += v[cx] * v[cy];
-                gyy += v[cy] * v[cy];
+            let ((group_x, x), (group_y, y)) = (groups.of[cx], groups.of[cy]);
+            for v in of_group[group_x].iter().map(|&k| &unit[k].values) {
+                gxx += v[x] * v[x];
+                if group_x == group_y {
+                    gxy += v[x] * v[y];
+                }
+            }
+            for v in of_group[group_y].iter().map(|&k| &unit[k].values) {
+                gyy += v[y] * v[y];
             }
             let half_tr = 0.5 * (gxx + gyy);
             let det = gxx * gyy - gxy * gxy;
@@ -117,8 +127,16 @@ impl Engine {
             } else {
                 // The rank of the null space restricted to the geometry's columns:
                 // how many independent ways its points can still move together.
-                let rows: Vec<Vec<f64>> = unit.iter().map(|v| cols.iter().map(|&c| v[c]).collect()).collect();
-                rank_and_nullspace(rows, unit.len(), cols.len()).0
+                let mut near: Vec<usize> = cols.iter().map(|&c| groups.of[c].0).collect();
+                near.sort_unstable();
+                near.dedup();
+                let mut directions: Vec<usize> = near.iter().flat_map(|&g| of_group[g].iter().copied()).collect();
+                directions.sort_unstable();
+                let rows = directions
+                    .into_iter()
+                    .map(|k| (k, cols.iter().map(|&c| unit[k].at(groups, c)).collect::<Vec<f64>>()))
+                    .filter(|(_, row)| row.iter().any(|&v| v != 0.0));
+                rank_of(rows, unit.len(), cols.len(), DOF_RANK_REL_TOL)
             };
             geometries.insert(key, json!(dof));
         }
@@ -126,7 +144,8 @@ impl Engine {
         // Redundant constraints: walk the rows in order, keeping an orthonormal basis
         // of the span so far; a constraint none of whose rows adds to it says
         // nothing the earlier ones did not.
-        let mut span: Vec<Vec<f64>> = Vec::new();
+        // The rows of another group share no column with a row.
+        let mut spans: Vec<Vec<Vec<f64>>> = groups.columns.iter().map(|_| Vec::new()).collect();
         let mut adds = vec![false; self.constraints.len()];
         let mut has_rows = vec![false; self.constraints.len()];
         for (row, &owner) in jac.iter().zip(row_owner) {
@@ -135,8 +154,10 @@ impl Engine {
                 continue;
             }
             has_rows[owner] = true;
-            let mut rest = row.clone();
-            for q in &span {
+            let Some(group) = groups.of_row(row) else { continue };
+            let span = &mut spans[group];
+            let mut rest: Vec<f64> = groups.columns[group].iter().map(|&c| row[c]).collect();
+            for q in span.iter() {
                 let d: f64 = rest.iter().zip(q).map(|(a, b)| a * b).sum();
                 for (r, qv) in rest.iter_mut().zip(q) {
                     *r -= d * qv;

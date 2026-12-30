@@ -45,10 +45,7 @@ impl EngineState {
     /// The assembly's studies that carry a published motion, in block order.
     pub fn instructions_published_motions(&self) -> Result<Vec<PublishedMotion>, String> {
         let (document, signature) = self.instructions_target_document()?;
-        let block = match document.get(BLOCK_KEY) {
-            None | Some(Value::Null) => return Ok(Vec::new()),
-            Some(block) => Simulation::from_value(block)?,
-        };
+        let Some(block) = Simulation::stored(document.get(BLOCK_KEY))? else { return Ok(Vec::new()) };
         Ok(block
             .studies
             .iter()
@@ -73,10 +70,8 @@ impl EngineState {
     /// Returns the study id.
     pub fn instructions_attach_motion(&mut self, step: &str, study: Option<&str>) -> Result<String, String> {
         let (document, signature) = self.instructions_target_document()?;
-        let block = match document.get(BLOCK_KEY) {
-            None | Some(Value::Null) => return Err("the assembly has no motion study: publish one in the Simulation workbench".into()),
-            Some(block) => Simulation::from_value(block)?,
-        };
+        let block = Simulation::stored(document.get(BLOCK_KEY))?
+            .ok_or("the assembly has no motion study: publish one in the Simulation workbench")?;
         let published: Vec<_> = block.studies.iter().filter(|s| s.motion.is_some()).collect();
         let study = match study {
             Some(id) => block.study(id).ok_or_else(|| format!("the assembly has no study '{id}'"))?,

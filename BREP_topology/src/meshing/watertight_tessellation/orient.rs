@@ -3,7 +3,7 @@ use super::*;
 /// Watertight tessellation of a closed solid: coincident triangulation along
 /// every shared edge, density driven by `chord_tolerance`.
 pub fn tessellate_brep_watertight(solid: &BrepSolid, chord_tolerance: f64) -> Result<Mesh, String> {
-    tessellate_with_samples(solid, chord_tolerance, None, None)
+    tessellate_with_samples(solid, chord_tolerance, MeshPurpose::Question, None, None)
 }
 
 /// Hard triangle limit for a mesh exported at explicit quality.
@@ -19,13 +19,14 @@ pub fn tessellate_brep_for_export(
     chord_tolerance: f64,
     angle: f64,
 ) -> Result<Mesh, String> {
-    tessellate_brep_for_export_with_uv(solid, chord_tolerance, angle, None)
+    tessellate_brep_for_export_with_uv(solid, chord_tolerance, angle, MeshPurpose::Question, None)
 }
 
 pub(super) fn tessellate_brep_for_export_with_uv(
     solid: &BrepSolid,
     chord_tolerance: f64,
     angle: f64,
+    purpose: MeshPurpose,
     captured: Option<&mut super::spline_chord_audit::CapturedUvs>,
 ) -> Result<Mesh, String> {
     if !chord_tolerance.is_finite() || chord_tolerance <= 0.0 {
@@ -35,10 +36,10 @@ pub(super) fn tessellate_brep_for_export_with_uv(
         return Err("export angle must be greater than zero and at most 180 degrees".into());
     }
     let _angle = ExportAngleScope::set(Some(angle));
-    if let Some(mesh) = super::display_cylinder::export_revolution_mesh(solid, chord_tolerance) {
+    if let Some(mesh) = super::display_cylinder::export_revolution_mesh(solid, chord_tolerance, purpose) {
         return Ok(mesh);
     }
-    tessellate_with_samples_and_uv(solid, chord_tolerance, None, None, captured)
+    tessellate_with_samples_and_uv(solid, chord_tolerance, purpose, None, None, captured)
 }
 
 /// Tessellate with certified shared edge samples and typed edge failures.
@@ -48,31 +49,34 @@ pub fn tessellate_brep_watertight_checked(solid: &BrepSolid, chord_tolerance: f6
         return Err(TessellationError::Geometry("chord tolerance must be positive and finite".into()));
     }
     let samples = sample_all_edges_checked(solid, chord_tolerance, true)?;
-    tessellate_with_samples(solid, chord_tolerance, Some(&samples), None).map_err(Into::into)
+    tessellate_with_samples(solid, chord_tolerance, MeshPurpose::Question, Some(&samples), None).map_err(Into::into)
 }
 
 pub(super) fn tessellate_with_samples(
     solid: &BrepSolid,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     samples: Option<&HashMap<u64, EdgeSamples>>,
     display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
 ) -> Result<Mesh, String> {
-    tessellate_with_samples_and_uv(solid, chord_tolerance, samples, display_chords, None)
+    tessellate_with_samples_and_uv(solid, chord_tolerance, purpose, samples, display_chords, None)
 }
 
 pub(super) fn tessellate_with_samples_and_uv(
     solid: &BrepSolid,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     samples: Option<&HashMap<u64, EdgeSamples>>,
     display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
     captured: Option<&mut super::spline_chord_audit::CapturedUvs>,
 ) -> Result<Mesh, String> {
-    tessellate_with_parts(solid, chord_tolerance, samples, display_chords, captured, None)
+    tessellate_with_parts(solid, chord_tolerance, purpose, samples, display_chords, captured, None)
 }
 
 pub(super) fn tessellate_with_parts(
     solid: &BrepSolid,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     samples: Option<&HashMap<u64, EdgeSamples>>,
     display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
     captured: Option<&mut super::spline_chord_audit::CapturedUvs>,
@@ -98,12 +102,10 @@ pub(super) fn tessellate_with_parts(
     let profile = crate::watertight_tessellation::profile::begin();
     let (mut mesh, already_finished) = if let Some(samples) = samples {
         super::stride_encode::tessellate_faces_stride_with_parts(
-            solid, samples, chord_tolerance, 1, 0, None, display_chords, captured, parts,
+            solid, samples, chord_tolerance, purpose, 1, 0, None, display_chords, captured, parts,
         )?
-    } else if let Some(captured) = captured {
-        (super::stride_encode::tessellate_face_stride_with_uv(solid, chord_tolerance, 1, 0, Some(captured))?.0, false)
     } else {
-        (tessellate_brep_watertight_face_stride(solid, chord_tolerance, 1, 0)?, false)
+        (super::stride_encode::tessellate_face_stride_with_uv(solid, chord_tolerance, purpose, 1, 0, captured)?.0, false)
     };
     if already_finished {
         crate::watertight_tessellation::profile::end(profile, chord_tolerance, mesh.indices.len() / 3);

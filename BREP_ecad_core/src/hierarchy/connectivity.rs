@@ -346,6 +346,7 @@ impl Document {
             nets,
             diagnostics,
             references: self.components.iter().map(|c| (c.id, c.reference.clone())).collect(),
+            values: self.components.iter().map(|c| (c.id, c.value.clone())).collect(),
         }
     }
 }

@@ -141,6 +141,8 @@ pub(super) fn clip_display_all(display: &mut SolidDisplay, planes: &[Plane]) {
         return;
     }
     display.viewport = None;
+    // The cut is made from the ordinary mesh.
+    display.picture = None;
     let kept = |p: [f64; 3]| planes.iter().any(|plane| signed(plane, p) >= 0.);
     let mut mesh = DisplayMesh::default();
     // Per plane, the solid's section by it: the caps' boundary.

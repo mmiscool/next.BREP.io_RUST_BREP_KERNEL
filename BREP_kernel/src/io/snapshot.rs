@@ -140,7 +140,7 @@ fn seal(mut container: Vec<u8>) -> String {
 /// FNV-1a 64 over the container bytes — cheap, dependency-free corruption
 /// detection (not cryptographic; the payload is a local cache, not an input
 /// trust boundary).
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in bytes {
         hash ^= byte as u64;

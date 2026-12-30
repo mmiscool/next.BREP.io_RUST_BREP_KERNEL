@@ -207,10 +207,12 @@ impl Simulation {
         Ok(block)
     }
 
-    /// Read the block out of a whole document, if it has one.
-    pub fn from_document(document: &Value) -> Result<Option<Self>, String> {
-        match document.get(BLOCK_KEY) {
+    /// The block a document stores, if it has one. `{"motions": []}` is none:
+    /// the app before this one wrote it into every file.
+    pub fn stored(block: Option<&Value>) -> Result<Option<Self>, String> {
+        match block {
             None | Some(Value::Null) => Ok(None),
+            Some(block) if *block == serde_json::json!({"motions": []}) => Ok(None),
             Some(block) => Self::from_value(block).map(Some),
         }
     }

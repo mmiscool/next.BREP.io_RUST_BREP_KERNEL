@@ -9,7 +9,7 @@ struct Node {
     children: Option<(usize, usize)>,
 }
 
-pub(super) struct BoxIndex {
+pub(crate) struct BoxIndex {
     boxes: Vec<[f64; 4]>,
     order: Vec<usize>,
     nodes: Vec<Node>,
@@ -21,7 +21,7 @@ fn apart(a: [f64; 4], b: [f64; 4], margin: f64) -> bool {
 }
 
 impl BoxIndex {
-    pub(super) fn new(boxes: &[[f64; 4]]) -> Self {
+    pub(crate) fn new(boxes: &[[f64; 4]]) -> Self {
         let (order, overflow) = (0..boxes.len()).partition(|&i| {
             boxes[i].iter().all(|x| x.is_finite())
                 && boxes[i][0] <= boxes[i][1] && boxes[i][2] <= boxes[i][3]
@@ -60,7 +60,7 @@ impl BoxIndex {
     /// Visit exactly the boxes for which the original separation test is
     /// false. Stop as soon as a visitor returns true. Traversal order is
     /// intentionally unspecified; consumers needing authored order sort ids.
-    pub(super) fn visit(&self, query: [f64; 4], margin: f64, mut visitor: impl FnMut(usize) -> bool) -> bool {
+    pub(crate) fn visit(&self, query: [f64; 4], margin: f64, mut visitor: impl FnMut(usize) -> bool) -> bool {
         if !self.nodes.is_empty() && self.visit_node(0, query, margin, &mut visitor) {
             return true;
         }

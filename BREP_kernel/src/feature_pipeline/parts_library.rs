@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 
 use crate::feature_pipeline::component::NestedConstraint;
 use crate::feature_pipeline::{
-    execute_feature, scene_metadata, sheet_metal, Env, FeatureDescriptor, HistoryRequest,
+    scene_metadata, sheet_metal, Env, FeatureDescriptor, HistoryRequest,
     PortRecord, SceneMap,
 };
 use crate::BrepSolid;
@@ -77,7 +77,11 @@ use wasm_bindgen::prelude::*;
 /// new document builds differently, it forces the ACOMP self-heal lane on the
 /// next run even with a readable snapshot, and clears when the heal rewrites
 /// the snapshot.
+///
+/// An entry the app cannot read (a newer shape, or damage) is still an entry:
+/// see [`Self::unreadable`]. It never makes the library around it unreadable.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct PartsLibraryEntry {
     #[serde(rename = "sourceKey", default)]
     pub source_key: String,
@@ -134,6 +138,75 @@ pub struct PartsLibraryEntry {
     /// so the per-feature cache hook never re-hashes a large document.
     #[serde(skip)]
     pub doc_hash: u64,
+    /// Why this entry could not be read, when it could not. `document` then
+    /// holds the WHOLE stored entry as it was, and that is what is written
+    /// out again: the store keeps it, its name stays taken, nothing replaces
+    /// or collects it, and its instances fail saying why.
+    #[serde(skip)]
+    pub unreadable: Option<String>,
+}
+
+impl Serialize for PartsLibraryEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.unreadable.is_some() {
+            return Serialize::serialize(&self.document, serializer);
+        }
+        // The derived one (`remote = "Self"`): an inherent function.
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PartsLibraryEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = <serde_json::Value as Deserialize>::deserialize(deserializer)?;
+        if let Some(reason) = unreadable_library_entry(&stored) {
+            return Ok(Self { document: stored, unreadable: Some(reason), ..Self::default() });
+        }
+        Self::deserialize(stored).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Why `stored`, one value of a saved `partsLibrary`, cannot be read as an
+/// entry; `None` when it can. The part's document and snapshot, megabytes in
+/// a large assembly, are looked at in place and not copied.
+pub fn unreadable_library_entry(stored: &serde_json::Value) -> Option<String> {
+    let Some(entry) = stored.as_object() else {
+        return Some("it is not a parts-library entry".into());
+    };
+    // An entry without a document is an old, readable form: its snapshot alone.
+    let none = |key: &str| entry.get(key).is_none_or(|value| value.is_null() || value.as_str() == Some(""));
+    if none("document") && none("snapshot") {
+        return Some("it holds neither a part document nor a snapshot".into());
+    }
+    if entry.get("document").is_some_and(|document| !document.is_object() && !document.is_null()) {
+        return Some("its document is not a part document".into());
+    }
+    if entry.get("document").and_then(|document| document.get("features")).is_some_and(|features| !features.is_array()) {
+        return Some("the features of its document are not a list".into());
+    }
+    if entry.get("snapshot").is_some_and(|snapshot| !snapshot.is_string()) {
+        return Some("its snapshot is not text".into());
+    }
+    let rest = entry
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "document" | "snapshot"))
+        .map(|(key, value)| (key.as_str(), value));
+    let rest = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(rest);
+    PartsLibraryEntry::deserialize(rest).err().map(|error| error.to_string())
+}
+
+/// What a person reads where `what` of a model cannot be read.
+pub fn unreadable_sentence(what: &str, many: bool) -> String {
+    let (was, is, it, kept) = if many { ("were", "are", "them", "They are kept as they are") } else { ("was", "is", "it", "It is kept as it is") };
+    format!("{what} of this model {was} made with a newer version of the app (or {is} damaged). {kept}; update the app to change {it}.")
+}
+
+/// What a person reads where a part of the library cannot be read.
+pub fn unreadable_part_sentence(part_name: &str) -> String {
+    format!(
+        "The part '{part_name}' of this model was made with a newer version of the app (or is damaged). \
+         It is kept as it is; update the app to use it."
+    )
 }
 
 /// The constraint rows and solved poses of the run that made an entry's
@@ -160,7 +233,7 @@ pub struct SavedRows {
     pub poses: BTreeMap<String, Vec<String>>,
 }
 
-fn document_stamp(document: &serde_json::Value) -> String {
+pub(super) fn document_stamp(document: &serde_json::Value) -> String {
     format!("{:016x}", stable_json_hash(document))
 }
 
@@ -456,7 +529,7 @@ pub(crate) fn clear_all() {
 /// and (as adjacent literals) the `execute_feature` match arm, so they can
 /// never disagree on what counts as a component instance.
 pub(crate) fn is_acomp_type(feature_type: &str) -> bool {
-    matches!(feature_type, "ACOMP" | "ASSEMBLY COMPONENT")
+    super::canonical_type(feature_type) == "ACOMP"
 }
 
 /// Merge a request's `partsLibrary` block into the root store (start of every
@@ -477,9 +550,16 @@ pub(crate) fn ingest(request_map: &PartsLibraryMap) {
                 continue;
             }
             let mut entry = incoming.clone();
+            if entry.unreadable.is_some() {
+                entry.doc_hash = stable_json_hash(&entry.document);
+                root.insert(name.clone(), entry);
+                seeded = true;
+                continue;
+            }
             // A loaded block's entry gets the same stamp as an inserted one, so a
             // document saved before per-loop ids existed picks them up on open.
             stamp_document_loop_ids(&mut entry.document);
+            hold_part(&mut entry.document, &mut entry.nested_rows);
             entry.doc_hash = stable_json_hash(&entry.document);
             // A document saved before parts carried their ports heals once.
             entry.dirty = needs_port_heal(&entry);
@@ -589,17 +669,27 @@ pub fn install_parts_library(incoming: &PartsLibraryMap) -> bool {
         });
         for (name, entry) in incoming {
             let mut document = entry.document.clone();
-            stamp_document_loop_ids(&mut document);
+            let mut nested_rows = entry.nested_rows.clone();
+            if entry.unreadable.is_none() {
+                stamp_document_loop_ids(&mut document);
+                hold_part(&mut document, &mut nested_rows);
+            }
             let doc_hash = stable_json_hash(&document);
             // Same part: keep the RESIDENT copy — it may carry a heal this
             // side derived and the sender never saw. Decided on the document
             // alone, so a kept entry is neither cloned nor derived.
             if root.get(name).is_some_and(|resident| {
-                identity(resident) == (entry.source_key.as_str(), entry.source_signature.as_str(), doc_hash)
+                resident.unreadable.is_some() == entry.unreadable.is_some()
+                    && identity(resident) == (entry.source_key.as_str(), entry.source_signature.as_str(), doc_hash)
             }) {
                 continue;
             }
-            let mut entry = PartsLibraryEntry { document, doc_hash, ..entry.clone() };
+            let mut entry = PartsLibraryEntry { document, doc_hash, nested_rows, ..entry.clone() };
+            if entry.unreadable.is_some() {
+                root.insert(name.clone(), entry);
+                changed = true;
+                continue;
+            }
             entry.dirty = needs_port_heal(&entry);
             entry.adopt_saved_rows();
             match root.get(name) {
@@ -607,7 +697,7 @@ pub fn install_parts_library(incoming: &PartsLibraryMap) -> bool {
                 // attribute edit): take its document and signature, but the
                 // resident snapshot and ports still describe it — keep them, and
                 // any heal they carry, rather than rebuilding the part.
-                Some(resident) if same_stamped_build(&resident.document, &entry.document) => {
+                Some(resident) if resident.unreadable.is_none() && same_stamped_build(&resident.document, &entry.document) => {
                     entry.snapshot = resident.snapshot.clone();
                     entry.snapshot_producer = resident.snapshot_producer.clone();
                     entry.ports = resident.ports.clone();
@@ -759,12 +849,19 @@ pub(crate) fn gc_after_rebuild(request: &HistoryRequest) {
     let dropped = ROOT.with(|root| {
         let mut root = root.borrow_mut();
         let before = root.len();
-        root.retain(|name, entry| referenced.contains(name) || super::links::preparations::is_prepared_part(&entry.document));
+        root.retain(|name, entry| referenced.contains(name) || entry.unreadable.is_some() || super::links::preparations::is_prepared_part(&entry.document));
         before != root.len()
     });
     if dropped {
         bump_revision();
     }
+}
+
+/// The document of the part `name` that a component of `document` is made of,
+/// as the build finds it ([`run_inspected_document`]): in the document's own
+/// `partsLibrary`, never in that of a document it is a part of.
+pub(super) fn own_part<'a>(document: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    document.get("partsLibrary")?.get(name)?.get("document")
 }
 
 // ===========================================================================
@@ -799,7 +896,7 @@ fn run_inspected_document(
     pmi: Option<&mut Option<crate::feature_pipeline::pmi::PmiReport>>,
     visitor: Option<&mut dyn FnMut(&SceneMap)>,
 ) -> Result<IsolatedRun, String> {
-    let mut request: HistoryRequest = serde_json::from_value(document.clone())
+    let mut request: HistoryRequest = super::request_of(document)
         .map_err(|error| format!("embedded part document does not parse: {error}"))?;
     // A stale editor stop point saved into a library part must not silently
     // truncate the part on every heal.
@@ -884,8 +981,12 @@ fn run_isolated_features(
     let mut results = Vec::with_capacity(request.features.len());
     let mut all_handles: Vec<u32> = Vec::new();
     let mut error: Option<String> = None;
-    for descriptor in &request.features {
-        let result = execute_feature(descriptor, &env, &scene);
+    let later = super::later_features::LaterFeatures::of(request);
+    for (index, descriptor) in request.features.iter().enumerate() {
+        let mut result = super::execute_feature_with_later(descriptor, &env, &scene, None, later.rejoin_in_a_part(index), super::rim_halves::of(request, descriptor));
+        if later.unknown(index) && super::later_features::builds_by_followers(descriptor) {
+            result.snapshot_warnings.push(format!("{}: {}", result.id, super::later_features::UNKNOWN_IN_A_PART));
+        }
         scene.apply(&result);
         all_handles.extend(result.added.iter().map(|added| added.handle));
         // Replicate the loop's producer stamp so the snapshot carries the same
@@ -1240,6 +1341,9 @@ fn unique_name(root: &PartsLibraryMap, requested: &str) -> String {
 /// it adds is durability: a stored id survives deleting the edge it was derived
 /// from, which derivation alone cannot. See `features/sketch/loop_ids`.
 fn stamp_document_loop_ids(document: &mut serde_json::Value) {
+    // A part saved before its features named their faces the way they do now
+    // has its stored references brought over, at every door as on open.
+    crate::feature_pipeline::naming_update::update_face_names(document);
     let Some(features) = document
         .get_mut("features")
         .and_then(serde_json::Value::as_array_mut)
@@ -1257,6 +1361,18 @@ fn stamp_document_loop_ids(document: &mut serde_json::Value) {
             continue;
         };
         crate::feature_pipeline::assign_sketch_loop_ids(sketch);
+    }
+}
+
+/// Write down what followed each feature of a loaded part, once
+/// ([`super::hold_later`]). The part builds as before, so the rows saved with
+/// it follow its document's new hash.
+fn hold_part(document: &mut serde_json::Value, rows: &mut Option<SavedRows>) {
+    let before = rows.as_ref().map(|_| document_stamp(document));
+    if super::hold_later::hold_later(document).written {
+        if let Some(rows) = rows.as_mut().filter(|rows| before.as_ref() == Some(&rows.document)) {
+            rows.document = document_stamp(document);
+        }
     }
 }
 
@@ -1300,7 +1416,7 @@ pub fn add_part_to_library_impl(
     }
     let reused = ROOT.with(|root| {
         root.borrow().iter().find_map(|(entry_name, entry)| {
-            (entry.source_key == source_key && entry.source_signature == source_signature)
+            (entry.unreadable.is_none() && entry.source_key == source_key && entry.source_signature == source_signature)
                 .then(|| entry_name.clone())
         })
     });
@@ -1312,6 +1428,7 @@ pub fn add_part_to_library_impl(
     // Stamp BEFORE the hash and the snapshot so both describe the stored form —
     // a later re-stamp then finds nothing to change and cannot dirty the entry.
     stamp_document_loop_ids(&mut document);
+    super::hold_later::hold_later(&mut document);
     let RebuiltPart { snapshot, ports, nested_constraints, nested_poses, snapshot_warnings, .. } = rebuild_part(&document)
         .map_err(|error| format!("add_part_to_library: {error}"))?;
     let mut entry = PartsLibraryEntry {
@@ -1326,6 +1443,7 @@ pub fn add_part_to_library_impl(
         nested_constraints: Some(nested_constraints),
         nested_poses,
         nested_rows: None,
+        unreadable: None,
     };
     entry.save_rebuilt_rows(snapshot_warnings);
     let final_name = ROOT.with(|root| {
@@ -1368,6 +1486,7 @@ pub fn refresh_library_entry_impl(
         .map_err(|error| format!("refresh_library_entry: {error}"))?;
     // Stamped before the hash, as in `add_part_to_library`.
     stamp_document_loop_ids(&mut document);
+    super::hold_later::hold_later(&mut document);
     ROOT.with(|root| {
         let mut root = root.borrow_mut();
         let Some(entry) = root.get_mut(name) else {
@@ -1375,6 +1494,9 @@ pub fn refresh_library_entry_impl(
                 "refresh_library_entry: no parts-library entry named '{name}'"
             ));
         };
+        if entry.unreadable.is_some() {
+            return Err(unreadable_part_sentence(name));
+        }
         let rebuild = !same_stamped_build(&entry.document, &document);
         entry.source_signature = source_signature.to_string();
         entry.doc_hash = stable_json_hash(&document);
@@ -1410,6 +1532,7 @@ pub fn same_build(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     let stamped = |document: &serde_json::Value| {
         let mut document = document.clone();
         stamp_document_loop_ids(&mut document);
+        super::hold_later::hold_later(&mut document);
         document
     };
     same_stamped_build(&stamped(a), &stamped(b))
@@ -1442,19 +1565,23 @@ fn follow_rows(
     new: &serde_json::Value,
     same_build: impl FnOnce() -> bool,
 ) {
-    let stamp = |document: &serde_json::Value| {
+    // The document's stamp as a door leaves it, and as one did before it
+    // wrote down what follows each feature.
+    let stamps = |document: &serde_json::Value| {
         let mut document = document.clone();
         stamp_document_loop_ids(&mut document);
-        document_stamp(&document)
+        let before = document_stamp(&document);
+        super::hold_later::hold_later(&mut document);
+        [document_stamp(&document), before]
     };
     let Some(object) = entry.as_object_mut() else { return };
     let taken_from_old = object
         .get("nestedRows")
         .and_then(|rows| rows.get("document"))
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|document| document == stamp(old));
+        .is_some_and(|document| stamps(old).iter().any(|stamp| stamp == document));
     if taken_from_old && same_build() {
-        object["nestedRows"]["document"] = serde_json::Value::String(stamp(new));
+        object["nestedRows"]["document"] = serde_json::Value::String(stamps(new)[0].clone());
     } else {
         object.remove("nestedRows");
     }

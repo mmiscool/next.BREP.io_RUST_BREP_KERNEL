@@ -1640,12 +1640,24 @@ fn miter_distance_with_neighbours(
     // miter, which no farther edge can undercut; a tangent edge's interior
     // reads Euclidean, and a farther edge may still read nearer.
     let mut best = f64::INFINITY;
+    let mut beside: Vec<u64> = Vec::new();
     for &(past, edge, at_vertex) in &readings {
         if height.max(past) >= best {
             break;
         }
+        // Beside the interior of a tangent edge the foot has not turned the
+        // corner at that edge's end: an edge nearest there by that corner
+        // alone has no miter over it (the wall of a pocket with a rounded
+        // floor read max(h, past) = 1.163 under its round, against 1.401).
+        if at_vertex && !beside.is_empty() {
+            let near = nearest_end_vertex(edge, foot)?;
+            if beside.contains(&near) {
+                continue;
+            }
+        }
         if !at_vertex && tangent(edge)? {
             best = best.min(height.hypot(past));
+            beside.extend([edge.start_vertex_id, edge.end_vertex_id]);
         } else if at_vertex && vertex_edges_all_tangent(edge, foot, edges, tangent)? {
             best = best.min(height.hypot(past));
         } else {
@@ -1726,6 +1738,13 @@ fn miter_distance_with_neighbours(
         }
     }
     Ok(Some(best))
+}
+
+/// The vertex at the end of `edge` nearest `foot`.
+fn nearest_end_vertex(edge: &EdgeRecord, foot: Vec3) -> Result<u64, KernelRefusal> {
+    let start = edge.curve.evaluate(edge.t0).or_refuse(KernelStage::Refine, "evaluate")?;
+    let end = edge.curve.evaluate(edge.t1).or_refuse(KernelStage::Refine, "evaluate")?;
+    Ok(if start.sub(foot).length() <= end.sub(foot).length() { edge.start_vertex_id } else { edge.end_vertex_id })
 }
 
 /// Whether every non-degenerate edge of the face meeting `edge` at its end
@@ -2978,7 +2997,7 @@ pub(super) fn fragment_has_sustained_source_contact(
 }
 
 
-/// Lane P3b row 6: one open sheet solid holding every imprint operand of a
+/// One open sheet solid holding every imprint operand of a
 /// shell (the carriers, then the retained source faces the walls are cut
 /// against), with face, loop, coedge, edge and vertex ids renumbered per
 /// member so nothing collides, and the lookups that map a composite face or

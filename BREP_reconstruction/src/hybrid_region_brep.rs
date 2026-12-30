@@ -163,11 +163,11 @@ struct RegionBoundary {
 
 struct LocalRegions {
     triangle_regions: Vec<u32>,
-    planes: HashMap<u32, PlaneInfo>,
-    cylinders: HashMap<u32, CylinderCarrier>,
-    cones: HashMap<u32, ConeCarrier>,
-    spheres: HashMap<u32, SphereCarrier>,
-    tori: HashMap<u32, TorusCarrier>,
+    planes: BTreeMap<u32, PlaneInfo>,
+    cylinders: BTreeMap<u32, CylinderCarrier>,
+    cones: BTreeMap<u32, ConeCarrier>,
+    spheres: BTreeMap<u32, SphereCarrier>,
+    tori: BTreeMap<u32, TorusCarrier>,
     local_to_original: HashMap<u32, u32>,
     count: usize,
     stats: HybridBrepStats,
@@ -2704,7 +2704,7 @@ fn join_cone_pieces(
     if !joined {
         return;
     }
-    let mut target = HashMap::<u32, u32>::new();
+    let mut target = BTreeMap::<u32, u32>::new();
     for &r in lead.keys() {
         let top = root(&lead, r);
         if top != r {
@@ -3046,6 +3046,8 @@ fn join_noisy_planar_fragments(
             }
         }
     }
+    // The runs and their pieces are walked, and summed over, in one order, whatever order the map gave.
+    neighbours.iter_mut().for_each(|beside| beside.sort_unstable());
     let mut seen = vec![false; triangle_count];
     let mut joins = Vec::new();
     for start in 0..triangle_count {
@@ -5331,11 +5333,11 @@ fn local_regions(
     switches: HybridSwitches,
     parent: Option<&[usize]>,
 ) -> Result<LocalRegions, String> {
-    let mut original_cylinders = HashMap::<u32, CylinderCarrier>::new();
-    let mut original_cones = HashMap::<u32, ConeCarrier>::new();
-    let mut original_spheres = HashMap::<u32, SphereCarrier>::new();
-    let mut original_tori = HashMap::<u32, TorusCarrier>::new();
-    let mut original_planes = HashMap::<u32, PlaneInfo>::new();
+    let mut original_cylinders = BTreeMap::<u32, CylinderCarrier>::new();
+    let mut original_cones = BTreeMap::<u32, ConeCarrier>::new();
+    let mut original_spheres = BTreeMap::<u32, SphereCarrier>::new();
+    let mut original_tori = BTreeMap::<u32, TorusCarrier>::new();
+    let mut original_planes = BTreeMap::<u32, PlaneInfo>::new();
     let mut unresolved_regions = BTreeSet::new();
     let mut retained = BTreeSet::<u32>::new();
     for region in regions {
@@ -5739,11 +5741,11 @@ fn local_regions(
         });
     }
     demotions.sort_by_key(|demotion| demotion.region);
-    let mut planes = HashMap::new();
-    let mut cylinders = HashMap::new();
-    let mut cones = HashMap::new();
-    let mut spheres = HashMap::new();
-    let mut tori = HashMap::new();
+    let mut planes = BTreeMap::new();
+    let mut cylinders = BTreeMap::new();
+    let mut cones = BTreeMap::new();
+    let mut spheres = BTreeMap::new();
+    let mut tori = BTreeMap::new();
     let mut original_to_local = HashMap::<u32, u32>::new();
     let mut local_to_original = HashMap::<u32, u32>::new();
     let mut next = 0_u32;
@@ -6266,7 +6268,7 @@ fn rewrite_traversals(boundaries: &mut [RegionBoundary], replacement: &[Vec<usiz
 fn pin_crossing_chain_ends(
     chains: &[Chain],
     vertices: &mut [Vec3],
-    cylinders: &HashMap<u32, CylinderCarrier>,
+    cylinders: &BTreeMap<u32, CylinderCarrier>,
     tolerance: f64,
 ) {
     for chain in chains {
@@ -6312,7 +6314,7 @@ fn same_cylinder_wall(first: CylinderCarrier, second: CylinderCarrier, tolerance
 /// that cross the same third cylinder one carrier, so both crossings share
 /// their tangent points and section ellipses.
 fn share_crossing_wall_carriers(
-    cylinders: &mut HashMap<u32, CylinderCarrier>,
+    cylinders: &mut BTreeMap<u32, CylinderCarrier>,
     chains: &[Chain],
     tolerance: f64,
 ) {
@@ -6387,7 +6389,7 @@ fn split_crossing_cylinder_chains(
     chains: Vec<Chain>,
     boundaries: &mut [RegionBoundary],
     vertices: &mut [Vec3],
-    cylinders: &HashMap<u32, CylinderCarrier>,
+    cylinders: &BTreeMap<u32, CylinderCarrier>,
     tolerance: f64,
 ) -> Vec<Chain> {
     let mut uses = HashMap::<usize, usize>::new();
@@ -6526,13 +6528,13 @@ fn chain_points(chain: &Chain, vertices: &[Vec3]) -> Vec<Vec3> {
 }
 
 fn snap_cylinder_axes(
-    cylinders: &mut HashMap<u32, CylinderCarrier>,
-    planes: &HashMap<u32, PlaneInfo>,
+    cylinders: &mut BTreeMap<u32, CylinderCarrier>,
+    planes: &BTreeMap<u32, PlaneInfo>,
     chains: &[Chain],
     vertices: &[Vec3],
     tolerance: f64,
     noisy: bool,
-    coaxial_cones: Option<&HashMap<u32, ConeCarrier>>,
+    coaxial_cones: Option<&BTreeMap<u32, ConeCarrier>>,
 ) -> Result<(), (u32, String)> {
     let mut snapped = HashMap::<u32, Vec<Vec3>>::new();
     for (&region, cylinder) in cylinders.iter() {
@@ -6647,9 +6649,9 @@ fn snap_cylinder_axes(
 }
 
 fn snap_cone_carriers(
-    cones: &mut HashMap<u32, ConeCarrier>,
-    cylinders: &HashMap<u32, CylinderCarrier>,
-    planes: &HashMap<u32, PlaneInfo>,
+    cones: &mut BTreeMap<u32, ConeCarrier>,
+    cylinders: &BTreeMap<u32, CylinderCarrier>,
+    planes: &BTreeMap<u32, PlaneInfo>,
     chains: &[Chain],
     vertices: &[Vec3],
     tolerance: f64,
@@ -6966,8 +6968,8 @@ fn ring_circle_center(points: &[Vec3], center: Vec3, axis: Vec3) -> Option<Vec3>
 fn common_arc_stations(
     chains: &[Chain],
     vertices: &[Vec3],
-    cylinders: &HashMap<u32, CylinderInfo>,
-    cones: &HashMap<u32, ConeInfo>,
+    cylinders: &BTreeMap<u32, CylinderInfo>,
+    cones: &BTreeMap<u32, ConeInfo>,
     tolerance: f64,
 ) -> HashMap<usize, f64> {
     // Per region: (chain, mean v, point count, mean station).
@@ -7033,7 +7035,7 @@ fn common_arc_stations(
 /// share, or the foot on one), when that move is within `tolerance`. A plane
 /// face then holds its own boundary, and a line between two planes joins
 /// points on both.
-fn place_plane_corners(vertices: &mut [Vec3], chains: &[Chain], planes: &HashMap<u32, PlaneInfo>, tolerance: f64) {
+fn place_plane_corners(vertices: &mut [Vec3], chains: &[Chain], planes: &BTreeMap<u32, PlaneInfo>, tolerance: f64) {
     let mut incident = BTreeMap::<usize, BTreeSet<u32>>::new();
     for chain in chains {
         let ends = [chain.vertices.first(), chain.vertices.last()];
@@ -7123,12 +7125,12 @@ fn radial(carrier: CylinderCarrier, point: Vec3) -> Vec3 {
 // An absent error message requests a periodic split rather than a carrier
 // demotion; an ordinary construction error retains its diagnostic.
 fn build_cylinder_surfaces(
-    carriers: &HashMap<u32, CylinderCarrier>,
+    carriers: &BTreeMap<u32, CylinderCarrier>,
     chains: &[Chain],
     vertices: &[Vec3],
     tolerance: f64,
-) -> Result<HashMap<u32, CylinderInfo>, (u32, Option<String>)> {
-    let mut result = HashMap::new();
+) -> Result<BTreeMap<u32, CylinderInfo>, (u32, Option<String>)> {
+    let mut result = BTreeMap::new();
     for (&region, &carrier) in carriers {
         let relevant = chains
             .iter()
@@ -7267,7 +7269,7 @@ fn build_cylinder_surfaces(
 /// move is kept only when every vertex then lies within the bar of the
 /// cone.
 fn apex_at_vertex(
-    carriers: &mut HashMap<u32, ConeCarrier>,
+    carriers: &mut BTreeMap<u32, ConeCarrier>,
     triangle_regions: &[u32],
     triangles: &[[usize; 3]],
     vertices: &[Vec3],
@@ -7317,7 +7319,7 @@ fn apex_at_vertex(
 }
 
 fn pointed_cone_regions(
-    carriers: &HashMap<u32, ConeCarrier>,
+    carriers: &BTreeMap<u32, ConeCarrier>,
     triangle_regions: &[u32],
     triangles: &[[usize; 3]],
     vertices: &[Vec3],
@@ -7357,16 +7359,16 @@ fn pointed_cone_regions(
 }
 
 fn build_cone_surfaces(
-    carriers: &HashMap<u32, ConeCarrier>,
+    carriers: &BTreeMap<u32, ConeCarrier>,
     pointed_cones: &BTreeSet<u32>,
-    cylinders: &HashMap<u32, CylinderInfo>,
+    cylinders: &BTreeMap<u32, CylinderInfo>,
     chains: &[Chain],
     vertices: &[Vec3],
     tolerance: f64,
     meridian_search: bool,
     search_past_cylinder: bool,
-) -> Result<HashMap<u32, ConeInfo>, (u32, String)> {
-    let mut result = HashMap::new();
+) -> Result<BTreeMap<u32, ConeInfo>, (u32, String)> {
+    let mut result = BTreeMap::new();
     for (&region, &carrier) in carriers {
         let relevant = chains
             .iter()
@@ -7554,17 +7556,17 @@ fn build_cone_surfaces(
 /// [`tilted_sphere_ring_edge`].
 #[allow(clippy::too_many_arguments)]
 fn build_sphere_surfaces(
-    carriers: &HashMap<u32, SphereCarrier>,
-    planes: &HashMap<u32, PlaneInfo>,
-    cylinders: &HashMap<u32, CylinderInfo>,
-    cones: &HashMap<u32, ConeInfo>,
+    carriers: &BTreeMap<u32, SphereCarrier>,
+    planes: &BTreeMap<u32, PlaneInfo>,
+    cylinders: &BTreeMap<u32, CylinderInfo>,
+    cones: &BTreeMap<u32, ConeInfo>,
     chains: &[Chain],
     vertices: &[Vec3],
     region_centroids: &HashMap<u32, Vec3>,
     region_samples: &HashMap<u32, Vec<Vec3>>,
     tolerance: f64,
-) -> Result<HashMap<u32, SphereInfo>, (u32, String)> {
-    let mut result = HashMap::new();
+) -> Result<BTreeMap<u32, SphereInfo>, (u32, String)> {
+    let mut result = BTreeMap::new();
     for (&region, &carrier) in carriers {
         let relevant = chains
             .iter()
@@ -7697,8 +7699,8 @@ fn sphere_patch_info(
     region: u32,
     carrier: SphereCarrier,
     relevant: &[&Chain],
-    cylinders: &HashMap<u32, CylinderInfo>,
-    cones: &HashMap<u32, ConeInfo>,
+    cylinders: &BTreeMap<u32, CylinderInfo>,
+    cones: &BTreeMap<u32, ConeInfo>,
     vertices: &[Vec3],
     samples: &[Vec3],
     tolerance: f64,
@@ -8368,8 +8370,8 @@ fn monotone_parameter_walk(values: &[f64], tolerance: f64) -> bool {
 fn snap_cylinder_ruling_vertices(
     vertices: &mut [Vec3],
     chains: &[Chain],
-    planes: &HashMap<u32, PlaneInfo>,
-    cylinders: &HashMap<u32, CylinderCarrier>,
+    planes: &BTreeMap<u32, PlaneInfo>,
+    cylinders: &BTreeMap<u32, CylinderCarrier>,
     tolerance: f64,
 ) {
     let mut incident = HashMap::<usize, BTreeSet<u32>>::new();
@@ -8585,10 +8587,10 @@ impl<'a> RevolveInfoRef<'a> {
 
 fn revolve_info<'a>(
     region: u32,
-    cylinders: &'a HashMap<u32, CylinderInfo>,
-    cones: &'a HashMap<u32, ConeInfo>,
-    spheres: &'a HashMap<u32, SphereInfo>,
-    tori: &'a HashMap<u32, TorusInfo>,
+    cylinders: &'a BTreeMap<u32, CylinderInfo>,
+    cones: &'a BTreeMap<u32, ConeInfo>,
+    spheres: &'a BTreeMap<u32, SphereInfo>,
+    tori: &'a BTreeMap<u32, TorusInfo>,
 ) -> Option<RevolveInfoRef<'a>> {
     cylinders
         .get(&region)
@@ -8603,11 +8605,11 @@ fn build_chain_edge(
     chain_index: usize,
     chain: &Chain,
     vertices: &[Vec3],
-    planes: &HashMap<u32, PlaneInfo>,
-    cylinders: &HashMap<u32, CylinderInfo>,
-    cones: &HashMap<u32, ConeInfo>,
-    spheres: &HashMap<u32, SphereInfo>,
-    tori: &HashMap<u32, TorusInfo>,
+    planes: &BTreeMap<u32, PlaneInfo>,
+    cylinders: &BTreeMap<u32, CylinderInfo>,
+    cones: &BTreeMap<u32, ConeInfo>,
+    spheres: &BTreeMap<u32, SphereInfo>,
+    tori: &BTreeMap<u32, TorusInfo>,
     tolerance: f64,
     switches: HybridSwitches,
     common_station: &HashMap<usize, f64>,
@@ -9598,15 +9600,15 @@ fn torus_coordinates(info: &TorusInfo, point: Vec3) -> [f64; 2] {
 /// tube angles stay clear of the template's tube seam at the outer equator.
 #[allow(clippy::too_many_arguments)]
 fn build_torus_surfaces(
-    carriers: &HashMap<u32, TorusCarrier>,
-    cylinders: &HashMap<u32, CylinderInfo>,
-    cones: &HashMap<u32, ConeInfo>,
+    carriers: &BTreeMap<u32, TorusCarrier>,
+    cylinders: &BTreeMap<u32, CylinderInfo>,
+    cones: &BTreeMap<u32, ConeInfo>,
     chains: &[Chain],
     vertices: &[Vec3],
     region_samples: &HashMap<u32, Vec<Vec3>>,
     tolerance: f64,
-) -> Result<HashMap<u32, TorusInfo>, (u32, String)> {
-    let mut result = HashMap::new();
+) -> Result<BTreeMap<u32, TorusInfo>, (u32, String)> {
+    let mut result = BTreeMap::new();
     for (&region, &original) in carriers {
         let relevant = chains
             .iter()
@@ -9835,11 +9837,11 @@ fn build_cone_face(
 
 fn sort_region_cycles(
     boundaries: &mut [RegionBoundary],
-    planes: &HashMap<u32, PlaneInfo>,
-    cylinders: &HashMap<u32, CylinderInfo>,
-    cones: &HashMap<u32, ConeInfo>,
-    spheres: &HashMap<u32, SphereInfo>,
-    tori: &HashMap<u32, TorusInfo>,
+    planes: &BTreeMap<u32, PlaneInfo>,
+    cylinders: &BTreeMap<u32, CylinderInfo>,
+    cones: &BTreeMap<u32, ConeInfo>,
+    spheres: &BTreeMap<u32, SphereInfo>,
+    tori: &BTreeMap<u32, TorusInfo>,
     chains: &[Chain],
     vertices: &[Vec3],
 ) {

@@ -19,6 +19,8 @@
 //!   by name. Nothing picked is the panel's empty state: no shell, and a
 //!   `NothingSelected` fulfilment says so. A document saved with the former
 //!   separate `inputParams.solid` (2026-10-31) folds it into `faces` on read.
+//! - `inputParams.wallGroups` — walls with their own thickness
+//!   ([`super::offset_shell_wall_groups`]).
 //! - `inputParams.replaceOriginalSolid` — `!= false` (default true) removes the
 //!   source solid, leaving only the shell.
 //!
@@ -63,30 +65,6 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
         Ok(result) => result,
         Err(error) => ctx.fail(error),
     }
-}
-
-/// True for the derived `{faceA}|{faceB}[n]` edge-name shape, optionally with
-/// a deterministic `_k` split-fragment suffix. Authored names never match.
-fn is_derived_edge_name(name: &str) -> bool {
-    if !name.contains('|') {
-        return false;
-    }
-    let Some(bracket) = name.rfind('[') else {
-        return false;
-    };
-    let rest = &name[bracket + 1..];
-    let Some(close) = rest.find(']') else {
-        return false;
-    };
-    let index = &rest[..close];
-    if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    let tail = &rest[close + 1..];
-    tail.is_empty()
-        || (tail.len() > 1
-            && tail.starts_with('_')
-            && tail[1..].chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Unique-name dedup: first occurrence = base, then
@@ -197,6 +175,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         }
     }
     if !result.unresolved.is_empty() {
+        result.note_did_nothing(&names);
         return Ok(result);
     }
     if solids.len() > 1 {
@@ -236,6 +215,11 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         (None, None) => unreachable!("every name resolved to a face or a solid"),
     };
     let opening_ids = opening.iter().map(|face| face.face_id).collect::<Vec<u64>>();
+    let walls = super::offset_shell_wall_groups::chosen(ctx, handle, &opening_ids, distance, &mut result)?;
+    if !result.unresolved.is_empty() {
+        result.note_did_nothing(&names.into_iter().chain(super::offset_shell_wall_groups::shell_walls_with_own_thickness(ctx.params)).collect::<Vec<_>>());
+        return Ok(result);
+    }
 
     // The target solid's scene name — the caller names the result `${targetSolid.name}_…`.
     let target_name = ctx
@@ -261,7 +245,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             .flat_map(|shell| &shell.faces)
             .filter_map(|face| face.name.as_ref().map(|name| (face.id, name.clone())))
             .collect();
-        let record = if opening_ids.is_empty() {
+        let record = if !walls.is_empty() {
+            crate::offset_shell_walls(solid, &opening_ids, distance, &walls)
+        } else if opening_ids.is_empty() {
             crate::offset_shell_closed(solid, distance)
         } else {
             crate::offset_shell(solid, &opening_ids, distance)
@@ -322,17 +308,6 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         .unwrap_or(true);
     let legacy_name = format!("{target_name}_{feature_id}");
     let new_name = if replace { target_name.clone() } else { legacy_name.clone() };
-    // The offset op splits opening-rim edges, so PROPAGATED derived names come
-    // through as stale `{A}|{B}[0]_2` fragments while references (and the caller
-    // display) use names derived from the FINAL face adjacency. Clear the
-    // derived-format names (authored names are kept) and let register_added's
-    // stamper re-derive every unnamed edge — without that stamp no post-shell
-    // edge reference (revolve axis / fillet on the shell rim) can resolve.
-    for edge in &mut shell.edges {
-        if edge.name.as_deref().is_some_and(is_derived_edge_name) {
-            edge.name = None;
-        }
-    }
     // A shell beside its kept source would carry the source's face names
     // (`Source` images) and fail the scene's naming contract; namespace it
     // the way the copy features do.
@@ -355,7 +330,7 @@ pub fn context_applicable(probe: &crate::feature_pipeline::SelectionProbe) -> bo
 }
 
 pub fn schema() -> serde_json::Value {
-    serde_json::json!({
+    let mut schema = serde_json::json!({
     "type": "O.S",
     "shortName": "O.S",
     "longName": "Offset Shell",
@@ -391,6 +366,8 @@ pub fn schema() -> serde_json::Value {
             "hint": "When enabled, remove the source solid and leave only the shell result in the scene."
         }
     }
-})
+});
+    super::offset_shell_wall_groups::add_to_schema(&mut schema["inputParamsSchema"]);
+    schema
 }
 

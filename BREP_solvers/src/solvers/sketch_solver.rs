@@ -420,6 +420,8 @@ mod drag;
 mod continuation;
 #[path = "sketch_solver/freedom.rs"]
 mod freedom;
+#[path = "sketch_solver/null_space.rs"]
+mod null_space;
 
 // ---------------------------------------------------------------------------
 // Tests

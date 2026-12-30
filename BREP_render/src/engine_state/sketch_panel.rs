@@ -96,6 +96,12 @@ impl EngineState {
         }
     }
 
+    /// Take back the queued notices that begin with `start`: another says the
+    /// same better.
+    pub fn withdraw_notices(&mut self, start: &str) {
+        self.notices.retain(|text| !text.starts_with(start));
+    }
+
     /// Drain the queued notices (the shell calls this once per frame and shows
     /// each as a toast).
     pub fn take_notices(&mut self) -> Vec<String> {

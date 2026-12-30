@@ -56,9 +56,6 @@ impl SolidBuilder<'_> {
     }
 
     pub(super) fn cover_reconciled_trim_extents(&self, faces: &mut [PendingFace]) {
-        if !switch!("BREP_STEP_RECONCILED_TRIM_EXTENT", true) {
-            return;
-        }
         let mut expanded = 0;
         for face in faces {
             let edges = face.bounds.iter().flat_map(|(loop_edges, _)| loop_edges)

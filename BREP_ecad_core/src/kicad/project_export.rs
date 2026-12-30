@@ -162,7 +162,7 @@ pub fn write_edition(
     let mut files = BTreeMap::from([
         (
             format!("{stem}.kicad_pro"),
-            write_settings(stem, &document.board.rules, edition),
+            write_settings(stem, &document.board, edition),
         ),
         (format!("{stem}.kicad_sch"), root_schematic),
         (format!("{stem}.kicad_pcb"), pcb::write(&project, &mut ids)),
@@ -459,7 +459,7 @@ impl<'a> Project<'a> {
             let net = match item.owner {
                 CopperRef::Track { track, .. } => &mut track_nets[track],
                 CopperRef::Via(via) => &mut via_nets[via],
-                CopperRef::Pad { .. } => continue,
+                CopperRef::Pad { .. } | CopperRef::Drawing { .. } => continue,
             };
             if net.replace(name).is_some_and(|old| old != name) {
                 return Err(format!(
@@ -534,7 +534,8 @@ fn definition_name(component: &Component, names: &mut BTreeSet<String>) -> Strin
     unreachable!()
 }
 
-fn write_settings(stem: &str, rules: &DesignRules, edition: Edition) -> String {
+fn write_settings(stem: &str, board: &crate::board::Board, edition: Edition) -> String {
+    let rules: &DesignRules = &board.rules;
     let mm = |um| f64::from(um) / 1000.;
     let mut settings = json!({
         "meta": { "filename": format!("{stem}.kicad_pro"), "version": 1 },
@@ -569,12 +570,22 @@ fn write_settings(stem: &str, rules: &DesignRules, edition: Edition) -> String {
         ("min_track_width", rules.min_track_width),
         ("min_via_diameter", rules.min_via_diameter),
         ("min_through_hole_diameter", rules.min_through_hole_diameter),
+        ("min_silk_clearance", (rules.silk_clearance != 0).then_some(rules.silk_clearance)),
     ] {
         if let Some(value) = value {
             settings["board"]["design_settings"]["rules"][key] = json!(mm(value));
         }
     }
     project_net_classes::write_settings(&mut settings, rules);
+    for (key, value) in &board.kept.rules {
+        settings["board"]["design_settings"]["rules"][key] = value.clone();
+    }
+    for class in settings["net_settings"]["classes"].as_array_mut().into_iter().flatten() {
+        let kept = class["name"].as_str().and_then(|name| board.kept.classes.get(name));
+        for (key, value) in kept.into_iter().flatten() {
+            class[key] = value.clone();
+        }
+    }
     format!("{settings:#}\n")
 }
 

@@ -182,6 +182,7 @@ fn quote(v:&Value)->String {
 }
 
 pub fn schedule(state:&EngineState)->Result<Value,String> {
+    state.body_readable()?;
     let mut list=state.weld_list();
     if state.history.document_block(KEY).is_none() { return Ok(list); }
     let plan=Plan::load(state)?;

@@ -78,7 +78,7 @@ pub(super) fn cap_conical_apex(
         else {
             return None;
         };
-        if *height <= tolerance || *rho0 <= tolerance || rho1 - rho0 <= tolerance {
+        if height.abs() <= tolerance || *rho0 <= tolerance || rho1 - rho0 <= tolerance {
             return None;
         }
         let k = (rho1 - rho0) / height;
@@ -105,7 +105,8 @@ pub(super) fn cap_conical_apex(
             .ok()?
             .sub(frame.origin)
             .dot(frame.axis);
-        if rim_z <= z + tolerance {
+        // Up the axis from the apex, or down it where the wall runs down (a mirrored one).
+        if (rim_z - z) * height.signum() <= tolerance {
             return None;
         }
         for step in 0..=16 {

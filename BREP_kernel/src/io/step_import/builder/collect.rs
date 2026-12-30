@@ -142,6 +142,7 @@ impl<'a> SolidBuilder<'a> {
         });
         self.edge_of_ref.insert(edge_ref, id);
         self.curve_ref_of_edge.insert(id, curve_ref);
+        self.edge_ref_of_edge.insert(id, edge_ref);
         if self.readings.is_some() {
             self.capture_written(id, Some(curve_ref), &written)?;
             let [w0, w1] = written.domain()?;
@@ -738,6 +739,7 @@ impl<'a> SolidBuilder<'a> {
     /// so any misaligned rim circles have already been re-seated onto the seam
     /// and the (existing) aligned stitch path applies uniformly.
     pub(super) fn finish_face(&mut self, pending: PendingFace) -> Result<FaceRecord, String> {
+        let _held = crate::pcurve::HeldPoleEnds::open(self.resolver.balls.holds(pending.face_ref));
         let PendingFace {
             face_ref,
             surface,
@@ -749,7 +751,7 @@ impl<'a> SolidBuilder<'a> {
         // Many files represent a full cylinder wall as TWO separate full-circle
         // loops (top + bottom) with no seam ruling; the kernel needs ONE loop
         // with explicit seam edges. Stitch them before building pcurves.
-        self.stitch_seam_circle_loops(&surface, &mut bounds)?;
+        self.stitch_seam_circle_loops(&surface, face_ref, surface_ref, &mut bounds)?;
 
         let mut loops = Vec::with_capacity(bounds.len());
         let outer: Vec<bool> = bounds.iter().map(|(_, is_outer)| *is_outer).collect();

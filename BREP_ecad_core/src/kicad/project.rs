@@ -13,14 +13,16 @@ use std::path::{Path, PathBuf};
 mod board_constraints;
 mod board_only;
 pub(crate) mod custom_rules;
+pub(crate) mod kept;
 mod hierarchy_source;
 mod fitting;
 mod images;
 pub mod models;
 mod notes;
 mod outline;
-mod footprint_texts;
-mod reference_text;
+mod part_fields;
+pub(in crate::kicad) mod footprint_texts;
+pub(in crate::kicad) mod field_text;
 mod saved_defaults;
 mod stackup;
 mod units;
@@ -170,12 +172,16 @@ pub struct Part {
     board_at: Point,
     board_rotation: u8,
     board_bottom: bool,
-    board_reference: crate::board::reference::ReferenceText,
+    board_reference: crate::board::field_text::FieldText,
+    board_value: Option<crate::board::field_text::FieldText>,
+    board_fields: Vec<crate::board::footprint_texts::PlacedField>,
     pad_nets: BTreeMap<String, String>,
     /// The bill of materials and fitting from the symbol, the position file
     /// from the footprint (`fitting::footprint`).
     pub fitting: crate::Fitting,
     footprint_attributes: fitting::FootprintAttributes,
+    fields: BTreeMap<String, String>,
+    locked: bool,
 }
 
 pub struct Project {
@@ -241,6 +247,9 @@ impl Project {
                 self.document.refresh_version();
             }
             set_fitting(&mut self.document, id, part.fitting);
+            if let Some(component) = self.document.components.iter_mut().find(|c| c.id == id) {
+                component.fields = part.fields;
+            }
             put_on_page(&mut self.document, id, part.page, part.slot);
             self.document.set_value(&[id], &part.value);
             self.document.board.placements.push(Placement {
@@ -250,7 +259,12 @@ impl Project {
                 rotation: part.board_rotation,
                 bottom: part.board_bottom,
                 reference_text: Some(part.board_reference),
+                value_text: part.board_value,
+                fields: part.board_fields,
             });
+            if part.locked {
+                self.document.board.kept.locked_parts.insert(id);
+            }
             for (pin, net) in part.pad_nets {
                 expected.insert((id, pin), net);
             }
@@ -571,7 +585,7 @@ fn keep_floating_nets(board: &mut Board, netlist: &crate::Netlist, tracks: &[Str
         let Some(net) = (match item.owner {
             CopperRef::Track { track, .. } => tracks.get(track),
             CopperRef::Via(via) => vias.get(via),
-            CopperRef::Pad { .. } => None,
+            CopperRef::Pad { .. } | CopperRef::Drawing { .. } => None,
         }) else {
             continue;
         };
@@ -584,7 +598,7 @@ fn keep_floating_nets(board: &mut Board, netlist: &crate::Netlist, tracks: &[Str
         let piece = match item.owner {
             CopperRef::Track { track, .. } => (0, track),
             CopperRef::Via(via) => (1, via),
-            CopperRef::Pad { .. } => continue,
+            CopperRef::Pad { .. } | CopperRef::Drawing { .. } => continue,
         };
         if seen.insert(piece) {
             kept.push((item.owner, net.clone()));
@@ -607,14 +621,14 @@ fn keep_floating_nets(board: &mut Board, netlist: &crate::Netlist, tracks: &[Str
                 )
             }
             CopperRef::Via(via) => format!("'{net}' via at {}", millimetres(board.vias[via].at)),
-            CopperRef::Pad { .. } => unreachable!(),
+            CopperRef::Pad { .. } | CopperRef::Drawing { .. } => unreachable!(),
         })
         .collect();
     for (owner, net) in kept {
         match owner {
             CopperRef::Track { track, .. } => board.tracks[track].net = Some(net),
             CopperRef::Via(via) => board.vias[via].net = Some(net),
-            CopperRef::Pad { .. } => {}
+            CopperRef::Pad { .. } | CopperRef::Drawing { .. } => {}
         }
     }
     Some(format!(
@@ -656,7 +670,7 @@ fn check_copper(
         let expected = match item.owner {
             CopperRef::Track { track, .. } => Some(&tracks[track]),
             CopperRef::Via(via) => vias.get(via),
-            CopperRef::Pad { .. } => None,
+            CopperRef::Pad { .. } | CopperRef::Drawing { .. } => None,
         };
         if let Some(net) = expected
             && connectivity.island_net(island).unwrap_or("") != net
@@ -1027,6 +1041,7 @@ fn read_project(
             settings["meta"]["version"]
         )))?;
     }
+    let pcb_text = pcb;
     let schematic = schematic.map(parse).transpose().map_err(|e| format!(".kicad_sch: {e}"))?;
     let pcb = parse(pcb).map_err(|e| format!(".kicad_pcb: {e}"))?;
     if schematic.as_ref().is_some_and(|schematic| schematic.head() != "kicad_sch") || pcb.head() != "kicad_pcb" {
@@ -1078,7 +1093,7 @@ fn read_project(
         .note(&pcb_file, || "net table".into(), board_nets(&pcb, version))?
         .unwrap_or_default();
     let (mut board, track_nets, via_nets, stack_warnings) =
-        read_board(&pcb, &nets, &settings, version, refusals, [&pro_file, &pcb_file])?;
+        read_board(&pcb, pcb_text, &nets, &settings, version, refusals, [&pro_file, &pcb_file])?;
     if let Some(text) = rules {
         custom_rules::read(text, &mut board, &format!("{title}.kicad_dru"), refusals)?;
     }
@@ -1148,6 +1163,7 @@ fn read_project(
     let mut no_connects = Vec::new();
     let mut note_warnings = notes::NoteWarnings::default();
     let mut fitting_warnings = fitting::FittingWarnings::default();
+    let mut field_warnings = part_fields::FieldWarnings::default();
     let mut model_warnings = models::ModelWarnings::default();
     let mut edit_times = 0usize;
     let mut pad_warnings = PadWarnings::default();
@@ -1241,7 +1257,8 @@ fn read_project(
                         }
                     }
                     "text" if draw_page => page_notes.extend(notes::text(item, &mut note_warnings)?),
-                    "polyline" if draw_page => page_notes.push(notes::polyline(item)?),
+                    "rectangle" if draw_page => page_notes.push(notes::rectangle(item, &mut note_warnings)?),
+                    "polyline" if draw_page => page_notes.push(notes::polyline(item, &mut note_warnings)?),
                     "image" if draw_page => page_notes.push(images::read(item)?),
                     "label" | "global_label" => {
                         let local = item.head() == "label";
@@ -1275,7 +1292,7 @@ fn read_project(
                             terminal: None,
                         });
                     }
-                    "wire" | "junction" | "no_connect" | "text" | "polyline" | "image" => {}
+                    "wire" | "junction" | "no_connect" | "text" | "polyline" | "rectangle" | "image" => {}
                     "hierarchical_label" if project_net_classes::label_class(item)?.is_some() => {
                         return Err(format!(
                             "KiCad hierarchical label '{}' has an unsupported net class field",
@@ -1285,10 +1302,10 @@ fn read_project(
                     "symbol" => {
                         let placed = units::placed(item, instance)?;
                         let name = placed.reference;
-                        let lib_id = field(item, "lib_id")?;
-                        let mut symbol = resolve_in_frame(lib_id, "", &defs, &mut BTreeSet::new(), false)
+                        let definition = units::definition(item)?;
+                        let mut symbol = resolve_in_frame(definition, "", &defs, &mut BTreeSet::new(), false)
                             .map_err(|e| format!("{name}: {e}"))?;
-                        symbol.library_id = lib_id.to_owned();
+                        symbol.library_id = units::library_id(item)?;
                         if let Ok(at) = item.required("at")
                             && let (Ok(p), Ok(turns)) = (xy(at), rotation(at))
                             && let Ok((mirror, turns)) = mirror_pose(item, turns)
@@ -1320,7 +1337,7 @@ fn read_project(
                             // KiCad 10 writes (power global) or (power local); a
                             // local one names a net of its own sheet only.
                             if defs
-                                .get(lib_id)
+                                .get(definition)
                                 .and_then(|def| def.child("power"))
                                 .is_some_and(|power| power.arg(1) == "local")
                             {
@@ -1423,7 +1440,10 @@ fn read_project(
                         }
                         part.page = page;
                         (part.sheet_mirror, part.sheet_rotation) = mirror_pose(item, part.sheet_rotation)?;
-                        part.fitting = fitting_warnings.settle(name, symbol_fitting, &part.footprint_attributes);
+                        part.fitting = fitting_warnings.settle(name, Some(symbol_fitting), &part.footprint_attributes);
+                        part.fields = field_warnings.read(
+                            name, placed_units[name].iter().map(|unit| unit.item), &part.symbol, &part.board_fields,
+                        );
                         part.slot = take_slot(id, part.sheet_at, part.sheet_rotation, part.sheet_mirror, part.fitting)?;
                         if let Some(group) = group {
                             for gate in &group.gates {
@@ -1529,7 +1549,7 @@ fn read_project(
             if footprint.child("tedit").is_some() {
                 edit_times += 1;
             }
-            part.fitting = fitting_warnings.settle(name, crate::Fitting::default(), &part.footprint_attributes);
+            part.fitting = fitting_warnings.settle(name, None, &part.footprint_attributes);
             parts.push(part);
         }
         warnings.push(board_only::WARNING.into());
@@ -1540,6 +1560,7 @@ fn read_project(
     document.refresh_version();
     warnings.extend(note_warnings.into_warnings());
     warnings.extend(fitting_warnings.into_warnings());
+    warnings.extend(field_warnings.into_warnings());
     warnings.extend(model_warnings.into_warnings());
     warnings.extend(pad_warnings.into_warnings());
     if !open_sheet_pins.is_empty() {
@@ -1842,9 +1863,9 @@ struct PadWarnings {
     /// Parts with a paste opening that KiCad keeps on a net it cannot carry.
     paste_nets: BTreeSet<String>,
     /// Parts whose reference text is not kept exactly.
-    reference_text: reference_text::Warnings,
+    reference_text: field_text::Warnings,
     /// Footprint texts besides the reference that are not kept.
-    footprint_texts: reference_text::Warnings,
+    footprint_texts: field_text::Warnings,
 }
 
 impl PadWarnings {
@@ -1906,6 +1927,10 @@ fn read_part(
             ));
         }
     };
+    let locked = node.child("locked").is_some_and(|flag| scalar(flag, "yes"));
+    if locked {
+        pad_warnings.footprint_texts.note("Parts locked in KiCad can be moved here; the lock is kept for a KiCad export", reference);
+    }
     let embedded = models::embedded(node, reference, model_warnings)?;
     let model = models::read(node, reference, &embedded, model_warnings)?;
     for field in node.list().iter().skip(2) {
@@ -1918,7 +1943,11 @@ fn read_part(
             // ignore; the import counts them in one warning.
             "tedit" => {}
             "units" if units::footprint_metadata(field, &symbol) => {}
-            "attr" => {}
+            "attr" | "net_tie_pad_groups" | "locked" => {}
+            // One on a user layer is on no film, and is named with the other
+            // drawings left out.
+            "dimension" if kept::on_user_layer(field) => {}
+            "point" => pad_warnings.footprint_texts.note("Footprint points, which are on no film, are left out, so an exported project is without them", reference),
             _ => return Err(format!("{reference}: {}", unsupported(field, "footprint"))),
         }
     }
@@ -1979,8 +2008,18 @@ fn read_part(
     };
     let (mut footprint, warnings) =
         super::footprint_in_frame(node, frame).map_err(|error| format!("{reference}: {error}"))?;
-    let board_reference = reference_text::read(node, frame, reference, &mut pad_warnings.reference_text)?;
-    footprint_texts::note(node, reference, &mut pad_warnings.footprint_texts);
+    let board_reference = field_text::read(node, frame, "Reference", reference, &mut pad_warnings.reference_text)?
+        .ok_or_else(|| format!("{reference}: the footprint has no Reference property"))?;
+    let board_value = field_text::read(node, frame, "Value", reference, &mut pad_warnings.reference_text)?;
+    // The board prints and writes the part's value, the symbol's: a
+    // footprint saying another, shown or hidden, is not kept.
+    if board_value.is_some() && property(node, "Value").is_ok_and(|placed| placed != value) {
+        pad_warnings.reference_text.note("Footprint value differing from the symbol's value is printed and written back as the symbol's", reference);
+    }
+    footprint.texts = footprint_texts::texts(node, frame, reference, &mut pad_warnings.footprint_texts)?;
+    let board_fields = footprint_texts::fields(node, frame, &footprint.texts, reference, &mut pad_warnings.footprint_texts)?;
+    footprint_texts::note_unresolved(&footprint.texts, &board_fields, reference, &mut pad_warnings.footprint_texts);
+    footprint_texts::note_drawings_left_out(node, reference, &mut pad_warnings.footprint_texts);
     footprint.model = model;
     footprint.embedded = embedded;
     for (aperture, net) in footprint.apertures.iter_mut().zip(opening_nets) {
@@ -2009,9 +2048,13 @@ fn read_part(
         board_rotation,
         board_bottom,
         board_reference,
+        board_value,
+        board_fields,
         pad_nets,
         fitting: crate::Fitting::default(),
         footprint_attributes,
+        fields: BTreeMap::new(),
+        locked,
     })
 }
 
@@ -2122,6 +2165,7 @@ fn copper_layer_names(pcb: &Expr) -> Option<String> {
 
 fn read_board(
     root: &Expr,
+    text: &str,
     nets: &BTreeMap<String, String>,
     settings: &Value,
     edition: u8,
@@ -2159,8 +2203,10 @@ fn read_board(
             u8::try_from(copper.len()).unwrap_or(u8::MAX)
         }
     };
+    let mut kept = crate::board::kept::Kept::default();
+    let mut left = kept::Left::default();
     let (stackup, mut stackup_settings, mut stack_warnings) = refusals
-        .note(pcb_file, || "setup stackup".into(), stackup::read(setup, thickness, layer_count))?
+        .note(pcb_file, || "setup stackup".into(), stackup::read(setup, thickness, layer_count, &mut kept.colours))?
         .unwrap_or_default();
     for (index, entry) in (0..layer_count).zip(copper_entries) {
         if let Some(kind) = refusals.note(
@@ -2172,13 +2218,14 @@ fn read_board(
             stackup_settings.copper_types.insert(index, kind);
         }
     }
-    let mut rules = read_rules(settings, edition, refusals, pro_file, &mut stack_warnings)?;
+    let mut rules = read_rules(settings, edition, refusals, pro_file, &mut stack_warnings, &mut kept)?;
     rules.mask_expansion = 0;
     for item in setup.list().iter().skip(1) {
         let result = (|| -> Result<(), String> {
             match item.head() {
                 "pad_to_mask_clearance" => rules.mask_expansion = um(item.number(1)?),
                 "stackup" | "pcbplotparams" => {}
+                "aux_axis_origin" | "grid_origin" => kept::origin(item, &mut kept)?,
                 // Opening Board Setup in KiCad 10 can materialize an empty block.
                 "zone_defaults" if edition == 10 && item.list().len() == 1 => {}
                 "allow_soldermask_bridges_in_footprints" if scalar(item, "no") => {}
@@ -2216,7 +2263,13 @@ fn read_board(
     let mut tracks = vec![];
     let mut vias = vec![];
     let mut profile = outline::Profile::default();
+    // The rule areas KiCad places parts in; a repeated id is changed below.
+    let mut placing = vec![];
+    let mut sources = None;
+    let mut lists = 0;
     for item in root.list().iter().skip(1) {
+        let index = lists;
+        lists += usize::from(matches!(item, Expr::List(_)));
         let result = (|| -> Result<(), String> {
             match item.head() {
                 "version" | "generator" | "generator_version" | "general" | "paper" | "title_block"
@@ -2225,6 +2278,7 @@ fn read_board(
                 | "layers" | "setup" | "net" | "footprint" | "embedded_fonts" | "embedded_files" => {}
                 kind if kind.starts_with("gr_") && field(item, "layer")? == "Edge.Cuts" => {
                     profile.add(item)?;
+                    kept::note_flags(item, &mut left);
                 }
                 "segment" => {
                     let mut track = Track::new(
@@ -2235,6 +2289,7 @@ fn read_board(
                     track.fixed_width = true;
                     board.tracks.push(track);
                     tracks.push(net_of(item, nets)?);
+                    kept::note_flags(item, &mut left);
                 }
                 "via" => {
                     let span = item.required("layers")?;
@@ -2274,7 +2329,7 @@ fn read_board(
                     );
                     for field in item.list().iter().skip(1) {
                         match field.head() {
-                            "at" | "size" | "drill" | "layers" | "net" | "uuid" => {}
+                            "at" | "size" | "drill" | "layers" | "net" | "uuid" | "locked" | "free" => {}
                             "capping" | "filling" => board_constraints::via_treatment(&mut via.protection, field)?,
                             "covering" | "plugging" if side_pair(field, "no") => {}
                             "tenting" => return Err("unsupported via tenting override".into()),
@@ -2289,11 +2344,21 @@ fn read_board(
                     });
                     board.vias.push(via);
                     vias.push(net_of(item, nets)?);
+                    kept::note_flags(item, &mut left);
                 }
                 "zone" if item.child("keepout").is_some() => {
-                    board.rule_areas.push(board_constraints::rule_area(item, &board)?);
+                    let area = board_constraints::rule_area(item, &board)?;
+                    if kept::places_parts(item) {
+                        placing.push(board.rule_areas.len());
+                    }
+                    board.rule_areas.push(area);
+                    kept::note_flags(item, &mut left);
                 }
-                "zone" => board.zones.push(read_zone(item, nets, &board)?),
+                "zone" => {
+                    board.zones.push(read_zone(item, nets, &board)?);
+                    kept::note_flags(item, &mut left);
+                }
+                _ if kept::board_item(item, index, text, &mut sources, &mut kept, &mut left) => {}
                 _ => return Err(unsupported(item, "PCB")),
             }
             Ok(())
@@ -2380,6 +2445,9 @@ fn read_board(
         }
     }
     refusals.note(pcb_file, || "Edge.Cuts".into(), profile.place(&mut board))?;
+    kept.placement_areas = placing.into_iter().map(|index| board.rule_areas[index].id).collect();
+    stack_warnings.extend(kept::warnings(&kept, &left));
+    board.kept = kept;
     Ok((board, tracks, vias, stack_warnings))
 }
 
@@ -2413,7 +2481,8 @@ fn read_zone(item: &Expr, nets: &BTreeMap<String, String>, board: &Board) -> Res
             | "polygon"
             | "filled_polygon"
             | "filled_areas_thickness"
-            | "priority" => {}
+            | "priority"
+            | "locked" => {}
             _ => return Err(unsupported(setting, "zone")),
         }
     }
@@ -2498,6 +2567,7 @@ fn read_rules(
     refusals: &mut Refusals,
     file: &str,
     warnings: &mut Vec<String>,
+    kept: &mut crate::board::kept::Kept,
 ) -> Result<DesignRules, String> {
     let net_settings = &settings["net_settings"];
     let mut rules = DesignRules {
@@ -2526,7 +2596,7 @@ fn read_rules(
                 let name = class["name"]
                     .as_str()
                     .ok_or("KiCad net class needs a name")?;
-                class_warnings.extend(project_net_classes::check_class_fields(name, class)?);
+                class_warnings.extend(project_net_classes::check_class_fields(name, class, kept)?);
                 if name != "Default" {
                     ordered.push(project_net_classes::read_class(name, class)?);
                     continue;
@@ -2599,10 +2669,15 @@ fn read_rules(
                 let dest = match key.as_str() {
                     "min_clearance" => &mut rules.clearance,
                     "min_copper_edge_clearance" => &mut rules.edge_clearance,
+                    "min_silk_clearance" => &mut rules.silk_clearance,
                     "min_hole_clearance" => &mut rules.hole_to_copper_clearance,
                     "min_hole_to_hole" => &mut rules.min_hole_spacing,
                     "min_via_annular_width" => &mut rules.min_annular_ring,
                     _ if saved_defaults::board_rule(edition, key, value) => return Ok(()),
+                    _ if kept::board_rule(key, value) => {
+                        kept.rules.insert(key.clone(), value.clone());
+                        return Ok(());
+                    }
                     _ => return Err(format!("unsupported KiCad board rule '{key}'")),
                 };
                 let previous = *dest;

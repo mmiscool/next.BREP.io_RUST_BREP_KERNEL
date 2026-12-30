@@ -21,7 +21,7 @@ pub(super) fn whole_rim_instead(solid: &BrepSolid, points: &[Vec3], names: Optio
 }
 
 fn whole_rim_on() -> bool {
-    crate::switch!("BREP_CHAMFER_WHOLE_RIM", false)
+    crate::switch!("BREP_CHAMFER_WHOLE_RIM", true)
 }
 
 pub(super) struct Retries {

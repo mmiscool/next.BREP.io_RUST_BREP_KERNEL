@@ -17,6 +17,16 @@ pub struct OpencascadeBrepImportReport {
     /// offsets of curves other than lines and circles, and edges the file
     /// gives only on a curved surface, not along its parameters.
     pub fitted_curves: usize,
+    /// `(index into solids, approximation)`, as [`crate::StepImportReport::approximations`].
+    pub approximations: Vec<(usize, crate::Approximation)>,
+}
+
+/// One body built: its solids, their approximations and what was fitted.
+struct Built {
+    kind: BodyKind,
+    solids: Vec<BrepSolid>,
+    approximations: Vec<(usize, crate::Approximation)>,
+    fitted_curves: usize,
 }
 
 /// Read OpenCASCADE BRep text (`.brep`, `.brp`), its lengths taken as
@@ -37,44 +47,46 @@ pub fn import_opencascade_brep_report(text: &str) -> Result<OpencascadeBrepImpor
 
 fn import_model(model: &Model) -> Result<OpencascadeBrepImportReport, String> {
     let mut bodies = Bodies::collect(model)?;
-    let mut report = OpencascadeBrepImportReport { solids: Vec::new(), version: model.version, fitted_curves: 0 };
+    let mut report = OpencascadeBrepImportReport { solids: Vec::new(), version: model.version, fitted_curves: 0, approximations: Vec::new() };
     let count = bodies.len();
     for index in 0..count {
         let named = |e: String| if count == 1 { e } else { format!("body {}: {e}", index + 1) };
-        let (solids, fitted) = import_body(&mut bodies, index).map_err(named)?;
-        report.solids.extend(solids);
-        report.fitted_curves += fitted;
+        let built = import_body(&mut bodies, index).map_err(named)?;
+        let before = report.solids.len();
+        report.approximations.extend(built.approximations.into_iter().map(|(solid, approximation)| (before + solid, approximation)));
+        report.solids.extend(built.solids);
+        report.fitted_curves += built.fitted_curves;
     }
     Ok(report)
 }
 
-fn import_body(bodies: &mut Bodies, index: usize) -> Result<(Vec<BrepSolid>, usize), String> {
+fn import_body(bodies: &mut Bodies, index: usize) -> Result<Built, String> {
     let first = build(bodies, index, false);
     // A mirrored placement, or a solid written inside out, has its faces
     // towards the material: the body is the same one turned over.
     let inside_out = match &first {
-        Ok((BodyKind::Solid, solids, _)) => solids.iter().any(|s| crate::solid_signed_volume(s).is_ok_and(|v| v < 0.0)),
+        Ok(Built { kind: BodyKind::Solid, solids, .. }) => solids.iter().any(|s| crate::solid_signed_volume(s).is_ok_and(|v| v < 0.0)),
         Ok(_) => false,
         Err(_) => true,
     };
     if inside_out {
-        if let Ok((BodyKind::Solid, solids, fitted)) = build(bodies, index, true) {
-            if solids.iter().all(|s| crate::solid_signed_volume(s).is_ok_and(|v| v > 0.0)) {
-                return Ok((solids, fitted));
+        if let Ok(turned @ Built { kind: BodyKind::Solid, .. }) = build(bodies, index, true) {
+            if turned.solids.iter().all(|s| crate::solid_signed_volume(s).is_ok_and(|v| v > 0.0)) {
+                return Ok(turned);
             }
         }
         if first.is_ok() {
             return Err("the solid is inside out and does not close when turned over".into());
         }
     }
-    first.map(|(_, solids, fitted)| (solids, fitted))
+    first
 }
 
-fn build(bodies: &mut Bodies, index: usize, inverted: bool) -> Result<(BodyKind, Vec<BrepSolid>, usize), String> {
+fn build(bodies: &mut Bodies, index: usize, inverted: bool) -> Result<Built, String> {
     let body = bodies.step(index, inverted)?;
     if body.kind == BodyKind::Wire {
         let wires = crate::step_import::import_step_wires(&body.step)?;
-        return if wires.is_empty() { Err("the wire produced no body".into()) } else { Ok((body.kind, wires, body.fitted_curves)) };
+        return if wires.is_empty() { Err("the wire produced no body".into()) } else { Ok(Built { kind: body.kind, solids: wires, approximations: Vec::new(), fitted_curves: body.fitted_curves }) };
     }
     let step = crate::step_import::import_step_report_dropping_readings(&body.step, body.kind == BodyKind::Sheet)?;
     if step.failed > 0 {
@@ -86,5 +98,5 @@ fn build(bodies: &mut Bodies, index: usize, inverted: bool) -> Result<(BodyKind,
     if step.solids.is_empty() {
         return Err("the body produced no solid".into());
     }
-    Ok((body.kind, step.solids, body.fitted_curves))
+    Ok(Built { kind: body.kind, solids: step.solids, approximations: step.approximations, fitted_curves: body.fitted_curves })
 }

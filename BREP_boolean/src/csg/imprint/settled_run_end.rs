@@ -10,7 +10,7 @@ use crate::{KernelRefusal, KernelStage, OrRefuse};
 use std::cell::Cell;
 
 pub(super) fn switched_on() -> bool {
-    crate::switch!("BREP_IMPRINT_SETTLED_RUN_END", false)
+    crate::switch!("BREP_IMPRINT_SETTLED_RUN_END", true)
 }
 
 thread_local! {

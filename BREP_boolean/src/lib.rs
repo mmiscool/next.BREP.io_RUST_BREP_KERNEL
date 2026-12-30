@@ -52,7 +52,7 @@ pub use brep_topology::*;
 #[doc(hidden)]
 pub mod split;
 pub use split::{
-    split_solid_by_face_surface, solid_piece_by_plane, split_solid_by_plane, split_solid_by_surface, SplitSurface,
+    split_solid_by_face_surface, split_solid_by_face_surface_named, solid_piece_by_plane, split_solid_by_plane, split_solid_by_plane_named, split_solid_by_surface, SplitSurface,
 };
 #[path = "csg/imprint.rs"]
 #[doc(hidden)]
@@ -82,6 +82,17 @@ pub use boolean::{
     boolean_operation, register_dedicated_boolean, DedicatedBoolean, without_perturbation, boolean_operation_nary, boolean_operation_nary_with_options, boolean_operation_with_diagnostics, boolean_operation_with_diagnostics_at_offset, boolean_split_operands,
     concatenate_disjoint_solids, BooleanOperation, BooleanOptions,
 };
+#[path = "csg/off_centre.rs"]
+#[doc(hidden)]
+pub mod off_centre;
+#[path = "csg/lost_cut/mod.rs"]
+#[doc(hidden)]
+pub mod lost_cut;
+#[path = "csg/inside_trims.rs"]
+mod inside_trims;
+#[path = "csg/round_wall.rs"]
+#[doc(hidden)]
+pub mod round_wall;
 #[path = "csg/oracle.rs"]
 #[doc(hidden)]
 pub mod oracle;

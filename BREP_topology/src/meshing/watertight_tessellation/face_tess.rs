@@ -159,11 +159,12 @@ pub(super) fn tessellate_partial_cylinder_display(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord: f64,
+    purpose: MeshPurpose,
     face_id: u32,
     mesh: &mut Mesh,
 ) -> Result<(), String> {
     with_band_mode(BandMode::PartialCylinder, || {
-        tessellate_face_general(face, samples, chord, face_id, mesh, None)
+        tessellate_face_general(face, samples, chord, purpose, face_id, mesh, None)
     })
 }
 
@@ -171,6 +172,7 @@ pub(super) fn tessellate_face_watertight(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     face_id: u32,
     mesh: &mut Mesh,
     mut uv_capture: Option<&mut Vec<[f64; 2]>>,
@@ -189,11 +191,11 @@ pub(super) fn tessellate_face_watertight(
         .sum();
     if ruled && stations >= RULED_BAND_FIRST_STATIONS {
         return with_band_mode(BandMode::First, || {
-            tessellate_face_general(face, samples, chord_tolerance, face_id, mesh, uv_capture)
+            tessellate_face_general(face, samples, chord_tolerance, purpose, face_id, mesh, uv_capture)
         });
     }
     let result = tessellate_face_general(
-        face, samples, chord_tolerance, face_id, mesh, uv_capture.as_deref_mut(),
+        face, samples, chord_tolerance, purpose, face_id, mesh, uv_capture.as_deref_mut(),
     );
     let Err(why) = &result else { return result };
     if torus_band::mode() == crate::env_read::Mode::Check
@@ -209,7 +211,7 @@ pub(super) fn tessellate_face_watertight(
     mesh.indices.truncate(indices);
     mesh.face_ids.truncate(face_ids);
     let retried = with_band_mode(BandMode::Retry, || {
-        tessellate_face_general(face, samples, chord_tolerance, face_id, mesh, uv_capture)
+        tessellate_face_general(face, samples, chord_tolerance, purpose, face_id, mesh, uv_capture)
     });
     match retried {
         Ok(()) => Ok(()),
@@ -227,6 +229,7 @@ fn tessellate_face_general(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     face_id: u32,
     mesh: &mut Mesh,
     uv_capture: Option<&mut Vec<[f64; 2]>>,
@@ -237,15 +240,15 @@ fn tessellate_face_general(
         .then(|| skew_cone_trim::TrimDomain::recognize(face))
         .flatten();
     let Some(trim) = trim else {
-        return tessellate_face_general_impl(face, samples, chord_tolerance, face_id, mesh, None, uv_capture);
+        return tessellate_face_general_impl(face, samples, chord_tolerance, purpose, face_id, mesh, None, uv_capture);
     };
 
     if mode == Mode::Check {
         let first = mesh.face_ids.len();
-        tessellate_face_general_impl(face, samples, chord_tolerance, face_id, mesh, None, uv_capture)?;
+        tessellate_face_general_impl(face, samples, chord_tolerance, purpose, face_id, mesh, None, uv_capture)?;
         let legacy = mesh.face_ids.len() - first;
         let mut candidate = Mesh::default();
-        match tessellate_face_general_impl(face, samples, chord_tolerance, face_id, &mut candidate, Some(&trim), None) {
+        match tessellate_face_general_impl(face, samples, chord_tolerance, purpose, face_id, &mut candidate, Some(&trim), None) {
             Ok(()) => eprintln!(
                 "TESS_SKEW_CONE_TRIM id={} legacy={} candidate={}",
                 face.id, legacy, candidate.face_ids.len()
@@ -258,17 +261,18 @@ fn tessellate_face_general(
         return Ok(());
     }
     let mut candidate = Mesh::default();
-    if tessellate_face_general_impl(face, samples, chord_tolerance, face_id, &mut candidate, Some(&trim), None).is_ok() {
+    if tessellate_face_general_impl(face, samples, chord_tolerance, purpose, face_id, &mut candidate, Some(&trim), None).is_ok() {
         append_face_fragment(mesh, candidate);
         return Ok(());
     }
-    tessellate_face_general_impl(face, samples, chord_tolerance, face_id, mesh, None, uv_capture)
+    tessellate_face_general_impl(face, samples, chord_tolerance, purpose, face_id, mesh, None, uv_capture)
 }
 
 fn tessellate_face_general_impl(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
+    purpose: MeshPurpose,
     face_id: u32,
     mesh: &mut Mesh,
     skew_cone: Option<&skew_cone_trim::TrimDomain>,
@@ -660,6 +664,26 @@ fn tessellate_face_general_impl(
         }
         tess_route(Route::PeriodicTrim);
         Bridged::Ready(polygon)
+    } else if let Some((outer, holes)) = unrolled_rim_wall(
+        face,
+        &chains,
+        [u0, u1, v0, v1],
+        closed_u,
+        closed_v,
+        chord_tolerance,
+        purpose,
+        || face_metric_scale(face, [u0, u1, v0, v1]),
+    ) {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+            eprintln!("[DISPATCH] face {face_id}: -> unrolled_rim_wall (outer={}, holes={})", outer.len(), holes.len());
+        }
+        // One period of the wall, its parameters past the domain: refined through
+        // the domain-wrapping evaluator, like the re-cut wall.
+        periodic_interior = true;
+        single_period_cover = true;
+        cdt_input = Some((outer.clone(), holes.clone()));
+        tess_route(Route::UnrolledRims);
+        Bridged::Pending(outer, holes)
     } else if let Some(polygon) = close_biperiodic_seam_band(
         face,
         &chains,
@@ -708,7 +732,7 @@ fn tessellate_face_general_impl(
         tess_route(Route::SpiralAnnulus);
         paired_cut = Some(annulus.paired_cut);
         Bridged::Ready(annulus.polygon)
-    } else if let Some((polygon, needs_periodic)) = unwrap_seam_crossing_trim(
+    } else if let Some((polygon, needs_periodic)) = match unwrap_seam_crossing_trim(
         face,
         &chains,
         [u0, u1, v0, v1],
@@ -716,6 +740,12 @@ fn tessellate_face_general_impl(
         closed_v,
         chord_tolerance,
     )? {
+        None => {
+            let gaps = closed_gaps(face, samples, &chains, purpose);
+            unwrap_seam_patch_with_gap(face, &chains, [u0, u1, v0, v1], closed_u, closed_v, chord_tolerance, &gaps)
+        }
+        unwrapped => unwrapped,
+    } {
         if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> unwrap_seam_crossing_trim (needs_periodic={needs_periodic})");
         }
@@ -930,7 +960,7 @@ fn tessellate_face_general_impl(
     let cdt = if defer_cdt || brep_geometry::env_read::var("BREP_NO_CDT").is_ok() {
         None
     } else {
-        cdt_input.as_ref().and_then(|(o, h)| surface_cdt(o, h, scale))
+        cdt_input.as_ref().and_then(|(o, h)| surface_cdt(o, h, scale, purpose))
     };
     let (mut vertices, mut triangles, boundary_pairs, used_cdt) = if let Some(m) = cdt {
         if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
@@ -1011,7 +1041,7 @@ fn tessellate_face_general_impl(
                 triangle_area(vertices[a].uv, vertices[b].uv, vertices[c].uv) < 0.0
             })
         {
-            cdt_input.as_ref().and_then(|(o, h)| surface_cdt(o, h, scale))
+            cdt_input.as_ref().and_then(|(o, h)| surface_cdt(o, h, scale, purpose))
         } else {
             None
         };

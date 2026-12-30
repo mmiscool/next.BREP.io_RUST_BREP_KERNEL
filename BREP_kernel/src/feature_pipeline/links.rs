@@ -278,21 +278,29 @@ fn resolve(f: &mut Value, name: &str, occ: &Occurrences, map: &PartsLibraryMap,
         to.pose.rigid_inverse()?.compose(&from.pose)?
     };
     let mut prefix;
-    let document = if let Some(stop) = p["atFeature"].as_str() {
-        let Some(index) = features(&entry.document).iter().position(|f| extract_id(&f["inputParams"]) == stop) else {
+    let mut stop = None;
+    let document = if let Some(id) = p["atFeature"].as_str() {
+        let Some(index) = features(&entry.document).iter().position(|f| extract_id(&f["inputParams"]) == id) else {
             if existing { return Ok(("BROKEN",false,warnings)); }
-            return Err(format!("Missing source feature '{stop}'"));
+            return Err(format!("Missing source feature '{id}'"));
         };
+        stop = Some(index+1);
         prefix = entry.document.clone();
         prefix["features"].as_array_mut().unwrap().truncate(index+1);
         &prefix
     } else { &entry.document };
     let direct = from.part != layout::ROOT && kind(p) == "BODY" && p["atFeature"].is_null();
-    let fingerprint = if direct { format!("{:016x}", entry.doc_hash) } else {
-        let hash = if p["atFeature"].is_null() { entry.doc_hash } else { library::stable_json_hash(document) };
+    let print = |hash: u64| if direct { format!("{hash:016x}") } else {
         format!("{hash:016x}:{:016x}",library::stable_json_hash(&json!([kind(p),p["atFeature"],p["joinCurves"]])))
     };
-    if existing && old["fingerprint"] == fingerprint && old["sourceKey"] == entry.source_key
+    let fingerprint = print(if stop.is_none() { entry.doc_hash } else { library::stable_json_hash(document) });
+    // A link made before opening wrote down what followed its source's features is still of that source.
+    let made_before = || {
+        let std::borrow::Cow::Owned(mut document) = super::hold_later::before_held(&entry.document) else { return false };
+        if let (Some(stop), Some(features)) = (stop, document["features"].as_array_mut()) { features.truncate(stop); }
+        old["fingerprint"] == print(library::stable_json_hash(&document))
+    };
+    if existing && (old["fingerprint"] == fingerprint || made_before()) && old["sourceKey"] == entry.source_key
         && old["entity"] == entity && !differs(&transform.elements, &old["transform"]) {
         return Ok(("UP TO DATE", false, warnings));
     }
@@ -396,7 +404,7 @@ fn parse(doc: &Value) -> Result<(Occurrences, PartsLibraryMap), String> {
 }
 
 fn parse_for(doc: &Value, root: bool) -> Result<(Occurrences, PartsLibraryMap), String> {
-    let mut req: HistoryRequest = serde_json::from_value(doc.clone()).map_err(|e| e.to_string())?;
+    let mut req: HistoryRequest = super::request_of(doc).map_err(|e| e.to_string())?;
     let env = Env::build(&req.expressions, &req.configurator).unwrap_or_else(Env::poisoned);
     let mut map = std::mem::take(&mut req.parts_library);
     let mut occ = occurrences(&req, &env, None, &map)?;

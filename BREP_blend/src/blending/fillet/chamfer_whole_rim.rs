@@ -1,5 +1,5 @@
 //! A chamfer round the whole rim of a flat face, built as one group
-//! (`BREP_CHAMFER_WHOLE_RIM`, default off).
+//! (`BREP_CHAMFER_WHOLE_RIM`, default on).
 //!
 //! Cut one edge at a time, each chamfer has to end on what the one before it
 //! left, and a cylinder's chamfer ending on a flat's has no crossing to end at.

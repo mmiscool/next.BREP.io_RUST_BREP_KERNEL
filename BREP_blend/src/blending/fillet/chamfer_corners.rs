@@ -221,6 +221,10 @@ pub(super) fn build_stars(
 ) -> Result<BrepSolid, KernelRefusal> {
     let mut body = solid.clone();
     for group in stars(own) {
+        // A closed rim an earlier star's chamfer cut is not chamfered in part.
+        for &index in &group {
+            super::picked_rim::find_again(solid, points[index], &body, points[index], entry)?;
+        }
         body = build_star(&body, own, &group, points, names, name, setbacks, entry)?;
         let ids: Vec<u64> = group.iter().map(|&i| own.0[i].id).collect();
         for (index, edge) in own.0.iter().enumerate() {

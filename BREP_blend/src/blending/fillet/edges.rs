@@ -405,7 +405,7 @@ pub fn fillet_edges_conic(
     }
     let mut result = solid.clone();
     for (index, point) in edge_points.iter().enumerate() {
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        let edge_id = super::picked_rim::find_again(solid, *point, &result, *point, "fillet_edges_conic")?;
         result = fillet_edge_conic(&result, edge_id, radius, rho, per_edge_name(edge_names, name, index))?;
     }
     Ok(result)
@@ -445,7 +445,7 @@ pub fn fillet_edges_conic_distances(
     }
     let mut result = solid.clone();
     for (index, point) in edge_points.iter().enumerate() {
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        let edge_id = super::picked_rim::find_again(solid, *point, &result, *point, "fillet_edges_conic_distances")?;
         // The edge's faces in the order `analyze_edge` reads them: the first
         // distance goes on the face nearest the reference point, read on the
         // FACE (a foot outside its trims counts only after every foot inside
@@ -512,6 +512,10 @@ pub fn fillet_edges_conic_distances(
 /// thumbweight that takes off what the ball's round does). The section is the
 /// order-2 Gⁿ blend of E. Hartmann (2001), exactly, as a rational quintic.
 pub fn fillet_edge_g2(solid: &BrepSolid, edge_id: u64, offset: f64, center: f64, name: Option<&str>) -> Result<BrepSolid, KernelRefusal> {
+    super::corner_note::explained(|| fillet_edge_g2_in(solid, edge_id, offset, center, name))
+}
+
+fn fillet_edge_g2_in(solid: &BrepSolid, edge_id: u64, offset: f64, center: f64, name: Option<&str>) -> Result<BrepSolid, KernelRefusal> {
     if !(offset > 0.0) || !offset.is_finite() || !center.is_finite() {
         return Err(KernelRefusal::input(KernelStage::Collect, "g2_size", "fillet_edge_g2: the offset must be positive and the centre radius finite"));
     }
@@ -626,7 +630,7 @@ pub fn fillet_edges_g2(
     }
     let mut result = solid.clone();
     for (index, point) in edge_points.iter().enumerate() {
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        let edge_id = super::picked_rim::find_again(solid, *point, &result, *point, "fillet_edges_g2")?;
         result = fillet_edge_g2(&result, edge_id, offset, center, per_edge_name(edge_names, name, index))?;
     }
     Ok(result)
@@ -646,7 +650,7 @@ pub fn fillet_edges_g2_quartic(
     }
     let mut result = solid.clone();
     for (index, point) in edge_points.iter().enumerate() {
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        let edge_id = super::picked_rim::find_again(solid, *point, &result, *point, "fillet_edges_g2_quartic")?;
         result = fillet_edge_g2_quartic(&result, edge_id, offset, per_edge_name(edge_names, name, index))?;
     }
     Ok(result)
@@ -814,6 +818,17 @@ pub fn fillet_edges_conic_setback(
     rho: f64,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    super::corner_note::explained(|| fillet_edges_conic_setback_in(solid, edge_points, edge_names, setback, rho, name))
+}
+
+fn fillet_edges_conic_setback_in(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    setback: f64,
+    rho: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     let _operation = crate::blend::BlendOperation::enter();
     if !(setback > 0.0) || !setback.is_finite() {
         return Err(KernelRefusal::input(KernelStage::Collect, "conic_setback", "fillet_edges_conic_setback: the setback must be positive"));
@@ -823,7 +838,7 @@ pub fn fillet_edges_conic_setback(
     }
     let mut result = solid.clone();
     for (index, point) in edge_points.iter().enumerate() {
-        let edge_id = resolve_edge_by_point(&result, *point)?;
+        let edge_id = super::picked_rim::find_again(solid, *point, &result, *point, "fillet_edges_conic_setback_in")?;
         let radius = match conic_radius_for_setback(&result, edge_id, setback) {
             Ok(radius) => radius,
             // The conic on a circle where a ball meets a face of revolution
@@ -1242,6 +1257,20 @@ pub fn fillet_edges(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    super::picked_rim::with_picked(solid, edge_points, || {
+        super::picked_rim::check(solid, edge_points, radius, chamfer)?;
+        super::corner_note::explained(|| fillet_edges_in(solid, edge_points, edge_names, radius, chamfer, name))
+    })
+}
+
+fn fillet_edges_in(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     let _source = crate::blend::source_resolution::enter(solid);
     // A selected closed rim with a corner at its one vertex, on a mate creased
     // along its own seam (one suite case), is blended on the body
@@ -1273,6 +1302,7 @@ pub fn fillet_edges(
         Some((points, names)) => (&points[..], names.as_deref()),
         None => (edge_points, edge_names),
     };
+    let _picked = super::corner_order::Picked::enter(edge_points.len());
     // A lone round whose ball loses a support over part of the edge, into a
     // hole through it and back (`partial_ride.rs`, `BREP_FILLET_PARTIAL_RIDE`,
     // default on): the ball rides the hole's rim there; anything it declines
@@ -1404,7 +1434,8 @@ pub fn fillet_edges(
         ))
     {
         if let Some(built) = super::torus_chart::retry(solid, edge_points[0], |trial| {
-            fillet_edges_plain(trial, edge_points, edge_names, radius, false, name, outer)
+            // The torus with another seam, which writes its seam circles anew.
+            super::picked_rim::on_a_scratch(solid, edge_points, radius, false, || fillet_edges_plain(trial, edge_points, edge_names, radius, false, name, outer))
         }) {
             return Ok(built);
         }
@@ -1664,7 +1695,9 @@ fn fillet_edges_composed(
     match prepared {
         Some(prepared) => {
             let names = prepared.names.as_deref();
-            let built = fillet_edges_prepared(&prepared.solid, &prepared.points, names, radius, chamfer, name)?;
+            let built = super::picked_rim::on_a_split(solid, edge_points, radius, chamfer, &prepared, || {
+                fillet_edges_prepared(&prepared.solid, &prepared.points, names, radius, chamfer, name)
+            })?;
             Ok(prepared.rejoin(built))
         }
         None => {
@@ -1867,7 +1900,7 @@ fn fillet_edges_prepared(
 /// built by the taper network on that body. A relief that still folds is
 /// planned again with a wider margin; when none builds, the fold stands with
 /// the last relief's reason appended.
-fn relieve_fold(
+pub(super) fn relieve_fold(
     solid: &BrepSolid,
     edge_points: &[Vec3],
     edge_names: Option<&[String]>,
@@ -1954,6 +1987,18 @@ fn relieve_fold(
             format!("{message}; r {radius} fits nowhere along the selection, so it is not reduced locally: the largest ball that fits anywhere on it is {largest:.6}")
         }));
     }
+    // A station where no ball was read at all leaves nothing to plan with.
+    // Beside a thin wedge's tip that is the fixed probe step, not the shape:
+    // the thin-wedge reading stands instead where it reads a ball at every
+    // station (the knife-mouth report at r 0.5).
+    let measured = if measured.iter().flatten().any(|(_, ceiling)| !(*ceiling > 0.0)) {
+        match crate::blend::relief::measure_thin_ceilings(solid, &ids, radius) {
+            Ok(thin) if thin.iter().flatten().all(|(_, ceiling)| *ceiling > 0.0) && thin.iter().flatten().any(|(_, ceiling)| *ceiling >= radius) => thin,
+            _ => measured,
+        }
+    } else {
+        measured
+    };
     let mut last: Option<KernelRefusal> = None;
     for attempt in 0..crate::blend::relief::ATTEMPTS {
         let plan = match crate::blend::relief::plan_relief(solid, &ids, radius, &measured, attempt) {
@@ -2177,7 +2222,9 @@ fn fillet_translated(
     };
     let moved = translate(solid, offset)?;
     let points: Vec<Vec3> = edge_points.iter().map(|point| point.add(offset)).collect();
-    let (result, selection) = fillet_edges_reported(&moved, &points, edge_names, radius, chamfer, name)?;
+    let (result, selection) = super::picked_rim::on_a_moved_body(solid, edge_points, &moved, &points, radius, chamfer, || {
+        fillet_edges_reported(&moved, &points, edge_names, radius, chamfer, name)
+    })?;
     Ok((translate(&result, offset.scale(-1.0))?, selection))
 }
 
@@ -2190,6 +2237,7 @@ pub fn fillet_edges_reported(
     name: Option<&str>,
 ) -> Result<(BrepSolid, BlendSelection), KernelRefusal> {
     let _source = crate::blend::source_resolution::enter(solid);
+    let _picked = super::corner_order::Picked::enter(edge_points.len());
     // The operation's iso-line trims take their edges' parameter, read
     // against the solid the operation started from so every face it made
     // counts as touched (corner sectors and patches close after the per-edge
@@ -2208,6 +2256,9 @@ fn fillet_edges_reported_inner(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<(BrepSolid, BlendSelection), KernelRefusal> {
+    // A rim the caller's selection noted is asked in the caller's frame: moved
+    // picks are not the ones it knows.
+    super::picked_rim::check(solid, edge_points, radius, chamfer)?;
     // The translation control (`BREP_TRANSLATION_CONTROL`, `brep/recentre.rs`):
     // the outermost entry runs the fillet on a translated solid.
     if let Some(offset) = crate::recentre::control_offset_at_entry() {
@@ -2220,9 +2271,22 @@ fn fillet_edges_reported_inner(
         crate::recentre::profile_fired("fillet", offset, bounds);
         return fillet_translated(solid, edge_points, edge_names, radius, chamfer, name, offset, crate::recentre::EntryKind::Guard);
     }
+    super::picked_rim::with_picked(solid, edge_points, || fillet_edges_reported_here(solid, edge_points, edge_names, radius, chamfer, name))
+}
+
+/// The reported build in the frame it runs in, its picked rims noted.
+fn fillet_edges_reported_here(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<(BrepSolid, BlendSelection), KernelRefusal> {
     // One blend operation: the reports of an earlier one, never consumed, are
     // dropped as it starts (nested calls keep this operation's).
     let _operation = crate::blend::BlendOperation::enter();
+    let ladder = super::corner_order::Ladder::enter();
     // The operation's phase split (`crate::blend::timing`). Dropped before `_operation`, so the total is
     // on the ledger when the outermost operation prints it.
     let _total = crate::blend::BlendTimer::start("timing.total_ms");
@@ -2348,9 +2412,20 @@ fn fillet_edges_reported_inner(
         if !corners.is_empty() {
             // Cleared on entry: only THIS composition's runout may set it.
             RUNOUT_RING_IS_NETWORK.with(|flag| flag.set(false));
-            let composed = rounded_boss_composition(
-                solid, &selected_ids, edge_points, edge_names, radius, name, &corners,
-            ).or_else(|error| {
+            let boss = rounded_boss_composition(solid, &selected_ids, edge_points, edge_names, radius, name, &corners);
+            // The owner's order at the corners the runout composition below would round concave first. Only of what was
+            // picked: a route that hands the rest of its own pieces back to this ladder gets today's answer to them.
+            if boss.is_err() && ladder.is_the_selection(edge_points.len()) && super::corner_order::enabled() {
+                match super::corner_order::attempt(|| {
+                    let result = super::corner_order::compose(solid, &selected_ids, edge_points, edge_names, radius, name, &corners)?;
+                    with_every_wall(solid, result, edge_points, radius, entry)
+                }) {
+                    Ok(built) => return Ok(built),
+                    Err(error) if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() => eprintln!("corner order declined: {error}"),
+                    Err(_) => {}
+                }
+            }
+            let composed = boss.or_else(|error| {
                 if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("rounded boss composition refused: {error}");
                 }
@@ -2439,6 +2514,21 @@ fn fillet_edges_reported_inner(
                         solid, &selected_ids, edge_points, edge_names, radius, name, false,
                     ) {
                         return Ok(built);
+                    }
+                    // Last, and never a refusal of its own: pads with a mixed
+                    // corner at one end only (`mixed_end_pads.rs`).
+                    if super::mixed_end_pads::enabled() {
+                        let built = super::mixed_end_pads::attempt(|| {
+                            let result = super::mixed_end_pads::compose(
+                                solid, &selected_ids, edge_points, edge_names, radius, name, &corners,
+                            )?;
+                            with_every_wall(solid, result, edge_points, radius, entry)
+                        });
+                        match built {
+                            Ok(built) => return Ok(built),
+                            Err(error) if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() => eprintln!("mixed-end pads declined: {error}"),
+                            Err(_) => {}
+                        }
                     }
                     check_mixed_corner_convexity(
                         solid, &selected_ids, edge_points, edge_names, radius, name, Some(&error),
@@ -2550,7 +2640,8 @@ fn fillet_edges_reported_inner(
     // A miter past the sharp edge's far vertex needs support-face switching,
     // not a smaller selection. Do not let the subset search mask the limit.
     // Nor can dropping another edge close a tangential end whose taper failed.
-    if corner_identity::missing_patch(&group_err) || crate::blend::is_wall_fold(&group_err) || crate::blend::is_miter_support_overrun(&group_err)
+    // Nor a rim picked whole that a neighbour's blend cuts (`picked_rim.rs`).
+    if super::picked_rim::is_rim_cut(&group_err) || corner_identity::missing_patch(&group_err) || crate::blend::is_wall_fold(&group_err) || crate::blend::is_miter_support_overrun(&group_err)
         || crate::blend::is_tangential_transverse_end(&group_err)
         || crate::blend::is_ball_does_not_fit(&group_err)
     {
@@ -3231,7 +3322,7 @@ pub(super) fn per_edge_name<'a>(
 /// `{fid}:BLEND:{edge}`, so stripping the `{base}:` prefix recovers the bare
 /// originating-edge name for the join.  Unique per corner: two distinct corners
 /// never share the same set of >=3 selected edges.
-fn corner_face_name(
+pub(super) fn corner_face_name(
     edge_names: Option<&[String]>,
     base: Option<&str>,
     adjacent: &[usize],
@@ -3250,6 +3341,23 @@ fn corner_face_name(
         }
         _ => base.map(|value| value.to_string()),
     }
+}
+
+/// A two-stage body as the answer to the whole selection: valid, and with a wall on every picked edge.
+fn with_every_wall(
+    solid: &BrepSolid,
+    result: BrepSolid,
+    edge_points: &[Vec3],
+    radius: f64,
+    entry: &str,
+) -> Result<(BrepSolid, BlendSelection), KernelRefusal> {
+    refuse_invalid_result(&result, entry)?;
+    let all: Vec<usize> = (0..edge_points.len()).collect();
+    let missing = walls_missing_ties(solid, &result, edge_points, &all, radius, false, entry, true)?;
+    if !missing.is_empty() {
+        return Err(KernelRefusal::internal(KernelStage::Validate, "two_stage_walls", format!("{entry}: {} picked edges without a wall", missing.len())));
+    }
+    Ok((result, BlendSelection { requested: all.len(), applied: all, rejected: Vec::new(), reason: None }))
 }
 
 /// Round a connected group of convex edges first, including its ordinary
@@ -3763,7 +3871,9 @@ fn open_pad_composition(
             .ok_or_else(|| KernelRefusal::internal(KernelStage::Classify, "open_pad_edge", format!(
                 "open-pad composition: concave edge {} vanished from the stage-1 body", edge.id
             )))?;
-        points.push(pad.curve.evaluate(0.5 * (pad.t0 + pad.t1)).or_refuse(KernelStage::Collect, "pad_midpoint")?);
+        let middle = pad.curve.evaluate(0.5 * (pad.t0 + pad.t1)).or_refuse(KernelStage::Collect, "pad_midpoint")?;
+        super::picked_rim::still_whole(solid, edge_points[index], &stage1, middle, "fillet_edges")?;
+        points.push(middle);
         names.push(per_edge_name(edge_names, name, index).map(str::to_owned).unwrap_or_else(|| format!("{base}:PAD:{}", edge.id)));
         // The trim continuations: at each end of the (trimmed) pad, the edge
         // that borders the boss and a stage-1 wall.
@@ -3819,6 +3929,17 @@ fn open_pad_composition(
     Ok(result)
 }
 
+/// Two edges run into each other in a point where the cosine of the angle between them at their vertex reaches this.
+pub(super) const CUSP_TANGENT: f64 = 1.0 - 1e-6;
+
+/// The unit tangent leaving `vertex` into the edge.
+pub(super) fn tangent_leaving(solid: &BrepSolid, edge_id: u64, vertex: u64) -> Option<Vec3> {
+    let edge = solid.edges.iter().find(|edge| edge.id == edge_id)?;
+    let at_start = edge.start_vertex_id == vertex;
+    let tangent = edge.curve.unit_tangent(if at_start { edge.t0 } else { edge.t1 }, edge.t0, edge.t1).ok()?;
+    Some(if at_start { tangent } else { tangent.scale(-1.0) })
+}
+
 /// The CUSP composition (2026-10-24/25 straight-sliver and cusp-chain reports): a
 /// selection whose every mixed corner is a CUSP — a convex edge and a concave
 /// edge leaving the vertex tangent to each other, the face they share
@@ -3851,21 +3972,14 @@ fn cusp_composition(
     if brep_geometry::env_read::var("BREP_NO_NETWORK").is_ok() {
         return Err(shape("the cusp composition is a network construction and BREP_NO_NETWORK is set".into()));
     }
-    let edge_of = |index: usize| solid.edges.iter().find(|edge| edge.id == selected_ids[index]);
-    // The unit tangent leaving `vertex` into the edge.
-    let away = |index: usize, vertex: u64| -> Option<Vec3> {
-        let edge = edge_of(index)?;
-        let at_start = edge.start_vertex_id == vertex;
-        let tangent = edge.curve.unit_tangent(if at_start { edge.t0 } else { edge.t1 }, edge.t0, edge.t1).ok()?;
-        Some(if at_start { tangent } else { tangent.scale(-1.0) })
-    };
+    let away = |index: usize, vertex: u64| tangent_leaving(solid, selected_ids[index], vertex);
     if corners.is_empty() {
         return Err(shape("no mixed corners".into()));
     }
     for corner in corners {
         let cusped = corner.convex.iter().all(|&convex| {
             corner.concave.iter().any(|&concave| {
-                matches!((away(convex, corner.vertex), away(concave, corner.vertex)), (Some(a), Some(b)) if a.dot(b) >= 1.0 - 1e-6)
+                matches!((away(convex, corner.vertex), away(concave, corner.vertex)), (Some(a), Some(b)) if a.dot(b) >= CUSP_TANGENT)
             })
         });
         if !cusped || corner.convex.is_empty() || corner.concave.is_empty() {
@@ -3890,7 +4004,7 @@ fn cusp_composition(
     // Each convex edge is read again on the stage-1 body by its point: the
     // taper split it only at its hairline's end, beside the tip.
     for &index in &convex {
-        resolve_edge_by_point(&stage1, edge_points[index])
+        super::picked_rim::find_again(solid, edge_points[index], &stage1, edge_points[index], "fillet_edges")
             .map_err(|error| error.with_message(|error| format!("cusp composition: a convex edge is not on the stage-1 body: {error}")))?;
     }
     let result = fillet_edges_group_in(&stage1, &points_of(&convex), names_of(&convex).as_deref(), radius, false, name, None)
@@ -3904,21 +4018,18 @@ fn cusp_composition(
     Ok(result)
 }
 
-fn runout_composition(
-    solid: &BrepSolid,
+/// The runout composition's class, read off the picked edges alone: every mixed corner has one convex edge, every
+/// convex edge ends at one or two of them, and the rest is concave. The (convex, concave) edges as indices into the
+/// selection. The mixed-end pads leave this class alone by the same test, so a corner's order (concave first here)
+/// does not turn on whether this composition builds it.
+pub(super) fn runout_class(
     selected_ids: &[u64],
     edge_points: &[Vec3],
     edge_names: Option<&[String]>,
-    radius: f64,
     name: Option<&str>,
+    convexity: &[bool],
     corners: &[crate::blend::MixedCorner],
-    entry: &str,
-) -> Result<BrepSolid, KernelRefusal> {
-    if brep_geometry::env_read::var("BREP_NO_NETWORK").is_ok() {
-        return Err(KernelRefusal::unsupported(KernelStage::Classify, "runout_no_network", "the runout composition is a network construction and BREP_NO_NETWORK is set"));
-    }
-    let convexity = crate::blend::selection_convexity(solid, selected_ids, radius)
-        .ok_or(KernelRefusal::unsupported(KernelStage::Classify, "runout_convexity", "the selection's convexity could not be read edge by edge"))?;
+) -> Result<(Vec<usize>, Vec<usize>), KernelRefusal> {
     let mut spine_ends = vec![0usize; selected_ids.len()];
     for corner in corners {
         if corner.convex.len() != 1 {
@@ -3948,6 +4059,25 @@ fn runout_composition(
     if concave.is_empty() {
         return Err(KernelRefusal::unsupported(KernelStage::Classify, "runout_selection_shape", "no concave edges to build the ring from"));
     }
+    Ok((spines, concave))
+}
+
+fn runout_composition(
+    solid: &BrepSolid,
+    selected_ids: &[u64],
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    name: Option<&str>,
+    corners: &[crate::blend::MixedCorner],
+    entry: &str,
+) -> Result<BrepSolid, KernelRefusal> {
+    if brep_geometry::env_read::var("BREP_NO_NETWORK").is_ok() {
+        return Err(KernelRefusal::unsupported(KernelStage::Classify, "runout_no_network", "the runout composition is a network construction and BREP_NO_NETWORK is set"));
+    }
+    let convexity = crate::blend::selection_convexity(solid, selected_ids, radius)
+        .ok_or(KernelRefusal::unsupported(KernelStage::Classify, "runout_convexity", "the selection's convexity could not be read edge by edge"))?;
+    let (spines, concave) = runout_class(selected_ids, edge_points, edge_names, name, &convexity, corners)?;
     // Stage 1: the ring, exactly as the concave edges build on their own.
     let ring_points: Vec<Vec3> = concave.iter().map(|index| edge_points[*index]).collect();
     let ring_names: Option<Vec<String>> = edge_names.map(|names| concave.iter().map(|index| names[*index].clone()).collect());
@@ -4376,6 +4506,25 @@ pub(super) fn fillet_edges_group_with_corner_policy(
     wrap_concave: bool,
     accept: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
+    super::picked_rim::with_picked(solid, edge_points, || {
+        super::picked_rim::check(solid, edge_points, radius, chamfer)?;
+        fillet_edges_group_noted(solid, edge_points, edge_names, radius, chamfer, name, memo, wrap_concave, accept)
+    })
+}
+
+/// [`fillet_edges_group_with_corner_policy`] with its picked rims noted.
+#[allow(clippy::too_many_arguments)]
+fn fillet_edges_group_noted(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+    memo: Option<&mut ComponentMemo>,
+    wrap_concave: bool,
+    accept: bool,
+) -> Result<BrepSolid, KernelRefusal> {
     GROUP_BUILDS.with(|count| count.set(count.get() + 1));
     let entry = if chamfer { "chamfer_edges" } else { "fillet_edges" };
     let GroupBody { body: mut result, bowtie_clean } =
@@ -4495,7 +4644,7 @@ const CONCAVE_FIRST_PAD: &str = "FILLET:CONCAVE_FIRST:";
 /// group's own network result gets (heal, planar charts, validation,
 /// interference, loop scans). `None` when the network refuses or the result
 /// fails any check.
-fn concave_first_network_stage(
+pub(super) fn concave_first_network_stage(
     input: &BrepSolid,
     edge_ids: &[u64],
     network_names: &[Option<String>],
@@ -4622,7 +4771,7 @@ fn concave_first_stages(
     let mut stage_ids: Vec<u64> = Vec::with_capacity(convex_indices.len() + 2);
     let mut members: Vec<Vec<usize>> = Vec::with_capacity(convex_indices.len() + 2);
     for &index in &convex_indices {
-        let id = resolve_edge_by_point(&staged, edge_points[index]).ok()?;
+        let id = super::picked_rim::find_again(solid, edge_points[index], &staged, edge_points[index], "fillet_edges").ok()?;
         // A pick that now lands on a pad (one made inside the stretch the pad
         // trimmed away) is not the convex edge it named.
         if stage_ids.contains(&id) || faces_of(id).iter().any(|face| !original_faces.contains(&face.id)) {
@@ -4735,7 +4884,7 @@ fn fillet_edges_group_lanes(
     let heal_policy = crate::KernelTolerances::for_solid(&healed_input, 1e-7);
     crate::heal::heal_operands(&mut healed_input, &heal_policy)?;
     super::tool::reflex_end_room(&mut healed_input, edge_points, radius);
-    let solid = &healed_input;
+    let (given, solid) = (solid, &healed_input);
     heal.stop();
     let group_analysis = crate::blend::BlendTimer::start("timing.group_analysis_ms");
 
@@ -4747,7 +4896,7 @@ fn fillet_edges_group_lanes(
     let mut original_extents: Vec<(Vec3, Vec3)> = Vec::with_capacity(edge_points.len());
     let mut selected_edge_ids: Vec<u64> = Vec::with_capacity(edge_points.len());
     for (i, point) in edge_points.iter().enumerate() {
-        let edge_id = resolve_edge_by_point(solid, *point)?;
+        let edge_id = super::picked_rim::healed(given, solid, *point, radius, chamfer)?;
         let edge = solid
             .edges
             .iter()
@@ -4863,6 +5012,8 @@ fn fillet_edges_group_lanes(
         // inside another's build keys under the whole path to it.
         let mut chain: Vec<ComponentKey> = memo.as_deref().map(|memo| memo.prefix.clone()).unwrap_or_default();
         chain.reserve(components.len());
+        // The components so far: their picks and names.
+        let mut before: Vec<(Vec<Vec3>, Option<Vec<String>>)> = Vec::with_capacity(components.len());
         for component in components {
             let points = component
                 .iter()
@@ -4874,18 +5025,46 @@ fn fillet_edges_group_lanes(
                     .map(|index| all[*index].clone())
                     .collect::<Vec<_>>()
             });
-            let build = |memo| {
-                let next = fillet_edges_group_with_corner_policy(
-                    &separated,
-                    &points,
-                    names.as_deref(),
-                    radius,
-                    chamfer,
-                    name,
-                    memo,
-                    wrap_concave,
-                    false,
-                )?;
+            let blend = |body: &BrepSolid, points: &[Vec3], names: Option<&[String]>, memo: Option<&mut ComponentMemo>| {
+                fillet_edges_group_with_corner_policy(body, points, names, radius, chamfer, name, memo, wrap_concave, false)
+            };
+            let group = |body: &BrepSolid, memo: Option<&mut ComponentMemo>| blend(body, &points, names.as_deref(), memo);
+            // Does nothing but the blend of a picked rim stand in the way of
+            // this component? A rim's own component builds alone or not at
+            // all; an open one has to build after the open ones before it. Two
+            // open edges of which one's round takes the other are no such pair.
+            let rim_in_the_way = || {
+                if super::picked_rim::names_a_rim(&points) {
+                    return true;
+                }
+                let (rims, open): (Vec<_>, Vec<_>) = before.iter().partition(|(points, _)| super::picked_rim::names_a_rim(points));
+                let without = |body: BrepSolid, (points, names): &(Vec<Vec3>, Option<Vec<String>>)| blend(&body, points, names.as_deref(), None);
+                !rims.is_empty() && open.into_iter().try_fold(solid.clone(), without).is_ok_and(|body| group(&body, None).is_ok())
+            };
+            let build = |memo: Option<&mut ComponentMemo>| {
+                // Convex blends only take material away, so where a picked rim
+                // and another blend are in each other's way (a rim that is no
+                // longer whole, an outer edge whose round the rim's now
+                // stands in the way of), the body with both is the common part
+                // of theirs and of this one alone, built on the body the
+                // selection was made on.
+                let built = group(&separated, memo).or_else(|refusal| {
+                    if !all_convex(solid, edge_points) || !rim_in_the_way() {
+                        return Err(refusal);
+                    }
+                    let alone = group(solid, None).map_err(|_| refusal.clone())?;
+                    match miter_union(&separated, &alone, crate::BooleanOperation::Intersect, &crate::BooleanOptions::default()) {
+                        Ok(both) if both.validate().is_empty() && closes(&both, separated.shells.len()) => {
+                            crate::blend::record_count("count.component.intersected", 1);
+                            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                                eprintln!("fillet.component_intersected picks={} size={radius} chamfer={chamfer} after: {}", points.len(), refusal.message);
+                            }
+                            Ok(both)
+                        }
+                        _ => Err(refusal),
+                    }
+                });
+                let next = built?;
                 if !chamfer && crate::switch!("BREP_FILLET_COMPONENT_WALL", true) {
                     component_wall::check(&separated, &next, &points, radius)?;
                 }
@@ -4893,6 +5072,7 @@ fn fillet_edges_group_lanes(
             };
             let Some(memo) = memo.as_deref_mut() else {
                 separated = build(None)?;
+                before.push((points, names));
                 continue;
             };
             let bits = points.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -4910,6 +5090,7 @@ fn fillet_edges_group_lanes(
                 }
             };
             separated = built?;
+            before.push((points, names));
         }
         return Ok(GroupBody { body: separated, bowtie_clean: false });
     }
@@ -5249,7 +5430,8 @@ fn fillet_edges_group_lanes(
                 // question for the composition, which took 143 s over it.
                 if !chamfer && !crate::blend::is_wall_fold(&refusal) && crate::blend::relief::radius_relief_on() {
                     let started = web_time::Instant::now();
-                    let misfit = crate::blend::relief::first_misfit(solid, &selected_edge_ids, radius);
+                    let misfit = crate::blend::relief::first_misfit(solid, &selected_edge_ids, radius)
+                        .or_else(|| crate::blend::relief::first_thin_misfit(solid, &selected_edge_ids, radius));
                     if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("radius relief: misfit probe {misfit:?} in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
                     }
@@ -5446,12 +5628,14 @@ fn fillet_edges_group_lanes(
         let mut chain: Vec<SequentialKey> = Vec::with_capacity(sequential_order.len());
         for &index in &sequential_order {
             let point = &edge_points[index];
-            let edge_id = match resolve_edge_by_point(&sequential, *point) {
+            let entry = if chamfer { "chamfer_edges" } else { "fillet_edges" };
+            let edge_id = match super::picked_rim::find_again(solid, *point, &sequential, *point, entry) {
                 Ok(edge_id) => edge_id,
                 // An earlier step's blend took this edge's pick point: the
                 // edges doing its work are blended and trimmed back to the
-                // selection's end (`consumed_edge_trim`, default off).
-                Err(miss) if !chain.is_empty() && !chamfer && super::consumed_edge_trim::enabled() => {
+                // selection's end (`consumed_edge_trim`, default off). Not so
+                // for a closed rim: it has no end.
+                Err(miss) if !super::picked_rim::is_rim_cut(&miss) && !chain.is_empty() && !chamfer && super::consumed_edge_trim::enabled() => {
                     let edge_name = per_edge_name(edge_names, name, index);
                     match super::consumed_edge_trim::round_consumed(
                         solid,
@@ -5749,6 +5933,9 @@ fn fillet_edges_group_lanes(
             match crate::blend::round_convex_corner(&result, *corner, radius, corner_name.as_deref()) {
                 Ok(rounded) => result = rounded,
                 Err(error) => {
+                    if let Some(refusal) = super::corner_built::refusal(*corner, &error) {
+                        return Err(refusal);
+                    }
                     if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("corner at {corner:?} left as the edge fillets: {error}");
                     }
@@ -5893,6 +6080,24 @@ pub(super) fn miter_union(
         }
     }
     exact
+}
+
+/// Is every picked edge convex along its whole length, by proof?
+fn all_convex(solid: &BrepSolid, picks: &[Vec3]) -> bool {
+    picks.iter().all(|pick| resolve_edge_by_point(solid, *pick).is_ok_and(|id| super::convex_proof::convex_throughout(solid, id)))
+}
+
+/// Is every shell of `solid` read, closed and within its bar, and are there no
+/// more than `shells` of them? A body may validate and still stand open.
+fn closes(solid: &BrepSolid, shells: usize) -> bool {
+    use crate::soundness::ClosureReading;
+    let report = crate::shell_vector_areas(solid);
+    let closed = |reading| matches!(reading, ClosureReading::Measured { residual, bar, .. } if residual <= bar);
+    !solid.shells.is_empty()
+        && solid.shells.len() <= shells
+        && report.unreadable.is_empty()
+        && report.shells.len() == solid.shells.len()
+        && report.shells.iter().all(|shell| closed(shell.reading()))
 }
 
 /// The units the §6.9.6 miter composition blends and then intersects (or
@@ -6184,6 +6389,9 @@ fn fillet_edges_variable_impl(
     allow_tapered_sequential: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
     let _source = crate::blend::source_resolution::enter(solid);
+    // The caller's picked rims in the caller's frame, as the reported build asks.
+    let largest = per_edge_stops.iter().flatten().map(|(_, r)| r.abs()).fold(0.0_f64, f64::max);
+    super::picked_rim::check(solid, edge_points, largest, chamfer)?;
     // The translation control (`BREP_TRANSLATION_CONTROL`, `brep/recentre.rs`)
     // and the recentre guard, as `fillet_edges_reported` applies them.
     let bounds = crate::recentre::solid_bounds(solid);
@@ -6195,30 +6403,58 @@ fn fillet_edges_variable_impl(
         }),
     };
     if let Some((offset, kind)) = translated {
-        let _entry = crate::recentre::TranslatedEntry::open(kind);
-        let translate = |solid: &BrepSolid, offset: Vec3| {
-            crate::recentre::translate_solid(solid, offset).map_err(|message| {
-                KernelRefusal::internal(
-                    KernelStage::Collect,
-                    "translation_control",
-                    format!("{entry}: the translation control could not move the solid: {message}"),
-                )
-            })
-        };
-        let moved = translate(solid, offset)?;
-        let points: Vec<Vec3> = edge_points.iter().map(|point| point.add(offset)).collect();
-        let result = fillet_edges_variable_impl(
-            &moved,
-            &points,
-            edge_names,
-            per_edge_stops,
-            chamfer,
-            name,
-            entry,
-            allow_tapered_sequential,
-        )?;
-        return translate(&result, offset.scale(-1.0));
+        return fillet_variable_translated(solid, edge_points, edge_names, per_edge_stops, chamfer, name, entry, allow_tapered_sequential, offset, kind);
     }
+    super::picked_rim::with_picked(solid, edge_points, || {
+        fillet_edges_variable_here(solid, edge_points, edge_names, per_edge_stops, chamfer, name, entry, allow_tapered_sequential)
+    })
+}
+
+/// The variable build's translated run behind the control and the guard.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fillet_variable_translated(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    per_edge_stops: &[Vec<(f64, f64)>],
+    chamfer: bool,
+    name: Option<&str>,
+    entry: &str,
+    allow_tapered_sequential: bool,
+    offset: Vec3,
+    kind: crate::recentre::EntryKind,
+) -> Result<BrepSolid, KernelRefusal> {
+    let _entry = crate::recentre::TranslatedEntry::open(kind);
+    let translate = |solid: &BrepSolid, offset: Vec3| {
+        crate::recentre::translate_solid(solid, offset).map_err(|message| {
+            KernelRefusal::internal(
+                KernelStage::Collect,
+                "translation_control",
+                format!("{entry}: the translation control could not move the solid: {message}"),
+            )
+        })
+    };
+    let moved = translate(solid, offset)?;
+    let points: Vec<Vec3> = edge_points.iter().map(|point| point.add(offset)).collect();
+    let largest = per_edge_stops.iter().flatten().map(|(_, r)| r.abs()).fold(0.0_f64, f64::max);
+    let result = super::picked_rim::on_a_moved_body(solid, edge_points, &moved, &points, largest, chamfer, || {
+        fillet_edges_variable_impl(&moved, &points, edge_names, per_edge_stops, chamfer, name, entry, allow_tapered_sequential)
+    })?;
+    translate(&result, offset.scale(-1.0))
+}
+
+/// The variable build in the frame it runs in, its picked rims noted.
+#[allow(clippy::too_many_arguments)]
+fn fillet_edges_variable_here(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    per_edge_stops: &[Vec<(f64, f64)>],
+    chamfer: bool,
+    name: Option<&str>,
+    entry: &str,
+    allow_tapered_sequential: bool,
+) -> Result<BrepSolid, KernelRefusal> {
     debug_assert_eq!(per_edge_stops.len(), edge_points.len());
     // A law that is one constant everywhere IS the constant-radius fillet:
     // hand it to the constant group, whose corners are constructed (the
@@ -6412,7 +6648,7 @@ fn fillet_edges_variable_impl(
             }
             let mut sequential = solid.clone();
             for (index, point) in edge_points.iter().enumerate() {
-                let edge_id = resolve_edge_by_point(&sequential, *point)?;
+                let edge_id = super::picked_rim::find_again(solid, *point, &sequential, *point, "fillet_edges_variable_impl")?;
                 let edge_name = per_edge_name(edge_names, name, index);
                 sequential = crate::blend::blend_edge_variable(
                     &sequential,
@@ -7048,6 +7284,17 @@ pub fn fillet_edges_radii(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    super::corner_note::explained(|| fillet_edges_radii_in(solid, edge_points, edge_names, sizes, chamfer, name))
+}
+
+fn fillet_edges_radii_in(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    sizes: &[f64],
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     let _operation = crate::blend::BlendOperation::enter();
     const ENTRY: &str = "fillet_edges_radii";
     if edge_points.is_empty() {
@@ -7238,6 +7485,17 @@ pub fn chamfer_edges_asymmetric_as_selected(
     d2: f64,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    super::corner_note::explained(|| chamfer_edges_asymmetric_as_selected_in(solid, edge_points, edge_names, d1, d2, name))
+}
+
+fn chamfer_edges_asymmetric_as_selected_in(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    d1: f64,
+    d2: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     let result = chamfer_edges_asymmetric_once(solid, edge_points, edge_names, d1, d2, name).or_else(|first| {
         if let Some(retries) = chamfer_retry::Retries::enabled() {
             if let Some(body) = retries.build(solid, edge_points, edge_names, [d1, d2], name, &first) {
@@ -7359,7 +7617,7 @@ fn chamfer_edges_asymmetric_once(
                 held[later] = own.hold(&result, later, held[later], "chamfer_edges_asymmetric")?;
             }
         }
-        let edge_id = resolve_edge_by_point(&result, held[index])?;
+        let edge_id = super::picked_rim::find_again(solid, edge_points[index], &result, held[index], "chamfer_edges_asymmetric_once")?;
         let edge_name = per_edge_name(edge_names, name, index);
         // A smooth chain the selection covers whole is chamfered as one unit
         // (its setbacks run on through the tangent joins).
@@ -7435,7 +7693,7 @@ pub fn chamfer_edges_angle(
                 held[later] = own.hold(&result, later, held[later], "chamfer_edges_angle")?;
             }
         }
-        let edge_id = resolve_edge_by_point(&result, held[index])?;
+        let edge_id = super::picked_rim::find_again(solid, edge_points[index], &result, held[index], "chamfer_edges_angle")?;
         let edge_name = per_edge_name(edge_names, name, index);
         // A smooth chain the selection covers whole is chamfered as one unit,
         // as `chamfer_edges_asymmetric` does.

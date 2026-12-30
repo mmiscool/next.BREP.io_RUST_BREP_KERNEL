@@ -540,7 +540,7 @@ pub(super) fn heal_closed_band(
         let station = match surface.analytic() {
             Some(AnalyticSurface::RuledRevolution { frame, height, .. }) => {
                 let axial = new_point.sub(frame.origin).dot(frame.axis);
-                if !(-tolerance..=height + tolerance).contains(&axial) {
+                if !on_ruled_span(axial, *height, tolerance) {
                     return Err(KernelRefusal::internal(
                         KernelStage::Sew,
                         "rim_escapes_carrier",
@@ -1115,7 +1115,7 @@ pub(super) fn one_ruled_carrier_midway(
         return Ok(None);
     };
     let height: f64 = *height;
-    if band_points.is_empty() || height <= tolerance {
+    if band_points.is_empty() || height.abs() <= tolerance {
         return Ok(None);
     }
     for point in band_points {

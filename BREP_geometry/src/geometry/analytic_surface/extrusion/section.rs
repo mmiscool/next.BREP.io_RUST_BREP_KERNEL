@@ -90,9 +90,9 @@ pub fn plane_extrusion_section(extrusion: &ExtrusionStructure, origin: Vec3, nor
         let roundoff=64.0*f64::EPSILON*(Vec3::new(p.x,p.y,p.z).length()+origin.length()*p.w);
         if value.abs()<=roundoff.min(0.01*tolerance*p.w) {0.0} else {value}
     }).collect();
-    let pieces = crate::curve::bezier_decompose_raw(&profile.knots,&coefficients,profile.degree,0.0,|a,b,t|a*(1.0-t)+b*t)?;
+    let pieces = crate::curve::bezier_decompose_raw(&profile.knots,&coefficients,profile.degree,0.0,crate::curve::upper_first)?;
     let weights: Vec<_> = profile.control_points.iter().map(|p|p.w).collect();
-    let weight_pieces=crate::curve::bezier_decompose_raw(&profile.knots,&weights,profile.degree,0.0,|a,b,t|a*(1.0-t)+b*t)?;
+    let weight_pieces=crate::curve::bezier_decompose_raw(&profile.knots,&weights,profile.degree,0.0,crate::curve::upper_first)?;
     let domain = profile.domain().ok()?;
     let spans: Vec<_> = profile.knots.windows(2).filter(|k| k[1]>k[0] && k[0]>=domain[0] && k[1]<=domain[1]).collect();
     if pieces.len()!=spans.len() { return None; }

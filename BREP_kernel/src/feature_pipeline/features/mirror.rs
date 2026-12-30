@@ -13,7 +13,7 @@
 //! and removes the source, as Pattern's UNION does.
 
 use crate::feature_pipeline::features::common;
-use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
+use crate::feature_pipeline::{FeatureContext, FeatureResult};
 use crate::{mirror_brep, BooleanOperation, BooleanOptions, BrepSolid, Vec3};
 
 /// A resolved mirror plane: a point on it and its (unit) normal.
@@ -41,14 +41,13 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     let resolved = common::resolve_solid_names(ctx.scene, &names, &mut result.unresolved);
 
     // Resolve the mirror plane (may add its own `unresolved` entry).
-    let plane = match resolve_plane(ctx, &mut result)? {
-        Some(plane) => plane,
-        None => return Ok(result),
-    };
-
-    if resolved.is_empty() {
+    let plane = resolve_plane(ctx, &mut result)?;
+    let requested: Vec<String> = names.into_iter().chain(common::single_reference_name(ctx.param("mirrorPlane"))).collect();
+    let Some(plane) = plane.filter(|_| !resolved.is_empty()) else {
+        result.note_did_nothing(&requested);
         return Ok(result);
-    }
+    };
+    result.note_partial_resolution(&requested);
 
     // `featureID = inputParams.featureID || 'MIRROR'`.
     let feature_id = if ctx.id.is_empty() {
@@ -83,10 +82,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             if let Some(source) = name.strip_suffix("::UNION") {
                 crate::feature_pipeline::scene_metadata::stamp_copy_source(&name, source, &feature_id);
             }
-            let face_names = common::collect_face_names(&solid);
-            let edge_names = common::collect_edge_names(&solid);
-            let handle = crate::register_solid_value(solid);
-            result.added.push(AddedSolid { handle, name, face_names, edge_names, ..AddedSolid::default() });
+            result.added.push(common::register_added(solid, &name));
         }
         // UNION consumes each source, as Pattern's does.
         result.removed = resolved.into_iter().map(|(name, _)| name).collect();
@@ -115,21 +111,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         })?;
 
         // Namespace the mirrored solid's names `::${featureID}` so they can't
-        // collide with the (kept) source's — faces + authored edges retagged,
-        // topology edges re-derived from the retagged faces (the edge-naming
-        // contract). Without this the reflected edges kept the source's exact
-        // names (`Box_NX|Box_NZ[0]`), so two solids shared edge names.
+        // collide with the (kept) source's: the faces are retagged and the edges
+        // named from them (the edge-naming contract). Without this the reflected
+        // edges kept the source's exact names (`Box_NX|Box_NZ[0]`), so two solids
+        // shared edge names.
         common::namespace_copy_names(&mut mirrored, &feature_id);
-        let face_names = common::collect_face_names(&mirrored);
-        let edge_names = common::collect_edge_names(&mirrored);
-        let new_handle = crate::register_solid_value(mirrored);
-        result.added.push(AddedSolid {
-            handle: new_handle,
-            name,
-            face_names,
-            edge_names,
-            ..AddedSolid::default()
-        });
+        result.added.push(common::register_added(mirrored, &name));
     }
 
     // NONE is additive — the source stays resident (removed = []).

@@ -110,6 +110,50 @@ impl<'a> SolidBuilder<'a> {
         Ok(())
     }
 
+    /// A face whose only bound is a `VERTEX_LOOP`, on a spline surface closed
+    /// one way round that runs from pole to pole the other way, is all of that
+    /// surface (our own writer states a spheroid's skin so). It becomes the
+    /// face the kernel builds: the seam meridian from pole to pole, run out and
+    /// back. Only a vertex at one of the two poles is handled; anything else is
+    /// left as read.
+    pub(super) fn close_vertex_loops_between_poles(&mut self, faces: &mut [PendingFace]) -> Result<(), String> {
+        for face in faces.iter_mut() {
+            let [(specs, _)] = face.bounds.as_slice() else {
+                continue;
+            };
+            let [(point_id, _)] = specs[..] else {
+                continue;
+            };
+            let point = self.edge_record(point_id).clone();
+            if !point.degenerate || point.start_vertex_id != point.end_vertex_id {
+                continue;
+            }
+            let surface = &face.surface;
+            let seam = match crate::step::whole_surface::closed_between_poles(surface)? {
+                Some(true) => surface.iso_curve_u(surface.domain_u()?[0])?,
+                Some(false) => surface.iso_curve_v(surface.domain_v()?[0])?,
+                None => continue,
+            };
+            let [t0, t1] = seam.domain()?;
+            let (first, last) = (seam.evaluate(t0)?, seam.evaluate(t1)?);
+            let at = self.vertex_point(point.start_vertex_id);
+            let band = 1e-6 * (1.0 + at.length());
+            let near = |pole: Vec3| pole.sub(at).length() <= band;
+            if near(first) == near(last) {
+                continue;
+            }
+            let other = self.fresh();
+            let (start, end) = if near(first) { (point.start_vertex_id, other) } else { (other, point.start_vertex_id) };
+            self.push_vertex(VertexRecord { id: other, point: if near(first) { last } else { first } });
+            let seam_id = self.fresh();
+            self.push_edge(EdgeRecord { id: seam_id, curve: seam, t0, t1, start_vertex_id: start, end_vertex_id: end, degenerate: false, name: None });
+            face.bounds[0].0 = vec![(seam_id, true), (seam_id, false)];
+            self.edges.retain(|edge| edge.id != point_id);
+            self.rebuild_edge_index();
+        }
+        Ok(())
+    }
+
     /// A face on a ring torus whose every loop runs clockwise about the
     /// face's normal is the torus OUTSIDE those loops, not the patches inside
     /// them: material lies to the left of a bound, and on a surface closed
@@ -318,6 +362,14 @@ impl<'a> SolidBuilder<'a> {
     /// because the edge is shared with an adjacent face, which must reference
     /// the same two pieces or the shell's edge-use counts break.
     pub(super) fn split_seam_crossing_edges(&mut self, faces: &mut [PendingFace]) -> Result<(), String> {
+        // With the file's edges kept whole at a seam, an edge through a pole
+        // is still cut there (`pole_passage_parameter`). Within r of the pole:
+        // 1e-7 of the model's size, or the band the file is read at.
+        let pole_band = super::equator_tori::enabled().then(|| {
+            let scale = 1.0 + solid_like_scale(&self.vertices);
+            let read_at = self.resolver.unstated_identity_band().or_else(|| self.resolver.stated_precision_mm()).unwrap_or(0.0);
+            (1e-7 * scale).max(IMPORT_IDENTITY_TOLERANCE).max(read_at.min(1e-4 * scale))
+        });
         loop {
             let mut split = None;
             'search: for face in faces.iter() {
@@ -337,6 +389,12 @@ impl<'a> SolidBuilder<'a> {
                         // exactly like an open arc.
                         if edge.degenerate {
                             continue;
+                        }
+                        if let Some(band) = pole_band {
+                            if let Some(t) = pole_passage_parameter(surface, edge, band)? {
+                                split = Some((*edge_id, t));
+                                break 'search;
+                            }
                         }
                         if closed_u {
                             if let Some(t) = seam_crossing_parameter(surface, edge, true)? {
@@ -422,7 +480,6 @@ impl<'a> SolidBuilder<'a> {
         // fixture solids. At 1e-2 two fixture bodies widen.
         let upper = reconciliation_limit(scale);
         const SAMPLES: usize = 32;
-        let preserve_master = switch!("BREP_STEP_CURVE_3D_MASTER", true);
         let mut master_edges = HashSet::default();
         let mut replaced = 0usize;
         for face in faces {
@@ -435,7 +492,7 @@ impl<'a> SolidBuilder<'a> {
                 let mut screened = Vec::new();
                 for (index, (edge_id, _)) in specs.iter().enumerate() {
                     let edge = self.edge_record(*edge_id);
-                    if edge.degenerate || (preserve_master && master_edges.contains(edge_id)) {
+                    if edge.degenerate || master_edges.contains(edge_id) {
                         continue;
                     }
                     let mut screen_worst = 0.0f64;
@@ -479,9 +536,7 @@ impl<'a> SolidBuilder<'a> {
                     if worst <= band || worst > upper {
                         continue;
                     }
-                    if preserve_master
-                        && self.corroborated_3d_master(&edge, faces, tolerances.export_knit)
-                    {
+                    if self.corroborated_3d_master(&edge, faces, tolerances.export_knit) {
                         master_edges.insert(edge_id);
                         continue;
                     }
@@ -541,6 +596,16 @@ impl<'a> SolidBuilder<'a> {
                     if !shared_row && self.two_face.keep_source(faces, face, &edge, &replacement, band)? {
                         continue;
                     }
+                    if switch!("BREP_STEP_RECONCILE_BOTH_CARRIERS", false) {
+                        let accepted = self.replacement_fits_both_carriers(faces, face, &edge, &replacement, shared_row);
+                        if debug_flag!(live "BREP_DEBUG_STEP_RECONCILED_TRIMS") {
+                            let source = self.edge_ref_of_edge.get(&edge_id);
+                            eprintln!("step.reconciled_trims edge={edge_id} source={source:?} face=#{} accepted={accepted}", face.face_ref);
+                        }
+                        if !accepted {
+                            continue;
+                        }
+                    }
                     if let Some(record) =
                         self.edges.iter_mut().find(|record| record.id == edge_id)
                     {
@@ -568,7 +633,7 @@ impl<'a> SolidBuilder<'a> {
         if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
             eprintln!("RECONCILE replaced {replaced} edge curves (band {band:.6})");
         }
-        if preserve_master && debug_flag!(live "BREP_DEBUG_STEP_RECONCILED_TRIMS") {
+        if debug_flag!(live "BREP_DEBUG_STEP_RECONCILED_TRIMS") {
             eprintln!("step.reconciled_trims retained_master_edges={}", master_edges.len());
         }
         Ok(())
@@ -643,6 +708,10 @@ impl<'a> SolidBuilder<'a> {
         if let Some(curve_ref) = self.curve_ref_of_edge.get(&edge_id).copied() {
             self.curve_ref_of_edge.insert(left_id, curve_ref);
             self.curve_ref_of_edge.insert(right_id, curve_ref);
+        }
+        if let Some(edge_ref) = self.edge_ref_of_edge.get(&edge_id).copied() {
+            self.edge_ref_of_edge.insert(left_id, edge_ref);
+            self.edge_ref_of_edge.insert(right_id, edge_ref);
         }
         self.edges[index] = EdgeRecord {
             id: left_id,
@@ -813,6 +882,11 @@ impl<'a> SolidBuilder<'a> {
                     off_iso = off_iso.max(surface.evaluate(sample.u, projection.v)?.sub(point).length());
                 }
                 let iso = (v_max - v_min) <= 0.02 * (v_hi - v_lo).abs().max(1e-9) && off_iso <= iso_band;
+                // The rim of a wall turned to clear its seam keeps its curve, unless it is proven that
+                // circle: `split_seam_crossing_edges` cuts it, which joins nothing anew.
+                if self.walls.keeps(edge_id) && !(iso && self.is_circle_of(surface, edge_id, point)) {
+                    continue;
+                }
                 plan.push((edge_id, iso.then_some(projection.v)));
             }
         }

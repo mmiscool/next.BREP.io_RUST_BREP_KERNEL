@@ -22,6 +22,12 @@ use super::*;
 use std::borrow::Cow;
 use crate::classification::classify_point;
 
+#[path = "ball_align_trimmed.rs"]
+mod trimmed;
+// Under a switch of its own, and asked apart from the turns here.
+#[path = "ball_off_pole.rs"]
+pub(super) mod off_pole;
+
 /// Always, except where a test holds every ball as built (the test-only key
 /// `test:ball_align`, which no environment variable reads). A ball whose seam
 /// and poles a caller hid in what the boolean removes keeps its frame
@@ -370,8 +376,8 @@ pub(super) fn align_balls<'a>(
         BooleanOperation::Subtract => (true, false),
         BooleanOperation::Intersect => (false, false),
     };
-    let a = aligned(first, second, first_inside, tolerance).map_or(Cow::Borrowed(first), Cow::Owned);
-    let b = aligned(second, first, second_inside, tolerance).map_or(Cow::Borrowed(second), Cow::Owned);
+    let a = aligned(first, second, first_inside, tolerance).or_else(|| trimmed::turned(first, &[second])).map_or(Cow::Borrowed(first), Cow::Owned);
+    let b = aligned(second, first, second_inside, tolerance).or_else(|| trimmed::turned(second, &[first])).map_or(Cow::Borrowed(second), Cow::Owned);
     (a, b)
 }
 
@@ -386,7 +392,14 @@ pub(super) fn align_balls_nary(operands: &[BrepSolid], operation: BooleanOperati
     let mut changed = false;
     let mut out = operands.to_vec();
     for (index, operand) in operands.iter().enumerate() {
-        let Some((centre, radius, axis)) = whole_ball(operand) else { continue };
+        let Some((centre, radius, axis)) = whole_ball(operand) else {
+            let others: Vec<&BrepSolid> = operands.iter().enumerate().filter(|&(other, _)| other != index).map(|(_, solid)| solid).collect();
+            if let Some(turned) = trimmed::turned(operand, &others) {
+                out[index] = turned;
+                changed = true;
+            }
+            continue;
+        };
         let Some(line) = nary_turn_line(operands, index, operation, tolerance, reach).or_else(|| {
             if !pole_clear_enabled() {
                 return None;

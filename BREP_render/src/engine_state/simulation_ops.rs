@@ -39,10 +39,7 @@ impl MotorMate {
 impl EngineState {
     /// The document's simulation block; `Ok(None)` when it has none.
     pub fn simulation(&self) -> Result<Option<Simulation>, String> {
-        match self.history.document_block(BLOCK_KEY) {
-            None | Some(Value::Null) => Ok(None),
-            Some(block) => Simulation::from_value(block).map(Some),
-        }
+        Simulation::stored(self.history.document_block(BLOCK_KEY))
     }
 
     /// Whether the document has an assembly whose mates a study can drive.

@@ -23,6 +23,14 @@
 use super::*;
 use crate::Vec4;
 
+/// Whether a cylinder's span holds a curve that reaches `reach` either side of
+/// the station `at` on its axis, clear of both ends by `band`. A mirrored
+/// cylinder keeps its axis and runs down it: its `height` is negative.
+fn span_covers(height: f64, at: f64, reach: f64, band: f64) -> bool {
+    let (low, high) = (height.min(0.0), height.max(0.0));
+    height.is_finite() && height != 0.0 && at - reach >= low + band && at + reach <= high - band
+}
+
 /// The two lobes of Viviani's curve where `first` and `second` are a ball and
 /// a cylinder tangent inside it, or `None`.
 pub(super) fn intersect_sphere_cylinder_tangent(first: &NurbsSurface, second: &NurbsSurface, tolerance: f64) -> Option<Vec<NurbsCurve>> {
@@ -39,7 +47,7 @@ pub(super) fn intersect_sphere_cylinder_tangent(first: &NurbsSurface, second: &N
     let Some(AnalyticSurface::Sphere { frame: ball_frame, radius: big }) = ball.analytic() else { return None };
     let Some(AnalyticSurface::RuledRevolution { frame: wall_frame, rho0, rho1, height }) = wall.analytic() else { return None };
     let (big, r, height) = (*big, *rho0, *height);
-    if !(big > 0.0 && r > 0.0 && height > 0.0) || (rho1 - rho0).abs() > 1e-12 * r.max(1.0) {
+    if !(big > 0.0 && r > 0.0) || (rho1 - rho0).abs() > 1e-12 * r.max(1.0) {
         return None;
     }
     let centre = ball_frame.origin;
@@ -63,9 +71,9 @@ pub(super) fn intersect_sphere_cylinder_tangent(first: &NurbsSurface, second: &N
     let w = d.cross(u);
     let reach = 2.0 * (a * r).sqrt();
     // The cylinder's height covers the curve: the foot's height on its axis,
-    // ± the curve's reach, inside [0, height].
+    // ± the curve's reach, inside its span.
     let at = foot.sub(wall_frame.origin).dot(d);
-    if at - reach < band || at + reach > height - band {
+    if !span_covers(height, at, reach, band) {
         if debug {
             eprintln!("viviani: the cylinder does not cover the curve: at {at} reach {reach} height {height}");
         }
@@ -184,7 +192,7 @@ pub(super) fn intersect_sphere_cylinder_near(first: &NurbsSurface, second: &Nurb
     let Some(AnalyticSurface::Sphere { frame: ball_frame, radius: big }) = ball.analytic() else { return None };
     let Some(AnalyticSurface::RuledRevolution { frame: wall_frame, rho0, rho1, height }) = wall.analytic() else { return None };
     let (big, r, height) = (*big, *rho0, *height);
-    if !(big > 0.0 && r > 0.0 && height > 0.0) || (rho1 - rho0).abs() > 1e-12 * r.max(1.0) {
+    if !(big > 0.0 && r > 0.0) || (rho1 - rho0).abs() > 1e-12 * r.max(1.0) {
         return None;
     }
     let centre = ball_frame.origin;
@@ -207,7 +215,7 @@ pub(super) fn intersect_sphere_cylinder_near(first: &NurbsSurface, second: &Nurb
     }
     let reach = (area + b).sqrt();
     let at = foot.sub(wall_frame.origin).dot(d);
-    if at - reach < band || at + reach > height - band {
+    if !span_covers(height, at, reach, band) {
         if debug {
             eprintln!("sphere-cylinder near: the cylinder does not cover the curve: at {at} reach {reach} height {height}");
         }

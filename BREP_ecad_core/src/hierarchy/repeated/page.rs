@@ -306,6 +306,7 @@ fn apply_instance(
         part.gates.clone_from(&source.gates);
         part.pin_functions.clone_from(&source.pin_functions);
         part.value.clone_from(&source.value);
+        part.fields.clone_from(&source.fields);
     }
     for (&slot, pose) in &mut child.slots {
         let Some(&source) = bindings.get(&slot).and_then(|id| edited.get(id)) else {

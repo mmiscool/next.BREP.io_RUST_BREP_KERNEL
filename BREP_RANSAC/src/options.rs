@@ -167,7 +167,7 @@ pub struct RecognitionOptions {
     /// On `wasm32` every value runs on the caller's thread. The regions,
     /// their diagnostics and the reported work are the same for every value.
     pub threads: usize,
-    /// Lane U row 3: run a torus seed's roundoff-recovery normal-offset
+    /// Run a torus seed's roundoff-recovery normal-offset
     /// refinement only when some seed already agrees with the observed
     /// normals within the multistart fidelity (1e-2 rad), the condition its
     /// normal-disambiguation twin already requires. The refinement keeps only

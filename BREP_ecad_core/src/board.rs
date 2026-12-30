@@ -3,7 +3,7 @@
 //! Board coordinates use the schematic's integer micrometres with positive Y down.
 //! Copper connectivity is derived purely from geometry and net identity comes from
 //! the schematic netlist, so the schematic remains the single source of truth.
-use crate::graphic::{GraphicLayer, LayerGraphic};
+use crate::graphic::{GraphicLayer, GraphicShape, LayerGraphic, MaskOpening};
 use crate::{Document, Netlist, Point, Uuid, footprint};
 use drill_clearance::CopperTarget;
 use serde::{Deserialize, Serialize};
@@ -22,9 +22,13 @@ mod constraints;
 mod courtyard;
 mod drc_job;
 mod drill_clearance;
+pub mod kept;
+mod legend_check;
+pub mod net_ties;
 mod piece_index;
 pub mod profile;
-pub mod reference;
+pub mod field_text;
+pub mod footprint_texts;
 pub mod stackup;
 pub mod zones;
 pub use drc_job::{DrcJob, DrcOutcome, DrcProgress, Refill, checks_at_once};
@@ -565,6 +569,15 @@ pub struct Footprint {
     /// Paste openings with no copper, beside the pads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apertures: Vec<PasteAperture>,
+    /// Texts the footprint carries, as a KiCad footprint's user texts.
+    /// Needs [`footprint_texts::FOOTPRINT_TEXTS_DOCUMENT_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texts: Vec<footprint_texts::FootprintText>,
+    /// Groups of pad numbers that copper this footprint draws joins on
+    /// purpose, though their nets differ ([`net_ties`]). Needs
+    /// [`net_ties::NET_TIES_DOCUMENT_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_ties: Vec<Vec<String>>,
 }
 /// A file a footprint keeps inside the board file, as KiCad names it there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +631,19 @@ impl EmbeddedFile {
     }
 }
 impl Footprint {
+    /// Why the footprint's own texts or net tie groups cannot be kept, if they cannot.
+    pub fn texts_problem(&self) -> Result<(), String> {
+        if self.texts.len() > footprint_texts::MAX_TEXTS {
+            return Err(format!("Footprint {} holds more than {} texts", self.name, footprint_texts::MAX_TEXTS));
+        }
+        if self.net_ties.len() > 10_000 || self.net_ties.iter().any(|g| g.is_empty() || g.len() > 10_000 || g.iter().any(String::is_empty)) {
+            return Err(format!("Footprint {} has a net tie group with no pads, or too many", self.name));
+        }
+        match self.texts.iter().find_map(|t| footprint_texts::look_problem(&t.look).map(|p| (t, p))) {
+            Some((text, problem)) => Err(format!("The text \"{}\" of footprint {} {problem}", text.text, self.name)),
+            None => Ok(()),
+        }
+    }
     /// Check a footprint on its own, with messages that name the offending pad: the
     /// AUTHORING rule, [`Footprint::validate_placeable`] plus a name.
     pub fn validate(&self) -> Result<(), String> {
@@ -710,6 +736,8 @@ impl Footprint {
                 rotation: 0,
                 bottom: false,
                 reference_text: None,
+                value_text: None,
+                fields: vec![],
             }],
             ..Board::default()
         };
@@ -725,13 +753,10 @@ impl Footprint {
             width: crate::fabrication::SILK_WIDTH,
             filled: false,
             strokes: vec![line.clone()],
+            disc: None,
+            mask: None,
         });
-        silk.chain(self.graphics.iter().map(|g| Drawn {
-            layer: g.layer,
-            width: g.width(),
-            filled: g.filled,
-            strokes: g.strokes(!g.layer.front()),
-        }))
+        silk.chain(self.graphics.iter().map(Drawn::of))
     }
     /// The bounds of the courtyard drawn on the footprint's front (F.CrtYd,
     /// `front`) or back (B.CrtYd), if it has one. The front one replaces the
@@ -778,6 +803,44 @@ pub struct Drawn {
     pub filled: bool,
     /// Centre lines in footprint coordinates.
     pub strokes: Vec<Vec<Point>>,
+    /// A filled circle's centre and radius, in the same coordinates as
+    /// `strokes`: a legend film prints it as one round flash, as KiCad
+    /// plots a filled circle.
+    pub disc: Option<(Point, i32)>,
+    /// Copper only: the solder mask opened over it.
+    pub mask: Option<MaskOpening>,
+}
+
+impl Drawn {
+    /// A graphic as drawn on its own layer.
+    fn of(g: &LayerGraphic) -> Drawn {
+        Drawn {
+            layer: g.layer,
+            width: g.width(),
+            filled: g.filled,
+            strokes: g.strokes(!g.layer.front()),
+            disc: match g.shape {
+                GraphicShape::Circle { center, radius } if g.filled => Some((center, radius)),
+                _ => None,
+            },
+            mask: g.mask,
+        }
+    }
+    /// The area it covers, its pen included.
+    pub(crate) fn shapes(&self) -> Vec<Shape> {
+        if let Some((centre, radius)) = self.disc {
+            return vec![Shape::circle(centre, radius + self.width / 2)];
+        }
+        let mut shapes = vec![];
+        for line in &self.strokes {
+            if self.filled && line.len() >= 4 {
+                shapes.push(Shape::polygon(line[..line.len() - 1].to_vec(), self.width / 2));
+            } else if self.width > 0 {
+                shapes.extend(line.windows(2).map(|s| Shape::segment(s[0], s[1], self.width)));
+            }
+        }
+        shapes
+    }
 }
 
 /// One footprint instance, bound to a schematic component by ID.
@@ -793,9 +856,18 @@ pub struct Placement {
     pub bottom: bool,
     /// Where the part's reference designator is printed; none takes the spot
     /// [`Placement::reference_text`] gives. Needs
-    /// [`reference::REFERENCE_TEXT_DOCUMENT_VERSION`].
+    /// [`field_text::REFERENCE_TEXT_DOCUMENT_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reference_text: Option<reference::ReferenceText>,
+    pub reference_text: Option<field_text::FieldText>,
+    /// Where the part's value is printed, if it is; none keeps it hidden.
+    /// Needs [`field_text::VALUE_TEXT_DOCUMENT_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_text: Option<field_text::FieldText>,
+    /// The part's fields besides its reference and value, as its footprint
+    /// on the board keeps them. Needs
+    /// [`footprint_texts::FOOTPRINT_TEXTS_DOCUMENT_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<footprint_texts::PlacedField>,
 }
 impl Placement {
     pub fn transform(&self, p: Point) -> Point {
@@ -898,19 +970,30 @@ impl Placement {
     /// Every drawn item of the footprint that lands on `layer` of the BOARD, as
     /// (pen width, filled, centre lines) in board coordinates: a part on the
     /// bottom puts its front layers on the board's back.
-    pub fn drawing_on(&self, layer: GraphicLayer) -> Vec<(i32, bool, Vec<Vec<Point>>)> {
+    pub fn drawing_on(&self, layer: GraphicLayer) -> Vec<Drawn> {
         self.footprint
             .drawing()
             .filter(|d| if self.bottom { d.layer.flipped() } else { d.layer } == layer)
-            .map(|d| {
-                let strokes = d
-                    .strokes
-                    .into_iter()
-                    .map(|line| line.into_iter().map(|p| self.transform(p)).collect())
-                    .collect();
-                (d.width, d.filled, strokes)
-            })
+            .map(|d| self.place_drawn(d))
             .collect()
+    }
+    fn place_drawn(&self, d: Drawn) -> Drawn {
+        Drawn {
+            layer: if self.bottom { d.layer.flipped() } else { d.layer },
+            strokes: d
+                .strokes
+                .into_iter()
+                .map(|line| line.into_iter().map(|p| self.transform(p)).collect())
+                .collect(),
+            disc: d.disc.map(|(centre, radius)| (self.transform(centre), radius)),
+            ..d
+        }
+    }
+    /// The copper the footprint draws, in board coordinates, each with its
+    /// index in [`Footprint::graphics`].
+    pub fn copper_drawings(&self) -> impl Iterator<Item = (usize, Drawn)> + '_ {
+        let graphics = self.footprint.graphics.iter().enumerate();
+        graphics.filter(|(_, g)| g.layer.is_copper()).map(|(i, g)| (i, self.place_drawn(Drawn::of(g))))
     }
     /// The board layer one of the footprint's graphics lands on, and its centre
     /// lines in board coordinates.
@@ -1077,6 +1160,11 @@ pub struct DesignRules {
     pub via_drill: i32,
     /// Minimum distance from copper to the board outline.
     pub edge_clearance: i32,
+    /// The least gap silkscreen ink keeps from the board edge (KiCad's
+    /// min_silk_clearance); at 0 only ink past the edge is a finding. Written
+    /// only when set ([`SILK_CLEARANCE_DOCUMENT_VERSION`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub silk_clearance: i32,
     /// Autorouter grid pitch.
     pub routing_grid: i32,
     /// Track width overrides by exact net name, e.g. wider supply nets.
@@ -1142,6 +1230,10 @@ pub struct DesignRules {
 fn tented_by_default() -> bool {
     true
 }
+/// The format version of a document whose rules hold a silkscreen-to-edge
+/// clearance ([`DesignRules::silk_clearance`]): newer than every other, so an
+/// earlier build refuses the file instead of checking the legend without it.
+pub const SILK_CLEARANCE_DOCUMENT_VERSION: u32 = 29;
 fn default_mask_expansion() -> i32 {
     50
 }
@@ -1194,6 +1286,7 @@ impl Default for DesignRules {
             via_diameter: 600,
             via_drill: 300,
             edge_clearance: 300,
+            silk_clearance: 0,
             routing_grid: 100,
             net_widths: BTreeMap::new(),
             mask_expansion: default_mask_expansion(),
@@ -1257,6 +1350,10 @@ pub struct Board {
     /// ([`Footprint::embedded`]), once each, sorted by checksum.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub embedded_files: Vec<EmbeddedFile>,
+    /// KiCad settings that change nothing made or checked here, kept for a
+    /// KiCad export.
+    #[serde(default, skip_serializing_if = "kept::Kept::is_empty")]
+    pub kept: kept::Kept,
 }
 /// The most corners one cutout may have.
 pub const MAX_CUTOUT_CORNERS: usize = 1000;
@@ -1380,12 +1477,8 @@ impl Board {
     /// centre lines) in board coordinates — the board-level counterpart of
     /// [`Placement::drawing_on`]. Back-layer text is written mirrored, so it reads
     /// from the board's back.
-    pub fn drawing_on(&self, layer: GraphicLayer) -> Vec<(i32, bool, Vec<Vec<Point>>)> {
-        self.graphics
-            .iter()
-            .filter(|g| g.graphic.layer == layer)
-            .map(|g| (g.graphic.width(), g.graphic.filled, g.graphic.strokes(!layer.front())))
-            .collect()
+    pub fn drawing_on(&self, layer: GraphicLayer) -> Vec<Drawn> {
+        self.graphics.iter().filter(|g| g.graphic.layer == layer).map(|g| Drawn::of(&g.graphic)).collect()
     }
 }
 impl Default for Board {
@@ -1404,6 +1497,7 @@ impl Default for Board {
             graphics: vec![],
             cutouts: vec![],
             embedded_files: vec![],
+            kept: kept::Kept::default(),
         }
     }
 }
@@ -2243,6 +2337,9 @@ pub enum CopperRef {
     Pad { placement: usize, pad: usize },
     Track { track: usize, segment: usize },
     Via(usize),
+    /// Copper a footprint draws, by its index in [`Footprint::graphics`]. It has
+    /// no net and joins nothing it touches, as KiCad 9 and 10 take it.
+    Drawing { placement: usize, graphic: usize },
 }
 #[derive(Clone, Debug)]
 pub struct CopperItem {
@@ -2315,6 +2412,14 @@ pub enum ViolationKind {
     /// neither ([`Board::contested_vias`]).
     Stitching,
     Unrouted,
+    /// Silkscreen ink past the board edge, or nearer it than
+    /// [`DesignRules::silk_clearance`]: KiCad's "Silkscreen clipped by board
+    /// edge". One finding per silk item.
+    SilkEdge,
+    /// Silkscreen ink over a solder mask opening, a pad's or an untented
+    /// via's, on its side: KiCad's "Silkscreen clipped by solder mask". One
+    /// finding per silk item and opening.
+    SilkOverOpening,
     /// A placed part's pin whose 3D seat misses the pad of its number
     /// ([`crate::seat_check`]). The host measures it from the part's solids and
     /// adds it to the check's findings; [`Board::drc`] never reports it, so the
@@ -2357,6 +2462,7 @@ fn object_key(owner: CopperRef) -> (u8, usize, usize) {
         CopperRef::Pad { placement, pad } => (0, placement, pad),
         CopperRef::Track { track, .. } => (1, track, 0),
         CopperRef::Via(v) => (2, v, 0),
+        CopperRef::Drawing { placement, graphic } => (3, placement, graphic),
     }
 }
 fn near_pairs(items: &[CopperItem], slack: i32, mut visit: impl FnMut(usize, usize)) {
@@ -2394,6 +2500,8 @@ enum DrcStage {
     Holes,
     /// Pins off their pads, stitching and unrouted connections.
     Nets,
+    /// The silkscreen against the board edge and the solder mask openings.
+    Legend,
 }
 
 /// Each component's reference designator, by component, for the findings' words.
@@ -2687,6 +2795,11 @@ impl Board {
             _ => false,
         }
     }
+    /// The board's copper layer that `side`'s outer copper is, if it has one: a
+    /// one-layer board has no back copper.
+    fn outer_copper(&self, side: GraphicLayer) -> Option<u8> {
+        if side.front() { Some(0) } else { self.layer_count.checked_sub(1).filter(|&last| last > 0) }
+    }
     pub fn copper(&self) -> Vec<CopperItem> {
         let mut items = vec![];
         for (pi, placement) in self.placements.iter().enumerate() {
@@ -2717,6 +2830,13 @@ impl Board {
                 layers: via.layers(self.layer_count),
             });
         }
+        for (pi, placement) in self.placements.iter().enumerate() {
+            for (graphic, drawn) in placement.copper_drawings() {
+                let Some(layer) = self.outer_copper(drawn.layer) else { continue };
+                let owner = CopperRef::Drawing { placement: pi, graphic };
+                items.extend(drawn.shapes().into_iter().map(|shape| CopperItem { owner, shape, layers: (layer, layer) }));
+            }
+        }
         items
     }
     /// Copper islands and their nets, a zone's fill joining whatever it touches.
@@ -2726,7 +2846,7 @@ impl Board {
             CopperRef::Track { track, .. } => self.tracks[track].net.as_deref(),
             // A pad's grid of vias follows the board's own ([`Self::all_vias`]).
             CopperRef::Via(via) => self.vias.get(via).and_then(|v| v.net.as_deref()),
-            CopperRef::Pad { .. } => None,
+            CopperRef::Pad { .. } | CopperRef::Drawing { .. } => None,
         }
     }
     /// Whether a track or via keeps a net of its own ([`Track::net`]).
@@ -2753,9 +2873,25 @@ impl Board {
         };
         let indexes: Vec<piece_index::PieceIndex> = pieces.iter().map(|(_, piece)| piece_index::PieceIndex::new(piece)).collect();
         let mut dsu = Dsu::new(items.len() + pieces.len());
-        let bare: Vec<bool> = items.iter().map(|item| self.is_bare_hole(item.owner)).collect();
+        // What joins nothing it touches: a bare hole, and copper a footprint draws.
+        let apart: Vec<bool> = items
+            .iter()
+            .map(|item| matches!(item.owner, CopperRef::Drawing { .. }) || self.is_bare_hole(item.owner))
+            .collect();
+        let net_of = |owner: CopperRef| match owner {
+            CopperRef::Pad { placement, pad } => {
+                let placement = &self.placements[placement];
+                pins.get(&(placement.component, placement.footprint.pads[pad].number.clone()))
+            }
+            _ => None,
+        };
         near_pairs(&items, 0, |i, j| {
-            if !bare[i] && !bare[j] && items[i].shape.distance(&items[j].shape) <= 0.5 {
+            // Pads a footprint ties by touching keep their nets apart.
+            let (a, b) = (items[i].owner, items[j].owner);
+            if self.tied_pads(a, b) && net_of(a) != net_of(b) {
+                return;
+            }
+            if !apart[i] && !apart[j] && items[i].shape.distance(&items[j].shape) <= 0.5 {
                 dsu.join(i, j);
             }
         });
@@ -2764,7 +2900,7 @@ impl Board {
             let (min, max) = piece.bounds();
             for (i, item) in items.iter().enumerate() {
                 let (lo, hi) = item.shape.bounds();
-                if !bare[i]
+                if !apart[i]
                     && item.layers.0 <= layer
                     && layer <= item.layers.1
                     && lo.x <= max.x
@@ -2796,10 +2932,10 @@ impl Board {
         }
         let item_nets: Vec<Option<String>> = items
             .iter()
-            .zip(&bare)
-            .map(|(item, &bare)| match item.owner {
+            .zip(&apart)
+            .map(|(item, &apart)| match item.owner {
                 // A bare hole carries no net, as in KiCad, whatever pin it is on.
-                CopperRef::Pad { .. } if bare => None,
+                CopperRef::Pad { .. } if apart => None,
                 CopperRef::Pad { placement, pad } => {
                     let placement = &self.placements[placement];
                     let number = &placement.footprint.pads[pad].number;
@@ -2846,7 +2982,7 @@ impl Board {
                     }
                 }
                 CopperRef::Via(_) => anchors.push(item.shape.center()),
-                CopperRef::Pad { .. } => {}
+                CopperRef::Pad { .. } | CopperRef::Drawing { .. } => {}
             }
         }
         // Floating copper that keeps its own net is a piece of that net to
@@ -2935,6 +3071,12 @@ impl Board {
                 layer_name(self.tracks[track].layer, self.layer_count)
             ),
             CopperRef::Via(_) => "via".into(),
+            CopperRef::Drawing { placement, graphic } => {
+                let placement = &self.placements[placement];
+                let layer = placement.footprint.graphics[graphic].layer;
+                let reference = references.get(&placement.component).map_or("?", String::as_str);
+                format!("{reference} copper drawing on {}", if placement.bottom { layer.flipped() } else { layer }.name())
+            }
         }
     }
     /// [`Self::describe`] with the nets the copper carries: "track on F.Cu (SIG)".
@@ -3237,7 +3379,7 @@ impl Board {
     fn drc_stages(&self) -> Vec<DrcStage> {
         std::iter::once(DrcStage::Pairs)
             .chain((0..self.zones.len()).map(DrcStage::Zone))
-            .chain([DrcStage::Edges, DrcStage::Holes, DrcStage::Nets])
+            .chain([DrcStage::Edges, DrcStage::Holes, DrcStage::Nets, DrcStage::Legend])
             .collect()
     }
 
@@ -3254,7 +3396,9 @@ impl Board {
             CopperRef::Pad { placement, pad } => (0, placement, pad),
             CopperRef::Track { track, .. } => (1, track, 0),
             CopperRef::Via(v) => (2, v, 0),
+            CopperRef::Drawing { placement, graphic } => (3, placement, graphic),
         };
+        let drawing = |owner: CopperRef| matches!(owner, CopperRef::Drawing { .. });
         let nets_of = |island: usize| conn.island_nets[island].iter().map(String::as_str);
         let edge_clearance = f64::from(self.rules.edge_clearance);
         match stage {
@@ -3300,11 +3444,47 @@ impl Board {
                 // Each pair keeps the larger of its two nets' class clearances, so the
                 // prefilter must reach as far as the largest any class asks for.
                 let mut reported = BTreeSet::new();
+                // Copper a footprint draws joins nothing it touches, so touching
+                // is a finding of its own whatever the clearance, its own part's
+                // pad included, and the only one for that pair.
+                let mut touching = BTreeSet::new();
+                let ties = self.net_ties(conn);
+                let pair = |a: CopperRef, b: CopperRef| {
+                    let (a, b) = (object(a), object(b));
+                    if a < b { (a, b) } else { (b, a) }
+                };
+                if conn.items.iter().any(|item| drawing(item.owner)) {
+                    near_pairs(&conn.items, 0, |i, j| {
+                        let (i, j) = if drawing(conn.items[i].owner) { (j, i) } else { (i, j) };
+                        let (other, drawn) = (&conn.items[i], &conn.items[j]);
+                        if !drawing(drawn.owner)
+                            || drawing(other.owner)
+                            || self.is_bare_hole(other.owner)
+                            || other.shape.distance(&drawn.shape) > 0.5
+                            || ties.allow(self, conn, i, j)
+                            || !touching.insert(pair(other.owner, drawn.owner))
+                        {
+                            return;
+                        }
+                        violations.push(Violation {
+                            kind: ViolationKind::Short,
+                            message: format!(
+                                "Short circuit between {} and {}, which has no net",
+                                self.describe_on(other.owner, &conn.island_nets[conn.islands[i]], &references),
+                                self.describe(drawn.owner, &references)
+                            ),
+                            at: other.shape.center(),
+                        });
+                    });
+                }
                 near_pairs(&conn.items, self.rules.max_clearance(), |i, j| {
                     let (island_i, island_j) = (conn.islands[i], conn.islands[j]);
                     if island_i == island_j
                         || self.is_bare_hole(conn.items[i].owner)
                         || self.is_bare_hole(conn.items[j].owner)
+                        // Neither has a net: KiCad 9 and 10 hold no clearance between them.
+                        || drawing(conn.items[i].owner) && drawing(conn.items[j].owner)
+                        || ties.allow(self, conn, i, j)
                     {
                         return;
                     }
@@ -3323,6 +3503,9 @@ impl Board {
                     let clearance = f64::from(required);
                     let gap = a.shape.distance(&b.shape);
                     let key = (object(a.owner), object(b.owner));
+                    if touching.contains(&pair(a.owner, b.owner)) {
+                        return;
+                    }
                     if gap + 0.5 < clearance && reported.insert(key) {
                         let (ca, cb) = (a.shape.center(), b.shape.center());
                         violations.push(Violation {
@@ -3349,6 +3532,7 @@ impl Board {
                 // fill of any other zone of another net on its layer.
                 let zone = &self.zones[z];
                 let label = zones::describe(zone, self.layer_count);
+                let ties = self.net_ties(conn);
                 let mut reported = BTreeSet::new();
                 // The fills of later zones of other nets on this layer, each
                 // filed once for every piece of this one to measure against.
@@ -3368,6 +3552,7 @@ impl Board {
                         if !(item.layers.0 <= zone.layer && zone.layer <= item.layers.1)
                             || conn.islands[i] == island
                             || self.is_bare_hole(item.owner)
+                            || ties.takes_net(item.owner, &zone.net)
                         {
                             continue;
                         }
@@ -3463,7 +3648,8 @@ impl Board {
                 let mut reported = BTreeSet::new();
                 // A bare hole is held to the edge by the hole check.
                 for item in conn.items.iter().filter(|item| !self.is_bare_hole(item.owner)) {
-                    let center = item.shape.center();
+                    // A drawing may turn round its centre and not cover it.
+                    let center = if drawing(item.owner) { item.shape.anchor() } else { item.shape.center() };
                     let gap = boundary.copper_gap(&item.shape);
                     if (!boundary.contains_point(center) || gap + 0.5 < edge_clearance || gap == 0.)
                         && reported.insert(object(item.owner))
@@ -3652,6 +3838,7 @@ impl Board {
                 violations.extend(self.hole_findings(&conn, &references, &mut reported_holes, boundary));
                 violations.extend(self.hole_to_copper_findings(netlist, &conn, &references, &reported_holes));
             }
+            DrcStage::Legend => self.legend_findings(boundary, references, &netlist.values, violations),
             DrcStage::Nets => {
                 self.check_rule_areas(conn, references, violations);
                 for net in netlist.nets.iter().filter(|n| n.pins.len() > 1) {
@@ -3709,6 +3896,7 @@ impl Board {
         if !size(r.track_width)
             || !(0..=100_000_000).contains(&r.clearance)
             || !(0..=100_000_000).contains(&r.edge_clearance)
+            || !(0..=100_000_000).contains(&r.silk_clearance)
             || !size(r.via_drill)
             || r.via_diameter <= r.via_drill
             || !size(r.via_diameter)
@@ -3768,6 +3956,23 @@ impl Board {
             {
                 return Err(format!("The reference text of footprint {} {problem}", p.footprint.name));
             }
+            if let Some(value) = p.value_text
+                && let Some(problem) = value.problem()
+            {
+                return Err(format!("The value text of footprint {} {problem}", p.footprint.name));
+            }
+            p.footprint.texts_problem()?;
+            if p.fields.len() > footprint_texts::MAX_TEXTS {
+                return Err(format!("Footprint {} holds more than {} fields", p.footprint.name, footprint_texts::MAX_TEXTS));
+            }
+            for field in &p.fields {
+                if field.name.is_empty() || matches!(field.name.as_str(), "Reference" | "Value") {
+                    return Err(format!("Footprint {} has a field named '{}'", p.footprint.name, field.name));
+                }
+                if let Some(problem) = footprint_texts::look_problem(&field.look) {
+                    return Err(format!("The {} field of footprint {} {problem}", field.name, p.footprint.name));
+                }
+            }
         }
         if self.graphics.len() > 100_000 {
             return Err("A board holds at most 100000 drawn items".into());
@@ -3778,12 +3983,11 @@ impl Board {
         if !self.graphics.iter().all(|g| ids.insert(g.id)) {
             return Err("Two board drawings share an id".into());
         }
-        if let Some((n, problem)) = self
-            .graphics
-            .iter()
-            .enumerate()
-            .find_map(|(n, g)| g.problem().map(|p| (n, p)))
-        {
+        let problem = |g: &BoardGraphic| {
+            let copper = g.graphic.layer.is_copper().then(|| "is on copper, which only a footprint can draw".to_owned());
+            g.problem().or(copper)
+        };
+        if let Some((n, problem)) = self.graphics.iter().enumerate().find_map(|(n, g)| problem(g).map(|p| (n, p))) {
             return Err(format!("Board drawing {} {problem}", n + 1));
         }
         if self.cutouts.len() > MAX_CUTOUTS {
@@ -3899,6 +4103,8 @@ impl Document {
                 rotation: 0,
                 bottom: false,
                 reference_text: None,
+                value_text: None,
+                fields: vec![],
             });
             added.push(c.id);
         }
@@ -4045,7 +4251,7 @@ impl Document {
                 .copper()
                 .into_iter()
                 .filter(|item| match item.owner {
-                    CopperRef::Pad { placement, .. } => {
+                    CopperRef::Pad { placement, .. } | CopperRef::Drawing { placement, .. } => {
                         !pending.contains(&self.board.placements[placement].component)
                     }
                     _ => true,

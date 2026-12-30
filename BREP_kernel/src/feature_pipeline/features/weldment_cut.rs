@@ -46,7 +46,7 @@ pub(crate) fn with_deposits(
         feature_type: descriptor.feature_type.clone(),
         params: &descriptor.input_params,
         persistent: &descriptor.persistent_data,
-        env, scene, later_inputs: None, rejoin_references: None,
+        env, scene, later_inputs: None, rim_halves: false, rejoin_references: None,
     };
     let mut result = run(&ctx, prior);
     scene.canonical_removed(&mut result);

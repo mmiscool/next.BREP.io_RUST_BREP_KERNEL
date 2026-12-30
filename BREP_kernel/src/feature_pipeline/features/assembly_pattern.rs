@@ -64,7 +64,8 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             seeds.push(id.to_string());
         }
     };
-    for name in crate::feature_pipeline::features::common::reference_name_array(ctx.param("seeds")) {
+    let picked = crate::feature_pipeline::features::common::reference_name_array(ctx.param("seeds"));
+    for name in picked.clone() {
         if is_pattern_id(&name) {
             if name == ctx.id {
                 return Err(format!("{}: a pattern cannot be its own seed", ctx.id));
@@ -92,7 +93,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 
     let mode = ctx.string("mode").map(|mode| mode.to_uppercase()).unwrap_or_else(|| "LINEAR".into());
     if mode == "HOLES" || mode == "PATTERN" {
-        return build_driven(ctx, &seeds, mode == "HOLES", result);
+        return build_driven(ctx, picked, &seeds, mode == "HOLES", result);
     }
     let linear = mode == "LINEAR";
     let count = pattern::read_count(ctx);
@@ -104,6 +105,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         ));
     }
     let Some(matrices) = pattern::compute_matrices(ctx, linear, count, &mut result)? else {
+        result.note_did_nothing(&pattern::picks(ctx, &picked, linear, count));
         return Ok(result);
     };
 
@@ -138,7 +140,17 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             result.components.push(instance);
         }
     }
+    note_lost_picks(&mut result, &pattern::picks(ctx, &picked, linear, count));
     Ok(result)
+}
+
+/// Says which picks are gone, and whether any instance was placed without them.
+fn note_lost_picks(result: &mut FeatureResult, picks: &[String]) {
+    if result.components.is_empty() {
+        result.note_made_nothing(picks);
+    } else {
+        result.note_partial_resolution(picks);
+    }
 }
 
 /// Every component an earlier Pattern Component `pattern_id` controls, in a
@@ -284,15 +296,17 @@ fn axis_transform(from: (crate::Vec3, crate::Vec3), to: (crate::Vec3, crate::Vec
 
 /// HOLES and PATTERN modes: one instance per other place the picked face of
 /// the driver repeats at, each keyed to that place.
-fn build_driven(ctx: &FeatureContext, seeds: &[String], holes: bool, mut result: FeatureResult) -> Result<FeatureResult, String> {
+fn build_driven(ctx: &FeatureContext, mut requested: Vec<String>, seeds: &[String], holes: bool, mut result: FeatureResult) -> Result<FeatureResult, String> {
     use crate::assembly_resolve::{resolve_named_selection, SelectionGeometry};
     let Some(picked) = crate::feature_pipeline::features::common::first_reference_name(ctx.param("driver")) else {
         let what = if holes { "a hole" } else { "a face of a patterned feature" };
         result.notes.push(format!("{}: pick {what} of another component to follow", ctx.id));
         return Ok(result);
     };
+    requested.push(picked.clone());
     let Some(driver) = ctx.scene.owning_component(&picked) else {
         result.unresolved.push(picked);
+        result.note_did_nothing(&requested);
         return Ok(result);
     };
     if driver.pattern.is_some() || seeds.contains(&driver.id) {
@@ -420,6 +434,7 @@ fn build_driven(ctx: &FeatureContext, seeds: &[String], holes: bool, mut result:
             result.components.push(instance);
         }
     }
+    note_lost_picks(&mut result, &requested);
     Ok(result)
 }
 

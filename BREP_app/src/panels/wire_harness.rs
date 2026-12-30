@@ -93,6 +93,10 @@ impl WireHarnessPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
         self.hits.clear();
         self.hits.insert("panel:clip".into(), ui.clip_rect());
+        if let Err(reason) = state.history.block_readable(brep_render::unreadable::WIRE_HARNESS) {
+            ui.label(reason);
+            return;
+        }
 
         let harness = state.wire_harness_state();
         let empty = WireHarnessReport::default();

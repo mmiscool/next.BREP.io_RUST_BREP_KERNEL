@@ -32,7 +32,7 @@ pub(super) fn pairwise(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Option<BrepSolid> {
-    if operands.len() < 3 || !crate::switch!("BREP_NARY_CROSSED_LOOP_PAIRWISE", false) {
+    if operands.len() < 3 || !crate::switch!("BREP_NARY_CROSSED_LOOP_PAIRWISE", true) {
         return None;
     }
     let r = brep_topology::Resolution::of(&operands.iter().collect::<Vec<_>>())?.r;

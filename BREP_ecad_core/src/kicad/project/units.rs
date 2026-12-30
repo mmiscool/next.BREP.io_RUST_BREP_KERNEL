@@ -54,6 +54,23 @@ pub(super) fn placed<'a>(
     })
 }
 
+/// The drawing's own definition of a placed symbol. KiCad names it `lib_name`
+/// where the drawing holds a copy that differs from the library's `lib_id`.
+pub(super) fn definition(item: &Expr) -> Result<&str, String> {
+    field(item, if item.child("lib_name").is_some() { "lib_name" } else { "lib_id" })
+}
+
+/// The symbol's library id. The drawing's own copy goes by its own name there,
+/// so two copies of one library symbol are never taken for the same symbol.
+pub(super) fn library_id(item: &Expr) -> Result<String, String> {
+    let id = field(item, "lib_id")?;
+    if item.child("lib_name").is_none() {
+        return Ok(id.to_owned());
+    }
+    let copy = definition(item)?;
+    Ok(id.split_once(':').map_or_else(|| copy.to_owned(), |(library, _)| format!("{library}:{copy}")))
+}
+
 pub(super) struct Group<'a> {
     pub primary: &'a Expr,
     pub ids: Vec<&'a str>,
@@ -96,7 +113,7 @@ pub(super) fn group<'a>(
     let mut ids = Vec::with_capacity(by_unit.len());
     let mut gates = Vec::with_capacity(by_unit.len());
     for (number, item) in by_unit {
-        if field(item, "lib_id")? != symbol.library_id
+        if library_id(item)? != symbol.library_id
             || property(item, "Value")? != part_value
             || property(item, "Footprint")? != part_footprint
             || fitting::symbol(item, reference)? != part_fitting

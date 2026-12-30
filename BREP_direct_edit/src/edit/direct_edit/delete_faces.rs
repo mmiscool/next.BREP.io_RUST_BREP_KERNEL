@@ -771,6 +771,7 @@ fn splice_fragments(
                 name: host.name.clone(),
             };
             regrow_and_refit_carrier(&mut candidate, &edges, scale, "delete_faces_and_heal").ok()?;
+            seat_bridges_on_their_side(&mut candidate, &bridges, scale)?;
             // The pcurve fit interpolates whatever it is handed and reports no
             // error for a curve that MISSES the carrier, so this is where a
             // bridge laid on the wrong line is caught — before it becomes a
@@ -1297,6 +1298,125 @@ fn root(parent: &mut HashMap<usize, usize>, mut node: usize) -> usize {
     node
 }
 
+/// Put each bridge on the turn of a closed direction its neighbours in the loop
+/// stand on.
+///
+/// The refit keeps every coedge on the turn its old pcurve stood on, but a
+/// bridge has no old pcurve, only a placeholder at 0: it lands on the turn
+/// nearest to 0, and where its face stands beyond half a turn that is one turn
+/// back.
+///
+/// A loop that closes is left alone. In one that does not, a bridge moves only
+/// when the coedge before it and the coedge after it both ask for the same
+/// place, and nothing here goes by what is nearest: it is shifted by whole
+/// turns, when every control then lies strictly inside the range
+/// ([`turned_inside`]). A carrier is read modulo its turn, so these are, but
+/// for rounding, the points it was at before; what rounding did is read off, by
+/// sampling the new pcurve on the carrier against the bridge at the rejoin's
+/// own tolerance. A bridge on the seam itself is not moved.
+fn seat_bridges_on_their_side(
+    face: &mut FaceRecord,
+    bridges: &[EdgeRecord],
+    scale: f64,
+) -> Option<()> {
+    let closed = face.surface.closed_directions().ok()?;
+    if !closed.0 && !closed.1 {
+        return Some(());
+    }
+    let spans = parameter_spans(&face.surface)?;
+    let domains = [face.surface.domain_u().ok()?, face.surface.domain_v().ok()?];
+    let tolerance = (spans.0 + spans.1) * 1e-6;
+    for position in 0..face.loops.len() {
+        if closes_in_parameter_space(&face.surface, &face.loops[position].coedges) {
+            continue;
+        }
+        let count = face.loops[position].coedges.len();
+        for index in 0..count {
+            let coedges = &face.loops[position].coedges;
+            let Some(bridge) = bridges.iter().find(|bridge| bridge.id == coedges[index].edge_id) else {
+                continue;
+            };
+            let before = pcurve_ends(&coedges[(index + count - 1) % count])?.1;
+            let (start, end) = pcurve_ends(&coedges[index])?;
+            let after = pcurve_ends(&coedges[(index + 1) % count])?.0;
+            for (axis, closed) in [closed.0, closed.1].into_iter().enumerate() {
+                let [low, high] = domains[axis];
+                // A band as wide as half the period could not tell the ends apart.
+                if !closed || high - low <= 4.0 * tolerance {
+                    continue;
+                }
+                if let Some(turned) = turned_inside(&coedges[index].pcurve, axis, [low, high], |[from, to]| {
+                    let meets = |end: [f64; 2], neighbour: [f64; 2]| {
+                        (neighbour[0] - end[0]).abs() <= tolerance && (neighbour[1] - end[1]).abs() <= tolerance
+                    };
+                    meets(from, before) && meets(to, after)
+                })
+                .filter(|turned| {
+                    let within = (scale * 1e-7).max(1e-9);
+                    crate::topology::coedge_error_floored(
+                        &face.surface, turned, &bridge.curve, bridge, coedges[index].forward, within,
+                    )
+                    .is_ok_and(|off| off <= within)
+                }) {
+                    face.loops[position].coedges[index].pcurve = turned;
+                    break;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// `pcurve` moved along `axis` by the whole turns that bring its first control
+/// into the range `[low, high]` of that closed direction: `None` where it is
+/// there already, where any of its controls is then not strictly inside, or
+/// where its two ends then do not satisfy `asked`.
+///
+/// Every control inside means the whole curve inside (the weights are positive),
+/// so the carrier wraps the curve it came from by the same number of turns all
+/// along, and reads this one in its own range and never at the seam. The margin
+/// is a billionth of the turn: in a range at most 1024 turns from zero, rounding
+/// a parameter while shifting or evaluating moves it by some 1e-12 of a turn.
+fn turned_inside(
+    pcurve: &NurbsCurve,
+    axis: usize,
+    [low, high]: [f64; 2],
+    asked: impl Fn([[f64; 2]; 2]) -> bool,
+) -> Option<NurbsCurve> {
+    if !ordinary_range(low, high) {
+        return None;
+    }
+    let value = |control: &crate::Vec4| if axis == 0 { control.x } else { control.y } / control.w;
+    let first = value(pcurve.control_points.first()?);
+    let turns = -((first - low) / (high - low)).floor();
+    if turns == 0.0 || !(turns.abs() <= 8.0) {
+        return None;
+    }
+    let shift = turns * (high - low);
+    let slip = 1e-9 * (high - low);
+    let mut turned = pcurve.clone();
+    for control in turned.control_points_mut() {
+        if !(1e-3..=1e3).contains(&control.w) {
+            return None;
+        }
+        let part = if axis == 0 { &mut control.x } else { &mut control.y };
+        *part += shift * control.w;
+        if !(low + slip < *part / control.w && *part / control.w < high - slip) {
+            return None;
+        }
+    }
+    let [from, to] = turned.domain().ok()?;
+    let ends = [turned.evaluate(from).ok()?, turned.evaluate(to).ok()?].map(|end| [end.x, end.y]);
+    asked(ends).then_some(turned)
+}
+
+/// Whether a parameter range is of ordinary length and stands close enough to
+/// zero for it that rounding a parameter in it is nothing beside the length.
+fn ordinary_range(low: f64, high: f64) -> bool {
+    let (length, size) = (high - low, low.abs().max(high.abs()));
+    length >= 1e-9 && size <= 1e9 && size <= 1024.0 * length
+}
+
 /// Whether a rebuilt loop's coedges hand over to one another in the carrier's
 /// PARAMETER space, all the way round.
 fn closes_in_parameter_space(surface: &NurbsSurface, coedges: &[CoedgeRecord]) -> bool {
@@ -1401,7 +1521,7 @@ pub(super) fn euler_characteristic(solid: &BrepSolid) -> i64 {
 
 /// How a face is named in a refusal: its persistent name when it has one, its
 /// id otherwise.
-fn face_label(face: &FaceRecord) -> String {
+pub(super) fn face_label(face: &FaceRecord) -> String {
     match &face.name {
         Some(name) => format!("`{name}`"),
         None => format!("face {}", face.id),

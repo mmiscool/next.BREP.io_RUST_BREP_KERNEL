@@ -9,11 +9,10 @@
 //! this kernel, or by any AP242 CAD system, arrives as live, editable
 //! annotations rather than dead geometry.
 //!
-//! Reference mapping: face `i` of built body `b` IS `#face_refs[b][i]` (the
-//! importer's own pairing guarantee), so an `ADVANCED_FACE` maps to the
-//! positional name `{body}_Face_{i}` (`{feature}_SOLID_0k` bodies for a
-//! multi-body file). Edges map through their two adjacent faces to the
-//! derived `{A}|{B}[n]` name the pipeline stamps; vertices to `{body}@x,y,z`.
+//! Reference mapping: the names are those the IMPORT3D feature gives the bodies
+//! that were built (`imported_names`), and [`BodySource`] says which entity of
+//! the file each face and edge is. An edge the build cut in two is named by the
+//! piece at its start. Vertices map to `{body}@x,y,z`.
 //! 3D text callouts with no semantic element import as notes. Annotations no
 //! saved view lists land in an "Imported PMI" view.
 
@@ -123,6 +122,8 @@ pub(super) const UNRESOLVED_REF_PREFIX: &str = "STEP#";
 pub(super) struct NameMap {
     faces: HashMap<usize, String>,
     edges: HashMap<usize, String>,
+    /// The `EDGE_CURVE`s a build cut: no one edge of the body is their whole length.
+    cut_edges: HashSet<usize>,
     vertices: HashMap<usize, String>,
     pub(super) length_scale: f64,
     /// Degrees per file plane-angle unit.
@@ -159,16 +160,15 @@ impl NameMap {
         let imported = collect_step_solids(text)?;
         let scale = derive_length_scale_mm(entities);
         let resolver = Resolver::new(entities, scale);
-        let count = imported.solids.len();
-        let body_names = crate::feature_pipeline::imported_solid_names(count, feature_name);
         let mut map = Self {
             faces: HashMap::default(),
             edges: HashMap::default(),
+            cut_edges: HashSet::default(),
             vertices: HashMap::default(),
             length_scale: scale,
             angle_to_degrees: angle_scale_degrees(entities),
         };
-        map.add_bodies(entities, &resolver, &body_names, &imported.face_refs, "");
+        map.add_bodies(entities, &resolver, feature_name, &imported.solids, &imported.sources, "");
         Ok(map)
     }
 
@@ -178,14 +178,19 @@ impl NameMap {
         Self {
             faces: HashMap::default(),
             edges: HashMap::default(),
+            cut_edges: HashSet::default(),
             vertices: HashMap::default(),
             length_scale,
             angle_to_degrees: angle_scale_degrees(entities),
         }
     }
 
-    /// Name one set of bodies — `face_refs[b]` is body `b`'s ordered face refs,
-    /// `body_names[b]` the scene name the pipeline will stamp on it.
+    /// Name one set of bodies as the IMPORT3D feature `feature_name` names them:
+    /// the names are read off the built bodies, stamped by the feature's own
+    /// code, and carried to the file's entities by `sources`. Counting the
+    /// file's own edges instead gave a wrong number to every edge that comes
+    /// after one the build cut in two between the same faces. Of a cut edge the
+    /// piece at its start stands for the whole.
     ///
     /// `qualifier` is prepended to every name this call mints. The flat lane
     /// passes `""`; a STRUCTURED lift passes a per-product tag, because two
@@ -195,61 +200,39 @@ impl NameMap {
         &mut self,
         entities: &HashMap<usize, Entity>,
         resolver: &Resolver,
-        body_names: &[String],
-        face_refs: &[Vec<usize>],
+        feature_name: &str,
+        solids: &[BrepSolid],
+        sources: &[BodySource],
         qualifier: &str,
     ) {
-        for (body_index, body_faces) in face_refs.iter().enumerate() {
-            let Some(body_name) = body_names.get(body_index) else {
-                continue;
-            };
-            // Faces, positionally.
-            for (face_index, face_ref) in body_faces.iter().enumerate() {
-                self.faces
-                    .entry(*face_ref)
-                    .or_insert_with(|| format!("{qualifier}{body_name}_Face_{face_index}"));
-            }
-            // Edges: `{A}|{B}[n]` in first-encounter (face → loop → coedge)
-            // order, with the two adjacent face names sorted — the pipeline's
-            // `stamp_derived_edge_names` convention. The qualifier goes on the
-            // FINISHED name, so the two face names it joins stay local.
-            let mut adjacency: HashMap<usize, Vec<String>> = HashMap::default();
-            let mut order: Vec<usize> = Vec::new();
-            for (face_index, face_ref) in body_faces.iter().enumerate() {
-                let face_name = format!("{body_name}_Face_{face_index}");
+        for (body, source) in crate::feature_pipeline::imported_names(solids, feature_name).iter().zip(sources) {
+            for (face_ref, face_id) in source.faces.iter().zip(&body.face_order) {
+                if let Some((_, name)) = body.faces.iter().find(|(id, _)| id == face_id) {
+                    self.faces.entry(*face_ref).or_insert_with(|| format!("{qualifier}{name}"));
+                }
+                // Vertices, from the ends of the face's edges.
                 for edge_ref in face_edge_refs(resolver, *face_ref) {
-                    let uses = adjacency.entry(edge_ref).or_default();
-                    if uses.is_empty() {
-                        order.push(edge_ref);
-                    }
-                    uses.push(face_name.clone());
-                    // Vertices, from the edge's ends.
-                    if let Some(entity) = entities.get(&edge_ref) {
-                        if let Some(args) = entity.find("EDGE_CURVE") {
-                            for slot in [1usize, 2] {
-                                if let Some(vertex_ref) = arg_ref(args, slot) {
-                                    if let Ok(point) = resolver.step_vertex_point(vertex_ref) {
-                                        self.vertices.entry(vertex_ref).or_insert_with(|| {
-                                            format!("{qualifier}{body_name}@{},{},{}", trim_real(point.x), trim_real(point.y), trim_real(point.z))
-                                        });
-                                    }
-                                }
-                            }
+                    let Some(args) = entities.get(&edge_ref).and_then(|entity| entity.find("EDGE_CURVE")) else { continue };
+                    for vertex_ref in [1usize, 2].into_iter().filter_map(|slot| arg_ref(args, slot)) {
+                        if let Ok(point) = resolver.step_vertex_point(vertex_ref) {
+                            self.vertices.entry(vertex_ref).or_insert_with(|| {
+                                format!("{qualifier}{}@{},{},{}", body.name, trim_real(point.x), trim_real(point.y), trim_real(point.z))
+                            });
                         }
                     }
                 }
             }
-            let mut counts: HashMap<String, usize> = HashMap::default();
-            for edge_ref in order {
-                let mut names = adjacency.remove(&edge_ref).unwrap_or_default();
-                names.sort();
-                names.dedup();
-                let base = names.join("|");
-                let n = counts.entry(base.clone()).or_default();
-                self.edges
-                    .entry(edge_ref)
-                    .or_insert_with(|| format!("{qualifier}{base}[{n}]"));
-                *n += 1;
+            if source.faces.is_empty() {
+                continue;
+            }
+            let mut met = HashSet::default();
+            for (edge_id, name) in &body.edges {
+                if let Some(edge_ref) = source.edges.get(edge_id) {
+                    if !met.insert(*edge_ref) {
+                        self.cut_edges.insert(*edge_ref);
+                    }
+                    self.edges.entry(*edge_ref).or_insert_with(|| format!("{qualifier}{name}"));
+                }
             }
         }
     }
@@ -306,8 +289,23 @@ fn face_edge_refs(resolver: &Resolver, face_ref: usize) -> Vec<usize> {
     out
 }
 
+/// The entities of the file a built body's faces and edges are.
+#[derive(Clone, Default)]
+pub(super) struct BodySource {
+    /// `ADVANCED_FACE`s in the body's order; empty where they do not pair.
+    faces: Vec<usize>,
+    /// Edge id -> `EDGE_CURVE`. Shared by the placed copies of a part.
+    edges: std::sync::Arc<HashMap<u64, usize>>,
+}
+
+impl BodySource {
+    pub(super) fn of(resolver: &Resolver, body: StepBody, built: &BrepSolid, readings: &super::builder::readings::BodyReadings) -> Self {
+        Self { faces: body_face_refs(resolver, body, built), edges: std::sync::Arc::new(readings.edge_refs.clone()) }
+    }
+}
+
 /// A body's ordered face refs, shell by shell (empty on a pairing mismatch).
-pub(super) fn body_face_refs(resolver: &Resolver, body: StepBody, built: &BrepSolid) -> Vec<usize> {
+fn body_face_refs(resolver: &Resolver, body: StepBody, built: &BrepSolid) -> Vec<usize> {
     let Some(shells) = step_body_claimed_shells(resolver, body) else {
         return Vec::new();
     };
@@ -348,15 +346,28 @@ fn aspect_names(
     pins: &HashMap<usize, usize>,
 ) -> HashMap<usize, String> {
     let mut out = HashMap::default();
+    for (aspect, geometry) in aspect_geometry(entities) {
+        if let Some(name) = names.name_of(geometry) {
+            out.entry(aspect).or_insert(name);
+        }
+    }
+    for (aspect, occurrence) in pins {
+        if let Some(name) = out.get_mut(aspect) {
+            *name = assembly_pmi::pin_occurrence(name, *occurrence);
+        }
+    }
+    out
+}
+
+/// Every shape aspect with a geometry entity the file puts it on.
+fn aspect_geometry(entities: &HashMap<usize, Entity>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
     for entity in entities.values() {
         let Some(args) = entity.find("GEOMETRIC_ITEM_SPECIFIC_USAGE") else {
             continue;
         };
-        let (Some(aspect), Some(geometry)) = (arg_ref(args, 2), arg_ref(args, 4)) else {
-            continue;
-        };
-        if let Some(name) = names.name_of(geometry) {
-            out.entry(aspect).or_insert(name);
+        if let (Some(aspect), Some(geometry)) = (arg_ref(args, 2), arg_ref(args, 4)) {
+            out.push((aspect, geometry));
         }
     }
     // ITEM_IDENTIFIED_REPRESENTATION_USAGE with a single item (older files).
@@ -370,13 +381,8 @@ fn aspect_names(
             Some(Value::Typed(_, inner)) => inner.first().and_then(|v| v.as_ref_id().ok()),
             _ => None,
         };
-        if let Some(name) = geometry.and_then(|g| names.name_of(g)) {
-            out.entry(aspect).or_insert(name);
-        }
-    }
-    for (aspect, occurrence) in pins {
-        if let Some(name) = out.get_mut(aspect) {
-            *name = assembly_pmi::pin_occurrence(name, *occurrence);
+        if let Some(geometry) = geometry {
+            out.push((aspect, geometry));
         }
     }
     out
@@ -876,16 +882,23 @@ fn callout_label(
 /// an IMPORT3D feature `feature_name` will stamp. `Ok(None)` when the file
 /// carries no PMI.
 pub fn read_step_pmi(text: &str, feature_name: &str) -> Result<Option<PmiState>, String> {
+    Ok(read_step_pmi_report(text, feature_name)?.0)
+}
+
+/// [`read_step_pmi`] with a line for every annotation kept without its geometry.
+pub fn read_step_pmi_report(text: &str, feature_name: &str) -> Result<(Option<PmiState>, Vec<String>), String> {
     super::args::boundary(|| read_step_pmi_inner(text, feature_name))
 }
 
-fn read_step_pmi_inner(text: &str, feature_name: &str) -> Result<Option<PmiState>, String> {
+fn read_step_pmi_inner(text: &str, feature_name: &str) -> Result<(Option<PmiState>, Vec<String>), String> {
+    let mut notices = Vec::new();
     if !file_mentions_pmi(text) {
-        return Ok(None);
+        return Ok((None, notices));
     }
     let entities = parse_data_section(text)?;
     let names = NameMap::build(text, &entities, feature_name)?;
-    Ok(lift_pmi(text, &entities, &names, &HashMap::default(), &mut Vec::new()))
+    let state = lift_pmi(text, &entities, &names, &HashMap::default(), &mut notices);
+    Ok((state, notices))
 }
 
 /// The cheap text test that keeps a PMI-less file off the parse. A superset of
@@ -935,6 +948,11 @@ pub(super) fn lift_pmi(
             }
         }
     };
+    // On an edge the build cut, a datum, a radius or a distance to something else
+    // reads the same off any piece. A size of the edge alone would be a piece's.
+    let cut_aspects: HashSet<usize> = aspect_geometry(entities).into_iter()
+        .filter(|(_, geometry)| names.cut_edges.contains(geometry)).map(|(aspect, _)| aspect).collect();
+    let mut cut_sizes: Vec<(usize, Option<f64>)> = Vec::new();
     let mut ids: BTreeMap<usize, &Entity> = entities.iter().map(|(id, entity)| (*id, entity)).collect();
     let mut state = PmiState::default();
     let mut semantics: Vec<Semantic> = Vec::new();
@@ -1026,6 +1044,11 @@ pub(super) fn lift_pmi(
                 apply_values(&mut map, &values);
                 fields = Some(("radial", map));
             } else {
+                let cut = arg_ref(args, 0).filter(|aspect| cut_aspects.contains(aspect));
+                let target = cut.map_or(target, |aspect| {
+                    cut_sizes.push((aspect, values.nominal));
+                    format!("{UNRESOLVED_REF_PREFIX}{aspect}")
+                });
                 let mut map = params(vec![("targets", serde_json::json!([target]))]);
                 apply_values(&mut map, &values);
                 fields = Some(("linear", map));
@@ -1274,6 +1297,13 @@ pub(super) fn lift_pmi(
     }
     if state.views.is_empty() {
         return None;
+    }
+    for (aspect, nominal) in cut_sizes {
+        let size = nominal.map_or(String::new(), |nominal| format!(" of {}", trim_real(nominal)));
+        diagnostics.push(format!(
+            "PMI: the size{size} on shape aspect #{aspect} is of an edge this import cut into several; \
+             the annotation is kept with an unresolved reference"
+        ));
     }
     for aspect in unresolved {
         diagnostics.push(format!(

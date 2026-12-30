@@ -32,11 +32,16 @@
 //!
 //! # Names
 //!
-//! The slab's faces are named from the sketch, so they survive regeneration
-//! and moving another loop: the top (or floor) of the region `L{k}` is
-//! `{id}:L{k}:CAP`, and the wall standing on the sketch edge `{id}:G{g}` is
-//! `{id}:G{g}:WALL`. A picked face's cap is `{id}:CAP` and its walls
-//! `{id}:W{n}`.
+//! Emboss is a sweep: its slab's faces are named by the sweep standard
+//! ([`common::CapNames`] and [`common::WallNames`]), from the sketch, so they
+//! survive regeneration and moving another loop. The top (or floor) of the region
+//! of loop `L{k}` of sketch `Sk` is its far cap `{id}:Sk:PROFILE:L{k}_END` (the
+//! regions' caps all roll up into the container `{id}:Sk:PROFILE_END`), and the
+//! wall standing on the sketch edge `Sk:G{g}` is `{id}:Sk:G{g}_SW`. A picked face
+//! `F` gives the cap `{id}:F_END`, a wall on a named edge `X` `{id}:X_SW`, and
+//! one on an edge with no name of its own `{id}:EDGE_{n}_SW`. The base side is
+//! fused into the face it stands on, so there is no `_START` cap. Old documents'
+//! names are brought over on open (`feature_pipeline::naming_update`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -104,6 +109,62 @@ impl Mode {
     }
 }
 
+/// How one Emboss names its slabs' faces.
+struct SlabNames {
+    /// `{id}:`.
+    tag: String,
+    /// The profile sketch, for a sketch profile.
+    sketch: Option<String>,
+    /// The cap base: `{id}:{sketch}:PROFILE`, or `{id}:{face}` for a picked face.
+    cap_base: String,
+}
+
+impl SlabNames {
+    fn new(feature_id: &str, sketch: Option<&str>, profile: &str) -> Self {
+        let tag = format!("{feature_id}:");
+        let cap_base = match sketch {
+            Some(sketch) => format!("{tag}{sketch}:PROFILE"),
+            None => format!("{tag}{profile}"),
+        };
+        Self { tag, sketch: sketch.map(str::to_string), cap_base }
+    }
+
+    /// The far cap of the region with loop token `token` (empty: the one
+    /// region of a picked face).
+    fn cap(&self, token: &str) -> String {
+        if token.is_empty() {
+            format!("{}_END", self.cap_base)
+        } else {
+            format!("{}:{token}_END", self.cap_base)
+        }
+    }
+
+    /// The containers the caps roll up into, for [`common::register_added_grouped`].
+    fn containers(&self, caps: Vec<String>) -> Vec<(String, Vec<String>)> {
+        let container = format!("{}_END", self.cap_base);
+        if caps.is_empty() || caps == [container.clone()] {
+            return Vec::new();
+        }
+        vec![(container, caps)]
+    }
+
+    /// The wall standing on the region edge named `edge`: the split's own
+    /// edges (`{id}:G{g}`) are the sketch's (`{sketch}:G{g}`).
+    fn wall(&self, edge: &str) -> String {
+        let own = edge.strip_prefix(&self.tag).zip(self.sketch.as_deref());
+        match own {
+            Some((rest, sketch)) => common::WallNames::wall(&self.tag, &format!("{sketch}:{rest}")),
+            None => common::WallNames::wall(&self.tag, edge),
+        }
+    }
+
+    /// The `n`th wall on an edge with no name of its own (or one between two
+    /// faces, which would not read as one edge's name).
+    fn unnamed_wall(&self, n: usize) -> String {
+        common::WallNames::wall(&self.tag, &common::WallNames::unnamed_edge(n))
+    }
+}
+
 /// One region to raise: its face id in the split solid and its name token.
 struct Region {
     face_id: u64,
@@ -121,6 +182,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         return Ok(result); // Nothing picked yet: a soft no-op.
     };
     let feature_id = if ctx.id.is_empty() { "EMB" } else { ctx.id.as_str() };
+    let sketch_name = crate::feature_pipeline::canonical_sketch_name(&profile).to_string();
     let (handle, split, regions, sketch) = if let Some(geometries) = split_face::sketch_geometries(ctx.scene, &profile) {
         if geometries.is_empty() {
             return Err(format!("emboss: sketch {profile} has no model geometry (construction geometry is ignored)"));
@@ -139,7 +201,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             .ok_or("emboss: the sketch's face has no name")?;
         let split = split_face::split_face(&solid, face_id, &geometries, feature_id).map_err(rename)?;
         let regions = odd_regions(&split, &face_name, feature_id)?;
-        (handle, split, regions, Some(profile))
+        (handle, split, regions, Some(profile.clone()))
     } else if let Some(face) = ctx.scene.resolve_face(&profile) {
         let solid = crate::with_registered_solid_str(face.handle, |solid| Ok(solid.clone()))?;
         (face.handle, solid, vec![Region { face_id: face.face_id, token: String::new() }], None)
@@ -154,11 +216,13 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         .find(|(_, candidate)| **candidate == handle)
         .map(|(name, _)| name.clone())
         .ok_or("emboss: the face's solid has no name in the scene")?;
-    let out = emboss(&split, &regions, height, mode, feature_id, keeps_pieces(ctx.params))?;
+    let names = SlabNames::new(feature_id, sketch.as_ref().map(|_| sketch_name.as_str()), &profile);
+    let out = emboss(&split, &regions, height, mode, &names, keeps_pieces(ctx.params))?;
     if let Some(sketch) = sketch {
         common::consume_sketch(ctx, &sketch, &mut result);
     }
-    result.added.push(common::register_added(out, &solid_name));
+    let caps: Vec<String> = regions.iter().map(|region| names.cap(&region.token)).collect();
+    result.added.push(common::register_added_grouped(out, &solid_name, &names.containers(caps)));
     result.removed.push(solid_name);
     Ok(result)
 }
@@ -326,9 +390,9 @@ fn odd_regions(split: &BrepSolid, face_name: &str, feature_id: &str) -> Result<V
 }
 
 /// Raise or sink each region of `split` by `height` and fold the slabs into it.
-fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, feature_id: &str, marked: bool) -> Result<BrepSolid, String> {
+fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, names: &SlabNames, marked: bool) -> Result<BrepSolid, String> {
     let mut slabs = Vec::with_capacity(regions.len());
-    for (index, region) in regions.iter().enumerate() {
+    for region in regions {
         let face = split
             .shells
             .iter()
@@ -359,7 +423,7 @@ fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, featur
             return Err(format!("emboss: region {} folds over itself at height {height}: it would come apart in {} pieces", region.token, bodies.len()));
         }
         let mut slab = bodies.remove(0);
-        let base = name_slab(&mut slab, face, split, &region.token, index, feature_id)?;
+        let base = name_slab(&mut slab, face, split, &region.token, names)?;
         slabs.push((region.token.as_str(), slab, base));
     }
     let operation = match mode {
@@ -559,84 +623,26 @@ fn check_no_fold(face: &FaceRecord, thickness: f64, height: f64, mode: Mode) -> 
 /// region's edge it stands on.
 ///
 /// Returns the base's face id in the slab.
-fn name_slab(slab: &mut BrepSolid, region: &FaceRecord, split: &BrepSolid, token: &str, index: usize, feature_id: &str) -> Result<u64, String> {
-    let faces: Vec<(u64, bool, BTreeSet<u64>)> = slab
-        .shells
-        .iter()
-        .flat_map(|shell| &shell.faces)
-        .map(|face| {
-            let edges: BTreeSet<u64> = face.loops.iter().flat_map(|l| &l.coedges).map(|c| c.edge_id).collect();
-            (face.id, split_face::same_carrier(&face.surface, &region.surface), edges)
-        })
-        .collect();
-    let mut base: Vec<&(u64, bool, BTreeSet<u64>)> = faces.iter().filter(|(_, on_carrier, _)| *on_carrier).collect();
-    if base.len() != 1 {
-        // A freeform sheet's base cap is a fitted copy of the carrier, not the
-        // carrier itself: it is the face whose every corner lies on the region.
-        let snap = snap::base_band(region, split).unwrap_or_else(|| 1e3 * split_face::snap_tolerance(split).max(1e-9));
-        let on_region = |edges: &BTreeSet<u64>| {
-            edges.iter().all(|id| {
-                slab.edges.iter().find(|edge| edge.id == *id).is_some_and(|edge| {
-                    [edge.start_vertex_id, edge.end_vertex_id].iter().all(|v| {
-                        slab.vertices.iter().find(|vertex| vertex.id == *v).is_some_and(|vertex| split_face::on_face(region, vertex.point, snap).unwrap_or(false))
-                    })
-                })
-            })
-        };
-        base = faces.iter().filter(|(_, _, edges)| on_region(edges)).collect();
-    }
-    let [base] = base[..] else {
-        return Err(format!("emboss: the slab has {} faces on the region's surface, not one", base.len()));
+fn name_slab(slab: &mut BrepSolid, region: &FaceRecord, split: &BrepSolid, token: &str, names: &SlabNames) -> Result<u64, String> {
+    let fitted_reach = || snap::base_band(region, split).unwrap_or_else(|| 1e3 * split_face::snap_tolerance(split).max(1e-9));
+    let faces = thicken::slab_faces(slab, region, split, fitted_reach).map_err(|error| format!("emboss: {error}"))?;
+    let [base] = faces.bases[..] else {
+        return Err(format!("emboss: the slab has {} faces on the region's surface, not one", faces.bases.len()));
     };
-    let region_edges: Vec<&crate::topology::EdgeRecord> = region
-        .loops
-        .iter()
-        .flat_map(|l| &l.coedges)
-        .filter_map(|coedge| split.edges.iter().find(|edge| edge.id == coedge.edge_id))
-        .collect();
-    let snap = split_face::snap_tolerance(split).max(1e-7);
-    let mut names: BTreeMap<u64, String> = BTreeMap::new();
-    let mut wall_count = 0usize;
-    for (id, _, edges) in &faces {
-        if *id == base.0 {
-            continue;
-        }
-        let shared: Vec<u64> = edges.intersection(&base.2).copied().collect();
-        if shared.is_empty() {
-            let name = if token.is_empty() {
-                if index == 0 { format!("{feature_id}:CAP") } else { format!("{feature_id}:CAP{index}") }
-            } else {
-                format!("{feature_id}:{token}:CAP")
-            };
-            names.insert(*id, name);
-            continue;
-        }
-        wall_count += 1;
-        let edge = slab.edges.iter().find(|edge| edge.id == shared[0]).ok_or("emboss: a slab edge is missing")?;
-        let middle = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1))?;
-        // The nearest region edge, not the first within reach: on a large
-        // body the reach spans neighbouring letters' edges.
-        let source = region_edges
-            .iter()
-            .filter_map(|candidate| {
-                let projection = crate::project_point_to_curve(&candidate.curve, middle).ok()?;
-                let (low, high) = (candidate.t0.min(candidate.t1), candidate.t0.max(candidate.t1));
-                (projection.distance <= 1e3 * snap && projection.u >= low - 1e-9 && projection.u <= high + 1e-9).then_some((projection.distance, *candidate))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, edge)| edge);
-        let name = match source.and_then(|edge| edge.name.as_deref()).filter(|name| !name.contains('|')) {
-            Some(edge_name) => format!("{edge_name}:WALL"),
-            None => format!("{feature_id}:W{wall_count}"),
+    let mut face_names: BTreeMap<u64, String> = faces.caps.iter().map(|id| (*id, names.cap(token))).collect();
+    for (index, (id, stands_on)) in faces.walls.iter().enumerate() {
+        let name = match stands_on.and_then(|edge| edge.name.as_deref()).filter(|name| !name.contains('|')) {
+            Some(edge_name) => names.wall(edge_name),
+            None => names.unnamed_wall(index + 1),
         };
-        names.insert(*id, name);
+        face_names.insert(*id, name);
     }
     for face in slab.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()) {
-        if let Some(name) = names.get(&face.id) {
+        if let Some(name) = face_names.get(&face.id) {
             face.name = Some(name.clone());
         }
     }
-    Ok(base.0)
+    Ok(base)
 }
 
 /// Context-bar applicability: a selected face (a sketch drawn on it, or a

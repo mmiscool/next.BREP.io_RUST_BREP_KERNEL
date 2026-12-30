@@ -430,7 +430,7 @@ impl AssemblyConstraintsPanel {
         // only ends a hover THIS panel set, so the other panes in a split dock
         // keep theirs.
         let hover_changed = match &hover {
-            Some(name) => state.hover_entity_by_name(DIALOG_HOVER_OWNER, name),
+            Some(name) => state.hover_reference_by_name(DIALOG_HOVER_OWNER, name),
             None => state.dialog_hover_end(DIALOG_HOVER_OWNER),
         };
         if hover_changed {

@@ -61,6 +61,9 @@ use std::collections::BTreeMap;
 pub const BOARD_SOLID_PREFIX: &str = "PCB_";
 /// The substrate body's scene name.
 pub const SUBSTRATE_SOLID: &str = "PCB_Board";
+/// How the notice of a board that cannot be read begins; the reason follows. A
+/// host whose circuit editor says it better takes this one down.
+pub const UNREADABLE_BOARD_NOTICE: &str = "This document has a board that cannot be read, so it is not shown";
 /// The via-barrel body's scene name.
 pub const VIAS_SOLID: &str = "PCB_Vias";
 
@@ -627,9 +630,12 @@ fn body(name: String, color: [f32; 3], faces: Vec<String>, soup: Soup) -> Option
                 .collect(),
             mesh: soup.mesh,
             viewport: None,
+            picture: None,
+            picture_refused: false,
             edges: Vec::new(),
             vertices: Vec::new(),
             chord_tolerance: 0.,
+            drawn_off: Vec::new(),
         },
     })
 }
@@ -901,7 +907,7 @@ fn copper_layer(
 /// its copper does, and a VIA is tented — covered — which is why no via appears
 /// here. The aperture is the pad grown by
 /// [`board::DesignRules::mask_expansion`], the same growth the Gerber writer
-/// flashes.
+/// flashes. What a footprint or the board draws on the mask opens it too.
 fn mask_openings(board: &Board, top: bool) -> impl Iterator<Item = Shape> + '_ {
     // Vias open when the board's rules leave them untented, on a side they
     // reach: a blind via on its outer side only, a buried one on neither.
@@ -932,6 +938,7 @@ fn mask_openings(board: &Board, top: bool) -> impl Iterator<Item = Shape> + '_ {
             })
         })
     }))
+    .chain(brep_ecad_core::fabrication::drawn_mask_openings(board, top))
 }
 
 /// One side's SOLDER MASK: the lacquer sheet over the whole outline, and the
@@ -1014,7 +1021,9 @@ fn mask_layer(board: &Board, top: bool) -> Option<Body> {
 /// ink is a rounding error beside its copper.
 ///
 /// Reference designators are NOT drawn here; the Gerber legend writes them.
-fn silkscreen(board: &Board, top: bool) -> Option<Body> {
+/// A footprint's own texts and the other fields a part shows are, as drawn
+/// items of the footprint, printed with what they stand for from `netlist`.
+fn silkscreen(board: &Board, netlist: Option<&Netlist>, top: bool) -> Option<Body> {
     let (foil, mask) = surface_thicknesses_nm(board, top);
     let (lo, hi) = side_span(board, top, foil + mask, foil + mask + i64::from(SILK_THICKNESS) * 1000);
     let mut soup = Soup::default();
@@ -1023,9 +1032,27 @@ fn silkscreen(board: &Board, top: bool) -> Option<Body> {
     let drawn = board
         .drawing_on(layer)
         .into_iter()
-        .chain(board.placements.iter().flat_map(|p| p.drawing_on(layer)));
+        .chain(board.placements.iter().flat_map(|p| p.drawing_on(layer)))
+        .map(|d| (d.width, d.filled, d.strokes));
+    let mut references: BTreeMap<_, &str> = BTreeMap::new();
+    if let Some(netlist) = netlist {
+        references.extend(netlist.references.iter().map(|(id, r)| (*id, r.as_str())));
+        references.extend(netlist.nets.iter().flat_map(|n| &n.pins).map(|p| (p.component_id, p.reference.as_str())));
+    }
+    let mut unsupported = std::collections::BTreeSet::new();
+    let texts: Vec<_> = board
+        .placements
+        .iter()
+        .flat_map(|p| {
+            let reference = references.get(&p.component).copied().unwrap_or("?");
+            let value = netlist.and_then(|n| n.values.get(&p.component)).map_or("", String::as_str);
+            p.text_inks(reference, value, &mut unsupported)
+        })
+        .filter(|(_, on, _, _)| *on == layer)
+        .map(|(_, _, width, strokes)| (width, false, strokes))
+        .collect();
     {
-        for (width, filled, strokes) in drawn {
+        for (width, filled, strokes) in drawn.chain(texts) {
             for line in strokes {
                 if filled && line.len() >= 4 {
                     let mut loop_xy: Vec<[f64; 2]> = line[..line.len() - 1].iter().map(|p| xy(*p)).collect();
@@ -1158,7 +1185,7 @@ fn bodies(board: &Board, netlist: Option<&Netlist>) -> Vec<Body> {
         out.extend(mask_layer(board, top));
     }
     for top in [true, false] {
-        out.extend(silkscreen(board, top));
+        out.extend(silkscreen(board, netlist, top));
     }
     out
 }
@@ -1183,6 +1210,28 @@ pub struct BoardBuild {
     /// instance count the edge passes pay per frame.
     pub edges: usize,
     pub edge_segments: usize,
+}
+
+/// The board of a `pcb` block, read as the eCAD editor reads it: a schematic
+/// and its board. What the editor refuses is no board here either.
+fn read_board(block: serde_json::Value) -> Result<brep_ecad_core::Document, String> {
+    brep_ecad_core::Document::from_value_of(block, brep_ecad_core::DocumentKind::Schematic)
+}
+
+/// Why the stored board `block` cannot be read, if so (`null` is no board).
+/// Such a board is never the same as no board: a file without it would look
+/// whole, so nothing is made from the model that holds it.
+pub(crate) fn board_problem(block: &serde_json::Value) -> Option<String> {
+    if block.is_null() {
+        return None;
+    }
+    let reason = read_board(block.clone()).err()?;
+    let newer = block["version"].as_u64().is_some_and(|v| v > u64::from(brep_ecad_core::NEWEST_DOCUMENT_VERSION));
+    Some(if newer {
+        "This model holds a board made with a newer version of the app; update the app to export it.".into()
+    } else {
+        format!("This model holds a board that cannot be read, so it cannot be exported: {reason}")
+    })
 }
 
 impl EngineState {
@@ -1221,9 +1270,14 @@ impl EngineState {
         let mut rebuilt = false;
         if unread {
             let block = block.cloned();
-            let document = block
-                .clone()
-                .and_then(|value| brep_ecad_core::Document::from_value(value).ok());
+            let document = match block.clone().filter(|value| !value.is_null()).map(read_board) {
+                Some(Ok(document)) => Some(document),
+                Some(Err(reason)) => {
+                    self.push_notice(format!("{UNREADABLE_BOARD_NOTICE}: {reason}"));
+                    None
+                }
+                None => None,
+            };
             self.board_block_read = Some(block);
             let (board, netlist) = match document {
                 Some(document) => {
@@ -1416,13 +1470,17 @@ impl EngineState {
     }
 
     /// The document's board as EXACT solids, for STEP export — `None` when the
-    /// document has no `pcb` block or its board has no usable outline. Built
+    /// document has no `pcb` block or its board has no usable outline, an error
+    /// when it has one that cannot be read. Built
     /// from the block every call rather than kept: an export is rare, and the
     /// booleans that drill the holes are not what a track edit should pay for.
-    pub(crate) fn board_step_solids(&self) -> Option<step_solids::BoardStepSolids> {
-        let document = brep_ecad_core::Document::from_value(self.history.pcb_block()?.clone()).ok()?;
+    pub(crate) fn board_step_solids(&self) -> Result<Option<step_solids::BoardStepSolids>, String> {
+        let Some(block) = self.history.pcb_block().filter(|block| !block.is_null()) else {
+            return Ok(None);
+        };
+        let document = read_board(block.clone())?;
         let netlist = (!document.board.placements.is_empty()).then(|| document.netlist());
-        step_solids::board_step_solids(&document.board, netlist.as_ref())
+        Ok(step_solids::board_step_solids(&document.board, netlist.as_ref()))
     }
 
     /// The scene names of the board bodies currently shown, in stack order.

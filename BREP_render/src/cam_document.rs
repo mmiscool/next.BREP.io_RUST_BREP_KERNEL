@@ -1,7 +1,7 @@
 //! The document's `cam` block on the shared CAM model (`brep_cam::model`):
 //! the user's setups, tools, operations and NC programs, read from and
 //! written to the raw JSON block the history keeps
-//! ([`brep_render::history::History::cam_block`]).
+//! ([`crate::history::History::cam_block`]).
 //!
 //! This is the ONE place the block's shape is spelled. The model types are
 //! The and serialize as the persistence contract says (camelCase,
@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 /// An NC program: an ordered group of operations posted through one
 /// post-processor to one file. User input; the motion stream it posts is
 /// derived at post time.
-#[cfg_attr(feature = "automation", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NcProgram {
@@ -52,7 +52,7 @@ pub struct NcProgram {
 /// what let the frame follow the model when it is rebuilt, and what the
 /// dialog shows in its picker fields. Entity names are the persistent names
 /// the selection uses (`Box_PZ`, a `{solid}@x,y,z` vertex).
-#[cfg_attr(feature = "automation", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SetupOrientation {
@@ -333,7 +333,7 @@ pub fn vertex_position(name: &str) -> Option<Point3> {
 
 /// The selected deposit of a verified closed-root double groove.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature="automation", derive(schemars::JsonSchema))]
+#[cfg_attr(feature="schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum GrooveOpening {
     OpeningFace,
@@ -342,7 +342,7 @@ pub enum GrooveOpening {
 
 /// Offline inputs only. The accepted joint geometry is never saved here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature="automation", derive(schemars::JsonSchema))]
+#[cfg_attr(feature="schema", derive(schemars::JsonSchema))]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct WeldPath {
     pub weld: String,
@@ -718,7 +718,7 @@ pub const CHAIN_PICK_KEY: &str = "chainPick";
 
 /// The key a machining-boundary pick commits its names under, inside an
 /// operation's `targets`; the pane samples the picked sketch profile into the
-/// strategy's containment boundary ([`crate::panels::cam::sync_operation_faces`])
+/// strategy's containment boundary (the CAM pane's `sync_operation_faces`)
 /// and the rewritten block no longer carries it.
 pub const BOUNDARY_PICK_KEY: &str = "boundaryPick";
 
@@ -766,7 +766,7 @@ pub fn chain_from_names(names: &[String]) -> Option<ChainRef> {
     }
     // A name carrying a sketch alias (`:PROFILE` / `:FACE`, the kernel's one
     // sketch-name rule) is a whole sketch profile; a bare name is a curve.
-    let profile = |n: &str| brep_render::brep_kernel::feature_pipeline::sketch_alias_base(n).map(str::to_string);
+    let profile = |n: &str| brep_kernel::feature_pipeline::sketch_alias_base(n).map(str::to_string);
     if names.len() == 1 {
         if let Some(sketch) = profile(names[0]) {
             return Some(ChainRef { source: ChainSource::SketchProfile { sketch, regions: Vec::new() }, closed: true, ..Default::default() });

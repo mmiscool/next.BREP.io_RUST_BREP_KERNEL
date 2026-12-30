@@ -415,6 +415,56 @@ fn hold_pole_row_ends(surface: &NurbsSurface, points: &mut [Vec3], parameters: &
     Ok(())
 }
 
+thread_local! {
+    static POLE_ENDS_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, a trim fitted on this thread to a sphere takes, where it ends
+/// at a pole, the longitude it reaches the pole at ([`hold_sphere_pole_ends`]).
+/// For the STEP import, round the fits of one face: no other caller opens it.
+pub struct HeldPoleEnds {
+    before: bool,
+}
+
+impl HeldPoleEnds {
+    pub fn open(held: bool) -> Self {
+        Self { before: POLE_ENDS_HELD.with(|cell| cell.replace(held)) }
+    }
+}
+
+impl Drop for HeldPoleEnds {
+    fn drop(&mut self) {
+        POLE_ENDS_HELD.with(|cell| cell.set(self.before));
+    }
+}
+
+/// [`hold_pole_row_ends`] for an analytic sphere: the stations at either end
+/// that are within the linear tolerance of a pole, where a longitude says
+/// nothing, take the one the trim reaches the pole at. A trim with fewer than
+/// two stations clear of the poles stays as it is. Only within a [`HeldPoleEnds`].
+fn hold_sphere_pole_ends(surface: &NurbsSurface, points: &mut [Vec3], parameters: &[f64]) -> Result<(), String> {
+    let (_, [v0, v1]) = surface_domains(surface)?;
+    let mut at_pole = Vec::with_capacity(points.len());
+    for point in points.iter() {
+        let place = surface.evaluate_extended(point.x, point.y)?;
+        let near = |v: f64| -> Result<bool, String> { Ok(surface.evaluate_extended(point.x, v)?.sub(place).length() <= LINEAR_TOLERANCE) };
+        at_pole.push(near(v0)? || near(v1)?);
+    }
+    let (Some(first), Some(last)) = (at_pole.iter().position(|at| !at), at_pole.iter().rposition(|at| !at)) else {
+        return Ok(());
+    };
+    if last < first + 1 {
+        return Ok(());
+    }
+    for index in 0..first {
+        points[index].x = pole_longitude(points, parameters, index, first, first + 1);
+    }
+    for index in last + 1..points.len() {
+        points[index].x = pole_longitude(points, parameters, index, last, last - 1);
+    }
+    Ok(())
+}
+
 /// [`invert_checked`] for a station inserted between two whose feet are known:
 /// Newton from the pcurve's own `(u, v)` at that fraction, which already lies
 /// between the neighbours' feet on their branch, and the global search only
@@ -687,6 +737,8 @@ pub fn build_interpolant_joined(
     let pole_rows = closed_u && !matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. }));
     if pole_rows {
         hold_pole_row_ends(surface, &mut points, curve_parameters)?;
+    } else if closed_u && !has_interior_pole_crossing && POLE_ENDS_HELD.with(std::cell::Cell::get) {
+        hold_sphere_pole_ends(surface, &mut points, curve_parameters)?;
     }
     let curve = interpolate_stations(surface, points, curve_parameters, joins, pole_rows)?;
     Ok((curve, excursion, distance))

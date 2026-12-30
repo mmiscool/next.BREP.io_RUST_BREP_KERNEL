@@ -2,6 +2,14 @@
 mod check;
 mod clearance;
 mod crown;
+mod deposited;
+pub use deposited::DepositedBeadReport;
+#[cfg(feature = "kernel")]
+pub use deposited::{DepositMotion, DepositedBead};
+#[cfg(feature = "kernel")]
+mod own_deposit;
+#[cfg(feature = "kernel")]
+mod fixed_clearance;
 mod fixed_timeline;
 #[cfg(feature = "kernel")]
 mod workholding;
@@ -12,16 +20,20 @@ mod links;
 #[cfg(feature = "kernel")]
 pub use workholding::{check_positioner_fixtures, FixtureBody, PositionerGeometry};
 pub use check::{
-    check_phase, CheckOptions, Event, Finding, FindingKind, Leg, MotionSource, Phase, PhaseReport,
+    check_phase, CheckOptions, Event, Finding, FindingKind, FixedClearanceReport, Leg, MotionSource, Phase, PhaseGeometry, PhaseReport,
     Resolved, Role, Status, NOTICE,
 };
 mod kinematics;
 pub use kinematics::{Frame, KinematicError, PoseTolerance};
 mod positioner;
 mod reach;
+#[cfg(feature = "kernel")]
+mod solid_pairs;
 mod timeline;
 mod travel;
 pub use crown::CrownClearance;
+#[cfg(feature = "kernel")]
+pub use fixed_clearance::FixedObstacle;
 pub use fixed_timeline::{FixedMotionPose, FixedMotionRow};
 pub use positioner::{
     FixtureClearance, MachineLinkClearance, MachineLinkCoverage, MachineLinkObstacle, ParkedUnwind,
@@ -36,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const VERSION: u32 = 1;
-pub const CHECKER_VERSION: u32 = 13;
+pub const CHECKER_VERSION: u32 = 17;
 
 /// Lengths use mm, rotary angles use degrees, and speeds use units per second.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
